@@ -2724,10 +2724,15 @@ pub fn dispatch_state_event(app: &AppHandle, event: StateEvent) {
             }
             StateEvent::DoubleCtrlOpen
             | StateEvent::SummonFromLip
-            | StateEvent::TrayToggle
             | StateEvent::DockEdgeClickExpand => {
                 if let Some(bar_win) = app.get_webview_window("bar") {
                     let _ = bar_win.emit("atp:double-ctrl", ());
+                }
+                return;
+            }
+            StateEvent::TrayToggle => {
+                if let Some(bar_win) = app.get_webview_window("bar") {
+                    let _ = bar_win.emit("atp:tray-toggle", ());
                 }
                 return;
             }

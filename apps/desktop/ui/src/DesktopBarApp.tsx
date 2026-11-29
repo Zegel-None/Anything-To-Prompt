@@ -186,6 +186,7 @@ export function DesktopBarApp() {
   );
   const [pinned, setPinned] = useState<boolean>(initial.pinned);
   const [expanded, setExpanded] = useState<boolean>(true);
+  const [lockedOpen, setLockedOpen] = useState<boolean>(true);
   const [interacting, setInteracting] = useState<boolean>(false);
   const [taskbarHeightPx, setTaskbarHeightPx] = useState<number>(
     DEFAULT_MOTION_PARAMS.taskbarHeightPx,
@@ -240,9 +241,11 @@ export function DesktopBarApp() {
   const activeTurnIdRef = useRef<string | null>(null);
   const activeAssistantMsgIdRef = useRef<string | null>(null);
   const expandedRef = useRef<boolean>(expanded);
+  const lockedOpenRef = useRef<boolean>(lockedOpen);
   const edgeRef = useRef<DockEdge>(edge);
   const pinnedRef = useRef<boolean>(pinned);
   const interactingRef = useRef<boolean>(interacting);
+  const draggingRef = useRef<boolean>(false);
   const selectionRef = useRef<CommandSelection>(selection);
   const syncTimerRef = useRef<number | undefined>(undefined);
   const lastHitSignatureRef = useRef<string>("");
@@ -250,6 +253,7 @@ export function DesktopBarApp() {
   const leaveFallbackTimerRef = useRef<number | undefined>(undefined);
 
   expandedRef.current = expanded;
+  lockedOpenRef.current = lockedOpen;
   edgeRef.current = edge;
   pinnedRef.current = pinned;
   interactingRef.current = interacting;
@@ -312,7 +316,12 @@ export function DesktopBarApp() {
   ]);
 
   // Sync bar visibility state back to Rust so Ctrl hook knows whether Single-Ctrl should close vs Double-Ctrl should open
+  // Also blur any focused input when collapsing so stale DOM focus never blocks subsequent pure hover-peek retract.
   useEffect(() => {
+    if (!expanded && typeof document !== "undefined") {
+      const ae = document.activeElement as HTMLElement | null;
+      if (ae && typeof ae.blur === "function") ae.blur();
+    }
     if (!tauriMode) return;
     void setBarVisibilityState(expanded);
   }, [expanded, tauriMode]);
@@ -575,8 +584,22 @@ export function DesktopBarApp() {
             window.clearTimeout(leaveFallbackTimerRef.current);
             leaveFallbackTimerRef.current = undefined;
           }
+          // Legacy BarStateMachine::DoubleCtrlOpen parity: ALWAYS open & lock open (never toggle closed on Double-Ctrl!)
+          setExpanded(true);
+          setLockedOpen(true);
+          focusComposerSoon();
+        }),
+      );
+
+      unsubs.push(
+        await listenTauriEvent("atp:tray-toggle", () => {
+          if (leaveFallbackTimerRef.current) {
+            window.clearTimeout(leaveFallbackTimerRef.current);
+            leaveFallbackTimerRef.current = undefined;
+          }
           setExpanded((prev) => {
             const next = !prev;
+            setLockedOpen(next);
             if (next) focusComposerSoon();
             return next;
           });
@@ -585,25 +608,31 @@ export function DesktopBarApp() {
 
       unsubs.push(
         await listenTauriEvent("atp:single-ctrl", () => {
-          if (pinnedRef.current) return;
+          if (pinnedRef.current || draggingRef.current) return;
+          setLockedOpen(false);
           setExpanded(false);
         }),
       );
 
       unsubs.push(
         await listenTauriEvent("atp:outside-click", () => {
-          if (pinnedRef.current) return;
+          if (pinnedRef.current || draggingRef.current) return;
+          setLockedOpen(false);
           setExpanded(false);
         }),
       );
 
       unsubs.push(
         await listenTauriEvent("atp:cursor-left", () => {
+          // Legacy BarStateMachine::DockAutoCollapseIfUnlocked parity:
+          // NEVER retract on mouse leave when summoned / clicked / docked-after-drag (lockedOpen=true)!
           if (
             edgeRef.current === "floating" ||
             !expandedRef.current ||
             pinnedRef.current ||
-            interactingRef.current
+            lockedOpenRef.current ||
+            interactingRef.current ||
+            draggingRef.current
           ) {
             return;
           }
@@ -616,7 +645,9 @@ export function DesktopBarApp() {
               edgeRef.current !== "floating" &&
               expandedRef.current &&
               !pinnedRef.current &&
-              !interactingRef.current
+              !lockedOpenRef.current &&
+              !interactingRef.current &&
+              !draggingRef.current
             ) {
               setExpanded(false);
             }
@@ -644,6 +675,7 @@ export function DesktopBarApp() {
             };
             setPicks((prev) => [...prev, item]);
             setExpanded(true);
+            setLockedOpen(true);
             focusComposerSoon();
           },
         ),
@@ -662,6 +694,8 @@ export function DesktopBarApp() {
           setOrientation((curOri) => {
             const validEdge = enforceEdgeRule(curOri, mapped);
             setEdge(validEdge);
+            setExpanded(true);
+            setLockedOpen(true);
             return curOri;
           });
         }),
@@ -786,6 +820,19 @@ export function DesktopBarApp() {
     reportHitRectsNow,
   ]);
 
+  // Escape step-down dismiss when no popup/drawer is open (mirrors legacy StateEvent::StepDown)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (pinnedRef.current || interactingRef.current || !expandedRef.current)
+        return;
+      setLockedOpen(false);
+      setExpanded(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   // Handlers
   const handleExpand = useCallback(
     (reason: TriggerReason) => {
@@ -793,8 +840,11 @@ export function DesktopBarApp() {
         window.clearTimeout(leaveFallbackTimerRef.current);
         leaveFallbackTimerRef.current = undefined;
       }
+      const isPureHoverPeek =
+        reason === "hover-edge" || reason === "hover-bar";
       setExpanded(true);
-      if (reason === "click-bar" || reason.startsWith("double-ctrl")) {
+      setLockedOpen(!isPureHoverPeek);
+      if (!isPureHoverPeek) {
         focusComposerSoon();
       }
     },
@@ -802,15 +852,50 @@ export function DesktopBarApp() {
   );
 
   const handleRetract = useCallback((_reason: TriggerReason) => {
+    setLockedOpen(false);
     setExpanded(false);
   }, []);
 
+  const handleLockOpen = useCallback(() => {
+    if (leaveFallbackTimerRef.current) {
+      window.clearTimeout(leaveFallbackTimerRef.current);
+      leaveFallbackTimerRef.current = undefined;
+    }
+    setLockedOpen(true);
+  }, []);
+
+  const handleDragStateChange = useCallback((dragging: boolean) => {
+    draggingRef.current = dragging;
+    if (dragging) {
+      if (leaveFallbackTimerRef.current) {
+        window.clearTimeout(leaveFallbackTimerRef.current);
+        leaveFallbackTimerRef.current = undefined;
+      }
+      setLockedOpen(true);
+    }
+  }, []);
+
   const handleDockEdgeChange = useCallback(
-    (nextEdge: DockEdge) => {
+    (nextEdge: DockEdge, nextOffset?: AnchorOffset) => {
+      if (leaveFallbackTimerRef.current) {
+        window.clearTimeout(leaveFallbackTimerRef.current);
+        leaveFallbackTimerRef.current = undefined;
+      }
       const valid = enforceEdgeRule(orientation, nextEdge);
       setEdge(valid);
-      setAnchorOffset({ x: 0, y: 0 });
+      if (nextOffset !== undefined) {
+        setAnchorOffset(nextOffset);
+      } else {
+        // Keep the user's natural axis position instead of teleporting to center
+        setAnchorOffset((prev) => {
+          if (valid === "top" || valid === "bottom") return { x: prev.x, y: 0 };
+          if (valid === "left" || valid === "right") return { x: 0, y: prev.y };
+          return prev;
+        });
+      }
+      // Stay smoothly expanded & locked open — never flash or auto-hide after docking!
       setExpanded(true);
+      setLockedOpen(true);
     },
     [orientation],
   );
@@ -1162,8 +1247,24 @@ export function DesktopBarApp() {
     >
       <div
         ref={stageRef}
-        onMouseDown={() => {
-          if (tauriMode) void focusBarWindow();
+        onMouseDown={(e) => {
+          if (tauriMode) {
+            void focusBarWindow();
+            return;
+          }
+          // In browser preview (?mode=desktop), clicking outside the bar/popups simulates native OutsideClickHide
+          const target = e.target as HTMLElement | null;
+          if (
+            target &&
+            !target.closest("[data-atp-hit]") &&
+            !target.closest('[data-atp-modal="env"]') &&
+            expandedRef.current &&
+            !pinnedRef.current &&
+            !draggingRef.current
+          ) {
+            setLockedOpen(false);
+            setExpanded(false);
+          }
         }}
         className="relative h-screen w-screen overflow-hidden bg-transparent select-none"
       >
@@ -1172,6 +1273,7 @@ export function DesktopBarApp() {
           orientation={orientation}
           expanded={expanded}
           pinned={pinned}
+          lockedOpen={lockedOpen}
           interactionLocked={interacting}
           unreadCount={unreadCount}
           widthPx={activeWidthPx}
@@ -1182,6 +1284,8 @@ export function DesktopBarApp() {
           motion={motionParams}
           onExpand={handleExpand}
           onRetract={handleRetract}
+          onLockOpen={handleLockOpen}
+          onDragStateChange={handleDragStateChange}
           onWidthChange={handleWidthChange}
           onAnchorOffsetChange={setAnchorOffset}
           onDockEdgeChange={handleDockEdgeChange}
