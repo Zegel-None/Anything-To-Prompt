@@ -1080,7 +1080,7 @@ pub fn sync_codex_prefs_via_app_server(
                     "clientInfo": {
                         "name": "anything-to-prompt",
                         "title": "Anything-to-Prompt",
-                        "version": "0.10.0"
+                        "version": "0.11.0"
                     },
                     "capabilities": {
                         "experimentalApi": true
@@ -1324,7 +1324,7 @@ pub(super) fn run_codex_app_server_turn_in_medium(
             "clientInfo": {
                 "name": "anything-to-prompt",
                 "title": "Anything-to-Prompt",
-                "version": "0.10.0"
+                "version": "0.11.0"
             },
             "capabilities": {
                 "experimentalApi": true
