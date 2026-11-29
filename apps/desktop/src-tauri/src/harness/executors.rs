@@ -764,6 +764,401 @@ pub(super) fn send_jsonrpc_line(stdin: &mut impl Write, val: &serde_json::Value)
     stdin.flush()
 }
 
+pub fn build_codex_config_batch_write_edits(
+    model: Option<&str>,
+    effort: Option<&str>,
+    sandbox_mode: Option<&str>,
+    fast_speed: Option<bool>,
+) -> Vec<serde_json::Value> {
+    let mut edits: Vec<serde_json::Value> = Vec::new();
+    if let Some(m) = model.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if m == "default" {
+            edits.push(serde_json::json!({
+                "keyPath": "model",
+                "mergeStrategy": "replace",
+                "value": serde_json::Value::Null
+            }));
+        } else {
+            edits.push(serde_json::json!({
+                "keyPath": "model",
+                "mergeStrategy": "replace",
+                "value": m
+            }));
+        }
+    }
+    if let Some(e) = effort.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let lower = e.to_ascii_lowercase();
+        let mapped = if lower == "minimal" { "low" } else { lower.as_str() };
+        edits.push(serde_json::json!({
+            "keyPath": "model_reasoning_effort",
+            "mergeStrategy": "replace",
+            "value": mapped
+        }));
+    }
+    if let Some(fast) = fast_speed {
+        edits.push(serde_json::json!({
+            "keyPath": "service_tier",
+            "mergeStrategy": "replace",
+            "value": if fast { serde_json::json!("priority") } else { serde_json::Value::Null }
+        }));
+    }
+    if let Some(sb) = sandbox_mode.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        match sb {
+            "danger-full-access" => {
+                edits.push(serde_json::json!({
+                    "keyPath": "sandbox_mode",
+                    "mergeStrategy": "replace",
+                    "value": "danger-full-access"
+                }));
+                edits.push(serde_json::json!({
+                    "keyPath": "approval_policy",
+                    "mergeStrategy": "replace",
+                    "value": "never"
+                }));
+                edits.push(serde_json::json!({
+                    "keyPath": "approvals_reviewer",
+                    "mergeStrategy": "replace",
+                    "value": "user"
+                }));
+            }
+            "help-approve" => {
+                edits.push(serde_json::json!({
+                    "keyPath": "sandbox_mode",
+                    "mergeStrategy": "replace",
+                    "value": "workspace-write"
+                }));
+                edits.push(serde_json::json!({
+                    "keyPath": "approval_policy",
+                    "mergeStrategy": "replace",
+                    "value": "on-request"
+                }));
+                edits.push(serde_json::json!({
+                    "keyPath": "approvals_reviewer",
+                    "mergeStrategy": "replace",
+                    "value": "auto_review"
+                }));
+            }
+            "request-approval" | "workspace-write" => {
+                edits.push(serde_json::json!({
+                    "keyPath": "sandbox_mode",
+                    "mergeStrategy": "replace",
+                    "value": "workspace-write"
+                }));
+                edits.push(serde_json::json!({
+                    "keyPath": "approval_policy",
+                    "mergeStrategy": "replace",
+                    "value": "on-request"
+                }));
+                edits.push(serde_json::json!({
+                    "keyPath": "approvals_reviewer",
+                    "mergeStrategy": "replace",
+                    "value": "user"
+                }));
+            }
+            "read-only" => {
+                edits.push(serde_json::json!({
+                    "keyPath": "sandbox_mode",
+                    "mergeStrategy": "replace",
+                    "value": "read-only"
+                }));
+                edits.push(serde_json::json!({
+                    "keyPath": "approval_policy",
+                    "mergeStrategy": "replace",
+                    "value": "on-request"
+                }));
+                edits.push(serde_json::json!({
+                    "keyPath": "approvals_reviewer",
+                    "mergeStrategy": "replace",
+                    "value": "user"
+                }));
+            }
+            _ => {}
+        }
+    }
+    edits
+}
+
+pub fn build_codex_thread_settings_update_params(
+    tid: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    sandbox_mode: Option<&str>,
+    fast_speed: Option<bool>,
+    plan_mode: Option<bool>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut params = serde_json::Map::new();
+    params.insert("threadId".to_string(), serde_json::json!(tid));
+    if let Some(m) = model.map(|s| s.trim()).filter(|s| !s.is_empty() && *s != "default") {
+        params.insert("model".to_string(), serde_json::json!(m));
+    }
+    if let Some(e) = effort.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let lower = e.to_ascii_lowercase();
+        let mapped = if lower == "minimal" { "low" } else { lower.as_str() };
+        params.insert("effort".to_string(), serde_json::json!(mapped));
+    }
+    if let Some(fast) = fast_speed {
+        params.insert(
+            "serviceTier".to_string(),
+            if fast {
+                serde_json::json!("priority")
+            } else {
+                serde_json::Value::Null
+            },
+        );
+    }
+    if plan_mode == Some(true) {
+        params.insert("approvalPolicy".to_string(), serde_json::json!("on-request"));
+        params.insert(
+            "sandboxPolicy".to_string(),
+            serde_json::json!({ "type": "readOnly" }),
+        );
+    } else if let Some(sb) = sandbox_mode.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        match sb {
+            "danger-full-access" => {
+                params.insert("approvalPolicy".to_string(), serde_json::json!("never"));
+                params.insert("approvalsReviewer".to_string(), serde_json::json!("user"));
+                params.insert(
+                    "sandboxPolicy".to_string(),
+                    serde_json::json!({ "type": "dangerFullAccess" }),
+                );
+            }
+            "help-approve" => {
+                params.insert("approvalPolicy".to_string(), serde_json::json!("on-request"));
+                params.insert("approvalsReviewer".to_string(), serde_json::json!("auto_review"));
+                params.insert(
+                    "sandboxPolicy".to_string(),
+                    serde_json::json!({ "type": "workspaceWrite" }),
+                );
+            }
+            "request-approval" | "workspace-write" => {
+                params.insert("approvalPolicy".to_string(), serde_json::json!("on-request"));
+                params.insert("approvalsReviewer".to_string(), serde_json::json!("user"));
+                params.insert(
+                    "sandboxPolicy".to_string(),
+                    serde_json::json!({ "type": "workspaceWrite" }),
+                );
+            }
+            "read-only" => {
+                params.insert("approvalPolicy".to_string(), serde_json::json!("on-request"));
+                params.insert("approvalsReviewer".to_string(), serde_json::json!("user"));
+                params.insert(
+                    "sandboxPolicy".to_string(),
+                    serde_json::json!({ "type": "readOnly" }),
+                );
+            }
+            _ => {}
+        }
+    }
+    params
+}
+
+static CODEX_PREFS_SYNC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// Persists Codex preferences back through the official `codex.exe app-server` JSON-RPC 2.0
+/// protocol (`config/batchWrite` -> `~/.codex/config.toml` + `thread/settings/update` ->
+/// `~/.codex/state_5.sqlite` for the bound thread). Zero binary patching, zero raw SQLite writes.
+pub fn sync_codex_prefs_via_app_server(
+    session_id: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    sandbox_mode: Option<&str>,
+    fast_speed: Option<bool>,
+    plan_mode: Option<bool>,
+) -> Result<(), String> {
+    let _guard = CODEX_PREFS_SYNC_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| "Codex 同步锁不可用".to_string())?;
+
+    let edits = build_codex_config_batch_write_edits(model, effort, sandbox_mode, fast_speed);
+    let sid = session_id.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let thread_params = sid.map(|tid| {
+        build_codex_thread_settings_update_params(
+            tid,
+            model,
+            effort,
+            sandbox_mode,
+            fast_speed,
+            plan_mode,
+        )
+    });
+    let has_thread_update = thread_params
+        .as_ref()
+        .map(|m| m.len() > 1)
+        .unwrap_or(false);
+    if edits.is_empty() && !has_thread_update {
+        return Ok(());
+    }
+
+    let exe_path = resolve_codex_exe().ok_or_else(|| "未检测到官方 codex.exe".to_string())?;
+    let exe_str = exe_path.to_string_lossy().to_string();
+
+    mark_codex_writeback_now();
+
+    let mut cmd = if exe_str.to_ascii_lowercase().ends_with(".cmd") {
+        let mut c = Command::new("cmd.exe");
+        c.args(["/C", &exe_str, "app-server"]);
+        c
+    } else {
+        let mut c = Command::new(&exe_str);
+        c.arg("app-server");
+        c
+    };
+    cmd.creation_flags(CREATE_NO_WINDOW.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 codex app-server 失败: {e}"))?;
+    let pid = child.id();
+    let done_flag = Arc::new(AtomicBool::new(false));
+    let wd_flag = done_flag.clone();
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(5500) {
+            if wd_flag.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        if !wd_flag.load(Ordering::Acquire) {
+            let _ = Command::new("taskkill.exe")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .status();
+        }
+    });
+
+    let result = (|| -> Result<(), String> {
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err("codex app-server 管道初始化失败".to_string());
+        };
+        let mut reader = BufReader::new(stdout);
+
+        let wait_rpc_resp = |reader: &mut BufReader<std::process::ChildStdout>,
+                             want_id: i64|
+         -> Result<serde_json::Value, String> {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader
+                    .read_line(&mut line)
+                    .map_err(|e| format!("读取 codex app-server 响应失败: {e}"))?;
+                if n == 0 {
+                    return Err(format!("codex app-server 在响应 id={want_id} 前退出"));
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    continue;
+                };
+                if v.get("id").and_then(|i| i.as_i64()) == Some(want_id) {
+                    if let Some(err) = v.get("error") {
+                        let msg = err
+                            .get("message")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("JSON-RPC error");
+                        return Err(format!("RPC id={want_id} 失败: {msg}"));
+                    }
+                    return Ok(v);
+                }
+            }
+        };
+
+        // 1. initialize (experimentalApi=true enables official thread/settings/update)
+        send_jsonrpc_line(
+            &mut stdin,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "clientInfo": {
+                        "name": "anything-to-prompt",
+                        "title": "Anything-to-Prompt",
+                        "version": "0.10.0"
+                    },
+                    "capabilities": {
+                        "experimentalApi": true
+                    }
+                }
+            }),
+        )
+        .map_err(|e| format!("发送 initialize 失败: {e}"))?;
+        let _ = wait_rpc_resp(&mut reader, 1)?;
+        let _ = send_jsonrpc_line(
+            &mut stdin,
+            &serde_json::json!({ "jsonrpc": "2.0", "method": "initialized" }),
+        );
+
+        let mut last_err: Option<String> = None;
+
+        // 2. Persist global defaults into ~/.codex/config.toml via official config/batchWrite
+        if !edits.is_empty() {
+            let req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "config/batchWrite",
+                "params": {
+                    "edits": edits,
+                    "reloadUserConfig": true
+                }
+            });
+            if send_jsonrpc_line(&mut stdin, &req).is_ok() {
+                if let Err(e) = wait_rpc_resp(&mut reader, 2) {
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        // 3. Persist per-thread live settings into ~/.codex/state_5.sqlite via thread/resume + thread/settings/update
+        if let (Some(tid), Some(tp)) = (sid, thread_params) {
+            if tp.len() > 1 {
+                let resume_req = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "thread/resume",
+                    "params": { "threadId": tid }
+                });
+                if send_jsonrpc_line(&mut stdin, &resume_req).is_ok()
+                    && wait_rpc_resp(&mut reader, 3).is_ok()
+                {
+                    let upd_req = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 4,
+                        "method": "thread/settings/update",
+                        "params": serde_json::Value::Object(tp)
+                    });
+                    if send_jsonrpc_line(&mut stdin, &upd_req).is_ok() {
+                        if let Err(e) = wait_rpc_resp(&mut reader, 4) {
+                            if last_err.is_none() {
+                                last_err = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        drop(stdin);
+        if let Some(err) = last_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    })();
+
+    done_flag.store(true, Ordering::Release);
+    let _ = child.kill();
+    let _ = child.wait();
+    mark_codex_writeback_now();
+    result
+}
+
 pub fn build_codex_turn_start_params(
     tid: &str,
     model: Option<&str>,
@@ -818,13 +1213,14 @@ pub fn build_codex_turn_start_params(
         turn_params.insert("model".to_string(), serde_json::json!(m));
     }
     if let Some(e) = effort.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        let mapped_effort = if e == "max" { "xhigh" } else { e };
+        let lower = e.to_ascii_lowercase();
+        let mapped_effort = if lower == "minimal" { "low" } else { lower.as_str() };
         turn_params.insert("effort".to_string(), serde_json::json!(mapped_effort));
     }
     if let Some(fast) = fast_speed {
         turn_params.insert(
             "serviceTier".to_string(),
-            serde_json::json!(if fast { "fast" } else { "default" }),
+            serde_json::json!(if fast { "priority" } else { "default" }),
         );
     }
     if plan_mode == Some(true) {
@@ -928,7 +1324,10 @@ pub(super) fn run_codex_app_server_turn_in_medium(
             "clientInfo": {
                 "name": "anything-to-prompt",
                 "title": "Anything-to-Prompt",
-                "version": "0.1.0"
+                "version": "0.10.0"
+            },
+            "capabilities": {
+                "experimentalApi": true
             }
         }
     });
@@ -1009,7 +1408,7 @@ pub(super) fn run_codex_app_server_turn_in_medium(
                     if let Some(fast) = fast_speed {
                         start_params.insert(
                             "serviceTier".to_string(),
-                            serde_json::json!(if fast { "fast" } else { "default" }),
+                            serde_json::json!(if fast { "priority" } else { "default" }),
                         );
                     }
                     serde_json::json!({
@@ -1113,13 +1512,105 @@ pub(super) fn run_codex_app_server_turn_in_medium(
                 continue;
             }
 
-            // Server-initiated request (e.g., requestApproval) — answer politely so we never deadlock
+            // Server-initiated request (e.g., requestApproval) — surface interactive Approval & Diff Card
+            // right inside the floating bar so the user can Allow Once / Always Allow / Deny without leaving their app!
             if let Some(method) = v.get("method").and_then(|m| m.as_str()) {
                 if method.contains("requestApproval") {
+                    let req_id_val = v.get("id").cloned().unwrap_or(serde_json::json!(0));
+                    let p = v.get("params");
+                    let approval_id = format!("cx-apr-{turn_id}-{id_num}");
+                    let command_str = p
+                        .and_then(|o| {
+                            o.get("command")
+                                .and_then(|c| c.as_str().map(|s| s.to_string()).or_else(|| {
+                                    c.as_array().map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|x| x.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(" ")
+                                    })
+                                }))
+                                .or_else(|| o.get("parsedCmd").and_then(|c| c.as_str()).map(|s| s.to_string()))
+                        })
+                        .filter(|s| !s.trim().is_empty());
+                    let cwd_str = p
+                        .and_then(|o| o.get("cwd").and_then(|c| c.as_str()))
+                        .map(|s| s.to_string());
+                    let reason_str = p
+                        .and_then(|o| o.get("reason").and_then(|c| c.as_str()))
+                        .map(|s| s.to_string());
+                    let diff_str = p
+                        .and_then(|o| {
+                            o.get("diff")
+                                .or_else(|| o.get("patch"))
+                                .or_else(|| o.get("unifiedDiff"))
+                                .and_then(|c| c.as_str())
+                        })
+                        .map(|s| s.to_string())
+                        .filter(|s| !s.trim().is_empty());
+                    let title = if method.contains("commandExecution") {
+                        "Codex 请求执行终端命令".to_string()
+                    } else if method.contains("fileChange") {
+                        "Codex 请求修改工作区文件".to_string()
+                    } else if method.contains("permissions") {
+                        "Codex 请求扩展沙箱权限".to_string()
+                    } else {
+                        format!("Codex 权限审批 ({method})")
+                    };
+                    let req_payload = HarnessApprovalRequest {
+                        approval_id: approval_id.clone(),
+                        harness: "codex".to_string(),
+                        method: method.to_string(),
+                        title: title.clone(),
+                        command: command_str,
+                        cwd: cwd_str,
+                        reason: reason_str,
+                        diff: diff_str,
+                    };
+                    let rx = register_approval_waiter(turn_id, &approval_id);
+                    if let Ok(json_payload) = serde_json::to_string(&req_payload) {
+                        emit_stream_event(
+                            pipe_writer,
+                            &HarnessStreamEvent {
+                                turn_id: turn_id.to_string(),
+                                harness: "codex".to_string(),
+                                kind: "approval_request".to_string(),
+                                session_id: resolved_thread_id.clone(),
+                                text: Some(json_payload),
+                                tool_name: Some(title),
+                                error: None,
+                            },
+                        );
+                    }
+                    let decision = rx
+                        .recv_timeout(Duration::from_secs(180))
+                        .unwrap_or_else(|_| "decline".to_string());
+                    unregister_approval_waiter(&approval_id);
+                    let clean_decision = match decision.as_str() {
+                        "accept" | "allow_once" => "accept",
+                        "acceptForSession" | "always_allow" => "acceptForSession",
+                        _ => "decline",
+                    };
+                    let result_val = if method.contains("permissions") {
+                        if clean_decision == "decline" {
+                            serde_json::json!({ "permissions": {}, "scope": "turn" })
+                        } else {
+                            let perms = p
+                                .and_then(|o| o.get("permissions"))
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({}));
+                            serde_json::json!({
+                                "permissions": perms,
+                                "scope": if clean_decision == "acceptForSession" { "session" } else { "turn" }
+                            })
+                        }
+                    } else {
+                        serde_json::json!({ "decision": clean_decision })
+                    };
                     let reply = serde_json::json!({
                         "jsonrpc": "2.0",
-                        "id": v.get("id").cloned().unwrap_or(serde_json::json!(0)),
-                        "result": { "decision": "decline" }
+                        "id": req_id_val,
+                        "result": result_val
                     });
                     let _ = send_jsonrpc_line(&mut stdin, &reply);
                     emit_stream_event(
@@ -1130,7 +1621,11 @@ pub(super) fn run_codex_app_server_turn_in_medium(
                             kind: "tool".to_string(),
                             session_id: resolved_thread_id.clone(),
                             text: None,
-                            tool_name: Some("需在 Codex 桌面端确认敏感操作".to_string()),
+                            tool_name: Some(if clean_decision == "decline" {
+                                "已拒绝敏感操作".to_string()
+                            } else {
+                                "已放行操作，继续执行".to_string()
+                            }),
                             error: None,
                         },
                     );

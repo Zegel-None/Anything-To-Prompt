@@ -958,7 +958,22 @@
         }
       }
 
-      octx.strokeStyle = '#ef4444';
+      const isBlue = payload.color === 'blue';
+      const accentColor = isBlue ? '#0084ff' : '#ef4444';
+
+      // Draw individual foreground element boxes (e.g. blue box/lasso element groups)
+      if (Array.isArray(payload.itemRects) && payload.itemRects.length > 0) {
+        octx.save();
+        octx.strokeStyle = isBlue ? '#38bdf8' : '#ef4444';
+        octx.lineWidth = 2;
+        for (const ir of payload.itemRects) {
+          if (!ir || ir.w <= 2 || ir.h <= 2) continue;
+          octx.strokeRect(ir.x - ox, ir.y - oy, ir.w, ir.h);
+        }
+        octx.restore();
+      }
+
+      octx.strokeStyle = accentColor;
       octx.lineWidth = 3;
       octx.lineCap = 'round';
       octx.lineJoin = 'round';
@@ -981,7 +996,7 @@
       }
 
       if (payload.n) {
-        octx.fillStyle = '#ef4444';
+        octx.fillStyle = accentColor;
         octx.beginPath();
         octx.arc(badgeX, badgeY, 13, 0, Math.PI * 2);
         octx.fill();

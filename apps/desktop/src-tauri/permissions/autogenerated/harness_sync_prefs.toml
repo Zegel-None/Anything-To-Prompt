@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-harness-sync-prefs"
+description = "Enables the harness_sync_prefs command without any pre-configured scope."
+commands.allow = ["harness_sync_prefs"]
+
+[[permission]]
+identifier = "deny-harness-sync-prefs"
+description = "Denies the harness_sync_prefs command without any pre-configured scope."
+commands.deny = ["harness_sync_prefs"]

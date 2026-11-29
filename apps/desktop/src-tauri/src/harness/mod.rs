@@ -169,11 +169,24 @@ pub struct HarnessComposerOptions {
 pub struct HarnessStreamEvent {
     pub turn_id: String,
     pub harness: String,
-    pub kind: String, // "session" | "delta" | "replace" | "tool" | "completed" | "error"
+    pub kind: String, // "session" | "delta" | "replace" | "tool" | "approval_request" | "completed" | "error"
     pub session_id: Option<String>,
     pub text: Option<String>,
     pub tool_name: Option<String>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessApprovalRequest {
+    pub approval_id: String,
+    pub harness: String,
+    pub method: String,
+    pub title: String,
+    pub command: Option<String>,
+    pub cwd: Option<String>,
+    pub reason: Option<String>,
+    pub diff: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,13 +212,31 @@ pub struct HarnessSessionState {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub mode: Option<String>,
+    pub fast_speed: Option<bool>,
     pub plan_mode: Option<bool>,
     pub read_only_in_desktop: bool,
     pub source_note: String,
 }
 
+static LAST_CODEX_WRITEBACK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn mark_codex_writeback_now() {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    LAST_CODEX_WRITEBACK_MS.store(ms, Ordering::Release);
+}
+
+pub fn last_codex_writeback_ms() -> u64 {
+    LAST_CODEX_WRITEBACK_MS.load(Ordering::Acquire)
+}
+
 static ACTIVE_TURN_PIDS: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
 static ACTIVE_SIDECAR_CANCELS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+static PENDING_HARNESS_APPROVALS: OnceLock<
+    Mutex<HashMap<String, (String, std::sync::mpsc::Sender<String>)>>,
+> = OnceLock::new();
 
 fn active_turn_pids() -> &'static Mutex<HashMap<String, u32>> {
     ACTIVE_TURN_PIDS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -215,6 +246,57 @@ fn active_sidecar_cancels() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> 
     ACTIVE_SIDECAR_CANCELS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn pending_harness_approvals(
+) -> &'static Mutex<HashMap<String, (String, std::sync::mpsc::Sender<String>)>> {
+    PENDING_HARNESS_APPROVALS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn register_approval_waiter(
+    turn_id: &str,
+    approval_id: &str,
+) -> std::sync::mpsc::Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    if let Ok(mut map) = pending_harness_approvals().lock() {
+        map.insert(approval_id.to_string(), (turn_id.to_string(), tx));
+    }
+    rx
+}
+
+pub fn unregister_approval_waiter(approval_id: &str) {
+    if let Ok(mut map) = pending_harness_approvals().lock() {
+        map.remove(approval_id);
+    }
+}
+
+pub fn resolve_approval_in_medium(approval_id: &str, decision: &str) -> bool {
+    let tx = pending_harness_approvals()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(approval_id))
+        .map(|(_, tx)| tx);
+    if let Some(tx) = tx {
+        let _ = tx.send(decision.to_string());
+        true
+    } else {
+        false
+    }
+}
+
+pub fn cancel_turn_approvals_in_medium(turn_id: &str) {
+    if let Ok(mut map) = pending_harness_approvals().lock() {
+        let keys: Vec<String> = map
+            .iter()
+            .filter(|(_, (tid, _))| tid == turn_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in keys {
+            if let Some((_, tx)) = map.remove(&k) {
+                let _ = tx.send("decline".to_string());
+            }
+        }
+    }
+}
+
 pub fn register_turn_pid(turn_id: &str, pid: u32) {
     if let Ok(mut map) = active_turn_pids().lock() {
         map.insert(turn_id.to_string(), pid);
@@ -222,6 +304,7 @@ pub fn register_turn_pid(turn_id: &str, pid: u32) {
 }
 
 pub fn unregister_turn_pid(turn_id: &str) {
+    cancel_turn_approvals_in_medium(turn_id);
     if let Ok(mut map) = active_turn_pids().lock() {
         map.remove(turn_id);
     }
@@ -239,6 +322,7 @@ fn register_sidecar_cancel(turn_id: &str) -> Arc<AtomicBool> {
 }
 
 pub fn kill_turn_pid_in_medium(turn_id: &str) -> bool {
+    cancel_turn_approvals_in_medium(turn_id);
     let mut cancelled = false;
     if let Ok(mut cmap) = active_sidecar_cancels().lock() {
         if let Some(flag) = cmap.remove(turn_id) {
@@ -455,79 +539,240 @@ pub(crate) fn find_in_path(binary: &str) -> Option<PathBuf> {
     None
 }
 
-fn read_codex_config_display() -> (String, String, String) {
-    let mut model_raw = String::new();
-    let mut effort_raw = String::new();
-    let mut sandbox_raw = String::new();
+#[derive(Debug, Clone, Default)]
+pub(super) struct CodexConfigValues {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub service_tier: Option<String>,
+    pub sandbox_mode: Option<String>,
+    pub approval_policy: Option<String>,
+    pub approvals_reviewer: Option<String>,
+}
 
-    if let Some(home) = dirs::home_dir() {
-        let cfg = home.join(".codex").join("config.toml");
-        if let Ok(text) = fs::read_to_string(cfg) {
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with('[') {
-                    // Only inspect top-level keys before section tables
-                    break;
-                }
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
-                let Some((k, v)) = trimmed.split_once('=') else {
-                    continue;
-                };
-                let key = k.trim();
-                let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
-                match key {
-                    "model" if model_raw.is_empty() => model_raw = val,
-                    "model_reasoning_effort" if effort_raw.is_empty() => effort_raw = val,
-                    "sandbox_mode" if sandbox_raw.is_empty() => sandbox_raw = val,
-                    _ => {}
-                }
+pub(super) fn parse_codex_config_toml_top_level(text: &str) -> CodexConfigValues {
+    let mut out = CodexConfigValues::default();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            break;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        // Strip optional inline comment outside quotes
+        let raw_v = v.trim();
+        let val = if raw_v.starts_with('"') {
+            raw_v
+                .strip_prefix('"')
+                .and_then(|rest| rest.split('"').next())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        } else if raw_v.starts_with('\'') {
+            raw_v
+                .strip_prefix('\'')
+                .and_then(|rest| rest.split('\'').next())
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        } else {
+            raw_v
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        if val.is_empty() {
+            continue;
+        }
+        match key {
+            "model" if out.model.is_none() => out.model = Some(val),
+            "model_reasoning_effort" if out.effort.is_none() => {
+                out.effort = Some(val.to_ascii_lowercase());
             }
+            "service_tier" if out.service_tier.is_none() => {
+                out.service_tier = Some(val.to_ascii_lowercase());
+            }
+            "sandbox_mode" if out.sandbox_mode.is_none() => {
+                out.sandbox_mode = Some(val.to_ascii_lowercase());
+            }
+            "approval_policy" if out.approval_policy.is_none() => {
+                out.approval_policy = Some(val.to_ascii_lowercase());
+            }
+            "approvals_reviewer" if out.approvals_reviewer.is_none() => {
+                out.approvals_reviewer = Some(val.to_ascii_lowercase());
+            }
+            _ => {}
         }
     }
+    out
+}
+
+pub(super) fn read_codex_config_values(home: &Path) -> CodexConfigValues {
+    let cfg = home.join(".codex").join("config.toml");
+    let Ok(text) = fs::read_to_string(cfg) else {
+        return CodexConfigValues::default();
+    };
+    parse_codex_config_toml_top_level(&text)
+}
+
+pub(super) fn parse_codex_service_tier_fast(raw: Option<&str>) -> Option<bool> {
+    let s = raw?.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if s == "priority" || s == "fast" {
+        Some(true)
+    } else if s == "default" || s == "standard" || s == "flex" || s == "none" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn format_codex_model_display(slug: &str, raw_display: Option<&str>) -> String {
+    if let Some(disp) = raw_display.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        // Normalize "GPT-6.2-Sol" -> "GPT-6.2 Sol" while keeping "GPT-6.1 Terra"
+        if disp.starts_with("GPT-") && !disp.contains(' ') {
+            let parts: Vec<&str> = disp.split('-').collect();
+            if parts.len() >= 3 {
+                return format!("{}-{} {}", parts[0], parts[1], parts[2..].join(" "));
+            }
+        }
+        return disp.to_string();
+    }
+    let parts: Vec<String> = slug
+        .split('-')
+        .enumerate()
+        .map(|(i, p)| {
+            if i == 0 && p.eq_ignore_ascii_case("gpt") {
+                "GPT".to_string()
+            } else if p.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                p.to_string()
+            } else {
+                let mut chars = p.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            }
+        })
+        .collect();
+    if parts.len() >= 2 && parts[0] == "GPT" {
+        format!("{}-{} {}", parts[0], parts[1], parts[2..].join(" "))
+            .trim()
+            .to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+pub(super) fn read_codex_models_from_cache(home: &Path) -> Vec<HarnessOptionItem> {
+    let mut out = vec![HarnessOptionItem {
+        id: "default".into(),
+        label: "默认".into(),
+        desc: "推荐模型集".into(),
+    }];
+    let path = home.join(".codex").join("models_cache.json");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(arr) = doc.get("models").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    for item in arr {
+        let vis = item
+            .get("visibility")
+            .and_then(|v| v.as_str())
+            .unwrap_or("list");
+        if vis.eq_ignore_ascii_case("hide") {
+            continue;
+        }
+        let slug = item
+            .get("slug")
+            .or_else(|| item.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if slug.is_empty() || !seen.insert(slug.to_string()) {
+            continue;
+        }
+        let disp = item
+            .get("display_name")
+            .or_else(|| item.get("name"))
+            .and_then(|v| v.as_str());
+        let label = format_codex_model_display(slug, disp);
+        let efforts: Vec<String> = item
+            .get("supported_reasoning_levels")
+            .or_else(|| item.get("supported_reasoning_efforts"))
+            .and_then(|v| v.as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|e| {
+                        e.get("effort")
+                            .and_then(|s| s.as_str())
+                            .or_else(|| e.as_str())
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let desc = if efforts.is_empty() {
+            String::new()
+        } else {
+            format!("efforts:{}", efforts.join(","))
+        };
+        out.push(HarnessOptionItem {
+            id: slug.to_string(),
+            label,
+            desc,
+        });
+    }
+    if out.len() <= 1 {
+        Vec::new()
+    } else {
+        out
+    }
+}
+
+fn read_codex_config_display() -> (String, String, String) {
+    let cfg = dirs::home_dir()
+        .map(|h| read_codex_config_values(&h))
+        .unwrap_or_default();
+    let model_raw = cfg.model.unwrap_or_default();
+    let effort_raw = cfg.effort.unwrap_or_default();
+    let sandbox_raw = cfg.sandbox_mode.unwrap_or_default();
 
     let model_label = if model_raw.is_empty() {
         "Codex".to_string()
     } else {
-        let parts: Vec<String> = model_raw
-            .split('-')
-            .enumerate()
-            .map(|(i, p)| {
-                if i == 0 && p.eq_ignore_ascii_case("gpt") {
-                    "GPT".to_string()
-                } else if p.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
-                    p.to_string()
-                } else {
-                    let mut chars = p.chars();
-                    match chars.next() {
-                        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-                        None => String::new(),
-                    }
-                }
-            })
-            .collect();
-        if parts.len() >= 2 && parts[0] == "GPT" {
-            format!("{}-{} {}", parts[0], parts[1], parts[2..].join(" "))
-                .trim()
-                .to_string()
-        } else {
-            parts.join(" ")
-        }
+        format_codex_model_display(&model_raw, None)
     };
 
     let effort_label = match effort_raw.to_ascii_lowercase().as_str() {
-        "ultra" | "xhigh" => "极高".to_string(),
+        "ultra" => "Ultra".to_string(),
+        "max" => "Max".to_string(),
+        "xhigh" => "极高".to_string(),
         "high" => "高".to_string(),
         "medium" => "中".to_string(),
-        "low" => "低".to_string(),
+        "low" | "minimal" => "轻度".to_string(),
         other if !other.is_empty() => other.to_string(),
         _ => "高".to_string(),
     };
 
     let access_label = match sandbox_raw.to_ascii_lowercase().as_str() {
         "danger-full-access" => "完全访问".to_string(),
-        "workspace-write" => "工作区读写".to_string(),
+        "workspace-write" => "请求批准".to_string(),
         "read-only" => "只读模式".to_string(),
         _ => "完全访问".to_string(),
     };
@@ -684,51 +929,78 @@ pub fn load_harness_composer_options(kind: HarnessKind) -> HarnessComposerOption
             default_mode: "turbo".to_string(),
         },
         HarnessKind::Codex => {
-            let (_cfg_model_label, cfg_effort_label, _cfg_access) = read_codex_config_display();
-            let models = vec![
-                HarnessOptionItem { id: "default".into(), label: "默认".into(), desc: "default".into() },
-                HarnessOptionItem { id: "gpt-6.2-sol".into(), label: "GPT-6.2 Sol".into(), desc: "".into() },
-                HarnessOptionItem { id: "gpt-6.2-astra".into(), label: "GPT-6.2 Astra".into(), desc: "".into() },
-                HarnessOptionItem { id: "gpt-6.1-terra".into(), label: "GPT-6.1 Terra".into(), desc: "".into() },
-                HarnessOptionItem { id: "gpt-6.1-sol".into(), label: "GPT-6.1 Sol".into(), desc: "".into() },
-                HarnessOptionItem { id: "gpt-6-astra".into(), label: "GPT-6 Astra".into(), desc: "".into() },
-                HarnessOptionItem { id: "gpt-6-sol".into(), label: "GPT-6 Sol".into(), desc: "".into() },
-                HarnessOptionItem { id: "gpt-6-luna".into(), label: "GPT-6 Luna".into(), desc: "".into() },
-                HarnessOptionItem { id: "gpt-5.6-sol".into(), label: "GPT-5.6 Sol".into(), desc: "".into() },
-                HarnessOptionItem { id: "gpt-5.6-terra".into(), label: "GPT-5.6 Terra".into(), desc: "".into() },
-            ];
-            let default_effort = match cfg_effort_label.as_str() {
-                "极低" => "minimal",
-                "低" => "low",
-                "中" => "medium",
-                "极高" => "xhigh",
+            let home_opt = dirs::home_dir();
+            let cfg = home_opt
+                .as_deref()
+                .map(read_codex_config_values)
+                .unwrap_or_default();
+            let cached_models = home_opt
+                .as_deref()
+                .map(read_codex_models_from_cache)
+                .unwrap_or_default();
+            let models = if !cached_models.is_empty() {
+                cached_models
+            } else {
+                vec![
+                    HarnessOptionItem { id: "default".into(), label: "默认".into(), desc: "推荐模型集".into() },
+                    HarnessOptionItem { id: "gpt-6.2-sol".into(), label: "GPT-6.2 Sol".into(), desc: "efforts:low,medium,high,xhigh,max,ultra".into() },
+                    HarnessOptionItem { id: "gpt-6.2-astra".into(), label: "GPT-6.2 Astra".into(), desc: "efforts:low,medium,high,xhigh,max,ultra".into() },
+                    HarnessOptionItem { id: "gpt-6.1-terra".into(), label: "GPT-6.1 Terra".into(), desc: "efforts:low,medium,high,xhigh,max,ultra".into() },
+                    HarnessOptionItem { id: "gpt-6.1-sol".into(), label: "GPT-6.1 Sol".into(), desc: "efforts:low,medium,high,xhigh,max,ultra".into() },
+                    HarnessOptionItem { id: "gpt-6-astra".into(), label: "GPT-6 Astra".into(), desc: "efforts:low,medium,high,xhigh,max,ultra".into() },
+                    HarnessOptionItem { id: "gpt-6-sol".into(), label: "GPT-6 Sol".into(), desc: "efforts:low,medium,high,xhigh,max,ultra".into() },
+                    HarnessOptionItem { id: "gpt-6-luna".into(), label: "GPT-6 Luna".into(), desc: "efforts:low,medium,high,xhigh,max".into() },
+                    HarnessOptionItem { id: "gpt-5.6-sol".into(), label: "GPT-5.6 Sol".into(), desc: "efforts:low,medium,high,xhigh,max,ultra".into() },
+                    HarnessOptionItem { id: "gpt-5.6-terra".into(), label: "GPT-5.6 Terra".into(), desc: "efforts:low,medium,high,xhigh,max,ultra".into() },
+                    HarnessOptionItem { id: "gpt-5.6-luna".into(), label: "GPT-5.6 Luna".into(), desc: "efforts:low,medium,high,xhigh,max".into() },
+                ]
+            };
+            let default_model = cfg.model.clone().unwrap_or_else(|| "default".to_string());
+            let default_effort = match cfg.effort.as_deref().unwrap_or("high") {
+                "minimal" | "low" => "low",
+                "medium" => "medium",
+                "high" => "high",
+                "xhigh" => "xhigh",
+                "max" => "max",
+                "ultra" => "ultra",
                 _ => "high",
             }
             .to_string();
+            let default_mode = home_opt
+                .as_deref()
+                .and_then(|h| transcript::read_codex_global_state_permission_mode(h, ""))
+                .or_else(|| {
+                    transcript::map_codex_permission_mode(
+                        cfg.approval_policy.as_deref(),
+                        cfg.sandbox_mode.as_deref(),
+                        cfg.approvals_reviewer.as_deref(),
+                    )
+                })
+                .unwrap_or_else(|| "danger-full-access".to_string());
             HarnessComposerOptions {
                 harness: "codex".to_string(),
                 models,
                 efforts: vec![
-                    HarnessOptionItem { id: "minimal".into(), label: "极低".into(), desc: "极速轻量推理".into() },
-                    HarnessOptionItem { id: "low".into(), label: "低".into(), desc: "快速轻量推理".into() },
+                    HarnessOptionItem { id: "low".into(), label: "轻度".into(), desc: "快速轻量推理".into() },
                     HarnessOptionItem { id: "medium".into(), label: "中".into(), desc: "均衡工程推理".into() },
                     HarnessOptionItem { id: "high".into(), label: "高".into(), desc: "深度工程推理".into() },
-                    HarnessOptionItem { id: "xhigh".into(), label: "极高".into(), desc: "拉满思考预算".into() },
+                    HarnessOptionItem { id: "xhigh".into(), label: "极高".into(), desc: "超深度思考预算".into() },
+                    HarnessOptionItem { id: "max".into(), label: "Max".into(), desc: "最大思考预算".into() },
+                    HarnessOptionItem { id: "ultra".into(), label: "Ultra".into(), desc: "旗舰多代理深度推理".into() },
                 ],
                 modes: vec![
-                    HarnessOptionItem { id: "danger-full-access".into(), label: "完全访问权限".into(), desc: "approvalPolicy=never · dangerFullAccess".into() },
-                    HarnessOptionItem { id: "help-approve".into(), label: "帮我批准".into(), desc: "approvalsReviewer=auto_review · workspaceWrite".into() },
-                    HarnessOptionItem { id: "request-approval".into(), label: "请求批准".into(), desc: "approvalPolicy=on-request · workspaceWrite".into() },
-                    HarnessOptionItem { id: "read-only".into(), label: "只读模式".into(), desc: "sandboxPolicy=readOnly · 仅分析不修改".into() },
+                    HarnessOptionItem { id: "request-approval".into(), label: "请求批准".into(), desc: "编辑外部文件和使用互联网时始终询问".into() },
+                    HarnessOptionItem { id: "help-approve".into(), label: "帮我批准".into(), desc: "仅对检测到的风险操作请求批准".into() },
+                    HarnessOptionItem { id: "danger-full-access".into(), label: "完全访问权限".into(), desc: "可不受限制地访问互联网和你电脑上的任何文件".into() },
                 ],
                 plugins: read_codex_enabled_plugins(),
                 actions: vec![
                     HarnessOptionItem { id: "/plan".into(), label: "计划模式".into(), desc: "开启只读计划模式".into() },
                     HarnessOptionItem { id: "/goal".into(), label: "目标".into(), desc: "设置要持续追求的目标".into() },
                 ],
-                default_model: "default".to_string(),
+                default_model,
                 default_effort,
-                default_mode: "danger-full-access".to_string(),
+                default_mode,
             }
         }
         HarnessKind::ClaudeCode => {
@@ -1213,11 +1485,11 @@ mod tests {
             "gemini-pro-orchestrator-neon"
         );
 
-        // 2. Codex TurnStartParams: valid AskForApproval + auto_review + serviceTier fast + plugin mention
+        // 2. Codex TurnStartParams: valid AskForApproval + auto_review + serviceTier priority + native max/ultra + plugin mention
         let cx_params = build_codex_turn_start_params(
             "thread-1",
             Some("gpt-6-luna"),
-            Some("xhigh"),
+            Some("max"),
             Some("help-approve"),
             Some(true),
             Some(false),
@@ -1227,7 +1499,8 @@ mod tests {
         );
         assert_eq!(cx_params["approvalPolicy"], serde_json::json!("on-request"));
         assert_eq!(cx_params["approvalsReviewer"], serde_json::json!("auto_review"));
-        assert_eq!(cx_params["serviceTier"], serde_json::json!("fast"));
+        assert_eq!(cx_params["effort"], serde_json::json!("max"));
+        assert_eq!(cx_params["serviceTier"], serde_json::json!("priority"));
         let inputs = cx_params["input"].as_array().unwrap();
         assert_eq!(inputs[0]["type"], serde_json::json!("mention"));
         assert_eq!(inputs[0]["name"], serde_json::json!("documents"));
@@ -1314,19 +1587,77 @@ mod tests {
             Some("gemini-4-carbon-high".to_string())
         );
 
-        // 2. Codex turn_context + SQLite fallback parser
+        // 2. Codex turn_context + live SQLite precedence parser
         let cx_tail = concat!(
             r#"{"type":"session_meta","payload":{"id":"t1"}}"#,
             "\n",
             r#"{"type":"turn_context","payload":{"model":"gpt-6.1-terra","effort":"xhigh","approval_policy":"on-request","approvals_reviewer":"auto_review","sandbox_policy":{"type":"workspace-write"},"collaboration_mode":{"mode":"plan"}}}"#,
             "\n"
         );
+        // 2a. When state_5.sqlite has live thread/settings/update fields, DB wins over stale rollout
+        let (cx_m_db, cx_e_db, cx_mode_db, cx_plan_db) =
+            parse_codex_session_state_from_turn_context(
+                cx_tail,
+                Some("gpt-6.2-astra"),
+                Some("ultra"),
+                Some("never"),
+                Some(r#"{"type":"disabled"}"#),
+            );
+        assert_eq!(cx_m_db.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(cx_e_db.as_deref(), Some("ultra"));
+        assert_eq!(cx_mode_db.as_deref(), Some("danger-full-access"));
+        assert_eq!(cx_plan_db, Some(true));
+
+        // 2b. When DB fields are absent, rollout turn_context supplies fallback values
         let (cx_m, cx_e, cx_mode, cx_plan) =
-            parse_codex_session_state_from_turn_context(cx_tail, Some("gpt-6-luna"), Some("high"), Some("never"), None);
+            parse_codex_session_state_from_turn_context(cx_tail, None, None, None, None);
         assert_eq!(cx_m.as_deref(), Some("gpt-6.1-terra"));
         assert_eq!(cx_e.as_deref(), Some("xhigh"));
         assert_eq!(cx_mode.as_deref(), Some("help-approve"));
         assert_eq!(cx_plan, Some(true));
+
+        // 2c. Codex config.toml parser + service_tier + official RPC writeback builders
+        let sample_toml = concat!(
+            "model = \"gpt-6-luna\"\n",
+            "model_reasoning_effort = \"ultra\"\n",
+            "sandbox_mode = \"danger-full-access\"\n",
+            "service_tier = \"priority\"\n",
+            "[plugins.\"pdf@openai-primary-runtime\"]\n",
+            "enabled = true\n"
+        );
+        let parsed_cfg = parse_codex_config_toml_top_level(sample_toml);
+        assert_eq!(parsed_cfg.model.as_deref(), Some("gpt-6-luna"));
+        assert_eq!(parsed_cfg.effort.as_deref(), Some("ultra"));
+        assert_eq!(parsed_cfg.sandbox_mode.as_deref(), Some("danger-full-access"));
+        assert_eq!(parse_codex_service_tier_fast(parsed_cfg.service_tier.as_deref()), Some(true));
+        assert_eq!(parse_codex_service_tier_fast(Some("fast")), Some(true));
+        assert_eq!(parse_codex_service_tier_fast(Some("default")), Some(false));
+
+        let edits = build_codex_config_batch_write_edits(
+            Some("gpt-6.2-astra"),
+            Some("ultra"),
+            Some("help-approve"),
+            Some(true),
+        );
+        assert!(edits.iter().any(|e| e["keyPath"] == "model" && e["value"] == "gpt-6.2-astra"));
+        assert!(edits.iter().any(|e| e["keyPath"] == "model_reasoning_effort" && e["value"] == "ultra"));
+        assert!(edits.iter().any(|e| e["keyPath"] == "service_tier" && e["value"] == "priority"));
+        assert!(edits.iter().any(|e| e["keyPath"] == "approvals_reviewer" && e["value"] == "auto_review"));
+
+        let upd = build_codex_thread_settings_update_params(
+            "tid-42",
+            Some("gpt-6.2-astra"),
+            Some("ultra"),
+            Some("danger-full-access"),
+            Some(false),
+            None,
+        );
+        assert_eq!(upd["threadId"], serde_json::json!("tid-42"));
+        assert_eq!(upd["model"], serde_json::json!("gpt-6.2-astra"));
+        assert_eq!(upd["effort"], serde_json::json!("ultra"));
+        assert_eq!(upd["serviceTier"], serde_json::Value::Null);
+        assert_eq!(upd["approvalPolicy"], serde_json::json!("never"));
+        assert_eq!(upd["sandboxPolicy"]["type"], serde_json::json!("dangerFullAccess"));
 
         // 3. Claude Code JSONL parser (ignores <synthetic> and sidechain)
         let cc_tail = concat!(

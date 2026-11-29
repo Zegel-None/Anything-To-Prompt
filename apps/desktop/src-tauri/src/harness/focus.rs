@@ -56,7 +56,7 @@ pub fn resolve_antigravity_desktop_exe() -> Option<PathBuf> {
     None
 }
 
-pub(super) fn query_exe_path_for_pid(pid: u32) -> Option<String> {
+pub fn query_exe_path_for_pid(pid: u32) -> Option<String> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = vec![0u16; 1024];
@@ -436,7 +436,7 @@ pub fn resolve_claude_desktop_exe() -> Option<PathBuf> {
     None
 }
 
-pub(super) fn find_msix_app_launch_uri(prefix_lower: &str) -> Option<String> {
+pub fn find_msix_app_launch_uri(prefix_lower: &str) -> Option<String> {
     let local = std::env::var("LOCALAPPDATA").ok()?;
     let packages_dir = PathBuf::from(local).join("Packages");
     let entries = fs::read_dir(packages_dir).ok()?;
@@ -449,7 +449,7 @@ pub(super) fn find_msix_app_launch_uri(prefix_lower: &str) -> Option<String> {
     None
 }
 
-pub(super) fn launch_uri_or_exe_foreground(target: &str) {
+pub fn launch_uri_or_exe_foreground(target: &str) {
     let verb_w = to_wide_null("open");
     let target_w = to_wide_null(target);
     unsafe {

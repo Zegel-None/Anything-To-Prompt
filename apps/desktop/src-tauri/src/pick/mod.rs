@@ -24,8 +24,8 @@ pub mod vision;
 pub mod win32_controls;
 
 use crate::captures::{
-    capture_target_window_bitblt, save_annotated_capture, save_red_dual_captures, RawScreenCapture,
-    ScreenRect,
+    capture_target_window_bitblt, save_blue_dual_captures, save_red_dual_captures,
+    RawScreenCapture, ScreenRect,
 };
 use crate::config::OutputTarget;
 use crate::hooks::PenButton;
@@ -35,9 +35,8 @@ use crate::pick::adapters::{collect_deep_adapter_outputs, AdapterContext};
 use crate::pick::fs_meta::{format_human_bytes, inspect_path_metadata};
 use crate::pick::grounding::{BboxCoords, MonitorSpace, UiaAffordance};
 use crate::pick::process::inspect_process;
-use crate::state::StateEvent;
 use crate::window::get_hwnd_class_name;
-use crate::{dispatch_state_event, AppShared};
+use crate::AppShared;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
@@ -1257,11 +1256,7 @@ pub fn execute_tap_pick(
                 owned_cap.as_ref()
             }
         };
-        let screenshot_path = raw_ref.and_then(|raw| {
-            save_annotated_capture(app, raw, Some(rev.rect), &[], n, &cfg)
-                .ok()
-                .map(|p| p.to_string_lossy().to_string())
-        });
+        let screenshots = save_blue_dual_paths(app, raw_ref, Some(rev.rect), &[], &[], n, &cfg);
         let target_exe = office::fast_exe_basename_for_pid(target_pid);
         let lbl = if rev.label.trim().is_empty() {
             rev.role.clone()
@@ -1286,9 +1281,7 @@ pub fn execute_tap_pick(
         if !win_title.trim().is_empty() {
             lines.push(format!("window: \"{}\"", win_title.trim()));
         }
-        if let Some(sp) = screenshot_path.as_deref() {
-            lines.push(format!("screenshot_path: {sp}"));
-        }
+        push_blue_dual_screenshot_lines(&mut lines, &screenshots);
         lines.push("[/DSB-PICK]".to_string());
         let cap = CapsulePayload {
             summary: CapsuleQuoteSummary {
@@ -1391,11 +1384,7 @@ pub fn execute_tap_pick(
                 owned_cap.as_ref()
             }
         };
-        let screenshot_path = raw_ref.and_then(|raw| {
-            save_annotated_capture(app, raw, Some(entry.rect), &[], n, &cfg)
-                .ok()
-                .map(|p| p.to_string_lossy().to_string())
-        });
+        let screenshots = save_blue_dual_paths(app, raw_ref, Some(entry.rect), &[], &[], n, &cfg);
         // Stage B fast enrichment (Native MSAA/Win32 + live Tooltip Catcher + session cache)
         let fast_enriched = enricher::enrich_box_semantics(
             child_hwnd,
@@ -1444,9 +1433,7 @@ pub fn execute_tap_pick(
             if !win_title.trim().is_empty() {
                 lines.push(format!("window: \"{}\"", win_title.trim()));
             }
-            if let Some(sp) = screenshot_path.as_deref() {
-                lines.push(format!("screenshot_path: {sp}"));
-            }
+            push_blue_dual_screenshot_lines(&mut lines, &screenshots);
             lines.push("[/DSB-PICK]".to_string());
             CapsulePayload {
                 summary: CapsuleQuoteSummary {
@@ -1485,7 +1472,7 @@ pub fn execute_tap_pick(
                 let exe_bg = target_exe.clone();
                 let app_lbl_bg = app_label.clone();
                 let win_t_bg = win_title.clone();
-                let sp_bg = screenshot_path.clone();
+                let shots_bg = screenshots.clone();
                 let badge_bg = badge.clone();
                 let child_raw_bg = child_hwnd.0 as isize;
                 let _ = std::thread::Builder::new()
@@ -1529,9 +1516,7 @@ pub fn execute_tap_pick(
                         if !win_t_bg.trim().is_empty() {
                             lines.push(format!("window: \"{}\"", win_t_bg.trim()));
                         }
-                        if let Some(sp) = sp_bg.as_deref() {
-                            lines.push(format!("screenshot_path: {sp}"));
-                        }
+                        push_blue_dual_screenshot_lines(&mut lines, &shots_bg);
                         lines.push("[/DSB-PICK]".to_string());
                         let patched = CapsulePayload {
                             summary: CapsuleQuoteSummary {
@@ -1635,11 +1620,8 @@ pub fn execute_tap_pick(
     }
 
     let raw_cap = pre_capture.or_else(|| capture_target_window_bitblt(root_hwnd, x, y).ok());
-    let screenshot_path = raw_cap.as_ref().and_then(|raw| {
-        save_annotated_capture(app, raw, Some(el_info.rect), &[], n, &cfg)
-            .ok()
-            .map(|p| p.to_string_lossy().to_string())
-    });
+    let screenshots =
+        save_blue_dual_paths(app, raw_cap.as_ref(), Some(el_info.rect), &[], &[], n, &cfg);
 
     let proc_meta = inspect_process(target_pid, &cfg.app_source_map);
     let adapter_outputs = collect_deep_adapter_outputs(
@@ -1678,15 +1660,16 @@ pub fn execute_tap_pick(
         &adapter_outputs,
         &grounding_lines,
         Some((&mon, win_rect)),
-        screenshot_path.as_deref(),
+        Some(&screenshots),
     );
 
     log::info!(
-        "Committed Tap Pick #{n}: title='{}' detail='{}' kind={} screenshot={:?}",
+        "Committed Tap Pick #{n}: title='{}' detail='{}' kind={} screenshot={:?} clean_screenshot={:?}",
         capsule.summary.title,
         capsule.summary.detail,
         pick_kind,
-        screenshot_path
+        screenshots.annotated,
+        screenshots.clean
     );
     inject_capsule_into_bar(app, &capsule);
 }
@@ -1898,11 +1881,7 @@ fn try_execute_external_plugin_tap_override(
             owned_cap.as_ref()
         }
     };
-    let screenshot_path = raw_ref.and_then(|raw| {
-        save_annotated_capture(app, raw, Some(pick_rect), &[], n, &cfg)
-            .ok()
-            .map(|p| p.to_string_lossy().to_string())
-    });
+    let screenshots = save_blue_dual_paths(app, raw_ref, Some(pick_rect), &[], &[], n, &cfg);
 
     let mut lines = vec![format!("[DSB-PICK #{n} | kind=adapter_plugin | plugin={}]", res.plugin_id)];
     lines.extend(res.lines.iter().cloned());
@@ -1912,9 +1891,7 @@ fn try_execute_external_plugin_tap_override(
     if !win_title.trim().is_empty() {
         lines.push(format!("window: \"{}\"", win_title.trim()));
     }
-    if let Some(sp) = screenshot_path.as_deref() {
-        lines.push(format!("screenshot_path: {sp}"));
-    }
+    push_blue_dual_screenshot_lines(&mut lines, &screenshots);
     lines.push("[/DSB-PICK]".to_string());
 
     let body_preview = res
@@ -2117,6 +2094,52 @@ pub fn resolve_primary_element_label(e: &UiaElementInfo) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct DualCapturePaths {
+    pub annotated: Option<String>,
+    pub clean: Option<String>,
+}
+
+pub(super) fn save_blue_dual_paths(
+    app: &AppHandle,
+    raw: Option<&RawScreenCapture>,
+    rect: Option<ScreenRect>,
+    item_rects: &[ScreenRect],
+    strokes: &[(i32, i32)],
+    number: usize,
+    cfg: &crate::config::AppConfig,
+) -> DualCapturePaths {
+    match raw {
+        Some(r) => {
+            let (annot, clean) =
+                save_blue_dual_captures(app, r, rect, item_rects, strokes, number, cfg);
+            DualCapturePaths {
+                annotated: annot.map(|p| p.to_string_lossy().to_string()),
+                clean: clean.map(|p| p.to_string_lossy().to_string()),
+            }
+        }
+        None => DualCapturePaths::default(),
+    }
+}
+
+pub(super) fn push_blue_dual_screenshot_lines(
+    lines: &mut Vec<String>,
+    shots: &DualCapturePaths,
+) {
+    if let Some(ref sp) = shots.annotated {
+        lines.push(format!("screenshot_annotated_path: {sp}"));
+    }
+    if let Some(ref cp) = shots.clean {
+        lines.push(format!("screenshot_clean_path: {cp}"));
+    }
+    if shots.annotated.is_some() || shots.clean.is_some() {
+        lines.push(
+            "instruction: 本胶囊包含两张 1:1 对齐截图：screenshot_annotated_path 带蓝框标号用于定位选中元素；screenshot_clean_path 为无框线遮挡的原始高清参考图，请结合两张图一起阅读，避免框线遮挡圆角、阴影或小字细节。"
+                .to_string(),
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_capsule_payload(
     n: usize,
@@ -2129,7 +2152,7 @@ fn build_capsule_payload(
     adapter_outputs: &[adapters::AdapterOutput],
     grounding_lines: &[String],
     coord_ctx: Option<(&MonitorSpace, ScreenRect)>,
-    screenshot_path: Option<&str>,
+    screenshots: Option<&DualCapturePaths>,
 ) -> CapsulePayload {
     let badge = circled_badge(n);
     let app_display = if !proc_meta.product_name.is_empty() {
@@ -2270,10 +2293,8 @@ fn build_capsule_payload(
         }
     }
 
-    if let Some(sp) = screenshot_path {
-        lines.push(format!(
-            "debug_screenshot_path: {sp} (仅当以上信息不足或可疑时再打开查看)"
-        ));
+    if let Some(shots) = screenshots {
+        push_blue_dual_screenshot_lines(&mut lines, shots);
     }
     lines.push("[/DSB-PICK]".to_string());
 
@@ -2339,8 +2360,8 @@ fn inject_capsule_into_bar(app: &AppHandle, capsule: &CapsulePayload) {
 pub(super) fn inject_capsule_into_bar_with_meta(
     app: &AppHandle,
     capsule: &CapsulePayload,
-    capsule_id: Option<&str>,
-    meta: Option<serde_json::Value>,
+    _capsule_id: Option<&str>,
+    _meta: Option<serde_json::Value>,
 ) {
     let target = app
         .try_state::<AppShared>()
@@ -2360,45 +2381,96 @@ pub(super) fn inject_capsule_into_bar_with_meta(
         if target == OutputTarget::ClipboardOnly {
             emit_pick_toast(
                 app,
-                "已复制坐标胶囊 · 可直接粘贴到 Codex / Claude Code / Antigravity",
+                "已复制坐标胶囊 · 可直接 Ctrl+V 粘贴到目标窗口",
             );
             return;
         }
     }
 
-    if let Some(bar_win) = app.get_webview_window("bar") {
-        let mut wire = serde_json::json!({
-            "summary": capsule.summary,
-            "text": capsule.text,
-        });
-        if let Some(id) = capsule_id {
-            wire["id"] = serde_json::Value::String(id.to_string());
-        }
-        if let Some(m) = meta {
-            wire["meta"] = m;
-        }
-        if let Ok(json_arg) = serde_json::to_string(&wire) {
-            let script = format!(
-                "(function(){{ const b = window.__DSB_BRIDGE__; if (b && typeof b.insertCapsule === 'function') {{ b.insertCapsule({json_arg}); }} }})();"
+    let image_paths =
+        crate::orchestrator::native_inject::extract_existing_screenshot_paths(&capsule.text);
+
+    // Full-Stage Bar UI direct injection: emit compact pick pill straight into bar-ui.html!
+    if crate::window::is_full_stage_bar_active() {
+        if let Some(bar_win) = app.get_webview_window("bar") {
+            let _ = bar_win.emit(
+                "atp:pick-captured",
+                serde_json::json!({
+                    "id": _capsule_id,
+                    "title": capsule.summary.title,
+                    "appName": capsule.summary.label,
+                    "kind": "region",
+                    "resolution": capsule.summary.detail,
+                    "imagePaths": image_paths,
+                    "promptText": capsule.text,
+                }),
             );
-            let _ = bar_win.eval(&script);
         }
+        let pen_active = app
+            .try_state::<AppShared>()
+            .and_then(|s| s.state_machine.lock().ok().map(|sm| sm.pen_active))
+            .unwrap_or(false);
+        if pen_active {
+            emit_pick_toast(
+                app,
+                &format!("已拾取 {} · 松开 Ctrl 即可直接发送", capsule.summary.title),
+            );
+        }
+        return;
     }
-    dispatch_state_event(app, StateEvent::PickInserted);
+
+    let pick_item = crate::orchestrator::native_inject::NativePickItem {
+        title: capsule.summary.title.clone(),
+        image_paths,
+        prompt_text: capsule.text.clone(),
+    };
+
+    let (queued_len, pen_active) = if let Some(shared) = app.try_state::<AppShared>() {
+        let len = shared
+            .pending_native_picks
+            .lock()
+            .map(|mut q| {
+                q.push(pick_item);
+                q.len()
+            })
+            .unwrap_or(1);
+        let pen = shared
+            .state_machine
+            .lock()
+            .map(|sm| sm.pen_active)
+            .unwrap_or(false);
+        (len, pen)
+    } else {
+        (1, false)
+    };
+
+    let host_label = crate::orchestrator::active_host_display_label(app);
+    if pen_active {
+        emit_pick_toast(
+            app,
+            &format!("已选 {}（共 {} 项）· 松开 Ctrl 立刻进入 {}", capsule.summary.title, queued_len, host_label),
+        );
+        crate::orchestrator::push_snapshot_to_strip(app);
+    } else {
+        // Ctrl already released (or one-shot pick / quick search): flush immediately into native host!
+        crate::orchestrator::flush_pending_native_picks(app.clone());
+    }
 }
 
-pub(super) fn patch_capsule_in_bar(app: &AppHandle, capsule_id: &str, patched: &CapsulePayload) {
-    if let Some(bar_win) = app.get_webview_window("bar") {
-        let wire = serde_json::json!({
-            "id": capsule_id,
-            "summary": patched.summary,
-            "text": patched.text,
-        });
-        if let Ok(json_arg) = serde_json::to_string(&wire) {
-            let script = format!(
-                "(function(){{ const b = window.__DSB_BRIDGE__; if (b && typeof b.patchCapsule === 'function') {{ b.patchCapsule({json_arg}); }} }})();"
-            );
-            let _ = bar_win.eval(&script);
+pub(super) fn patch_capsule_in_bar(app: &AppHandle, _capsule_id: &str, patched: &CapsulePayload) {
+    // If an enriched pick patch arrives before Ctrl release, replace the matching queued item cleanly
+    if let Some(shared) = app.try_state::<AppShared>() {
+        if let Ok(mut q) = shared.pending_native_picks.lock() {
+            let is_single = q.len() == 1;
+            if let Some(last) = q.last_mut() {
+                if last.title == patched.summary.title || is_single {
+                    last.image_paths =
+                        crate::orchestrator::native_inject::extract_existing_screenshot_paths(
+                            &patched.text,
+                        );
+                    last.prompt_text = patched.text.clone();
+                }
+            }
         }
     }
 }
@@ -2829,6 +2901,10 @@ mod tests {
             mapped_source_dir: None,
         };
         let els = vec![mk_btn("新建", 40), mk_btn("删除", 140), mk_btn("重命名", 240)];
+        let mock_shots = DualCapturePaths {
+            annotated: Some(r"C:\tmp\pick-1-1.png".into()),
+            clean: Some(r"C:\tmp\pick-1-1-clean.png".into()),
+        };
         let cap = build_blue_element_group_capsule(
             1,
             BlueGestureKind::Lasso,
@@ -2838,11 +2914,15 @@ mod tests {
             &els,
             &[],
             &[],
+            Some(&mock_shots),
         );
         assert_eq!(cap.summary.title, "① 元素组 (3项)");
         assert!(cap.summary.detail.contains("蓝线圈选"));
         assert!(cap.text.contains("kind=element_group"));
         assert!(cap.text.contains("count=3"));
+        assert!(cap.text.contains(r"screenshot_annotated_path: C:\tmp\pick-1-1.png"));
+        assert!(cap.text.contains(r"screenshot_clean_path: C:\tmp\pick-1-1-clean.png"));
+        assert!(cap.text.contains("无框线遮挡的原始高清参考图"));
     }
 
     #[test]

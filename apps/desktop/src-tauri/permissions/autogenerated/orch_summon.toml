@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-orch-summon"
+description = "Enables the orch_summon command without any pre-configured scope."
+commands.allow = ["orch_summon"]
+
+[[permission]]
+identifier = "deny-orch-summon"
+description = "Denies the orch_summon command without any pre-configured scope."
+commands.deny = ["orch_summon"]

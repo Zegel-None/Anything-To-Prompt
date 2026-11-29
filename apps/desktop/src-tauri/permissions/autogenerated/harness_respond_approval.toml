@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-harness-respond-approval"
+description = "Enables the harness_respond_approval command without any pre-configured scope."
+commands.allow = ["harness_respond_approval"]
+
+[[permission]]
+identifier = "deny-harness-respond-approval"
+description = "Denies the harness_respond_approval command without any pre-configured scope."
+commands.deny = ["harness_respond_approval"]

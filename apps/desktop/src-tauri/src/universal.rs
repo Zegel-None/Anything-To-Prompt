@@ -151,7 +151,7 @@ pub fn is_target_hwnd_still_valid(raw_hwnd: isize) -> bool {
     unsafe { IsWindow(Some(hwnd)).as_bool() }
 }
 
-fn read_clipboard_unicode_text() -> Option<String> {
+pub fn read_clipboard_unicode_text() -> Option<String> {
     unsafe {
         if OpenClipboard(None).is_err() {
             return None;
@@ -313,6 +313,26 @@ pub fn deliver_to_target_window(
         "已粘贴到目标窗口输入框"
     };
     Ok(summary.to_string())
+}
+
+/// One-way draft push helper (ATP -> currently focused Host window ONLY, never pressing Enter).
+/// Writes `text` to clipboard, sends Ctrl+V to the foreground host window, and restores the prior clipboard.
+pub fn paste_draft_into_foreground_host(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("当前草稿为空".to_string());
+    }
+    let previous_clipboard = read_clipboard_unicode_text();
+    write_clipboard_unicode_text(trimmed)?;
+    std::thread::sleep(Duration::from_millis(85));
+    send_ctrl_v();
+    if let Some(prev) = previous_clipboard {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(420));
+            let _ = write_clipboard_unicode_text(&prev);
+        });
+    }
+    Ok("已单向推送草稿到主程序输入框".to_string())
 }
 
 #[cfg(test)]

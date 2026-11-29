@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-orch-toggle-topmost"
+description = "Enables the orch_toggle_topmost command without any pre-configured scope."
+commands.allow = ["orch_toggle_topmost"]
+
+[[permission]]
+identifier = "deny-orch-toggle-topmost"
+description = "Denies the orch_toggle_topmost command without any pre-configured scope."
+commands.deny = ["orch_toggle_topmost"]

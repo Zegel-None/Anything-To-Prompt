@@ -550,10 +550,31 @@ fn draw_line_thick(
     }
 }
 
-fn draw_badge_in_rust(img: &mut RgbaImage, cx: i32, cy: i32, number: usize) {
-    let red = Rgba([239, 68, 68, 255]);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureAnnotationColor {
+    Red,
+    Blue,
+}
+
+impl CaptureAnnotationColor {
+    pub fn rgba(self) -> Rgba<u8> {
+        match self {
+            Self::Red => Rgba([239, 68, 68, 255]),  // #EF4444
+            Self::Blue => Rgba([0, 132, 255, 255]), // #0084FF
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Red => "red",
+            Self::Blue => "blue",
+        }
+    }
+}
+
+fn draw_badge_in_rust(img: &mut RgbaImage, cx: i32, cy: i32, number: usize, badge_color: Rgba<u8>) {
     let white = Rgba([255, 255, 255, 255]);
-    put_thick_pixel(img, cx, cy, 13, red);
+    put_thick_pixel(img, cx, cy, 13, badge_color);
 
     let digits: Vec<usize> = number
         .to_string()
@@ -597,44 +618,69 @@ fn draw_badge_in_rust(img: &mut RgbaImage, cx: i32, cy: i32, number: usize) {
     }
 }
 
+fn draw_rect_in_rust(img: &mut RgbaImage, r: ScreenRect, ox: i32, oy: i32, radius: i32, color: Rgba<u8>) {
+    let x0 = r.x - ox;
+    let y0 = r.y - oy;
+    let x1 = x0 + r.w.max(2);
+    let y1 = y0 + r.h.max(2);
+    draw_line_thick(img, x0, y0, x1, y0, radius, color);
+    draw_line_thick(img, x1, y0, x1, y1, radius, color);
+    draw_line_thick(img, x1, y1, x0, y1, radius, color);
+    draw_line_thick(img, x0, y1, x0, y0, radius, color);
+}
+
+pub fn annotate_rgba_in_rust_with_color(
+    raw: &RawScreenCapture,
+    rect: Option<ScreenRect>,
+    item_rects: &[ScreenRect],
+    strokes: &[(i32, i32)],
+    number: usize,
+    color: CaptureAnnotationColor,
+) -> RgbaImage {
+    let mut img = raw.image.clone();
+    let accent = color.rgba();
+    let ox = raw.origin_x;
+    let oy = raw.origin_y;
+    let mut badge_x = 24;
+    let mut badge_y = 24;
+
+    // Draw individual foreground element boxes first (e.g. blue box/lasso element group)
+    for &ir in item_rects {
+        if ir.w > 2 && ir.h > 2 {
+            draw_rect_in_rust(&mut img, ir, ox, oy, 1, accent);
+        }
+    }
+
+    if strokes.len() > 1 {
+        for pair in strokes.windows(2) {
+            let (x0, y0) = (pair[0].0 - ox, pair[0].1 - oy);
+            let (x1, y1) = (pair[1].0 - ox, pair[1].1 - oy);
+            draw_line_thick(&mut img, x0, y0, x1, y1, 2, accent);
+        }
+        badge_x = (strokes[0].0 - ox + 14).clamp(16, (img.width() as i32 - 16).max(16));
+        badge_y = (strokes[0].1 - oy - 14).clamp(16, (img.height() as i32 - 16).max(16));
+    } else if let Some(r) = rect {
+        draw_rect_in_rust(&mut img, r, ox, oy, 2, accent);
+        let x1 = (r.x - ox) + r.w.max(2);
+        let y0 = r.y - oy;
+        badge_x = (x1 + 10).clamp(16, (img.width() as i32 - 16).max(16));
+        badge_y = (y0 - 8).clamp(16, (img.height() as i32 - 16).max(16));
+    }
+
+    draw_badge_in_rust(&mut img, badge_x, badge_y, number, accent);
+    img
+}
+
 pub fn annotate_rgba_in_rust(
     raw: &RawScreenCapture,
     rect: Option<ScreenRect>,
     strokes: &[(i32, i32)],
     number: usize,
 ) -> RgbaImage {
-    let mut img = raw.image.clone();
-    let red = Rgba([239, 68, 68, 255]);
-    let ox = raw.origin_x;
-    let oy = raw.origin_y;
-    let mut badge_x = 24;
-    let mut badge_y = 24;
-
-    if strokes.len() > 1 {
-        for pair in strokes.windows(2) {
-            let (x0, y0) = (pair[0].0 - ox, pair[0].1 - oy);
-            let (x1, y1) = (pair[1].0 - ox, pair[1].1 - oy);
-            draw_line_thick(&mut img, x0, y0, x1, y1, 2, red);
-        }
-        badge_x = (strokes[0].0 - ox + 14).clamp(16, (img.width() as i32 - 16).max(16));
-        badge_y = (strokes[0].1 - oy - 14).clamp(16, (img.height() as i32 - 16).max(16));
-    } else if let Some(r) = rect {
-        let x0 = r.x - ox;
-        let y0 = r.y - oy;
-        let x1 = x0 + r.w.max(2);
-        let y1 = y0 + r.h.max(2);
-        draw_line_thick(&mut img, x0, y0, x1, y0, 2, red);
-        draw_line_thick(&mut img, x1, y0, x1, y1, 2, red);
-        draw_line_thick(&mut img, x1, y1, x0, y1, 2, red);
-        draw_line_thick(&mut img, x0, y1, x0, y0, 2, red);
-        badge_x = (x1 + 10).clamp(16, (img.width() as i32 - 16).max(16));
-        badge_y = (y0 - 8).clamp(16, (img.height() as i32 - 16).max(16));
-    }
-
-    draw_badge_in_rust(&mut img, badge_x, badge_y, number);
-    img
+    annotate_rgba_in_rust_with_color(raw, rect, &[], strokes, number, CaptureAnnotationColor::Red)
 }
 
+#[allow(dead_code)]
 pub fn save_annotated_capture(
     app: &AppHandle,
     raw: &RawScreenCapture,
@@ -713,14 +759,18 @@ pub fn save_annotated_capture(
     Ok(out_path)
 }
 
-/// Saves BOTH the annotated red-doodle PNG and the unoccluded clean reference PNG in a single
-/// PNG-encode pass, writing the clean PNG while the overlay canvas composites the red stroke in parallel.
-pub fn save_red_dual_captures(
+/// Saves BOTH the annotated PNG (blue or red box/strokes + numbered badge) and the 1:1 aligned
+/// unoccluded clean reference PNG in a single PNG-encode pass, writing the clean PNG while the
+/// overlay canvas composites the annotation in parallel.
+#[allow(clippy::too_many_arguments)]
+pub fn save_dual_captures_ex(
     app: &AppHandle,
     raw: &RawScreenCapture,
     rect: Option<ScreenRect>,
+    item_rects: &[ScreenRect],
     strokes: &[(i32, i32)],
     number: usize,
+    color: CaptureAnnotationColor,
     cfg: &AppConfig,
 ) -> (Option<PathBuf>, Option<PathBuf>) {
     let captures_dir = AppConfig::captures_dir();
@@ -762,7 +812,9 @@ pub fn save_red_dual_captures(
                     "originX": raw.origin_x,
                     "originY": raw.origin_y,
                     "rect": rect,
+                    "itemRects": item_rects,
                     "strokes": stroke_json,
+                    "color": color.as_str(),
                     "n": number,
                 }),
             );
@@ -805,7 +857,8 @@ pub fn save_red_dual_captures(
             None
         }
     } else {
-        let fallback_img = annotate_rgba_in_rust(raw, rect, strokes, number);
+        let fallback_img =
+            annotate_rgba_in_rust_with_color(raw, rect, item_rects, strokes, number, color);
         if fallback_img
             .save_with_format(&annot_path, ImageFormat::Png)
             .is_ok()
@@ -818,6 +871,49 @@ pub fn save_red_dual_captures(
     };
 
     (saved_annot, saved_clean)
+}
+
+/// Saves BOTH the annotated red-doodle PNG and the unoccluded clean reference PNG in a single pass.
+pub fn save_red_dual_captures(
+    app: &AppHandle,
+    raw: &RawScreenCapture,
+    rect: Option<ScreenRect>,
+    strokes: &[(i32, i32)],
+    number: usize,
+    cfg: &AppConfig,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    save_dual_captures_ex(
+        app,
+        raw,
+        rect,
+        &[],
+        strokes,
+        number,
+        CaptureAnnotationColor::Red,
+        cfg,
+    )
+}
+
+/// Saves BOTH the blue-bordered/blue-badged annotated PNG and the 1:1 unoccluded clean reference PNG.
+pub fn save_blue_dual_captures(
+    app: &AppHandle,
+    raw: &RawScreenCapture,
+    rect: Option<ScreenRect>,
+    item_rects: &[ScreenRect],
+    strokes: &[(i32, i32)],
+    number: usize,
+    cfg: &AppConfig,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    save_dual_captures_ex(
+        app,
+        raw,
+        rect,
+        item_rects,
+        strokes,
+        number,
+        CaptureAnnotationColor::Blue,
+        cfg,
+    )
 }
 
 #[cfg(test)]
@@ -862,5 +958,52 @@ mod tests {
         let ev2 = idx.purge_expired(1000 + 3600, 20, 60);
         assert_eq!(ev2, vec!["orphan.png".to_string()]);
         assert!(idx.items.is_empty());
+    }
+
+    #[test]
+    fn blue_vs_red_rust_annotation_draws_distinct_colors_and_preserves_clean_source() {
+        let base = RgbaImage::from_pixel(200, 120, Rgba([24, 24, 27, 255]));
+        let raw = RawScreenCapture {
+            image: base.clone(),
+            origin_x: 0,
+            origin_y: 0,
+        };
+        let rect = ScreenRect {
+            x: 30,
+            y: 25,
+            w: 80,
+            h: 40,
+        };
+        let item_rects = [ScreenRect {
+            x: 40,
+            y: 35,
+            w: 24,
+            h: 18,
+        }];
+
+        let blue_img = annotate_rgba_in_rust_with_color(
+            &raw,
+            Some(rect),
+            &item_rects,
+            &[],
+            3,
+            CaptureAnnotationColor::Blue,
+        );
+        let red_img = annotate_rgba_in_rust_with_color(
+            &raw,
+            Some(rect),
+            &[],
+            &[],
+            3,
+            CaptureAnnotationColor::Red,
+        );
+
+        // Border pixel on top edge of rect is crisp blue for blue-box picks, red for red picks
+        assert_eq!(*blue_img.get_pixel(50, 25), CaptureAnnotationColor::Blue.rgba());
+        assert_eq!(*red_img.get_pixel(50, 25), CaptureAnnotationColor::Red.rgba());
+        // Item sub-box pixel is also drawn in blue on the blue element group image
+        assert_eq!(*blue_img.get_pixel(50, 35), CaptureAnnotationColor::Blue.rgba());
+        // Original clean image buffer remains 100% unmutated / unoccluded
+        assert_eq!(*raw.image.get_pixel(50, 25), Rgba([24, 24, 27, 255]));
     }
 }

@@ -57,6 +57,85 @@ pub enum OutputTarget {
     ClipboardOnly,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutOrientation {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+impl LayoutOrientation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LayoutOrientation::Horizontal => "horizontal",
+            LayoutOrientation::Vertical => "vertical",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "vertical" | "v" | "side" => LayoutOrientation::Vertical,
+            _ => LayoutOrientation::Horizontal,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestratorDockSide {
+    Left,
+    #[default]
+    Right,
+}
+
+impl OrchestratorDockSide {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OrchestratorDockSide::Left => "left",
+            OrchestratorDockSide::Right => "right",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "left" | "l" => OrchestratorDockSide::Left,
+            _ => OrchestratorDockSide::Right,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedWindowRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomNativeHostProfile {
+    pub id: String,
+    pub label: String,
+    pub exe_name: String,
+    #[serde(default)]
+    pub title_contains: String,
+    #[serde(default)]
+    pub launch_cmd: String,
+    #[serde(default = "default_custom_host_accent")]
+    pub accent: String,
+}
+
+fn default_custom_host_accent() -> String {
+    "#38bdf8".to_string()
+}
+
+fn default_orchestrator_topmost() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomAcpHarness {
@@ -236,6 +315,28 @@ pub struct AppConfig {
     /// Multi-tier visual audit & natural-photo semantic matting engine settings.
     #[serde(default)]
     pub vision: VisionConfig,
+    /// Native Window Orchestrator orientation (`horizontal` | `vertical`).
+    #[serde(default)]
+    pub orchestrator_orientation: LayoutOrientation,
+    /// Native Window Orchestrator side dock (`left` | `right`) when in Vertical mode.
+    #[serde(default)]
+    pub orchestrator_dock_side: OrchestratorDockSide,
+    /// Remembered physical window geometry for Horizontal mode (native natural height).
+    #[serde(default)]
+    pub orchestrator_horizontal_rect: Option<SavedWindowRect>,
+    /// Remembered physical window geometry for Vertical mode (side-docked full height).
+    #[serde(default)]
+    pub orchestrator_vertical_rect: Option<SavedWindowRect>,
+    /// Keep active orchestrated native AI window pinned above regular desktop windows.
+    #[serde(default = "default_orchestrator_topmost")]
+    pub orchestrator_topmost: bool,
+    /// Extensible user-added native desktop AI app profiles (Cursor / Trae / Windsurf / etc.).
+    #[serde(default)]
+    pub custom_native_hosts: Vec<CustomNativeHostProfile>,
+    /// Set to `true` when user explicitly quits via Tray / Settings so companion `--ensure-running`
+    /// hooks will NOT resurrect ATP until the user manually launches ATP again.
+    #[serde(default)]
+    pub explicit_user_quit: bool,
 }
 
 fn default_side_width() -> i32 {
@@ -256,7 +357,7 @@ impl Default for AppConfig {
             capture_orphan_ttl_minutes: 60,
             hide_from_screen_capture: false,
             startup_breath_pulse: true,
-            show_tray_icon: false,
+            show_tray_icon: true,
             sync_external_plugins: true,
             accept_injected_input: false,
             output_target: OutputTarget::Dsh,
@@ -268,6 +369,13 @@ impl Default for AppConfig {
             vertical_mode: false,
             side_width: 420,
             vision: VisionConfig::default(),
+            orchestrator_orientation: LayoutOrientation::Horizontal,
+            orchestrator_dock_side: OrchestratorDockSide::Right,
+            orchestrator_horizontal_rect: None,
+            orchestrator_vertical_rect: None,
+            orchestrator_topmost: true,
+            custom_native_hosts: Vec::new(),
+            explicit_user_quit: false,
         }
     }
 }

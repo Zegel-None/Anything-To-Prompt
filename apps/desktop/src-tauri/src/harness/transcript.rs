@@ -605,6 +605,83 @@ pub(super) fn map_codex_permission_mode(
     None
 }
 
+pub(super) fn map_codex_agent_mode_str(raw: &str) -> Option<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "full-access" | "danger-full-access" | "dangerfullaccess" => {
+            Some("danger-full-access".to_string())
+        }
+        "auto" | "auto-approve" | "help-approve" | "auto_review" | "auto-review" => {
+            Some("help-approve".to_string())
+        }
+        "ask" | "request-approval" | "workspace-write" | "workspacewrite" | "default" => {
+            Some("request-approval".to_string())
+        }
+        "read-only" | "readonly" => Some("read-only".to_string()),
+        _ => None,
+    }
+}
+
+/// Strictly read-only lookup of Codex Desktop 26.1120's live permission selection from
+/// `~/.codex/.codex-global-state.sqlite` (`heartbeat-thread-permissions-by-id` ->
+/// `permission-selection-by-host-id:local` -> `agent-mode-by-host-id`).
+pub(super) fn read_codex_global_state_permission_mode(home: &Path, sid: &str) -> Option<String> {
+    let gs_db = home.join(".codex").join(".codex-global-state.sqlite");
+    let conn = open_sqlite_readonly(&gs_db)?;
+
+    if !sid.is_empty() {
+        if let Ok(raw) = conn.query_row(
+            "SELECT value FROM settings WHERE key = 'heartbeat-thread-permissions-by-id' LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(entry) = v.get(sid) {
+                    let ap = entry.get("approvalPolicy").and_then(|x| x.as_str());
+                    let rv = entry.get("approvalsReviewer").and_then(|x| x.as_str());
+                    let sb = entry
+                        .pointer("/sandboxPolicy/type")
+                        .and_then(|x| x.as_str())
+                        .or_else(|| entry.get("sandboxPolicy").and_then(|x| x.as_str()));
+                    if let Some(mapped) = map_codex_permission_mode(ap, sb, rv) {
+                        return Some(mapped);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(raw) = conn.query_row(
+        "SELECT value FROM settings WHERE key = 'permission-selection-by-host-id:local' LIMIT 1",
+        [],
+        |r| r.get::<_, String>(0),
+    ) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(am) = v.get("agentMode").and_then(|x| x.as_str()) {
+                if let Some(mapped) = map_codex_agent_mode_str(am) {
+                    return Some(mapped);
+                }
+            }
+        }
+    }
+
+    if let Ok(raw) = conn.query_row(
+        "SELECT value FROM settings WHERE key = 'agent-mode-by-host-id' LIMIT 1",
+        [],
+        |r| r.get::<_, String>(0),
+    ) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(am) = v.get("local").and_then(|x| x.as_str()) {
+                if let Some(mapped) = map_codex_agent_mode_str(am) {
+                    return Some(mapped);
+                }
+            }
+        }
+    }
+
+    None
+}
+
 pub fn parse_codex_session_state_from_turn_context(
     raw_tail: &str,
     db_model: Option<&str>,
@@ -612,6 +689,8 @@ pub fn parse_codex_session_state_from_turn_context(
     db_approval: Option<&str>,
     db_sandbox: Option<&str>,
 ) -> (Option<String>, Option<String>, Option<String>, Option<bool>) {
+    // Live `state_5.sqlite` fields (updated immediately by Codex Desktop `thread/settings/update`
+    // even before the user sends the next turn) MUST take precedence over stale rollout `turn_context`.
     let mut model = db_model
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -641,30 +720,38 @@ pub fn parse_codex_session_state_from_turn_context(
         let Some(p) = v.get("payload") else {
             continue;
         };
-        if let Some(m) = p.get("model").and_then(|s| s.as_str()).filter(|s| !s.trim().is_empty()) {
-            model = Some(m.trim().to_string());
+        if model.is_none() {
+            if let Some(m) = p.get("model").and_then(|s| s.as_str()).filter(|s| !s.trim().is_empty()) {
+                model = Some(m.trim().to_string());
+            }
         }
-        if let Some(e) = p
-            .get("effort")
-            .or_else(|| p.pointer("/collaboration_mode/settings/reasoning_effort"))
-            .and_then(|s| s.as_str())
-            .filter(|s| !s.trim().is_empty())
-        {
-            effort = Some(e.trim().to_ascii_lowercase());
+        if effort.is_none() {
+            if let Some(e) = p
+                .get("effort")
+                .or_else(|| p.pointer("/collaboration_mode/settings/reasoning_effort"))
+                .and_then(|s| s.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                effort = Some(e.trim().to_ascii_lowercase());
+            }
         }
-        if let Some(ap) = p.get("approval_policy").and_then(|s| s.as_str()).filter(|s| !s.trim().is_empty()) {
-            approval = Some(ap.trim().to_string());
+        if approval.is_none() {
+            if let Some(ap) = p.get("approval_policy").and_then(|s| s.as_str()).filter(|s| !s.trim().is_empty()) {
+                approval = Some(ap.trim().to_string());
+            }
         }
         if let Some(rv) = p.get("approvals_reviewer").and_then(|s| s.as_str()).filter(|s| !s.trim().is_empty()) {
             reviewer = Some(rv.trim().to_string());
         }
-        if let Some(sb_val) = p.get("sandbox_policy") {
-            if let Some(s) = sb_val.as_str() {
-                sandbox = Some(s.to_string());
-            } else if let Some(t) = sb_val.get("type").and_then(|x| x.as_str()) {
-                sandbox = Some(t.to_string());
-            } else {
-                sandbox = Some(sb_val.to_string());
+        if sandbox.is_none() {
+            if let Some(sb_val) = p.get("sandbox_policy") {
+                if let Some(s) = sb_val.as_str() {
+                    sandbox = Some(s.to_string());
+                } else if let Some(t) = sb_val.get("type").and_then(|x| x.as_str()) {
+                    sandbox = Some(t.to_string());
+                } else {
+                    sandbox = Some(sb_val.to_string());
+                }
             }
         }
         if let Some(cm) = p.pointer("/collaboration_mode/mode").and_then(|s| s.as_str()) {
@@ -736,7 +823,7 @@ pub fn parse_claude_session_state_from_jsonl(raw_tail: &str) -> (Option<String>,
     (model, mode)
 }
 
-/// Strictly read-only per-conversation state lookup for the bound external Harness session.
+/// Strictly read-only per-conversation & live-config state lookup for the bound external Harness session.
 /// Never writes to any Harness config, SQLite DB, or client state.
 pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSessionState {
     let sid = session_id.trim();
@@ -745,7 +832,7 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
         session_id: sid.to_string(),
         ..Default::default()
     };
-    if sid.is_empty() || kind == HarnessKind::Dsh {
+    if kind == HarnessKind::Dsh || (sid.is_empty() && kind != HarnessKind::Codex) {
         return out;
     }
     let Some(home) = dirs::home_dir() else {
@@ -754,42 +841,45 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
 
     match kind {
         HarnessKind::Codex => {
-            let db_path = home.join(".codex").join("state_5.sqlite");
+            let cfg = read_codex_config_values(&home);
             let mut db_model = None;
             let mut db_effort = None;
             let mut db_approval = None;
             let mut db_sandbox = None;
             let mut rollout_path = None;
-            if let Some(conn) = open_sqlite_readonly(&db_path) {
-                if let Ok((m, e, ap, sb, rp)) = conn.query_row(
-                    "SELECT COALESCE(model, ''), COALESCE(reasoning_effort, ''), \
-                     COALESCE(approval_mode, ''), COALESCE(sandbox_policy, ''), COALESCE(rollout_path, '') \
-                     FROM threads WHERE id = ?1 LIMIT 1",
-                    [sid],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                            r.get::<_, String>(4)?,
-                        ))
-                    },
-                ) {
-                    if !m.trim().is_empty() {
-                        db_model = Some(m);
-                    }
-                    if !e.trim().is_empty() {
-                        db_effort = Some(e);
-                    }
-                    if !ap.trim().is_empty() {
-                        db_approval = Some(ap);
-                    }
-                    if !sb.trim().is_empty() {
-                        db_sandbox = Some(sb);
-                    }
-                    if !rp.trim().is_empty() {
-                        rollout_path = Some(clean_windows_path(&rp));
+            if !sid.is_empty() {
+                let db_path = home.join(".codex").join("state_5.sqlite");
+                if let Some(conn) = open_sqlite_readonly(&db_path) {
+                    if let Ok((m, e, ap, sb, rp)) = conn.query_row(
+                        "SELECT COALESCE(model, ''), COALESCE(reasoning_effort, ''), \
+                         COALESCE(approval_mode, ''), COALESCE(sandbox_policy, ''), COALESCE(rollout_path, '') \
+                         FROM threads WHERE id = ?1 LIMIT 1",
+                        [sid],
+                        |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, String>(4)?,
+                            ))
+                        },
+                    ) {
+                        if !m.trim().is_empty() {
+                            db_model = Some(m);
+                        }
+                        if !e.trim().is_empty() {
+                            db_effort = Some(e);
+                        }
+                        if !ap.trim().is_empty() {
+                            db_approval = Some(ap);
+                        }
+                        if !sb.trim().is_empty() {
+                            db_sandbox = Some(sb);
+                        }
+                        if !rp.trim().is_empty() {
+                            rollout_path = Some(clean_windows_path(&rp));
+                        }
                     }
                 }
             }
@@ -797,19 +887,37 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
                 .as_deref()
                 .and_then(|p| read_file_tail_utf8(Path::new(p), 131_072))
                 .unwrap_or_default();
-            let (model, effort, mode, plan_mode) = parse_codex_session_state_from_turn_context(
-                &raw_tail,
-                db_model.as_deref(),
-                db_effort.as_deref(),
-                db_approval.as_deref(),
-                db_sandbox.as_deref(),
+            let (thread_model, thread_effort, thread_mode, plan_mode) =
+                parse_codex_session_state_from_turn_context(
+                    &raw_tail,
+                    db_model.as_deref(),
+                    db_effort.as_deref(),
+                    db_approval.as_deref(),
+                    db_sandbox.as_deref(),
+                );
+            let gs_mode = read_codex_global_state_permission_mode(&home, sid);
+            let cfg_mode = map_codex_permission_mode(
+                cfg.approval_policy.as_deref(),
+                cfg.sandbox_mode.as_deref(),
+                cfg.approvals_reviewer.as_deref(),
             );
-            out.model = model;
-            out.effort = effort;
-            out.mode = mode;
+            out.model = thread_model.or(cfg.model);
+            out.effort = thread_effort.or(cfg.effort);
+            out.mode = if sid.is_empty() {
+                gs_mode.or(cfg_mode)
+            } else {
+                thread_mode.or(gs_mode).or(cfg_mode)
+            };
+            out.fast_speed = Some(
+                parse_codex_service_tier_fast(cfg.service_tier.as_deref()).unwrap_or(false),
+            );
             out.plan_mode = plan_mode;
             if out.model.is_some() || out.effort.is_some() || out.mode.is_some() {
-                out.source_note = "已同步 Codex 当前对话（发消息时生效并同步回对话）".to_string();
+                out.source_note = if sid.is_empty() {
+                    "已与 Codex config.toml 实时双向同步".to_string()
+                } else {
+                    "已与 Codex 当前对话及配置实时双向同步".to_string()
+                };
             }
         }
         HarnessKind::ClaudeCode => {

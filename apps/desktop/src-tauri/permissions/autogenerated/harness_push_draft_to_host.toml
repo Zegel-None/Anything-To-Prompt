@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-harness-push-draft-to-host"
+description = "Enables the harness_push_draft_to_host command without any pre-configured scope."
+commands.allow = ["harness_push_draft_to_host"]
+
+[[permission]]
+identifier = "deny-harness-push-draft-to-host"
+description = "Denies the harness_push_draft_to_host command without any pre-configured scope."
+commands.deny = ["harness_push_draft_to_host"]

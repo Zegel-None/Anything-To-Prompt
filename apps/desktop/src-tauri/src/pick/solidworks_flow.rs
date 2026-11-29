@@ -17,21 +17,13 @@ pub(super) fn commit_solidworks_v2_capsule(
         }
     }
 
-    let screenshot_path = raw_cap.and_then(|raw| {
-        save_annotated_capture(app, raw, pick_rect, &[], n, &cfg)
-            .ok()
-            .map(|p| p.to_string_lossy().to_string())
-    });
+    let screenshots = save_blue_dual_paths(app, raw_cap, pick_rect, &[], &[], n, &cfg);
 
     let (chip_title, chip_detail) = solidworks::build_solidworks_chip_title(&badge, sw);
 
     let mut lines = vec![format!("[DSB-PICK #{n} | kind=solidworks_target]")];
     lines.extend(solidworks::format_solidworks_capsule_lines(sw));
-    if let Some(sp) = screenshot_path.as_deref() {
-        lines.push(format!(
-            "debug_screenshot_path: {sp} (仅当以上结构化信息不足或可疑时再打开查看)"
-        ));
-    }
+    push_blue_dual_screenshot_lines(&mut lines, &screenshots);
     lines.push("[/DSB-PICK]".to_string());
 
     let body_preview = sw
@@ -63,11 +55,12 @@ pub(super) fn commit_solidworks_v2_capsule(
         text: lines.join("\n"),
     };
     log::info!(
-        "Committed SolidWorks v2 Pick #{n}: mode={} targets={} title='{}' screenshot={:?}",
+        "Committed SolidWorks v2 Pick #{n}: mode={} targets={} title='{}' screenshot={:?} clean_screenshot={:?}",
         sw.pick_mode,
         sw.targets.len(),
         chip_title,
-        screenshot_path
+        screenshots.annotated,
+        screenshots.clean
     );
     inject_capsule_into_bar(app, &capsule);
 }
@@ -196,11 +189,8 @@ pub(super) fn try_execute_solidworks_tap_pick(
                 }
             };
 
-            let screenshot_path = raw_ref.and_then(|raw| {
-                save_annotated_capture(app, raw, Some(ctrl.rect), &[], n, &cfg)
-                    .ok()
-                    .map(|p| p.to_string_lossy().to_string())
-            });
+            let screenshots =
+                save_blue_dual_paths(app, raw_ref, Some(ctrl.rect), &[], &[], n, &cfg);
 
             let needs_progressive_ocr =
                 solidworks::is_generic_sw_container_label(&ctrl.text) && raw_ref.is_some();
@@ -245,9 +235,7 @@ pub(super) fn try_execute_solidworks_tap_pick(
                     "cursor_screen_px: ({x}, {y}) (复合工具栏/菜单区域，请结合截图确认具体图标或菜单项)"
                 ));
             }
-            if let Some(sp) = screenshot_path.as_deref() {
-                lines.push(format!("screenshot_path: {sp}"));
-            }
+            push_blue_dual_screenshot_lines(&mut lines, &screenshots);
             lines.push("[/DSB-PICK]".to_string());
 
             let detail = ctrl
@@ -265,12 +253,13 @@ pub(super) fn try_execute_solidworks_tap_pick(
                 text: lines.join("\n"),
             };
             log::info!(
-                "Committed SolidWorks Win32 UI Pick #{n}: role={} class={} label='{}' progressive={} screenshot={:?}",
+                "Committed SolidWorks Win32 UI Pick #{n}: role={} class={} label='{}' progressive={} screenshot={:?} clean_screenshot={:?}",
                 ctrl.role,
                 ctrl.class_name,
                 initial_label,
                 needs_progressive_ocr,
-                screenshot_path
+                screenshots.annotated,
+                screenshots.clean
             );
             inject_capsule_into_bar_with_meta(
                 app,
@@ -297,7 +286,7 @@ pub(super) fn try_execute_solidworks_tap_pick(
                     let ctrl_role_zh = ctrl.role_zh().to_string();
                     let ctrl_desc = ctrl.description.clone();
                     let win_title_bg = hit.win_title.clone();
-                    let sp_bg = screenshot_path.clone();
+                    let shots_bg = screenshots.clone();
                     let root_raw = hit.root_hwnd.0 as isize;
                     let ctrl_hwnd_raw = ctrl.hwnd_raw;
                     let sw_pid = hit.pid;
@@ -366,9 +355,7 @@ pub(super) fn try_execute_solidworks_tap_pick(
                             if !win_title_bg.trim().is_empty() {
                                 plines.push(format!("window: \"{}\"", win_title_bg.trim()));
                             }
-                            if let Some(sp) = sp_bg.as_deref() {
-                                plines.push(format!("screenshot_path: {sp}"));
-                            }
+                            push_blue_dual_screenshot_lines(&mut plines, &shots_bg);
                             plines.push("[/DSB-PICK]".to_string());
 
                             let pdetail = ctrl_parents
@@ -463,11 +450,8 @@ pub(super) fn try_execute_solidworks_tap_pick(
                     owned_cap.as_ref()
                 }
             };
-            let screenshot_path = raw_ref.and_then(|raw| {
-                save_annotated_capture(app, raw, Some(pick_rect), &[], n, &cfg)
-                    .ok()
-                    .map(|p| p.to_string_lossy().to_string())
-            });
+            let screenshots =
+                save_blue_dual_paths(app, raw_ref, Some(pick_rect), &[], &[], n, &cfg);
             let mut lines = vec![
                 format!("[DSB-PICK #{n} | kind=solidworks_target]"),
                 format!(
@@ -475,9 +459,7 @@ pub(super) fn try_execute_solidworks_tap_pick(
                     hit.win_title.trim()
                 ),
             ];
-            if let Some(sp) = screenshot_path.as_deref() {
-                lines.push(format!("debug_screenshot_path: {sp}"));
-            }
+            push_blue_dual_screenshot_lines(&mut lines, &screenshots);
             lines.push("[/DSB-PICK]".to_string());
             let capsule = CapsulePayload {
                 summary: CapsuleQuoteSummary {

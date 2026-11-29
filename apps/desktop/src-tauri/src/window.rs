@@ -2,7 +2,7 @@ use crate::config::DockEdge;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use tauri::WebviewWindow;
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -17,6 +17,7 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow,
@@ -121,6 +122,59 @@ pub struct ShapeRectDip {
     pub w: i32,
     pub h: i32,
     pub r: i32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HitRectDip {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorMetricsDip {
+    pub width_dip: i32,
+    pub height_dip: i32,
+    pub taskbar_height_dip: i32,
+    pub scale_factor: f64,
+}
+
+static FULL_STAGE_BAR_ACTIVE: AtomicBool = AtomicBool::new(false);
+static STAGE_HIT_RECTS: Mutex<Vec<HitRectDip>> = Mutex::new(Vec::new());
+static STAGE_POLLER_STARTED: AtomicBool = AtomicBool::new(false);
+
+pub fn is_full_stage_bar_active() -> bool {
+    FULL_STAGE_BAR_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn set_stage_hit_rects(rects: Vec<HitRectDip>) {
+    if let Ok(mut guard) = STAGE_HIT_RECTS.lock() {
+        *guard = rects;
+    }
+}
+
+/// Non-blocking hit-test safe to call from `WH_MOUSE_LL` hook and 60Hz cursor poller.
+pub fn is_point_in_stage_hit_rects(hwnd: HWND, pt: POINT) -> bool {
+    let Ok(guard) = STAGE_HIT_RECTS.try_lock() else {
+        return false;
+    };
+    if guard.is_empty() {
+        return false;
+    }
+    let mut win_rect = RECT::default();
+    let ok = unsafe { GetWindowRect(hwnd, &mut win_rect).is_ok() };
+    if !ok {
+        return false;
+    }
+    let scale = dpi_scale_for_hwnd(hwnd).max(0.5);
+    let dip_x = ((pt.x - win_rect.left) as f64 / scale).round() as i32;
+    let dip_y = ((pt.y - win_rect.top) as f64 / scale).round() as i32;
+    guard.iter().any(|r| {
+        dip_x >= r.x && dip_x <= r.x + r.w && dip_y >= r.y && dip_y <= r.y + r.h
+    })
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -409,6 +463,18 @@ pub fn detect_snap_edge_for_cursor(
     work_bounds: (i32, i32, i32, i32),
     moved_enough: bool,
 ) -> DockEdge {
+    detect_snap_edge_for_cursor_oriented(cur, work_bounds, moved_enough, true)
+}
+
+/// Orientation-aware edge snap:
+/// - Horizontal (`vertical_mode == false`): forbids Left/Right docking (only Top/Bottom/None).
+/// - Vertical (`vertical_mode == true`): allows ALL 4 edges (Top/Bottom/Left/Right) + None.
+pub fn detect_snap_edge_for_cursor_oriented(
+    cur: POINT,
+    work_bounds: (i32, i32, i32, i32),
+    moved_enough: bool,
+    vertical_mode: bool,
+) -> DockEdge {
     if !moved_enough {
         return DockEdge::None;
     }
@@ -420,10 +486,10 @@ pub fn detect_snap_edge_for_cursor(
 
     // Pick closest edge within magnetic snap zone (Bottom requires explicit pull to taskbar seam)
     let mut best = (DockEdge::None, i32::MAX);
-    if cur.x <= wl + EDGE_SNAP_THRESHOLD_PX && d_left < best.1 {
+    if vertical_mode && cur.x <= wl + EDGE_SNAP_THRESHOLD_PX && d_left < best.1 {
         best = (DockEdge::Left, d_left);
     }
-    if cur.x >= wr - EDGE_SNAP_THRESHOLD_PX && d_right < best.1 {
+    if vertical_mode && cur.x >= wr - EDGE_SNAP_THRESHOLD_PX && d_right < best.1 {
         best = (DockEdge::Right, d_right);
     }
     if cur.y <= wt + EDGE_SNAP_THRESHOLD_PX && d_top < best.1 {
@@ -1034,6 +1100,146 @@ pub fn init_bar_window(bar_win: &WebviewWindow, exclude_from_capture: bool, widt
     };
     apply_bar_layout(bar_win, width_dip, BAR_STAGE_HEIGHT_DIP, &[default_shape]);
     log_window_diagnostics(bar_win, "init");
+}
+
+/// Initializes the lightweight transparent top Control Strip (`bar` window) at compact 640x38 DIP
+/// without creating a giant 960x680 backing stage or any GDI window regions.
+pub fn init_control_strip_window(bar_win: &WebviewWindow, exclude_from_capture: bool) {
+    let Some(hwnd) = hwnd_of(bar_win) else {
+        return;
+    };
+    let scale = dpi_scale_for_hwnd(hwnd);
+    let phys_w = ((crate::orchestrator::win_tracker::STRIP_BASE_WIDTH_DIP as f64) * scale).round() as u32;
+    let phys_h = ((crate::orchestrator::win_tracker::STRIP_BASE_HEIGHT_DIP as f64) * scale).round() as u32;
+    let _ = bar_win.set_size(tauri::PhysicalSize::new(phys_w.max(460), phys_h.max(36)));
+    unsafe {
+        let _ = SetWindowSubclass(hwnd, Some(bar_borderless_subclass_proc), BAR_SUBCLASS_ID, 0);
+        let _ = enforce_borderless_popup_style(hwnd, true);
+        let _ = SetWindowRgn(hwnd, None, false);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        apply_capture_affinity(hwnd, exclude_from_capture);
+    }
+    log_window_diagnostics(bar_win, "init_control_strip");
+}
+
+/// Initializes `"bar"` as a full-monitor transparent DirectComposition stage with ZERO GDI `SetWindowRgn`
+/// and 100% click-through outside frontend-reported hit rects (zero flash, zero WM_SIZE thrashing).
+pub fn init_full_stage_bar_window(bar_win: &WebviewWindow, exclude_from_capture: bool) {
+    FULL_STAGE_BAR_ACTIVE.store(true, Ordering::Release);
+    let _ = bar_win.set_ignore_cursor_events(true);
+
+    let Some(hwnd) = hwnd_of(bar_win) else {
+        return;
+    };
+    let mon = query_cursor_monitor_geometry(Some(hwnd));
+    let phys_w = (mon.monitor_right - mon.monitor_left).max(640) as u32;
+    let phys_h = (mon.monitor_bottom - mon.monitor_top).max(480) as u32;
+    let _ = bar_win.set_position(tauri::PhysicalPosition::new(mon.monitor_left, mon.monitor_top));
+    let _ = bar_win.set_size(tauri::PhysicalSize::new(phys_w, phys_h));
+    unsafe {
+        let _ = SetWindowSubclass(hwnd, Some(bar_borderless_subclass_proc), BAR_SUBCLASS_ID, 0);
+        let _ = enforce_borderless_popup_style(hwnd, true);
+        let _ = SetWindowRgn(hwnd, None, false);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            mon.monitor_left,
+            mon.monitor_top,
+            phys_w as i32,
+            phys_h as i32,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        apply_capture_affinity(hwnd, exclude_from_capture);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    log_window_diagnostics(bar_win, "init_full_stage_bar");
+}
+
+pub fn query_stage_monitor_metrics(bar_win: &WebviewWindow) -> MonitorMetricsDip {
+    let hwnd = hwnd_of(bar_win);
+    let scale = hwnd.map(dpi_scale_for_hwnd).unwrap_or(1.0).max(0.5);
+    let mon = query_cursor_monitor_geometry(hwnd);
+    let width_dip = (((mon.monitor_right - mon.monitor_left) as f64) / scale).round() as i32;
+    let height_dip = (((mon.monitor_bottom - mon.monitor_top) as f64) / scale).round() as i32;
+    let taskbar_phys = (mon.monitor_bottom - mon.anchor_bottom).max(0);
+    let taskbar_height_dip = ((taskbar_phys as f64) / scale).round() as i32;
+    MonitorMetricsDip {
+        width_dip: width_dip.max(640),
+        height_dip: height_dip.max(480),
+        taskbar_height_dip,
+        scale_factor: scale,
+    }
+}
+
+pub fn focus_bar_window_foreground(bar_win: &WebviewWindow) {
+    let _ = bar_win.set_ignore_cursor_events(false);
+    let Some(hwnd) = hwnd_of(bar_win) else {
+        return;
+    };
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE,
+        );
+    }
+    focus_hwnd_without_sendinput(hwnd);
+}
+
+/// 60Hz lightweight cursor poller toggling DirectComposition-safe `set_ignore_cursor_events`
+/// so desktop apps remain 100% clickable outside active bar/menu/edge-hotzone rects while
+/// dragging/resizing never drops pointer capture mid-drag.
+pub fn start_stage_hit_poller(app: AppHandle) {
+    if STAGE_POLLER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("atp-stage-hit-poller".into())
+        .spawn(move || {
+            let mut currently_ignoring = true;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(16));
+                let Some(bar_win) = app.get_webview_window("bar") else {
+                    continue;
+                };
+                let Some(hwnd) = hwnd_of(&bar_win) else {
+                    continue;
+                };
+                let mut pt = POINT::default();
+                if unsafe { GetCursorPos(&mut pt).is_err() } {
+                    continue;
+                }
+                let lbtn_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16) & 0x8000 != 0 };
+                let inside = is_point_in_stage_hit_rects(hwnd, pt);
+                // Keep pointer capture alive while dragging or resizing!
+                let should_ignore = if !currently_ignoring && lbtn_down {
+                    false
+                } else {
+                    !inside
+                };
+                if should_ignore != currently_ignoring {
+                    currently_ignoring = should_ignore;
+                    let _ = bar_win.set_ignore_cursor_events(should_ignore);
+                    if should_ignore {
+                        let _ = bar_win.emit("atp:cursor-left", ());
+                    }
+                }
+            }
+        })
+        .ok();
 }
 
 pub fn init_overlay_window(overlay_win: &WebviewWindow, exclude_from_capture: bool) {
@@ -2165,6 +2371,16 @@ mod tests {
         assert_eq!(detect_snap_edge_for_cursor(POINT { x: 960, y: 1030 }, work, true), DockEdge::Bottom);
         assert_eq!(detect_snap_edge_for_cursor(POINT { x: 960, y: 520 }, work, true), DockEdge::None);
         assert_eq!(detect_snap_edge_for_cursor(POINT { x: 10, y: 500 }, work, false), DockEdge::None);
+
+        // Horizontal bar forbids Left/Right docking; Vertical sidebar allows ALL 4 edges
+        assert_eq!(detect_snap_edge_for_cursor_oriented(POINT { x: 10, y: 500 }, work, true, false), DockEdge::None);
+        assert_eq!(detect_snap_edge_for_cursor_oriented(POINT { x: 1910, y: 500 }, work, true, false), DockEdge::None);
+        assert_eq!(detect_snap_edge_for_cursor_oriented(POINT { x: 960, y: 12 }, work, true, false), DockEdge::Top);
+        assert_eq!(detect_snap_edge_for_cursor_oriented(POINT { x: 960, y: 1030 }, work, true, false), DockEdge::Bottom);
+        assert_eq!(detect_snap_edge_for_cursor_oriented(POINT { x: 10, y: 500 }, work, true, true), DockEdge::Left);
+        assert_eq!(detect_snap_edge_for_cursor_oriented(POINT { x: 1910, y: 500 }, work, true, true), DockEdge::Right);
+        assert_eq!(detect_snap_edge_for_cursor_oriented(POINT { x: 960, y: 12 }, work, true, true), DockEdge::Top);
+        assert_eq!(detect_snap_edge_for_cursor_oriented(POINT { x: 960, y: 1030 }, work, true, true), DockEdge::Bottom);
 
         // Inward pull >= 50px undocks; small jitter stays docked
         assert!(!should_undock_on_inward_pull(DockEdge::Left, POINT { x: 10, y: 500 }, POINT { x: 40, y: 500 }));

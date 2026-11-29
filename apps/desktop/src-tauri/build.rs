@@ -6,7 +6,6 @@ struct DiscoveredHarness {
     id: String,
     order: i32,
     manifest_json: String,
-    ui_js: String,
 }
 
 fn extract_json_string(src: &str, key: &str) -> Option<String> {
@@ -83,20 +82,10 @@ fn discover_harnesses(repo_root: &Path) -> Vec<DiscoveredHarness> {
             .unwrap_or_else(|| folder_name.to_string());
         let order = extract_json_i32(&manifest_json, "order").unwrap_or(500);
 
-        let ui_path = dir.join("ui.js");
-        let ui_js = if ui_path.is_file() {
-            println!("cargo:rerun-if-changed={}", ui_path.display());
-            fs::read_to_string(&ui_path)
-                .unwrap_or_else(|e| panic!("failed to read {}: {e}", ui_path.display()))
-        } else {
-            "(function () { return {}; })".to_string()
-        };
-
         found.push(DiscoveredHarness {
             id,
             order,
             manifest_json,
-            ui_js,
         });
     }
 
@@ -104,74 +93,19 @@ fn discover_harnesses(repo_root: &Path) -> Vec<DiscoveredHarness> {
     found
 }
 
-fn load_client_template(repo_root: &Path) -> String {
-    let lib_dir = repo_root
-        .join("packages")
-        .join("anything-to-prompt")
-        .join("lib");
-    let parts_dir = lib_dir.join("client");
-    if parts_dir.is_dir() {
-        println!("cargo:rerun-if-changed={}", parts_dir.display());
-        let mut part_paths: Vec<PathBuf> = fs::read_dir(&parts_dir)
-            .unwrap_or_else(|e| panic!("failed to read {}: {e}", parts_dir.display()))
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("js"))
-            .collect();
-        part_paths.sort();
-        if !part_paths.is_empty() {
-            let mut out = String::from(
-                "// @local/anything-to-prompt/lib/client.js — Anything-to-Prompt Ambient Floating Bar + Session Picker + Tauri Bridge (v1.0.0)\n\
-                 // Assembled from packages/anything-to-prompt/lib/client/*.js by build.rs.\n\n\
-                 window.__ModuleLoader__.load({\n  id: '@local/anything-to-prompt',\n  factory(require) {\n",
-            );
-            for path in &part_paths {
-                println!("cargo:rerun-if-changed={}", path.display());
-                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("part.js");
-                let body = fs::read_to_string(path)
-                    .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-                out.push_str(&format!("    // === module: lib/client/{name} ===\n"));
-                out.push_str(body.trim_end());
-                out.push_str("\n\n");
-            }
-            out.push_str("    return createAnythingToPromptPlugin();\n  },\n});\n");
-            return out;
-        }
-    }
-
-    let client_path = lib_dir.join("client.js");
-    println!("cargo:rerun-if-changed={}", client_path.display());
-    fs::read_to_string(&client_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", client_path.display()))
-}
-
 fn generate_harness_artifacts(repo_root: &Path, out_dir: &Path) {
     let harnesses = discover_harnesses(repo_root);
 
-    // 1. Assemble generated_client.js with auto-discovered harness modules injected cleanly
-    let client_template = load_client_template(repo_root);
-
-    let mut js_entries = String::from("[\n");
-    for h in &harnesses {
-        let trimmed_ui = h.ui_js.trim().trim_end_matches(';');
-        js_entries.push_str("      {\n");
-        js_entries.push_str("        manifest: ");
-        js_entries.push_str(h.manifest_json.trim());
-        js_entries.push_str(",\n");
-        js_entries.push_str("        initUi: (\n");
-        js_entries.push_str(trimmed_ui);
-        js_entries.push_str("\n        ),\n");
-        js_entries.push_str("      },\n");
-    }
-    js_entries.push_str("    ]");
-
-    const MARKER: &str = "/*__ATP_HARNESS_MODULES__*/ []";
-    assert!(
-        client_template.contains(MARKER),
-        "client.js is missing harness module injection marker: {MARKER}"
-    );
-    let generated_client = client_template.replacen(MARKER, &js_entries, 1);
-    fs::write(out_dir.join("generated_client.js"), generated_client)
+    // 1. Copy lightweight DSH deep-link client helper into OUT_DIR/generated_client.js
+    let client_path = repo_root
+        .join("packages")
+        .join("anything-to-prompt")
+        .join("lib")
+        .join("client.js");
+    println!("cargo:rerun-if-changed={}", client_path.display());
+    let client_src = fs::read_to_string(&client_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", client_path.display()));
+    fs::write(out_dir.join("generated_client.js"), client_src)
         .expect("failed to write generated_client.js");
 
     // 2. Assemble generated_harness_registry.rs for Rust-side compile-time discovery & validation
@@ -213,7 +147,26 @@ fn main() {
             "bar_set_vertical_mode",
             "bar_set_dock_unread",
             "bar_dock_expand",
+            "bar_set_hit_rects",
+            "bar_focus_window",
+            "bar_get_monitor_metrics",
+            "bar_set_visibility_state",
             "overlay_compose_done",
+            "orch_get_state",
+            "orch_summon",
+            "orch_hide",
+            "orch_switch_host",
+            "orch_toggle_orientation",
+            "orch_set_dock_side",
+            "orch_toggle_topmost",
+            "orch_restore_host",
+            "orch_rebind_next_window",
+            "orch_drag_begin",
+            "orch_drag_step",
+            "orch_drag_end",
+            "orch_upsert_custom_host",
+            "orch_remove_custom_host",
+            "orch_set_strip_expanded",
             "harness_get_active",
             "harness_set_active",
             "harness_list_available",
@@ -222,9 +175,12 @@ fn main() {
             "harness_load_messages",
             "harness_send_message",
             "harness_cancel_turn",
+            "harness_respond_approval",
+            "harness_push_draft_to_host",
             "harness_focus_desktop",
             "harness_session_stats",
             "harness_session_state",
+            "harness_sync_prefs",
             "harness_upsert_custom_acp",
             "harness_remove_custom_acp",
             "universal_get_target",

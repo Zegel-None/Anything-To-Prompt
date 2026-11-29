@@ -51,11 +51,7 @@ pub(super) fn try_execute_office_tap_pick(
                     owned_cap.as_ref()
                 }
             };
-            let screenshot_path = raw_ref.and_then(|raw| {
-                save_annotated_capture(app, raw, Some(rect), &[], n, &cfg)
-                    .ok()
-                    .map(|p| p.to_string_lossy().to_string())
-            });
+            let screenshots = save_blue_dual_paths(app, raw_ref, Some(rect), &[], &[], n, &cfg);
             let proc_meta = inspect_process(hit.pid, &cfg.app_source_map);
             let app_label = office_app_display_name(&proc_meta.exe_name, OfficeAppKind::Excel);
             let cell_ref = if ex.sheet.is_empty() {
@@ -128,11 +124,7 @@ pub(super) fn try_execute_office_tap_pick(
                 "ExcelCell",
                 None,
             ));
-            if let Some(sp) = screenshot_path.as_deref() {
-                lines.push(format!(
-                    "debug_screenshot_path: {sp} (仅当以上信息不足或可疑时再打开查看)"
-                ));
-            }
+            push_blue_dual_screenshot_lines(&mut lines, &screenshots);
             lines.push("[/DSB-PICK]".to_string());
 
             let capsule = CapsulePayload {
@@ -147,7 +139,7 @@ pub(super) fn try_execute_office_tap_pick(
             log::info!(
                 "Committed Excel Cell Pick #{n}: ref='{cell_ref}' val='{}' screenshot={:?}",
                 truncate_chars(&ex.display_text, 40),
-                screenshot_path
+                screenshots.annotated
             );
             inject_capsule_into_bar(app, &capsule);
             true
@@ -185,11 +177,7 @@ pub(super) fn try_execute_office_tap_pick(
                     owned_cap.as_ref()
                 }
             };
-            let screenshot_path = raw_ref.and_then(|raw| {
-                save_annotated_capture(app, raw, Some(rect), &[], n, &cfg)
-                    .ok()
-                    .map(|p| p.to_string_lossy().to_string())
-            });
+            let screenshots = save_blue_dual_paths(app, raw_ref, Some(rect), &[], &[], n, &cfg);
             let proc_meta = inspect_process(hit.pid, &cfg.app_source_map);
             let app_label = office_app_display_name(&proc_meta.exe_name, OfficeAppKind::PowerPoint);
             let first_line = ppt
@@ -284,11 +272,7 @@ pub(super) fn try_execute_office_tap_pick(
                 &ppt.shape_type,
                 None,
             ));
-            if let Some(sp) = screenshot_path.as_deref() {
-                lines.push(format!(
-                    "debug_screenshot_path: {sp} (仅当以上信息不足或可疑时再打开查看)"
-                ));
-            }
+            push_blue_dual_screenshot_lines(&mut lines, &screenshots);
             lines.push("[/DSB-PICK]".to_string());
 
             let capsule = CapsulePayload {
@@ -309,7 +293,7 @@ pub(super) fn try_execute_office_tap_pick(
                 ppt.slide_index,
                 ppt.shape_name,
                 ppt.shape_id,
-                screenshot_path
+                screenshots.annotated
             );
             inject_capsule_into_bar(app, &capsule);
             true
@@ -392,11 +376,7 @@ pub(super) fn try_execute_office_drag_pick(
                 }
             };
             // Save clean rectangular box screenshot (NO red freehand squiggle!)
-            let screenshot_path = raw_ref.and_then(|raw| {
-                save_annotated_capture(app, raw, Some(bbox), &[], n, &cfg)
-                    .ok()
-                    .map(|p| p.to_string_lossy().to_string())
-            });
+            let screenshots = save_blue_dual_paths(app, raw_ref, Some(bbox), &[], &[], n, &cfg);
             let proc_meta = inspect_process(hit.pid, &cfg.app_source_map);
             let app_label = office_app_display_name(&proc_meta.exe_name, OfficeAppKind::Word);
 
@@ -501,11 +481,7 @@ pub(super) fn try_execute_office_drag_pick(
                 end,
                 bbox,
             ));
-            if let Some(sp) = screenshot_path.as_deref() {
-                lines.push(format!(
-                    "debug_screenshot_path: {sp} (仅当以上信息不足或可疑时再打开查看)"
-                ));
-            }
+            push_blue_dual_screenshot_lines(&mut lines, &screenshots);
             lines.push("[/DSB-PICK]".to_string());
 
             let capsule = CapsulePayload {
@@ -526,7 +502,7 @@ pub(super) fn try_execute_office_drag_pick(
                 selected_text.chars().count(),
                 range_start,
                 range_end,
-                screenshot_path
+                screenshots.annotated
             );
             inject_capsule_into_bar(app, &capsule);
             true
@@ -567,11 +543,7 @@ pub(super) fn try_execute_office_drag_pick(
                 }
             };
             // Save clean rectangular box screenshot (NO red freehand squiggle!)
-            let screenshot_path = raw_ref.and_then(|raw| {
-                save_annotated_capture(app, raw, Some(rect), &[], n, &cfg)
-                    .ok()
-                    .map(|p| p.to_string_lossy().to_string())
-            });
+            let screenshots = save_blue_dual_paths(app, raw_ref, Some(rect), &[], &[], n, &cfg);
             let proc_meta = inspect_process(hit.pid, &cfg.app_source_map);
             let app_label = office_app_display_name(&proc_meta.exe_name, OfficeAppKind::Excel);
             let range_ref = if ex.sheet.is_empty() {
@@ -636,11 +608,7 @@ pub(super) fn try_execute_office_drag_pick(
                 end,
                 rect,
             ));
-            if let Some(sp) = screenshot_path.as_deref() {
-                lines.push(format!(
-                    "debug_screenshot_path: {sp} (仅当以上信息不足或可疑时再打开查看)"
-                ));
-            }
+            push_blue_dual_screenshot_lines(&mut lines, &screenshots);
             lines.push("[/DSB-PICK]".to_string());
 
             let capsule = CapsulePayload {
@@ -656,7 +624,7 @@ pub(super) fn try_execute_office_drag_pick(
                 "Committed Excel Range Pick #{n}: ref='{range_ref}' ({}x{}) screenshot={:?}",
                 ex.rows,
                 ex.cols,
-                screenshot_path
+                screenshots.annotated
             );
             inject_capsule_into_bar(app, &capsule);
             true

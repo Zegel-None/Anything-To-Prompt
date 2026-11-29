@@ -95,6 +95,10 @@ pub enum BrokerRequest {
     CancelHarnessTurn {
         turn_id: String,
     },
+    RespondHarnessApproval {
+        approval_id: String,
+        decision: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -398,6 +402,18 @@ foreach ($w in $sh.Windows()) {{
         BrokerRequest::CancelHarnessTurn { turn_id } => {
             let killed = crate::harness::kill_turn_pid_in_medium(&turn_id);
             BrokerResponse::ok_text(if killed { "killed" } else { "not_found" }.to_string())
+        }
+
+        BrokerRequest::RespondHarnessApproval {
+            approval_id,
+            decision,
+        } => {
+            let ok = crate::harness::resolve_approval_in_medium(&approval_id, &decision);
+            if ok {
+                BrokerResponse::ok_text("resolved".to_string())
+            } else {
+                BrokerResponse::err("approval request not found or expired")
+            }
         }
     }
 }

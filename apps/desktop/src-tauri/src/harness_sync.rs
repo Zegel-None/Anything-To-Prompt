@@ -662,6 +662,38 @@ pub fn push_harness_sync_to_bar(app: &AppHandle, payload: &HarnessSyncPayload) {
     }
 }
 
+pub fn push_harness_state_sync_to_bar(app: &AppHandle, harness: &str, reason: &str) {
+    if let Some(bar_win) = app.get_webview_window("bar") {
+        let payload = serde_json::json!({
+            "harness": harness,
+            "reason": reason,
+            "updatedAtMs": now_ms(),
+        });
+        if let Ok(json) = serde_json::to_string(&payload) {
+            let js = format!(
+                "(function(){{ if (typeof window.__DSB_HARNESS_STATE_SYNC__ === 'function') {{ window.__DSB_HARNESS_STATE_SYNC__({json}); }} }})();"
+            );
+            let _ = bar_win.eval(&js);
+        }
+    }
+}
+
+fn codex_live_state_signature(home: &Path) -> Vec<(i64, u64)> {
+    let dir = home.join(".codex");
+    let files = [
+        "config.toml",
+        "state_5.sqlite",
+        "state_5.sqlite-wal",
+        ".codex-global-state.sqlite",
+        ".codex-global-state.sqlite-wal",
+        "models_cache.json",
+    ];
+    files
+        .iter()
+        .map(|name| file_sig(&dir.join(name)).unwrap_or((0, 0)))
+        .collect()
+}
+
 fn file_sig(path: &Path) -> Option<(i64, u64)> {
     let meta = fs::metadata(path).ok()?;
     let mtime = meta
@@ -1094,11 +1126,23 @@ pub fn start_live_sync_services(app: AppHandle, enabled_flag: Arc<AtomicBool>) {
             if let Some((p, _, mt, ln)) = find_newest_antigravity_transcript(&home) {
                 seen.insert("antigravity".to_string(), (p, mt, ln));
             }
+            let mut last_codex_state_sig = codex_live_state_signature(&home);
 
             loop {
                 std::thread::sleep(Duration::from_millis(650));
                 if !flag_watch.load(Ordering::Acquire) {
                     continue;
+                }
+
+                // 0. Codex live config/settings/DB watcher (syncs Desktop model/effort/fast/permissions/plugins into ATP <700ms)
+                let cur_codex_state_sig = codex_live_state_signature(&home);
+                if cur_codex_state_sig != last_codex_state_sig {
+                    last_codex_state_sig = cur_codex_state_sig;
+                    let now_u = now_ms().max(0) as u64;
+                    let last_wb = crate::harness::last_codex_writeback_ms();
+                    if now_u.saturating_sub(last_wb) > 1500 {
+                        push_harness_state_sync_to_bar(&app_watch, "codex", "codex_state_changed");
+                    }
                 }
 
                 // 1. Codex live rollout watcher

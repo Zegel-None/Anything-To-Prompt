@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-orch-set-dock-side"
+description = "Enables the orch_set_dock_side command without any pre-configured scope."
+commands.allow = ["orch_set_dock_side"]
+
+[[permission]]
+identifier = "deny-orch-set-dock-side"
+description = "Denies the orch_set_dock_side command without any pre-configured scope."
+commands.deny = ["orch_set_dock_side"]

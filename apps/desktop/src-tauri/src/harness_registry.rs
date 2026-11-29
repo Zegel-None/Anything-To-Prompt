@@ -78,17 +78,15 @@ mod tests {
     }
 
     #[test]
-    fn generated_client_js_embeds_all_discovered_harnesses() {
+    fn generated_client_js_is_lightweight_deeplink_only_without_legacy_clone_ui() {
         let generated = include_str!(concat!(env!("OUT_DIR"), "/generated_client.js"));
         assert!(
-            !generated.contains("/*__ATP_HARNESS_MODULES__*/ []"),
-            "marker must be replaced with auto-discovered modules"
+            generated.contains("atp_session="),
+            "generated_client.js should retain lightweight #atp_session= deep-link helper"
         );
-        for id in ["dsh", "antigravity", "codex", "claude_code"] {
-            assert!(
-                generated.contains(&format!("\"id\": \"{id}\"")),
-                "generated_client.js should embed harness manifest for {id}"
-            );
-        }
+        assert!(
+            !generated.contains("dsh_bar_clone"),
+            "generated_client.js must not contain legacy hand-drawn clone UI"
+        );
     }
 }

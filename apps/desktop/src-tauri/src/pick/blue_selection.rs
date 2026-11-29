@@ -801,6 +801,18 @@ pub(super) fn execute_blue_selection_pick(
             );
         }
 
+        let raw_cap =
+            pre_capture.or_else(|| capture_target_window_bitblt(root_hwnd, center_x, center_y).ok());
+        let screenshots = save_blue_dual_paths(
+            app,
+            raw_cap.as_ref(),
+            Some(text_hit.bbox),
+            &[],
+            &[],
+            n,
+            &cfg,
+        );
+
         let grounding_lines = grounding::format_drag_grounding(
             root_hwnd,
             win_rect,
@@ -838,6 +850,7 @@ pub(super) fn execute_blue_selection_pick(
         ));
         lines.push("selected_text:".to_string());
         lines.push(truncate_chars(&text_hit.text, 6000));
+        push_blue_dual_screenshot_lines(&mut lines, &screenshots);
         lines.push("[/DSB-PICK]".to_string());
 
         let capsule = CapsulePayload {
@@ -881,13 +894,13 @@ pub(super) fn execute_blue_selection_pick(
     }
 
     let n = shared.allocate_pick_number();
+    let item_rects: Vec<ScreenRect> = sampled.iter().map(|e| e.rect).collect();
 
     if let Some(ov) = app.get_webview_window("overlay") {
         let pts_json: Vec<serde_json::Value> = points
             .iter()
             .map(|&(px, py)| serde_json::json!({ "x": px, "y": py }))
             .collect();
-        let item_rects: Vec<ScreenRect> = sampled.iter().map(|e| e.rect).collect();
         let _ = ov.emit(
             "pen:picked",
             serde_json::json!({
@@ -900,6 +913,29 @@ pub(super) fn execute_blue_selection_pick(
             }),
         );
     }
+
+    let raw_cap =
+        pre_capture.or_else(|| capture_target_window_bitblt(root_hwnd, center_x, center_y).ok());
+    let stroke_slice: &[(i32, i32)] = if gesture == BlueGestureKind::Lasso {
+        &points
+    } else {
+        &[]
+    };
+    let capture_rect = if sampled.len() == 1 {
+        Some(sampled[0].rect)
+    } else {
+        Some(bbox)
+    };
+    let capture_items: &[ScreenRect] = if sampled.len() > 1 { &item_rects } else { &[] };
+    let screenshots = save_blue_dual_paths(
+        app,
+        raw_cap.as_ref(),
+        capture_rect,
+        capture_items,
+        stroke_slice,
+        n,
+        &cfg,
+    );
 
     let adapter_outputs = collect_deep_adapter_outputs(
         AdapterContext {
@@ -929,7 +965,7 @@ pub(super) fn execute_blue_selection_pick(
             &adapter_outputs,
             &grounding_lines,
             Some((&mon, win_rect)),
-            None,
+            Some(&screenshots),
         )
     } else {
         build_blue_element_group_capsule(
@@ -941,11 +977,12 @@ pub(super) fn execute_blue_selection_pick(
             &sampled,
             &adapter_outputs,
             &grounding_lines,
+            Some(&screenshots),
         )
     };
 
     log::info!(
-        "Committed Stroke Pick #{n}: mode={} bbox=({},{},{}x{}) sampled={}",
+        "Committed Stroke Pick #{n}: mode={} bbox=({},{},{}x{}) sampled={} screenshot={:?} clean_screenshot={:?}",
         if gesture == BlueGestureKind::Lasso {
             "blue_lasso"
         } else {
@@ -955,7 +992,9 @@ pub(super) fn execute_blue_selection_pick(
         bbox.y,
         bbox.w,
         bbox.h,
-        sampled.len()
+        sampled.len(),
+        screenshots.annotated,
+        screenshots.clean
     );
     inject_capsule_into_bar(app, &capsule);
 }
@@ -1057,6 +1096,7 @@ pub(super) fn build_blue_element_group_capsule(
     elements: &[UiaElementInfo],
     adapter_outputs: &[adapters::AdapterOutput],
     grounding_lines: &[String],
+    screenshots: Option<&DualCapturePaths>,
 ) -> CapsulePayload {
     let badge = circled_badge(n);
     let count = elements.len();
@@ -1139,6 +1179,9 @@ pub(super) fn build_blue_element_group_capsule(
                 append_fs_meta_lines(&mut lines, &meta);
             }
         }
+    }
+    if let Some(shots) = screenshots {
+        push_blue_dual_screenshot_lines(&mut lines, shots);
     }
     lines.push("[/DSB-PICK]".to_string());
 

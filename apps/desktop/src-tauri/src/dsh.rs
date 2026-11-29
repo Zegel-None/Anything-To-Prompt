@@ -6,7 +6,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager, Url};
+use tauri::{AppHandle, Url};
 use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -36,6 +36,7 @@ pub enum DiscoveryOutcome {
 pub struct DshConnectionState {
     pub active_port: Option<u16>,
     pub active_origin: Option<String>,
+    pub launch_url: Option<String>,
     pub desired_initial_mode: String,
     pub status_label: String,
 }
@@ -288,64 +289,42 @@ pub fn apply_discovery_to_bar(
     conn_state: &Arc<Mutex<DshConnectionState>>,
     outcome: DiscoveryOutcome,
 ) {
-    let Some(bar_win) = app.get_webview_window("bar") else {
-        return;
-    };
-
     match outcome {
         DiscoveryOutcome::Connected { port, launch_url } => {
-            let mut desired_mode = "summon".to_string();
             if let Ok(mut st) = conn_state.lock() {
-                if !st.desired_initial_mode.is_empty() {
-                    desired_mode = st.desired_initial_mode.clone();
-                }
                 st.active_port = Some(port);
                 st.active_origin = Some(format!("http://127.0.0.1:{port}"));
+                st.launch_url = Some(launch_url.clone());
                 st.status_label = format!("DSH 已连接 (端口 {port})");
             }
-            if let Ok(target) = build_bar_entry_url(&launch_url, &desired_mode) {
-                log::info!("Navigating bar window to DSH on port {port}");
-                let _ = bar_win.navigate(target);
-            }
+            log::info!("DSH discovered on port {port}; syncing native DSH window if created");
+            crate::orchestrator::adapters::sync_dsh_native_window_url(app, &launch_url);
         }
 
         DiscoveryOutcome::MissingPlugin { port } => {
+            let fallback_url = format!("http://127.0.0.1:{port}/");
             if let Ok(mut st) = conn_state.lock() {
-                st.active_port = None;
-                st.active_origin = None;
-                st.status_label = format!("端口 {port} 需重启 DSH 以加载插件");
+                st.active_port = Some(port);
+                st.active_origin = Some(format!("http://127.0.0.1:{port}"));
+                st.launch_url = Some(fallback_url.clone());
+                st.status_label = format!("DSH 已运行 (端口 {port})");
             }
-            let msg = format!(
-                "已自动安装 Anything-to-Prompt 插件，请重启一次 DSH (端口 {port}) 后点击重试"
-            );
-            log::warn!("{msg}");
-            if let Ok(mut fallback) = Url::parse("http://tauri.localhost/index.html") {
-                fallback
-                    .query_pairs_mut()
-                    .append_pair("warn", "1")
-                    .append_pair("msg", &msg);
-                let _ = bar_win.navigate(fallback);
-            }
+            crate::orchestrator::adapters::sync_dsh_native_window_url(app, &fallback_url);
         }
 
         DiscoveryOutcome::Unavailable { reason } => {
             if let Ok(mut st) = conn_state.lock() {
                 st.active_port = None;
                 st.active_origin = None;
+                st.launch_url = None;
                 st.status_label = reason.clone();
             }
             log::warn!("DSH unavailable: {reason}");
-            if let Ok(mut fallback) = Url::parse("http://tauri.localhost/index.html") {
-                fallback
-                    .query_pairs_mut()
-                    .append_pair("warn", "1")
-                    .append_pair("msg", &reason);
-                let _ = bar_win.navigate(fallback);
-            }
         }
     }
 
     crate::tray::refresh_tray_status(app);
+    crate::orchestrator::push_snapshot_to_strip(app);
 }
 
 #[cfg(test)]

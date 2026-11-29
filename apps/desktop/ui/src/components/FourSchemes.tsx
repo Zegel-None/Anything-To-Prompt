@@ -1,0 +1,1148 @@
+import { useEffect, useRef, useState, type FC } from "react";
+import {
+  ActionBarPrimitive,
+  AuiIf,
+  ComposerPrimitive,
+  MessagePrimitive,
+  ThreadPrimitive,
+  useAuiState,
+} from "@assistant-ui/react";
+import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
+import remarkGfm from "remark-gfm";
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Copy,
+  Crosshair,
+  MessageSquareText,
+  PanelBottomClose,
+  PanelRightOpen,
+  Pin,
+  RotateCcw,
+  Square,
+  X,
+} from "lucide-react";
+import {
+  resolveSelectionLabels,
+  type CommandSelection,
+  type CompanyHarnessId,
+  type DockSide,
+  type HarnessMatrixDef,
+  type SchemeId,
+  type ThemePolarity,
+  type ThemePreference,
+} from "../commandMatrix";
+import type { DockEdge } from "../motionConfig";
+import type { PickAttachment } from "../harnesses";
+import { getBrandTokens } from "../brandThemes";
+import { CompanyLogo } from "./CompanyLogos";
+import { PickPillStrip } from "./PickPillStrip";
+import { SixColumnPanel } from "./SixColumnPanel";
+
+export interface SchemeComponentProps {
+  scheme: SchemeId;
+  polarity: ThemePolarity;
+  themePreference?: ThemePreference;
+  selection: CommandSelection;
+  catalogOverride?: Partial<Record<CompanyHarnessId, HarnessMatrixDef>>;
+  picks: PickAttachment[];
+  pinned: boolean;
+  defaultPanelOpen?: boolean;
+  dockSide?: DockSide;
+  dockEdge?: DockEdge;
+  onDockEdgeChange?: (next: DockEdge) => void;
+  onResetCenter?: () => void;
+  /** Direction for Horizontal 7-col panel: "down" (default) or "up" (when bottom-docked above taskbar) */
+  panelDirection?: "down" | "up";
+  /** Horizontal alignment for 7-col panel so docked horizontal bars never clip */
+  panelAlign?: "center" | "left" | "right";
+  onSelectionChange: (next: CommandSelection) => void;
+  onSchemeChange?: (next: SchemeId) => void;
+  onPolarityChange?: (next: ThemePolarity) => void;
+  onThemePreferenceChange?: (next: ThemePreference) => void;
+  onAddPick: () => void;
+  onRemovePick: (id: string) => void;
+  onClearPicks: () => void;
+  onTogglePin: () => void;
+  onSwitchOrientation?: () => void;
+  onClearThread?: () => void;
+  onDismiss?: () => void;
+  onInteractChange?: (interacting: boolean) => void;
+  /** Unread incoming message count (horizontal badge + new-message peek banner) */
+  unreadCount?: number;
+  /** Plain-text snippet of latest assistant reply for horizontal new-message peek */
+  latestAssistantText?: string;
+  /** Callback to clear unread badge when user opens horizontal message drawer */
+  onMarkRead?: () => void;
+  verticalHeightClass?: string;
+}
+
+const DarkMarkdown: FC = () => (
+  <MarkdownTextPrimitive remarkPlugins={[remarkGfm]} className="aui-md aui-md-dark" />
+);
+
+const LightMarkdown: FC = () => (
+  <MarkdownTextPrimitive remarkPlugins={[remarkGfm]} className="aui-md aui-md-light" />
+);
+
+/* ============================================================================
+   HORIZONTAL FLOATING BARS — A (Daylight) / B (Heavy Frosted Liquid Glass) / C (Linear)
+   Left AI Company Logo opens horizontal 6-Column Cascading Panel
+   ============================================================================ */
+
+export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
+  scheme,
+  polarity,
+  themePreference,
+  selection,
+  catalogOverride,
+  picks,
+  pinned,
+  defaultPanelOpen = false,
+  dockEdge,
+  onDockEdgeChange,
+  onResetCenter,
+  panelDirection = "down",
+  panelAlign = "center",
+  onSelectionChange,
+  onSchemeChange,
+  onPolarityChange,
+  onThemePreferenceChange,
+  onAddPick,
+  onRemovePick,
+  onClearPicks,
+  onTogglePin,
+  onSwitchOrientation,
+  onClearThread,
+  onInteractChange,
+  unreadCount = 0,
+  latestAssistantText = "",
+  onMarkRead,
+}) => {
+  const [panelOpen, setPanelOpen] = useState(defaultPanelOpen);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [peekDismissed, setPeekDismissed] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const prevUnreadRef = useRef(unreadCount);
+
+  useEffect(() => {
+    setPanelOpen(defaultPanelOpen);
+    if (defaultPanelOpen) setDrawerOpen(false);
+  }, [defaultPanelOpen]);
+
+  useEffect(() => {
+    if (unreadCount > prevUnreadRef.current) {
+      setPeekDismissed(false);
+    }
+    prevUnreadRef.current = unreadCount;
+  }, [unreadCount]);
+
+  useEffect(() => {
+    onInteractChange?.(panelOpen || drawerOpen || focused);
+  }, [panelOpen, drawerOpen, focused, onInteractChange]);
+
+  useEffect(() => {
+    if (!panelOpen && !drawerOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPanelOpen(false);
+        setDrawerOpen(false);
+      }
+    };
+    const onDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setPanelOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("mousedown", onDown);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("mousedown", onDown);
+    };
+  }, [panelOpen, drawerOpen]);
+
+  const toggleMenuPanel = () => {
+    setPanelOpen((prev) => {
+      const next = !prev;
+      if (next) setDrawerOpen(false);
+      return next;
+    });
+  };
+
+  const toggleMessageDrawer = () => {
+    setDrawerOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setPanelOpen(false);
+        onMarkRead?.();
+      }
+      return next;
+    });
+  };
+
+  const isLight = polarity === "light";
+  const { h, ws, sess, model, effort, perm } = resolveSelectionLabels(
+    selection,
+    catalogOverride,
+  );
+  const tokens = getBrandTokens(selection.harness, scheme, polarity);
+
+  const shellCls =
+    scheme === "liquid"
+      ? isLight
+        ? "liquid-glass-light rounded-[26px] px-3.5 py-3 text-[#0F172A]"
+        : "liquid-glass-dark rounded-[26px] px-3.5 py-3 text-[#F8FAFC]"
+      : scheme === "linear"
+        ? isLight
+          ? "rounded-xl border px-3 py-2 text-[#111827] shadow-[0_18px_44px_-12px_rgba(15,23,42,0.16)]"
+          : "rounded-xl border px-3 py-2 text-[#F3F4F6] shadow-[0_24px_56px_rgba(0,0,0,0.85)]"
+        : isLight
+          ? "rounded-[28px] border px-3.5 py-2.5 text-[#1F1F1F] shadow-[0_22px_48px_-14px_rgba(15,23,42,0.16)]"
+          : "rounded-[28px] border px-3.5 py-2.5 text-[#EEF1F6] shadow-[0_24px_56px_-14px_rgba(0,0,0,0.72)]";
+
+  const logoBtnCls =
+    scheme === "liquid"
+      ? isLight
+        ? "liquid-glass-pill-light rounded-2xl text-[#0F172A]"
+        : "liquid-glass-pill-dark rounded-2xl text-white"
+      : scheme === "linear"
+        ? isLight
+          ? "rounded-lg border text-[#0F172A] hover:brightness-95"
+          : "rounded-lg border text-white hover:brightness-115"
+        : isLight
+          ? "rounded-2xl border text-[#1F1F1F] hover:brightness-95"
+          : "rounded-2xl border text-white hover:brightness-115";
+
+  const sendRadiusCls = scheme === "linear" ? "rounded-lg" : "rounded-full";
+
+  const quietIconBtn =
+    scheme === "liquid"
+      ? isLight
+        ? "text-[#1E293B]/85 hover:bg-white/60 hover:text-[#0F172A]"
+        : "text-white/80 hover:bg-white/15 hover:text-white"
+      : isLight
+        ? "text-[#64748B] hover:bg-black/[0.06] hover:text-[#0F172A]"
+        : "text-[#8C95A6] hover:bg-white/[0.09] hover:text-white";
+
+  const shellInlineStyle = {
+    ...tokens.shellStyle,
+    ...(focused || panelOpen ? tokens.shellFocusedStyle : {}),
+  };
+
+  return (
+    <div
+      ref={rootRef}
+      data-harness={selection.harness}
+      className="relative flex w-full flex-col items-center"
+    >
+      <div
+        style={shellInlineStyle}
+        className={`relative w-full overflow-hidden transition-all ${shellCls}`}
+      >
+        {/* Scheme C (Linear): Razor-sharp 2px top brand indicator line; Scheme A/B: subtle whisper highlight */}
+        <div
+          aria-hidden="true"
+          style={tokens.topStripStyle}
+          className={`pointer-events-none absolute top-0 right-0 left-0 ${
+            scheme === "linear"
+              ? "h-[2px] opacity-95"
+              : selection.harness === "antigravity"
+                ? "h-[2px] opacity-75"
+                : "h-[1.5px] opacity-55"
+          }`}
+        />
+
+        <ComposerPrimitive.Root
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
+          className="flex w-full flex-col gap-2"
+        >
+          <PickPillStrip
+            items={picks}
+            scheme={scheme}
+            polarity={polarity}
+            maxVisible={5}
+            onRemove={onRemovePick}
+            onClearAll={onClearPicks}
+          />
+
+          <div className="flex min-h-[38px] items-center gap-2.5">
+            <button
+              type="button"
+              onClick={toggleMenuPanel}
+              style={panelOpen ? tokens.logoOpenStyle : tokens.logoIdleStyle}
+              title={`${h.name} · ${model.label} · ${effort.label} · ${perm.label}（点击展开 7 列设置与换肤）`}
+              className={`flex h-9 shrink-0 items-center gap-1 px-2.5 transition-all ${logoBtnCls}`}
+            >
+              <CompanyLogo id={selection.harness} className="size-4.5 shrink-0" />
+              <ChevronDown
+                style={panelOpen ? { color: tokens.accentColor } : undefined}
+                className={`size-3 opacity-70 transition-transform ${
+                  panelOpen ? "rotate-180 opacity-100" : ""
+                }`}
+              />
+            </button>
+
+            <ComposerPrimitive.Input
+              rows={1}
+              placeholder={h.placeholder}
+              className={`max-h-24 h-7 min-h-[28px] flex-1 resize-none overflow-x-hidden bg-transparent py-0.5 text-[14px] leading-6 whitespace-nowrap outline-none ${
+                scheme === "liquid"
+                  ? isLight
+                    ? "text-[#0F172A] placeholder:text-[#334155]/85"
+                    : "text-white placeholder:text-slate-200/75"
+                  : isLight
+                    ? "text-[#111827] placeholder:text-[#7A8291]"
+                    : "text-[#F3F4F6] placeholder:text-[#768094]"
+              }`}
+            />
+
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={onAddPick}
+                title="按住 Ctrl 拾取屏幕元素"
+                className={`flex size-8 items-center justify-center rounded-full transition-colors ${quietIconBtn}`}
+              >
+                <Crosshair className="size-4" />
+              </button>
+
+              {/* Message History & Unread Notification Drawer Toggle */}
+              <button
+                type="button"
+                onClick={toggleMessageDrawer}
+                style={
+                  drawerOpen
+                    ? tokens.pinnedStyle
+                    : unreadCount > 0
+                      ? {
+                          color: tokens.accentColor,
+                          backgroundColor: isLight
+                            ? "rgba(0,0,0,0.04)"
+                            : "rgba(255,255,255,0.08)",
+                        }
+                      : undefined
+                }
+                title={
+                  unreadCount > 0
+                    ? `${unreadCount} 条新回复，点击展开详细消息记录`
+                    : drawerOpen
+                      ? "收起详细消息记录"
+                      : "展开详细消息记录"
+                }
+                aria-label={drawerOpen ? "收起详细消息记录" : "展开详细消息记录"}
+                className={`relative flex size-8 items-center justify-center rounded-full transition-colors ${
+                  drawerOpen ? "" : quietIconBtn
+                }`}
+              >
+                <MessageSquareText className="size-4" />
+                {unreadCount > 0 && (
+                  <span className="pointer-events-none absolute -top-0.5 -right-0.5 flex size-4 items-center justify-center">
+                    <span
+                      style={{ backgroundColor: tokens.accentColor }}
+                      className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-55"
+                    />
+                    <span
+                      style={{ backgroundColor: tokens.accentColor }}
+                      className="relative inline-flex h-3.5 min-w-3.5 items-center justify-center rounded-full px-1 text-[9px] font-bold text-white shadow-xs"
+                    >
+                      {unreadCount}
+                    </span>
+                  </span>
+                )}
+              </button>
+
+              {onSwitchOrientation && (
+                <button
+                  type="button"
+                  onClick={onSwitchOrientation}
+                  title="展开竖版侧边栏"
+                  className={`flex size-8 items-center justify-center rounded-full transition-colors ${quietIconBtn}`}
+                >
+                  <PanelRightOpen className="size-4" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={onTogglePin}
+                style={pinned ? tokens.pinnedStyle : undefined}
+                title={pinned ? "已固定（移出不自动收起）" : "固定"}
+                aria-label={pinned ? "已固定" : "固定"}
+                className={`flex size-8 items-center justify-center rounded-full transition-colors ${
+                  pinned ? "" : quietIconBtn
+                }`}
+              >
+                <Pin className="size-3.5" />
+              </button>
+
+              <AuiIf condition={(s) => s.thread.isRunning}>
+                <ComposerPrimitive.Cancel
+                  aria-label="停止"
+                  style={tokens.sendBtnStyle}
+                  className={`flex size-8 items-center justify-center transition-all hover:brightness-110 ${sendRadiusCls}`}
+                >
+                  <Square className="size-3 fill-current drop-shadow-[0_1px_1px_rgba(0,0,0,0.28)]" />
+                </ComposerPrimitive.Cancel>
+              </AuiIf>
+              <AuiIf condition={(s) => !s.thread.isRunning}>
+                <ComposerPrimitive.Send
+                  aria-label="发送"
+                  style={tokens.sendBtnStyle}
+                  className={`flex size-8 items-center justify-center transition-all hover:brightness-110 disabled:opacity-40 ${sendRadiusCls}`}
+                >
+                  <ArrowUp className="size-4 drop-shadow-[0_1px_1px_rgba(0,0,0,0.28)]" />
+                </ComposerPrimitive.Send>
+              </AuiIf>
+            </div>
+          </div>
+        </ComposerPrimitive.Root>
+      </div>
+
+      {/* New Message Peek Banner (appears gently when unread reply arrives & drawer is collapsed) */}
+      {unreadCount > 0 && !drawerOpen && !panelOpen && !peekDismissed && (
+        <div
+          data-atp-hit="popup"
+          role="status"
+          style={scheme === "liquid" ? undefined : tokens.shellStyle}
+          className={`animate-panel absolute z-45 flex w-full items-center gap-2.5 px-3 py-2 text-xs ${
+            panelDirection === "up" ? "bottom-full mb-2" : "top-full mt-2"
+          } ${
+            scheme === "liquid"
+              ? isLight
+                ? "liquid-panel-light rounded-2xl text-[#0F172A]"
+                : "liquid-panel-dark rounded-2xl text-[#F1F5F9]"
+              : scheme === "linear"
+                ? isLight
+                  ? "rounded-xl border border-[#CDD3DE] bg-white text-[#0F172A] shadow-lg"
+                  : "rounded-xl border border-[#2A2F3B] bg-[#0D0F14] text-[#F3F4F6] shadow-xl"
+                : isLight
+                  ? "rounded-2xl border border-[#DDE4F0] bg-white text-[#1F1F1F] shadow-lg"
+                  : "rounded-2xl border border-white/12 bg-[#1D2027] text-[#EEF1F6] shadow-xl"
+          }`}
+        >
+          <span
+            style={{ backgroundColor: tokens.accentColor }}
+            className="size-2 shrink-0 animate-pulse rounded-full"
+          />
+          <CompanyLogo id={selection.harness} className="size-3.5 shrink-0" />
+          <span
+            style={tokens.softBadgeStyle}
+            className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+          >
+            新回复 {unreadCount > 1 ? `×${unreadCount}` : ""}
+          </span>
+          <button
+            type="button"
+            onClick={toggleMessageDrawer}
+            className="min-w-0 flex-1 truncate text-left opacity-90 hover:opacity-100"
+          >
+            {latestAssistantText || "AI 已完成本轮回复，点击展开查看详细 Markdown 内容…"}
+          </button>
+          <button
+            type="button"
+            onClick={toggleMessageDrawer}
+            style={{ color: tokens.accentColor }}
+            className="shrink-0 font-semibold whitespace-nowrap hover:underline"
+          >
+            展开详情
+          </button>
+          <button
+            type="button"
+            onClick={() => setPeekDismissed(true)}
+            aria-label="关闭提示"
+            className="flex size-5 shrink-0 items-center justify-center rounded-md opacity-55 transition-opacity hover:opacity-100"
+          >
+            <X className="size-3" />
+          </button>
+        </div>
+      )}
+
+      {/* Horizontal Detailed Message Drawer (Markdown + GFM history attached to Horizontal Bar) */}
+      {drawerOpen && (
+        <div
+          data-atp-hit="popup"
+          role="dialog"
+          aria-label="横版详细消息记录抽屉"
+          style={scheme === "liquid" ? undefined : tokens.shellStyle}
+          className={`animate-panel absolute z-50 flex w-full flex-col overflow-hidden ${
+            panelDirection === "up" ? "bottom-full mb-2.5" : "top-full mt-2.5"
+          } ${
+            scheme === "liquid"
+              ? isLight
+                ? "liquid-panel-light rounded-[22px] text-[#0F172A]"
+                : "liquid-panel-dark rounded-[22px] text-[#F8FAFC]"
+              : scheme === "linear"
+                ? isLight
+                  ? "rounded-xl border border-[#CDD3DE] bg-[#FAFBFD] text-[#111827] shadow-[0_22px_54px_-12px_rgba(15,23,42,0.20)]"
+                  : "rounded-xl border border-[#2A2F3B] bg-[#0D0F14] text-[#F3F4F6] shadow-[0_26px_64px_rgba(0,0,0,0.88)]"
+                : isLight
+                  ? "rounded-[22px] border border-[#DDE4F0] bg-white text-[#1F1F1F] shadow-[0_22px_54px_-14px_rgba(15,23,42,0.20)]"
+                  : "rounded-[22px] border border-white/10 bg-[#1D2027] text-[#EEF1F6] shadow-[0_26px_64px_-12px_rgba(0,0,0,0.82)]"
+          }`}
+        >
+          <div className="h-[2.5px] w-full shrink-0" style={tokens.topStripStyle} />
+          <div
+            className={`flex h-9 shrink-0 items-center justify-between gap-2 border-b px-3 ${
+              isLight ? "border-black/[0.07]" : "border-white/[0.08]"
+            }`}
+          >
+            <div className="flex min-w-0 items-center gap-2 text-xs">
+              <CompanyLogo id={selection.harness} className="size-3.5 shrink-0" />
+              <span className="font-semibold">{h.name}</span>
+              <span className="opacity-35">/</span>
+              <span className="truncate opacity-75">
+                {ws.label} · {sess.label}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {onClearThread && (
+                <button
+                  type="button"
+                  onClick={onClearThread}
+                  title="新建对话"
+                  className={`flex size-6 items-center justify-center rounded-md transition-colors ${
+                    isLight
+                      ? "text-[#475569] hover:bg-black/[0.06]"
+                      : "text-[#94A3B8] hover:bg-white/[0.10] hover:text-white"
+                  }`}
+                >
+                  <RotateCcw className="size-3.5" />
+                </button>
+              )}
+              {onSwitchOrientation && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDrawerOpen(false);
+                    onSwitchOrientation();
+                  }}
+                  className={`flex h-6 items-center gap-1 rounded-md px-2 text-[11px] whitespace-nowrap transition-colors ${
+                    isLight
+                      ? "text-[#475569] hover:bg-black/[0.06] hover:text-[#0F172A]"
+                      : "text-[#94A3B8] hover:bg-white/[0.10] hover:text-white"
+                  }`}
+                >
+                  <PanelRightOpen className="size-3" />
+                  <span>切至竖版</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(false)}
+                className={`flex h-6 items-center gap-0.5 rounded-md px-1.5 text-[11px] font-medium whitespace-nowrap transition-colors ${
+                  isLight
+                    ? "text-[#475569] hover:bg-black/[0.06] hover:text-[#0F172A]"
+                    : "text-[#94A3B8] hover:bg-white/[0.10] hover:text-white"
+                }`}
+              >
+                {panelDirection === "up" ? (
+                  <ChevronDown className="size-3.5" />
+                ) : (
+                  <ChevronUp className="size-3.5" />
+                )}
+                <span>收起</span>
+              </button>
+            </div>
+          </div>
+
+          <ThreadPrimitive.Root className="relative flex h-[300px] flex-col">
+            <ThreadPrimitive.Viewport
+              className={`relative flex flex-1 flex-col overflow-y-auto px-4 pt-3.5 pb-4 ${
+                isLight ? "atp-scroll-light" : "atp-scroll-dark"
+              }`}
+            >
+              <AuiIf condition={(s) => s.thread.isEmpty}>
+                <div className="my-auto flex flex-col items-center gap-1.5 text-center opacity-70">
+                  <CompanyLogo id={selection.harness} className="size-5" />
+                  <p className="text-xs font-medium">暂无对话记录</p>
+                  <p className="text-[11px]">
+                    在下方输入指令，或点顶部「模拟收到新消息」测试未读推送
+                  </p>
+                </div>
+              </AuiIf>
+              <AuiIf condition={(s) => !s.thread.isEmpty}>
+                <div className="flex flex-col gap-3.5">
+                  <ThreadPrimitive.Messages>
+                    {({ message }) =>
+                      message.role === "user" ? (
+                        <VerticalUserMsg
+                          scheme={scheme}
+                          polarity={polarity}
+                          harnessId={selection.harness}
+                        />
+                      ) : (
+                        <VerticalAssistantMsg
+                          scheme={scheme}
+                          polarity={polarity}
+                          harnessId={selection.harness}
+                        />
+                      )
+                    }
+                  </ThreadPrimitive.Messages>
+                </div>
+              </AuiIf>
+            </ThreadPrimitive.Viewport>
+          </ThreadPrimitive.Root>
+        </div>
+      )}
+
+      {/* Horizontal 7-Column Panel Popover (flips upward when bottom-docked; aligns inward when left/right docked) */}
+      {panelOpen && (
+        <div
+          className={`absolute z-50 w-[min(920px,96vw)] ${
+            panelDirection === "up" ? "bottom-full mb-2.5" : "top-full mt-2.5"
+          } ${
+            panelAlign === "left"
+              ? "left-0"
+              : panelAlign === "right"
+                ? "right-0"
+                : "left-1/2 -translate-x-1/2"
+          }`}
+        >
+          <SixColumnPanel
+            scheme={scheme}
+            polarity={polarity}
+            themePreference={themePreference}
+            selection={selection}
+            catalogOverride={catalogOverride}
+            dockEdge={dockEdge}
+            onDockEdgeChange={onDockEdgeChange}
+            onResetCenter={onResetCenter}
+            onChange={onSelectionChange}
+            onSchemeChange={onSchemeChange}
+            onPolarityChange={onPolarityChange}
+            onThemePreferenceChange={onThemePreferenceChange}
+            onClose={() => setPanelOpen(false)}
+            orientation="horizontal"
+          />
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* ============================================================================
+   VERTICAL SIDE DOCKS — A / B / C
+   Dock-side-aware Vertical 6-Section Panel:
+   - dockSide="right" (snapped right) => vertical 6-section panel pops to the LEFT!
+   - dockSide="left"  (snapped left)  => vertical 6-section panel pops to the RIGHT!
+   ============================================================================ */
+
+const VerticalUserMsg: FC<{
+  scheme: SchemeId;
+  polarity: ThemePolarity;
+  harnessId: CommandSelection["harness"];
+}> = ({ scheme, polarity, harnessId }) => {
+  const isLight = polarity === "light";
+  const tokens = getBrandTokens(harnessId, scheme, polarity);
+  const attachments = useAuiState(
+    (s) =>
+      ((s.message.metadata?.custom as { attachments?: PickAttachment[] } | undefined)
+        ?.attachments ?? []) as PickAttachment[],
+  );
+
+  if (scheme === "linear") {
+    return (
+      <MessagePrimitive.Root className="flex w-full flex-col gap-1.5">
+        {attachments.length > 0 && (
+          <PickPillStrip
+            items={attachments}
+            scheme={scheme}
+            polarity={polarity}
+            maxVisible={4}
+            readonly
+          />
+        )}
+        <div
+          style={tokens.linearRailStyle}
+          className={`px-3 py-2 text-[13px] leading-relaxed ${
+            isLight
+              ? "bg-[#F4F6FA] text-[#0F172A]"
+              : "bg-[#13161E] text-[#F3F4F6]"
+          }`}
+        >
+          <MessagePrimitive.Parts>
+            {({ part }) =>
+              part.type === "text" ? (
+                isLight ? (
+                  <LightMarkdown />
+                ) : (
+                  <DarkMarkdown />
+                )
+              ) : null
+            }
+          </MessagePrimitive.Parts>
+        </div>
+      </MessagePrimitive.Root>
+    );
+  }
+
+  const bubbleCls =
+    scheme === "liquid" ? "rounded-2xl border backdrop-blur-md" : "rounded-2xl";
+
+  return (
+    <MessagePrimitive.Root className="flex w-full flex-col items-end gap-1.5">
+      {attachments.length > 0 && (
+        <div className="flex max-w-[94%] justify-end">
+          <PickPillStrip
+            items={attachments}
+            scheme={scheme}
+            polarity={polarity}
+            maxVisible={4}
+            readonly
+          />
+        </div>
+      )}
+      <div
+        style={tokens.userBubbleStyle}
+        className={`max-w-[88%] px-3.5 py-2.5 text-[13.5px] leading-relaxed ${bubbleCls}`}
+      >
+        <MessagePrimitive.Parts>
+          {({ part }) =>
+            part.type === "text" ? (
+              isLight ? (
+                <LightMarkdown />
+              ) : (
+                <DarkMarkdown />
+              )
+            ) : null
+          }
+        </MessagePrimitive.Parts>
+      </div>
+    </MessagePrimitive.Root>
+  );
+};
+
+const VerticalAssistantMsg: FC<{
+  scheme: SchemeId;
+  polarity: ThemePolarity;
+  harnessId: CommandSelection["harness"];
+}> = ({ scheme, polarity, harnessId }) => {
+  const isLight = polarity === "light";
+
+  return (
+    <MessagePrimitive.Root className="group/msg flex w-full items-start gap-2.5">
+      <div
+        className={`mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-lg border ${
+          scheme === "liquid"
+            ? isLight
+              ? "liquid-glass-pill-light"
+              : "liquid-glass-pill-dark"
+            : isLight
+              ? "border-black/10 bg-white/85"
+              : "border-white/12 bg-white/[0.06]"
+        }`}
+      >
+        <CompanyLogo id={harnessId} className="size-3.5" />
+      </div>
+      <div
+        className={`min-w-0 flex-1 text-[13.5px] leading-[1.65] ${
+          isLight ? "text-[#0F172A]" : "text-[#E6EBF5]"
+        }`}
+      >
+        <MessagePrimitive.Parts>
+          {({ part }) =>
+            part.type === "text" ? (
+              isLight ? (
+                <LightMarkdown />
+              ) : (
+                <DarkMarkdown />
+              )
+            ) : null
+          }
+        </MessagePrimitive.Parts>
+        <ActionBarPrimitive.Root className="mt-1 flex items-center gap-1 opacity-0 transition-opacity group-hover/msg:opacity-100">
+          <ActionBarPrimitive.Copy
+            aria-label="复制"
+            className={`flex size-6 items-center justify-center rounded-md transition-colors ${
+              isLight
+                ? "text-[#475569] hover:bg-black/[0.06] hover:text-[#0F172A]"
+                : "text-[#8E96A5] hover:bg-white/[0.09] hover:text-white"
+            }`}
+          >
+            <AuiIf condition={(s) => s.message.isCopied}>
+              <Check className="size-3.5 text-emerald-500" />
+            </AuiIf>
+            <AuiIf condition={(s) => !s.message.isCopied}>
+              <Copy className="size-3.5" />
+            </AuiIf>
+          </ActionBarPrimitive.Copy>
+        </ActionBarPrimitive.Root>
+      </div>
+    </MessagePrimitive.Root>
+  );
+};
+
+export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
+  scheme,
+  polarity,
+  themePreference,
+  selection,
+  catalogOverride,
+  picks,
+  pinned,
+  defaultPanelOpen = false,
+  dockSide = "right",
+  dockEdge,
+  onDockEdgeChange,
+  onResetCenter,
+  onSelectionChange,
+  onSchemeChange,
+  onPolarityChange,
+  onThemePreferenceChange,
+  onAddPick,
+  onRemovePick,
+  onClearPicks,
+  onTogglePin,
+  onSwitchOrientation,
+  onClearThread,
+  onDismiss,
+  onInteractChange,
+  verticalHeightClass = "h-[540px]",
+}) => {
+  const [panelOpen, setPanelOpen] = useState(defaultPanelOpen);
+  const [focused, setFocused] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const isLight = polarity === "light";
+  const { h, model, effort, perm } = resolveSelectionLabels(
+    selection,
+    catalogOverride,
+  );
+  const tokens = getBrandTokens(selection.harness, scheme, polarity);
+
+  useEffect(() => {
+    setPanelOpen(defaultPanelOpen);
+  }, [defaultPanelOpen]);
+
+  useEffect(() => {
+    onInteractChange?.(panelOpen || focused);
+  }, [panelOpen, focused, onInteractChange]);
+
+  useEffect(() => {
+    if (!panelOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPanelOpen(false);
+    };
+    const onDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setPanelOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("mousedown", onDown);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("mousedown", onDown);
+    };
+  }, [panelOpen]);
+
+  const shellCls =
+    scheme === "liquid"
+      ? isLight
+        ? "liquid-glass-light rounded-[26px] text-[#0F172A]"
+        : "liquid-glass-dark rounded-[26px] text-[#F8FAFC]"
+      : scheme === "linear"
+        ? isLight
+          ? "rounded-xl border text-[#111827] shadow-[0_20px_48px_-12px_rgba(15,23,42,0.16)]"
+          : "rounded-xl border text-[#F3F4F6] shadow-[0_24px_56px_rgba(0,0,0,0.85)]"
+        : isLight
+          ? "rounded-[24px] border text-[#1F1F1F] shadow-[0_22px_54px_-14px_rgba(15,23,42,0.16)]"
+          : "rounded-[24px] border text-[#EEF1F6] shadow-[0_24px_56px_-14px_rgba(0,0,0,0.72)]";
+
+  const headerCls =
+    scheme === "liquid"
+      ? isLight
+        ? "border-b border-black/[0.08] bg-white/40"
+        : "border-b border-white/15 bg-white/[0.06]"
+      : scheme === "linear"
+        ? isLight
+          ? "border-b border-[#E5E9F0] bg-[#F8FAFC]/80"
+          : "border-b border-[#1E222C] bg-[#0F1117]/80"
+        : isLight
+          ? "border-b border-black/[0.06] bg-black/[0.015]"
+          : "border-b border-white/[0.07] bg-white/[0.02]";
+
+  const composerCls =
+    scheme === "liquid"
+      ? isLight
+        ? "liquid-glass-pill-light rounded-[20px] px-2.5 py-2"
+        : "liquid-glass-pill-dark rounded-[20px] px-2.5 py-2"
+      : scheme === "linear"
+        ? isLight
+          ? "rounded-lg border border-[#CFD6E2] bg-[#F8FAFC] px-2.5 py-2"
+          : "rounded-lg border border-[#252A36] bg-[#12151D] px-2.5 py-2"
+        : isLight
+          ? "rounded-[20px] border border-black/[0.08] bg-black/[0.025] px-2.5 py-2"
+          : "rounded-[20px] border border-white/[0.08] bg-white/[0.04] px-2.5 py-2";
+
+  const sendRadiusCls = scheme === "linear" ? "rounded-md" : "rounded-full";
+
+  const sidePopout = panelOpen ? (
+    <div
+      className={`absolute bottom-0 z-50 ${
+        dockSide === "right" ? "right-full mr-2.5" : "left-full ml-2.5"
+      }`}
+    >
+      <SixColumnPanel
+        scheme={scheme}
+        polarity={polarity}
+        themePreference={themePreference}
+        selection={selection}
+        catalogOverride={catalogOverride}
+        dockEdge={dockEdge}
+        onDockEdgeChange={onDockEdgeChange}
+        onResetCenter={onResetCenter}
+        onChange={onSelectionChange}
+        onSchemeChange={onSchemeChange}
+        onPolarityChange={onPolarityChange}
+        onThemePreferenceChange={onThemePreferenceChange}
+        onClose={() => setPanelOpen(false)}
+        orientation="vertical"
+        dockSide={dockSide}
+      />
+    </div>
+  ) : null;
+
+  return (
+    <div
+      ref={wrapRef}
+      data-harness={selection.harness}
+      className={`relative w-full ${verticalHeightClass}`}
+    >
+      {/* Dock-side-aware Vertical 6-Section Popout (LEFT when right-docked, RIGHT when left-docked) */}
+      {sidePopout}
+
+      {/* Main Vertical Dock Shell */}
+      <div
+        style={scheme === "liquid" ? undefined : tokens.shellStyle}
+        className={`relative flex h-full w-full flex-col overflow-hidden ${shellCls}`}
+      >
+        {/* Top Brand Accent Hairline */}
+        <div
+          aria-hidden="true"
+          style={tokens.topStripStyle}
+          className="h-[2.5px] w-full shrink-0"
+        />
+
+        <div className={`flex h-10 shrink-0 items-center justify-between gap-2 px-3 ${headerCls}`}>
+          <div className="flex min-w-0 items-center gap-2">
+            <CompanyLogo id={selection.harness} className="size-4 shrink-0" />
+            <span className="truncate text-xs font-semibold">{h.name}</span>
+            <span
+              style={tokens.softBadgeStyle}
+              className="hidden shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium sm:inline"
+            >
+              {model.label}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            {onClearThread && (
+              <button
+                type="button"
+                onClick={onClearThread}
+                title="新建对话"
+                className={`flex size-6 shrink-0 items-center justify-center rounded-md transition-colors ${
+                  isLight
+                    ? "text-[#475569] hover:bg-black/[0.07]"
+                    : "text-[#8B93A1] hover:bg-white/[0.10] hover:text-white"
+                }`}
+              >
+                <RotateCcw className="size-3.5" />
+              </button>
+            )}
+            {onSwitchOrientation && (
+              <button
+                type="button"
+                onClick={onSwitchOrientation}
+                className={`flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] whitespace-nowrap transition-colors ${
+                  isLight
+                    ? "text-[#475569] hover:bg-black/[0.07]"
+                    : "text-[#9CA3B2] hover:bg-white/[0.10] hover:text-white"
+                }`}
+              >
+                <PanelBottomClose className="size-3.5" />
+                <span>横版</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onTogglePin}
+              style={pinned ? tokens.pinnedStyle : undefined}
+              title={pinned ? "已固定（移出不自动收起）" : "固定"}
+              aria-label={pinned ? "已固定" : "固定"}
+              className={`flex size-6 shrink-0 items-center justify-center rounded-md transition-colors ${
+                pinned
+                  ? ""
+                  : isLight
+                    ? "text-[#475569] hover:bg-black/[0.07]"
+                    : "text-[#8B93A1] hover:bg-white/[0.10]"
+              }`}
+            >
+              <Pin className="size-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onDismiss}
+              title="收起"
+              aria-label="收起"
+              className={`flex size-6 shrink-0 items-center justify-center rounded-md transition-colors ${
+                isLight
+                  ? "text-[#475569] hover:bg-black/[0.07]"
+                  : "text-[#8B93A1] hover:bg-white/[0.10]"
+              }`}
+            >
+              <X className="size-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <ThreadPrimitive.Root className="relative flex min-h-0 flex-1 flex-col">
+          <ThreadPrimitive.Viewport
+            className={`relative flex flex-1 flex-col overflow-y-auto px-3.5 pt-4 pb-3 ${
+              isLight ? "atp-scroll-light" : "atp-scroll-dark"
+            }`}
+          >
+            <AuiIf condition={(s) => s.thread.isEmpty}>
+              <div className="my-auto flex flex-col items-center gap-2 text-center">
+                <CompanyLogo id={selection.harness} className="size-6" />
+                <p className="text-sm font-medium">{h.name} 已就绪</p>
+                <p className="max-w-[230px] text-xs opacity-65">
+                  点输入框左侧 Logo 在{dockSide === "right" ? "左侧" : "右侧"}展开 7 项表头菜单，悬停单项再弹出列表。
+                </p>
+              </div>
+            </AuiIf>
+
+            <AuiIf condition={(s) => !s.thread.isEmpty}>
+              <div className="flex flex-col gap-4 pb-3">
+                <ThreadPrimitive.Messages>
+                  {({ message }) =>
+                    message.role === "user" ? (
+                      <VerticalUserMsg
+                        scheme={scheme}
+                        polarity={polarity}
+                        harnessId={selection.harness}
+                      />
+                    ) : (
+                      <VerticalAssistantMsg
+                        scheme={scheme}
+                        polarity={polarity}
+                        harnessId={selection.harness}
+                      />
+                    )
+                  }
+                </ThreadPrimitive.Messages>
+              </div>
+            </AuiIf>
+          </ThreadPrimitive.Viewport>
+
+          <div className="relative shrink-0 px-3 pt-1 pb-3">
+            <ThreadPrimitive.ScrollToBottom
+              aria-label="回到底部"
+              className={`absolute -top-9 left-1/2 z-20 flex size-7 -translate-x-1/2 items-center justify-center rounded-full border shadow-md transition-opacity disabled:pointer-events-none disabled:opacity-0 ${
+                isLight
+                  ? "border-black/12 bg-white text-[#334155]"
+                  : "border-white/16 bg-[#1C212E] text-white"
+              }`}
+            >
+              <ArrowDown className="size-3.5" />
+            </ThreadPrimitive.ScrollToBottom>
+
+            <ComposerPrimitive.Root
+              onFocus={() => setFocused(true)}
+              onBlur={() => setFocused(false)}
+              className={`flex w-full flex-col gap-2 ${composerCls}`}
+            >
+              <PickPillStrip
+                items={picks}
+                scheme={scheme}
+                polarity={polarity}
+                maxVisible={4}
+                onRemove={onRemovePick}
+                onClearAll={onClearPicks}
+              />
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPanelOpen((o) => !o)}
+                  style={panelOpen ? tokens.logoOpenStyle : tokens.logoIdleStyle}
+                  title={`${h.name} · ${model.label} · ${effort.label} · ${perm.label}（向${
+                    dockSide === "right" ? "左" : "右"
+                  }展开 7 项表头菜单与换肤）`}
+                  className="flex h-8 shrink-0 items-center gap-0.5 rounded-xl border border-transparent px-2 transition-colors"
+                >
+                  {dockSide === "right" && (
+                    <ChevronLeft
+                      style={panelOpen ? { color: tokens.accentColor } : undefined}
+                      className={`size-3 opacity-70 transition-transform ${
+                        panelOpen ? "rotate-180 opacity-100" : ""
+                      }`}
+                    />
+                  )}
+                  <CompanyLogo id={selection.harness} className="size-4 shrink-0" />
+                  {dockSide === "left" && (
+                    <ChevronRight
+                      style={panelOpen ? { color: tokens.accentColor } : undefined}
+                      className={`size-3 opacity-70 transition-transform ${
+                        panelOpen ? "rotate-180 opacity-100" : ""
+                      }`}
+                    />
+                  )}
+                </button>
+
+                <ComposerPrimitive.Input
+                  rows={1}
+                  placeholder="输入指令…"
+                  className={`max-h-24 h-7 min-h-[26px] flex-1 resize-none bg-transparent py-0.5 text-[13.5px] leading-6 outline-none ${
+                    isLight
+                      ? "text-[#0F172A] placeholder:text-[#475569]/75"
+                      : "text-[#F3F4F6] placeholder:text-[#94A3B8]"
+                  }`}
+                />
+
+                <button
+                  type="button"
+                  onClick={onAddPick}
+                  title="拾取屏幕元素"
+                  className={`flex size-7 shrink-0 items-center justify-center rounded-full transition-colors ${
+                    isLight
+                      ? "text-[#475569] hover:bg-black/[0.06]"
+                      : "text-[#9CA3B2] hover:bg-white/[0.10] hover:text-white"
+                  }`}
+                >
+                  <Crosshair className="size-3.5" />
+                </button>
+
+                <AuiIf condition={(s) => s.thread.isRunning}>
+                  <ComposerPrimitive.Cancel
+                    style={tokens.sendBtnStyle}
+                    className={`flex size-7 shrink-0 items-center justify-center transition-all hover:brightness-110 ${sendRadiusCls}`}
+                  >
+                    <Square className="size-2.5 fill-current drop-shadow-[0_1px_1px_rgba(0,0,0,0.28)]" />
+                  </ComposerPrimitive.Cancel>
+                </AuiIf>
+                <AuiIf condition={(s) => !s.thread.isRunning}>
+                  <ComposerPrimitive.Send
+                    style={tokens.sendBtnStyle}
+                    className={`flex size-7 shrink-0 items-center justify-center transition-all hover:brightness-110 disabled:opacity-40 ${sendRadiusCls}`}
+                  >
+                    <ArrowUp className="size-3.5 drop-shadow-[0_1px_1px_rgba(0,0,0,0.28)]" />
+                  </ComposerPrimitive.Send>
+                </AuiIf>
+              </div>
+            </ComposerPrimitive.Root>
+          </div>
+        </ThreadPrimitive.Root>
+      </div>
+    </div>
+  );
+};
