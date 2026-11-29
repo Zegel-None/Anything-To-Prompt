@@ -29,11 +29,19 @@ interface TauriGlobal {
   event?: TauriEventApi;
 }
 
+export interface BarLifecycleMessage {
+  seq?: number;
+  action: string;
+  payload?: unknown;
+}
+
 declare global {
   interface Window {
     __TAURI__?: TauriGlobal;
     __DSB_HARNESS_EVENT__?: (evt: HarnessStreamEventPayload) => void;
     __DSB_DOCK_STATE__?: (edge: string, collapsed: boolean, vertical: boolean, unread: boolean) => void;
+    __ATP_LIFECYCLE__?: (msg: BarLifecycleMessage) => void;
+    __ATP_PENDING_LIFECYCLE__?: BarLifecycleMessage[];
   }
 }
 
@@ -254,16 +262,37 @@ export async function listenTauriEvent<T>(
   event: string,
   handler: (payload: T) => void,
 ): Promise<() => void> {
-  const fn = window.__TAURI__?.event?.listen;
-  if (typeof fn !== "function") {
-    return () => {};
-  }
-  try {
-    return await fn<T>(event, (ev) => handler(ev.payload));
-  } catch (err) {
-    console.warn(`[ATP] listen(${event}) failed:`, err);
-    return () => {};
-  }
+  let cancelled = false;
+  let realUnsub: (() => void) | null = null;
+
+  const trySubscribe = async (attempt: number): Promise<void> => {
+    if (cancelled) return;
+    const fn = window.__TAURI__?.event?.listen;
+    if (typeof fn !== "function") {
+      if (attempt < 25) {
+        window.setTimeout(() => void trySubscribe(attempt + 1), 60);
+      }
+      return;
+    }
+    try {
+      const unsub = await fn<T>(event, (ev) => {
+        if (!cancelled) handler(ev.payload);
+      });
+      if (cancelled) {
+        unsub();
+      } else {
+        realUnsub = unsub;
+      }
+    } catch (err) {
+      console.warn(`[ATP] listen(${event}) failed:`, err);
+    }
+  };
+
+  await trySubscribe(0);
+  return () => {
+    cancelled = true;
+    realUnsub?.();
+  };
 }
 
 function formatRelativeTime(ts: number): string {
@@ -633,8 +662,11 @@ export async function focusBarWindow(): Promise<void> {
   await invokeTauri("bar_focus_window");
 }
 
-export async function setBarVisibilityState(visible: boolean): Promise<void> {
-  await invokeTauri("bar_set_visibility_state", { visible });
+export async function setBarVisibilityState(
+  visible: boolean,
+  pinned: boolean,
+): Promise<void> {
+  await invokeTauri("bar_set_visibility_state", { visible, pinned });
 }
 
 export async function getMonitorMetrics(): Promise<MonitorMetricsDip | null> {

@@ -1442,6 +1442,42 @@ pub fn load_antigravity_options_dynamic(profile: &HarnessConnectionProfile) -> H
                 "agy:{mode}:{:?}:{:?}:{:?}",
                 profile.docker_container, profile.wsl_distro, profile.ssh_host
             );
+            let build_builtin_agy_models = |efforts: &[HarnessOptionItem]| {
+                let models = vec![
+                    HarnessOptionItem { id: "gemini-4-neon-high".into(), label: "Gemini 4 Neon".into(), desc: "High|New|info".into() },
+                    HarnessOptionItem { id: "gemini-4-carbon-medium".into(), label: "Gemini 4 Carbon".into(), desc: "Medium|New|info".into() },
+                    HarnessOptionItem { id: "gemini-4-argon-medium".into(), label: "Gemini 4 Argon".into(), desc: "Medium|Leaving Soon|info".into() },
+                    HarnessOptionItem { id: "gemini-4-hydrogen-medium".into(), label: "Gemini 4 Hydrogen".into(), desc: "Medium|New|info".into() },
+                    HarnessOptionItem { id: "gemini-pro-orchestrator-neon".into(), label: "Orchestrator".into(), desc: "Claude Opus 5.5 High|New|info".into() },
+                    HarnessOptionItem { id: "gemini-3.8-flash-medium".into(), label: "Gemini 3.8 Flash".into(), desc: "Medium|Leaving Soon|info".into() },
+                    HarnessOptionItem { id: "claude-opus-5-5-medium".into(), label: "Claude Opus 5.5".into(), desc: "Medium|New".into() },
+                    HarnessOptionItem { id: "claude-sonnet-5-5-medium".into(), label: "Claude Sonnet 5.5".into(), desc: "Medium|New".into() },
+                    HarnessOptionItem { id: "gpt-oss-120b-medium".into(), label: "GPT-OSS 120B (Medium)".into(), desc: "|Notice|info".into() },
+                ];
+                let mut meta = HashMap::new();
+                let effort_ids: Vec<String> = efforts.iter().map(|e| e.id.clone()).collect();
+                for m in &models {
+                    let (pid, pname) = if m.id.starts_with("claude-") {
+                        ("anthropic", "Claude on Antigravity")
+                    } else if m.id.starts_with("gpt-") {
+                        ("oss", "Open Source")
+                    } else {
+                        ("google", "Google Gemini")
+                    };
+                    meta.insert(
+                        m.id.clone(),
+                        HarnessModelMeta {
+                            provider_id: Some(pid.to_string()),
+                            provider_name: Some(pname.to_string()),
+                            efforts: effort_ids.clone(),
+                            default_effort: Some("high".to_string()),
+                            badge: None,
+                        },
+                    );
+                }
+                (models, meta)
+            };
+
             if let Some(mut probed) = crate::acp::probe_acp_options_via_command(
                 &cache_key,
                 "antigravity",
@@ -1454,6 +1490,14 @@ pub fn load_antigravity_options_dynamic(profile: &HarnessConnectionProfile) -> H
                 }
                 if probed.modes.is_empty() {
                     probed.modes = default_modes;
+                }
+                if probed.models.is_empty() {
+                    let (fallback_models, fallback_meta) = build_builtin_agy_models(&probed.efforts);
+                    probed.models = fallback_models;
+                    probed.model_meta.extend(fallback_meta);
+                }
+                if probed.default_model.is_empty() {
+                    probed.default_model = "gemini-4-neon-high".to_string();
                 }
                 probed.actions = default_actions;
                 for m in &probed.models {
@@ -1522,6 +1566,42 @@ pub fn load_antigravity_options_dynamic(profile: &HarnessConnectionProfile) -> H
         }
     }
 
+    let build_builtin_models_and_meta = |efforts: &[HarnessOptionItem]| {
+        let models = vec![
+            HarnessOptionItem { id: "gemini-4-neon-high".into(), label: "Gemini 4 Neon".into(), desc: "High|New|info".into() },
+            HarnessOptionItem { id: "gemini-4-carbon-medium".into(), label: "Gemini 4 Carbon".into(), desc: "Medium|New|info".into() },
+            HarnessOptionItem { id: "gemini-4-argon-medium".into(), label: "Gemini 4 Argon".into(), desc: "Medium|Leaving Soon|info".into() },
+            HarnessOptionItem { id: "gemini-4-hydrogen-medium".into(), label: "Gemini 4 Hydrogen".into(), desc: "Medium|New|info".into() },
+            HarnessOptionItem { id: "gemini-pro-orchestrator-neon".into(), label: "Orchestrator".into(), desc: "Claude Opus 5.5 High|New|info".into() },
+            HarnessOptionItem { id: "gemini-3.8-flash-medium".into(), label: "Gemini 3.8 Flash".into(), desc: "Medium|Leaving Soon|info".into() },
+            HarnessOptionItem { id: "claude-opus-5-5-medium".into(), label: "Claude Opus 5.5".into(), desc: "Medium|New".into() },
+            HarnessOptionItem { id: "claude-sonnet-5-5-medium".into(), label: "Claude Sonnet 5.5".into(), desc: "Medium|New".into() },
+            HarnessOptionItem { id: "gpt-oss-120b-medium".into(), label: "GPT-OSS 120B (Medium)".into(), desc: "|Notice|info".into() },
+        ];
+        let mut model_meta = HashMap::new();
+        let effort_ids: Vec<String> = efforts.iter().map(|e| e.id.clone()).collect();
+        for m in &models {
+            let (pid, pname) = if m.id.starts_with("claude-") {
+                ("anthropic", "Claude on Antigravity")
+            } else if m.id.starts_with("gpt-") {
+                ("oss", "Open Source")
+            } else {
+                ("google", "Google Gemini")
+            };
+            model_meta.insert(
+                m.id.clone(),
+                HarnessModelMeta {
+                    provider_id: Some(pid.to_string()),
+                    provider_name: Some(pname.to_string()),
+                    efforts: effort_ids.clone(),
+                    default_effort: Some("high".to_string()),
+                    badge: None,
+                },
+            );
+        }
+        (models, model_meta)
+    };
+
     // If local `agy.exe` exists, try live `agy acp` probe (5-min cached)
     if let Some(ref exe) = local_exe {
         let mut cmd = Command::new(exe);
@@ -1534,7 +1614,7 @@ pub fn load_antigravity_options_dynamic(profile: &HarnessConnectionProfile) -> H
             "antigravity",
             cmd,
             &cwd,
-            3500,
+            4500,
         ) {
             if probed.efforts.is_empty() {
                 probed.efforts = default_efforts;
@@ -1542,15 +1622,27 @@ pub fn load_antigravity_options_dynamic(profile: &HarnessConnectionProfile) -> H
             if probed.modes.is_empty() {
                 probed.modes = default_modes;
             }
+            if probed.models.is_empty() {
+                let (fallback_models, fallback_meta) =
+                    build_builtin_models_and_meta(&probed.efforts);
+                probed.models = fallback_models;
+                probed.model_meta.extend(fallback_meta);
+            }
             probed.actions = default_actions;
             if !cfg_model.is_empty() {
                 probed.default_model = cfg_model;
+            } else if probed.default_model.is_empty() {
+                probed.default_model = "gemini-4-neon-high".to_string();
             }
             if !cfg_effort.is_empty() {
                 probed.default_effort = cfg_effort;
+            } else if probed.default_effort.is_empty() {
+                probed.default_effort = "high".to_string();
             }
             if !cfg_mode.is_empty() {
                 probed.default_mode = cfg_mode;
+            } else if probed.default_mode.is_empty() {
+                probed.default_mode = "turbo".to_string();
             }
             for m in &probed.models {
                 probed.model_meta.entry(m.id.clone()).or_insert_with(|| HarnessModelMeta {
@@ -1587,38 +1679,7 @@ pub fn load_antigravity_options_dynamic(profile: &HarnessConnectionProfile) -> H
         };
     }
 
-    let models = vec![
-        HarnessOptionItem { id: "gemini-4-neon-high".into(), label: "Gemini 4 Neon".into(), desc: "High|New|info".into() },
-        HarnessOptionItem { id: "gemini-4-carbon-medium".into(), label: "Gemini 4 Carbon".into(), desc: "Medium|New|info".into() },
-        HarnessOptionItem { id: "gemini-4-argon-medium".into(), label: "Gemini 4 Argon".into(), desc: "Medium|Leaving Soon|info".into() },
-        HarnessOptionItem { id: "gemini-4-hydrogen-medium".into(), label: "Gemini 4 Hydrogen".into(), desc: "Medium|New|info".into() },
-        HarnessOptionItem { id: "gemini-pro-orchestrator-neon".into(), label: "Orchestrator".into(), desc: "Claude Opus 5.5 High|New|info".into() },
-        HarnessOptionItem { id: "gemini-3.8-flash-medium".into(), label: "Gemini 3.8 Flash".into(), desc: "Medium|Leaving Soon|info".into() },
-        HarnessOptionItem { id: "claude-opus-5-5-medium".into(), label: "Claude Opus 5.5".into(), desc: "Medium|New".into() },
-        HarnessOptionItem { id: "claude-sonnet-5-5-medium".into(), label: "Claude Sonnet 5.5".into(), desc: "Medium|New".into() },
-        HarnessOptionItem { id: "gpt-oss-120b-medium".into(), label: "GPT-OSS 120B (Medium)".into(), desc: "|Notice|info".into() },
-    ];
-    let mut model_meta = HashMap::new();
-    let effort_ids: Vec<String> = default_efforts.iter().map(|e| e.id.clone()).collect();
-    for m in &models {
-        let (pid, pname) = if m.id.starts_with("claude-") {
-            ("anthropic", "Claude on Antigravity")
-        } else if m.id.starts_with("gpt-") {
-            ("oss", "Open Source")
-        } else {
-            ("google", "Google Gemini")
-        };
-        model_meta.insert(
-            m.id.clone(),
-            HarnessModelMeta {
-                provider_id: Some(pid.to_string()),
-                provider_name: Some(pname.to_string()),
-                efforts: effort_ids.clone(),
-                default_effort: Some("high".to_string()),
-                badge: None,
-            },
-        );
-    }
+    let (models, model_meta) = build_builtin_models_and_meta(&default_efforts);
 
     HarnessComposerOptions {
         harness: "antigravity".to_string(),

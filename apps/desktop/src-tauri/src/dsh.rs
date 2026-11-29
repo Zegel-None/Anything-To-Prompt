@@ -7,9 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Url};
+use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -50,9 +52,35 @@ pub fn is_pid_alive(pid: u32) -> bool {
             return false;
         };
         let mut code = 0u32;
-        let ok = GetExitCodeProcess(handle, &mut code).is_ok();
+        let ok = GetExitCodeProcess(handle, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        if !ok {
+            let _ = CloseHandle(handle);
+            return false;
+        }
+        // Guard against Windows PID recycling: if image path is readable, ensure it is a Node/DSH runtime
+        let mut buf = [0u16; 520];
+        let mut len = buf.len() as u32;
+        let name_ok = if QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok()
+            && len > 0
+        {
+            let full = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+            let exe = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+            exe.contains("node")
+                || exe.contains("dsh")
+                || exe.contains("bun")
+                || exe.contains("deno")
+                || exe.contains("cmd")
+        } else {
+            true
+        };
         let _ = CloseHandle(handle);
-        ok && code == STILL_ACTIVE.0 as u32
+        name_ok
     }
 }
 
@@ -72,12 +100,17 @@ pub fn select_best_instance(
     candidates.into_iter().next()
 }
 
-pub fn scan_live_instances(dsh_home: &Path, preferred_port: u16) -> Option<InstanceRecord> {
+/// Scans all instance JSON records whose port is currently listening, returning `(pid_alive, record)`
+/// ordered with live-PID + preferred-port + newest-mtime records first.
+pub fn scan_listening_instance_records(
+    dsh_home: &Path,
+    preferred_port: u16,
+) -> Vec<(bool, InstanceRecord)> {
     let dirs_to_scan = [
         dsh_home.join("anything-to-prompt").join("instances"),
         dsh_home.join("deepseek-bar").join("instances"),
     ];
-    let mut valid = Vec::new();
+    let mut raw_hits: Vec<(bool, u64, InstanceRecord)> = Vec::new();
 
     for dir in dirs_to_scan {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -97,17 +130,49 @@ pub fn scan_live_instances(dsh_home: &Path, preferred_port: u16) -> Option<Insta
             if rec.port == 0 || rec.launch_url.trim().is_empty() {
                 continue;
             }
-            if is_pid_alive(rec.pid)
-                && is_port_listening(rec.port, 300)
-                && !valid
-                    .iter()
-                    .any(|existing: &InstanceRecord| existing.port == rec.port)
-            {
-                valid.push(rec);
+            if !is_port_listening(rec.port, 250) {
+                continue;
             }
+            let mtime_secs = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let alive = is_pid_alive(rec.pid);
+            raw_hits.push((alive, mtime_secs, rec));
         }
     }
 
+    raw_hits.sort_by(|a, b| {
+        (!a.0)
+            .cmp(&(!b.0))
+            .then_with(|| (a.2.port != preferred_port).cmp(&(b.2.port != preferred_port)))
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.port.cmp(&b.2.port))
+    });
+
+    let mut out: Vec<(bool, InstanceRecord)> = Vec::new();
+    for (alive, _mtime, rec) in raw_hits {
+        if !out.iter().any(|(_, existing)| existing.launch_url == rec.launch_url) {
+            out.push((alive, rec));
+        }
+    }
+    out
+}
+
+pub fn scan_live_instances(dsh_home: &Path, preferred_port: u16) -> Option<InstanceRecord> {
+    let mut valid = Vec::new();
+    for (alive, rec) in scan_listening_instance_records(dsh_home, preferred_port) {
+        if alive
+            && !valid
+                .iter()
+                .any(|existing: &InstanceRecord| existing.port == rec.port)
+        {
+            valid.push(rec);
+        }
+    }
     select_best_instance(valid, preferred_port)
 }
 
@@ -123,13 +188,37 @@ fn read_fallback_url(config: &AppConfig, dsh_home: &Path) -> Option<(u16, String
         }
     }
 
+    let stdout_log = dsh_home.join("web.stdout.log");
     let last_web_file = dsh_home.join("LAST-WEB-URL.txt");
-    if let Ok(raw) = fs::read_to_string(last_web_file) {
-        if let Some(url_str) = extract_url_from_last_web_txt(&raw) {
-            if let Ok(parsed) = Url::parse(&url_str) {
-                if let Some(port) = parsed.port_or_known_default() {
-                    if is_port_listening(port, 300) {
-                        return Some((port, url_str));
+    let stdout_mtime = fs::metadata(&stdout_log)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let last_mtime = fs::metadata(&last_web_file)
+        .ok()
+        .and_then(|m| m.modified().ok());
+
+    let mut file_candidates: Vec<(bool, PathBuf)> = Vec::new();
+    if stdout_mtime >= last_mtime {
+        file_candidates.push((true, stdout_log));
+        file_candidates.push((false, last_web_file));
+    } else {
+        file_candidates.push((false, last_web_file));
+        file_candidates.push((true, stdout_log));
+    }
+
+    for (is_stdout, path) in file_candidates {
+        if let Ok(raw) = fs::read_to_string(path) {
+            let extracted = if is_stdout {
+                extract_latest_url_from_web_stdout_log(&raw)
+            } else {
+                extract_url_from_last_web_txt(&raw)
+            };
+            if let Some(url_str) = extracted {
+                if let Ok(parsed) = Url::parse(&url_str) {
+                    if let Some(port) = parsed.port_or_known_default() {
+                        if is_port_listening(port, 300) {
+                            return Some((port, url_str));
+                        }
                     }
                 }
             }
@@ -148,6 +237,35 @@ pub fn extract_url_from_last_web_txt(raw: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Scans `web.stdout.log` from newest line to oldest for `http://127.0.0.1:...` or `http://localhost:...`,
+/// preferring URLs that carry `?token=...`.
+pub fn extract_latest_url_from_web_stdout_log(raw: &str) -> Option<String> {
+    let mut fallback_plain: Option<String> = None;
+    for line in raw.lines().rev() {
+        for prefix in ["http://127.0.0.1:", "http://localhost:"] {
+            if let Some(idx) = line.find(prefix) {
+                let tail = &line[idx..];
+                let end = tail
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(c, '"' | '\'' | '>' | ')' | ']' | '\x1b' | '\r')
+                    })
+                    .unwrap_or(tail.len());
+                let candidate = tail[..end].trim();
+                if Url::parse(candidate).is_ok() {
+                    if candidate.contains("token=") {
+                        return Some(candidate.to_string());
+                    }
+                    if fallback_plain.is_none() {
+                        fallback_plain = Some(candidate.to_string());
+                    }
+                }
+            }
+        }
+    }
+    fallback_plain
 }
 
 fn resolve_dsh_cmd_path() -> Option<PathBuf> {
@@ -380,6 +498,12 @@ mod tests {
         assert_eq!(
             extract_url_from_last_web_txt(kv_line).as_deref(),
             Some("http://127.0.0.1:3080/?token=xyz")
+        );
+
+        let stdout_sample = "2026-11-24 dsh web: http://127.0.0.1:3080/?token=old_tok\n[info] ready\n2026-11-29 dsh web: http://127.0.0.1:3080/?token=fresh_tok_99\n";
+        assert_eq!(
+            extract_latest_url_from_web_stdout_log(stdout_sample).as_deref(),
+            Some("http://127.0.0.1:3080/?token=fresh_tok_99")
         );
     }
 

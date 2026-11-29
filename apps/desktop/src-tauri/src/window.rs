@@ -2,7 +2,7 @@ use crate::config::DockEdge;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tauri::{AppHandle, Manager, WebviewWindow};
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -1179,16 +1179,58 @@ pub fn query_stage_monitor_metrics(bar_win: &WebviewWindow) -> MonitorMetricsDip
     }
 }
 
+static BAR_LIFECYCLE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Synchronous, zero-race lifecycle bridge into `bar-ui.html`.
+/// Avoids async `window.__TAURI__.event.listen` subscription races or re-render teardowns,
+/// and buffers early startup events in `window.__ATP_PENDING_LIFECYCLE__` until React mounts.
+pub fn push_bar_lifecycle(bar_win: &WebviewWindow, action: &str, payload: serde_json::Value) {
+    let seq = BAR_LIFECYCLE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let msg = serde_json::json!({
+        "seq": seq,
+        "action": action,
+        "payload": payload,
+    });
+    if let Ok(json_str) = serde_json::to_string(&msg) {
+        let js = format!(
+            "(function(){{ var m = {json_str}; if (typeof window.__ATP_LIFECYCLE__ === 'function') {{ window.__ATP_LIFECYCLE__(m); }} else {{ window.__ATP_PENDING_LIFECYCLE__ = window.__ATP_PENDING_LIFECYCLE__ || []; if (window.__ATP_PENDING_LIFECYCLE__.length < 32) window.__ATP_PENDING_LIFECYCLE__.push(m); }} }})();"
+        );
+        let _ = bar_win.eval(&js);
+    }
+}
+
+/// Re-asserts `HWND_TOPMOST` on the full-stage Bar window without stealing foreground focus
+/// (prevents topmost apps like `mstsc.exe` / Rail windows from burying a pinned Bar).
+pub fn raise_bar_topmost_noactivate(bar_win: &WebviewWindow) {
+    let Some(hwnd) = hwnd_of(bar_win) else {
+        return;
+    };
+    unsafe {
+        let insert_after = bar_z_insert_after();
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(insert_after),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
 pub fn focus_bar_window_foreground(bar_win: &WebviewWindow) {
     let _ = bar_win.set_ignore_cursor_events(false);
     let Some(hwnd) = hwnd_of(bar_win) else {
         return;
     };
     unsafe {
+        let insert_after = bar_z_insert_after();
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetWindowPos(
             hwnd,
-            Some(HWND_TOPMOST),
+            Some(insert_after),
             0,
             0,
             0,
@@ -1234,7 +1276,7 @@ pub fn start_stage_hit_poller(app: AppHandle) {
                     currently_ignoring = should_ignore;
                     let _ = bar_win.set_ignore_cursor_events(should_ignore);
                     if should_ignore {
-                        let _ = bar_win.emit("atp:cursor-left", ());
+                        push_bar_lifecycle(&bar_win, "cursor-left", serde_json::Value::Null);
                     }
                 }
             }

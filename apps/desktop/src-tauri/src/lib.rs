@@ -871,7 +871,11 @@ fn apply_dock_edge_inner(
     dispatch_state_event(app, state_ev);
     if window::is_full_stage_bar_active() {
         if let Some(bar_win) = app.get_webview_window("bar") {
-            let _ = bar_win.emit("atp:dock-edge", serde_json::json!({ "edge": edge.as_str() }));
+            window::push_bar_lifecycle(
+                &bar_win,
+                "dock-edge",
+                serde_json::json!({ "edge": edge.as_str() }),
+            );
         }
         return;
     }
@@ -1080,15 +1084,33 @@ fn bar_get_monitor_metrics(app: AppHandle) -> window::MonitorMetricsDip {
 }
 
 #[tauri::command]
-fn bar_set_visibility_state(app: AppHandle, visible: bool) {
+fn bar_set_visibility_state(app: AppHandle, visible: bool, pinned: Option<bool>) {
     if let Some(shared) = app.try_state::<AppShared>() {
+        let prev_vis = shared.hook_shared.is_bar_summoned();
+        let prev_pin = shared.hook_shared.is_bar_pinned();
         shared.hook_shared.set_visibility_tier(if visible { 2 } else { 0 });
+        if let Some(p) = pinned {
+            shared.hook_shared.set_bar_pinned(p);
+        }
+        let now_pin = shared.hook_shared.is_bar_pinned();
+        if prev_vis != visible || prev_pin != now_pin {
+            log::info!(
+                "[VIS] bar_set_visibility_state visible={} pinned={}",
+                visible,
+                now_pin
+            );
+        }
         if let Ok(mut sm) = shared.state_machine.lock() {
             sm.visibility = if visible {
                 VisibilityState::Summon
             } else {
                 VisibilityState::Hidden
             };
+        }
+        if visible && now_pin {
+            if let Some(bar_win) = app.get_webview_window("bar") {
+                window::raise_bar_topmost_noactivate(&bar_win);
+            }
         }
     }
 }
@@ -2717,22 +2739,70 @@ pub fn dispatch_state_event(app: &AppHandle, event: StateEvent) {
                 return;
             }
             StateEvent::OutsideClickHide => {
+                if shared.hook_shared.is_bar_pinned() {
+                    log::info!(
+                        "[VIS] OutsideClick while pinned=true -> keeping Bar open & re-asserting HWND_TOPMOST"
+                    );
+                    if let Some(bar_win) = app.get_webview_window("bar") {
+                        window::raise_bar_topmost_noactivate(&bar_win);
+                        let app_reassert = app.clone();
+                        std::thread::spawn(move || {
+                            for delay_ms in [45u64, 140u64] {
+                                std::thread::sleep(Duration::from_millis(delay_ms));
+                                if let Some(s) = app_reassert.try_state::<AppShared>() {
+                                    if !s.hook_shared.is_bar_pinned()
+                                        || !s.hook_shared.is_bar_summoned()
+                                    {
+                                        break;
+                                    }
+                                }
+                                if let Some(bw) = app_reassert.get_webview_window("bar") {
+                                    window::raise_bar_topmost_noactivate(&bw);
+                                }
+                            }
+                        });
+                    }
+                    return;
+                }
+                shared.hook_shared.set_visibility_tier(0);
+                if let Ok(mut sm) = shared.state_machine.lock() {
+                    sm.visibility = VisibilityState::Hidden;
+                }
                 if let Some(bar_win) = app.get_webview_window("bar") {
-                    let _ = bar_win.emit("atp:outside-click", ());
+                    window::push_bar_lifecycle(&bar_win, "outside-click", serde_json::Value::Null);
                 }
                 return;
             }
             StateEvent::DoubleCtrlOpen
             | StateEvent::SummonFromLip
             | StateEvent::DockEdgeClickExpand => {
+                shared.hook_shared.set_visibility_tier(2);
+                if let Ok(mut sm) = shared.state_machine.lock() {
+                    sm.visibility = VisibilityState::Summon;
+                }
                 if let Some(bar_win) = app.get_webview_window("bar") {
-                    let _ = bar_win.emit("atp:double-ctrl", ());
+                    window::focus_bar_window_foreground(&bar_win);
+                    window::push_bar_lifecycle(&bar_win, "double-ctrl", serde_json::Value::Null);
                 }
                 return;
             }
             StateEvent::TrayToggle => {
+                let will_show = !shared.hook_shared.is_bar_summoned();
+                shared
+                    .hook_shared
+                    .set_visibility_tier(if will_show { 2 } else { 0 });
+                if let Ok(mut sm) = shared.state_machine.lock() {
+                    sm.visibility = if will_show {
+                        VisibilityState::Summon
+                    } else {
+                        VisibilityState::Hidden
+                    };
+                }
                 if let Some(bar_win) = app.get_webview_window("bar") {
-                    let _ = bar_win.emit("atp:tray-toggle", ());
+                    if will_show {
+                        window::focus_bar_window_foreground(&bar_win);
+                    }
+                    window::push_bar_lifecycle(&bar_win, "tray-toggle", serde_json::Value::Null);
                 }
                 return;
             }
@@ -2742,8 +2812,15 @@ pub fn dispatch_state_event(app: &AppHandle, event: StateEvent) {
                         return;
                     }
                 }
+                if shared.hook_shared.is_bar_pinned() {
+                    return;
+                }
+                shared.hook_shared.set_visibility_tier(0);
+                if let Ok(mut sm) = shared.state_machine.lock() {
+                    sm.visibility = VisibilityState::Hidden;
+                }
                 if let Some(bar_win) = app.get_webview_window("bar") {
-                    let _ = bar_win.emit("atp:single-ctrl", ());
+                    window::push_bar_lifecycle(&bar_win, "single-ctrl", serde_json::Value::Null);
                 }
                 return;
             }
@@ -2751,10 +2828,21 @@ pub fn dispatch_state_event(app: &AppHandle, event: StateEvent) {
                 if let Some(bar_win) = app.get_webview_window("bar") {
                     match target {
                         DevTargetState::Hidden => {
-                            let _ = bar_win.emit("atp:single-ctrl", ());
+                            shared.hook_shared.set_visibility_tier(0);
+                            window::push_bar_lifecycle(
+                                &bar_win,
+                                "single-ctrl",
+                                serde_json::Value::Null,
+                            );
                         }
                         DevTargetState::Lip | DevTargetState::Summon | DevTargetState::Expanded => {
-                            let _ = bar_win.emit("atp:double-ctrl", ());
+                            shared.hook_shared.set_visibility_tier(2);
+                            window::focus_bar_window_foreground(&bar_win);
+                            window::push_bar_lifecycle(
+                                &bar_win,
+                                "double-ctrl",
+                                serde_json::Value::Null,
+                            );
                         }
                     }
                 }
@@ -4007,6 +4095,7 @@ pub fn run() {
             if let Some(h) = hwnd_of(&bar_win) {
                 hook_shared.set_bar_hwnd(h);
             }
+            hook_shared.set_visibility_tier(2);
 
             let overlay_win = WebviewWindowBuilder::new(
                 app,

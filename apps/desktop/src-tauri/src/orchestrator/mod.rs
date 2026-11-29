@@ -121,9 +121,11 @@ pub fn init_from_config(app: &AppHandle) {
         st.dock_side = dock_side;
         st.topmost = topmost;
     }
-    if let Some(strip_win) = app.get_webview_window("bar") {
-        if let Some(h) = hwnd_of(&strip_win) {
-            win_tracker::start_tracker(app.clone(), h);
+    if !crate::window::is_full_stage_bar_active() {
+        if let Some(strip_win) = app.get_webview_window("bar") {
+            if let Some(h) = hwnd_of(&strip_win) {
+                win_tracker::start_tracker(app.clone(), h);
+            }
         }
     }
 }
@@ -355,6 +357,9 @@ fn place_and_show_host_window(hwnd: HWND, rect: SavedWindowRect, topmost: bool, 
 }
 
 fn show_strip_aligned(app: &AppHandle, host_hwnd: HWND) {
+    if crate::window::is_full_stage_bar_active() {
+        return;
+    }
     if let Some(strip_win) = app.get_webview_window("bar") {
         if let Some(strip_hwnd) = hwnd_of(&strip_win) {
             win_tracker::sync_strip_to_host(strip_hwnd, host_hwnd);
@@ -367,6 +372,9 @@ fn show_strip_aligned(app: &AppHandle, host_hwnd: HWND) {
 }
 
 fn hide_strip(app: &AppHandle) {
+    if crate::window::is_full_stage_bar_active() {
+        return;
+    }
     win_tracker::set_tracked_host(None);
     win_tracker::set_strip_expanded(false, win_tracker::STRIP_BASE_HEIGHT_DIP);
     if let Some(strip_win) = app.get_webview_window("bar") {

@@ -44,11 +44,11 @@ const VK_RCONTROL_U32: u32 = 0xA3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CtrlEvent {
-    /// Clean single-tap Ctrl while Bar is active (Summon) -> close Bar immediately.
+    /// Clean single-tap Ctrl while Bar is active & unpinned -> close Bar immediately.
     SingleTapClose,
-    /// Clean double-tap Ctrl while Bar is Hidden/Lip -> wake Bar & focus composer.
+    /// Clean double-tap Ctrl from ANY state (Hidden, Lip, Covered, or Pinned) -> wake & focus Bar.
     DoubleTapOpen,
-    /// Selection mode entered (double-Ctrl-and-hold from any state, OR single-Ctrl hold while Bar is active Summon).
+    /// Selection mode entered ONLY via double-Ctrl-and-hold ("双击Ctrl不撒手") from any state.
     HoldStart,
     /// Selection mode exited on Ctrl release or cancellation by another key.
     HoldEnd { cancelled_by_other_key: bool },
@@ -73,13 +73,12 @@ enum CtrlPhase {
 }
 
 /// Pure, deterministic unified Ctrl detector (zero Alt key usage):
-/// - When Bar is Hidden / Lip (`bar_summoned == false`):
-///   - Single Ctrl tap or hold -> ignored (zero conflict with other apps)
-///   - Quick double-tap Ctrl -> `DoubleTapOpen` (wake Bar & focus cursor)
-///   - Double-tap Ctrl & hold (一短一长) -> `HoldStart` (wake Bar, focus cursor & enter selection mode)
-/// - When Bar is already active (`bar_summoned == true`):
-///   - Single Ctrl tap (`< hold_ms`, no other key) -> `SingleTapClose` (close Bar immediately)
-///   - Single Ctrl hold (`>= hold_ms`, or click outside) -> `HoldStart` (enter selection mode; release exits via `HoldEnd` without closing)
+/// - Single Ctrl hold -> ALWAYS ignored in every state (never enters selection mode on single-Ctrl hold!).
+/// - Clean single Ctrl tap (`< max_first_tap_ms`, no other key):
+///   - Always arms `WaitingSecond` so a follow-up second tap/hold within `double_tap_ms` is NEVER lost!
+///   - If `can_single_tap_close` (`bar_summoned && !bar_pinned`), also emits `SingleTapClose` immediately.
+/// - Quick double-tap Ctrl -> ALWAYS emits `DoubleTapOpen` (wakes & brings Bar to foreground even if covered or pinned).
+/// - Double-tap Ctrl & hold ("双击Ctrl不撒手") -> `HoldStart` (enters selection mode; release exits via `HoldEnd`).
 /// - Any chord (`Ctrl+C/V/A/Z/Backspace`, `Ctrl+Click`, `Ctrl+Alt` Chatterfly) taints Ctrl and passes through untouched.
 #[derive(Debug, Clone)]
 pub struct DoubleCtrlDetector {
@@ -193,7 +192,12 @@ impl DoubleCtrlDetector {
         }
     }
 
-    pub fn on_key_up(&mut self, vk: u32, now_ms: u64, bar_summoned: bool) -> Option<CtrlEvent> {
+    pub fn on_key_up(
+        &mut self,
+        vk: u32,
+        now_ms: u64,
+        can_single_tap_close: bool,
+    ) -> Option<CtrlEvent> {
         if Self::is_ctrl_vk(vk) {
             let chord_contaminated =
                 !self.held_non_ctrl_keys.is_empty() || self.had_recent_non_ctrl_event(now_ms);
@@ -211,14 +215,17 @@ impl DoubleCtrlDetector {
                         })
                     } else if !(tainted || chord_contaminated) {
                         let dur = now_ms.saturating_sub(down_at);
-                        if bar_summoned && dur < self.max_first_tap_ms {
-                            // Active Bar + clean single tap Ctrl -> close immediately!
-                            Some(CtrlEvent::SingleTapClose)
-                        } else if !bar_summoned && dur < self.max_first_tap_ms {
+                        if dur < self.max_first_tap_ms {
+                            // ALWAYS arm WaitingSecond so a 2nd Ctrl tap/hold within double_tap_ms
+                            // ALWAYS reaches SecondDown (never deadlocks even if bar_summoned was true)!
                             self.phase = CtrlPhase::WaitingSecond {
                                 first_up_at: now_ms,
                             };
-                            None
+                            if can_single_tap_close {
+                                Some(CtrlEvent::SingleTapClose)
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
@@ -238,11 +245,8 @@ impl DoubleCtrlDetector {
                     } else if !(tainted || chord_contaminated)
                         && now_ms.saturating_sub(down_at) < 500
                     {
-                        if bar_summoned {
-                            Some(CtrlEvent::SingleTapClose)
-                        } else {
-                            Some(CtrlEvent::DoubleTapOpen)
-                        }
+                        // Clean double-tap Ctrl ALWAYS wakes & brings Bar to foreground!
+                        Some(CtrlEvent::DoubleTapOpen)
                     } else {
                         None
                     }
@@ -268,7 +272,7 @@ impl DoubleCtrlDetector {
     pub fn poll_hold(
         &mut self,
         now_ms: u64,
-        bar_summoned: bool,
+        _bar_summoned: bool,
         os_other_modifier_held: bool,
     ) -> Option<CtrlEvent> {
         let chord_active = os_other_modifier_held
@@ -276,9 +280,9 @@ impl DoubleCtrlDetector {
             || self.had_recent_non_ctrl_event(now_ms);
         match &mut self.phase {
             CtrlPhase::FirstDown {
-                down_at,
                 tainted,
                 pen_open,
+                ..
             } => {
                 if chord_active {
                     *tainted = true;
@@ -288,16 +292,8 @@ impl DoubleCtrlDetector {
                             cancelled_by_other_key: true,
                         });
                     }
-                    return None;
                 }
-                if bar_summoned
-                    && !*tainted
-                    && !*pen_open
-                    && now_ms.saturating_sub(*down_at) >= self.hold_ms
-                {
-                    *pen_open = true;
-                    return Some(CtrlEvent::HoldStart);
-                }
+                // Single-Ctrl hold NEVER enters Selection Mode! Only SecondDown (Double-Ctrl-Hold) does.
                 None
             }
             CtrlPhase::SecondDown {
@@ -332,18 +328,12 @@ impl DoubleCtrlDetector {
     }
 
     /// Forces pen session open immediately when user clicks outside Bar while cleanly holding
-    /// second Ctrl (any state) or first Ctrl (when Bar is already active Summon).
-    pub fn force_open_on_click(&mut self, bar_summoned: bool) -> bool {
+    /// the second Ctrl of a Double-Ctrl-Hold ("双击Ctrl不撒手"). Single-Ctrl never opens pen.
+    pub fn force_open_on_click(&mut self, _bar_summoned: bool) -> bool {
         match &mut self.phase {
             CtrlPhase::SecondDown {
                 tainted, pen_open, ..
             } if !*tainted && !*pen_open => {
-                *pen_open = true;
-                true
-            }
-            CtrlPhase::FirstDown {
-                tainted, pen_open, ..
-            } if bar_summoned && !*tainted && !*pen_open => {
                 *pen_open = true;
                 true
             }
@@ -635,6 +625,7 @@ pub enum HookEvent {
 
 pub struct HookSharedConfig {
     pub bar_visible: AtomicBool,
+    pub bar_pinned: AtomicBool,
     pub vis_tier: AtomicU8,
     pub accept_injected: AtomicBool,
     pub double_tap_ms: AtomicU64,
@@ -650,6 +641,7 @@ impl HookSharedConfig {
     pub fn new(accept_injected: bool, double_tap_ms: u64, ctrl_hold_ms: u64) -> Arc<Self> {
         Arc::new(Self {
             bar_visible: AtomicBool::new(false),
+            bar_pinned: AtomicBool::new(false),
             vis_tier: AtomicU8::new(0),
             accept_injected: AtomicBool::new(accept_injected),
             double_tap_ms: AtomicU64::new(double_tap_ms),
@@ -679,6 +671,14 @@ impl HookSharedConfig {
         if !visible {
             self.pen_overlay_active.store(false, Ordering::Release);
         }
+    }
+
+    pub fn set_bar_pinned(&self, pinned: bool) {
+        self.bar_pinned.store(pinned, Ordering::Release);
+    }
+
+    pub fn is_bar_pinned(&self) -> bool {
+        self.bar_pinned.load(Ordering::Acquire)
     }
 
     pub fn is_bar_summoned(&self) -> bool {
@@ -939,16 +939,12 @@ unsafe extern "system" fn low_level_mouse_proc(
                         let fast_second_hold = os_ctrl
                             && bridge.second_ctrl_fast.load(Ordering::Acquire)
                             && !other_mod;
-                        let fast_first_hold = os_ctrl
-                            && bridge.shared.is_bar_summoned()
-                            && bridge.ctrl_down_fast.load(Ordering::Acquire)
-                            && !bridge.first_ctrl_tainted.load(Ordering::Acquire)
-                            && !other_mod;
 
                         // Once Selection Mode (pen_on) is active, clicks anywhere — including on Anything-to-Prompt
                         // itself — are swallowed so users can pick elements inside the floating bar too!
-                        let swallow = os_ctrl
-                            && (pen_on || (!on_bar && (fast_second_hold || fast_first_hold)));
+                        // Before pen_on, ONLY Double-Ctrl-Hold (fast_second_hold) can start a pick click;
+                        // Single-Ctrl + click ALWAYS passes through to the OS (e.g. Ctrl+Click multi-select / open link).
+                        let swallow = os_ctrl && (pen_on || (!on_bar && fast_second_hold));
                         if swallow {
                             let active_sw = bridge.swallowing_button.load(Ordering::Acquire);
                             if active_sw == SWALLOW_RIGHT || active_sw == SWALLOW_MIDDLE {
@@ -997,14 +993,8 @@ unsafe extern "system" fn low_level_mouse_proc(
                         let fast_second_hold = os_ctrl
                             && bridge.second_ctrl_fast.load(Ordering::Acquire)
                             && !other_mod;
-                        let fast_first_hold = os_ctrl
-                            && bridge.shared.is_bar_summoned()
-                            && bridge.ctrl_down_fast.load(Ordering::Acquire)
-                            && !bridge.first_ctrl_tainted.load(Ordering::Acquire)
-                            && !other_mod;
 
-                        let swallow = os_ctrl
-                            && (pen_on || (!on_bar && (fast_second_hold || fast_first_hold)));
+                        let swallow = os_ctrl && (pen_on || (!on_bar && fast_second_hold));
                         if swallow {
                             let active_sw = bridge.swallowing_button.load(Ordering::Acquire);
                             if active_sw == SWALLOW_LEFT || active_sw == SWALLOW_MIDDLE {
@@ -1493,8 +1483,8 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                             if DoubleCtrlDetector::is_ctrl_vk(vk) || is_ignored_pseudo_vk(vk) {
                                 continue;
                             }
-                            let bar_summoned = shared.is_bar_summoned();
-                            if let Some(ctrl_ev) = ctrl.on_key_up(vk, now_ms, bar_summoned) {
+                            let can_close = shared.is_bar_summoned() && !shared.is_bar_pinned();
+                            if let Some(ctrl_ev) = ctrl.on_key_up(vk, now_ms, can_close) {
                                 handle_ctrl_event(
                                     ctrl_ev,
                                     &mut picked_in_session,
@@ -1690,6 +1680,8 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                     }
                 }
                 let bar_summoned = shared.is_bar_summoned();
+                let bar_pinned = shared.is_bar_pinned();
+                let can_single_tap_close = bar_summoned && !bar_pinned;
                 let os_ctrl = HOOK_BRIDGE
                     .get()
                     .map(|b| b.is_ctrl_down_effective())
@@ -1711,8 +1703,9 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                             .store(ctrl.is_second_down_clean(), Ordering::Release);
                     }
                     log::info!(
-                        "[CTRL] down summoned={} chord={} phase={}",
+                        "[CTRL] down summoned={} pinned={} chord={} phase={}",
                         bar_summoned,
+                        bar_pinned,
                         chord_down,
                         ctrl.phase_tag()
                     );
@@ -1739,10 +1732,11 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                     }
                     shared.pen_overlay_active.store(false, Ordering::Release);
                     let (dur_ms, was_tainted) = ctrl.held_info(now_ms);
-                    let ev = ctrl.on_key_up(VK_LCONTROL_U32, now_ms, bar_summoned);
+                    let ev = ctrl.on_key_up(VK_LCONTROL_U32, now_ms, can_single_tap_close);
                     log::info!(
-                        "[CTRL] up summoned={} dur={}ms tainted={} -> {:?} (next={})",
+                        "[CTRL] up summoned={} pinned={} dur={}ms tainted={} -> {:?} (next={})",
                         bar_summoned,
+                        bar_pinned,
                         dur_ms,
                         was_tainted,
                         ev,
@@ -1770,8 +1764,9 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
 
                 if let Some(ctrl_ev) = ctrl.poll_hold(now_ms, bar_summoned, chord_down) {
                     log::info!(
-                        "[CTRL] poll_hold summoned={} chord={} -> {:?}",
+                        "[CTRL] poll_hold summoned={} pinned={} chord={} -> {:?}",
                         bar_summoned,
+                        bar_pinned,
                         chord_down,
                         ctrl_ev
                     );
@@ -1953,22 +1948,61 @@ mod tests {
         assert_eq!(d.on_key_down(0x2E, 650, false), None); // Delete
         assert_eq!(d.on_key_up(0x2E, 670, true), None);
 
-        // Now after deleting all text: long-press Ctrl enters selection mode, release keeps Bar open
+        // Now after deleting all text: single-Ctrl hold MUST NOT enter selection mode!
         assert_eq!(d.on_key_down(VK_LCONTROL_U32, 1000, false), None);
-        assert_eq!(d.poll_hold(1230, true, false), Some(CtrlEvent::HoldStart));
+        assert_eq!(d.poll_hold(1300, true, false), None);
+        assert!(!d.is_pen_open());
+        assert_eq!(d.on_key_up(VK_LCONTROL_U32, 1350, true), None);
+
+        // Double-Ctrl-Hold ("双击Ctrl不撒手") enters selection mode, release keeps Bar open
+        assert_eq!(d.on_key_down(VK_LCONTROL_U32, 1500, false), None);
+        assert_eq!(
+            d.on_key_up(VK_LCONTROL_U32, 1570, true),
+            Some(CtrlEvent::SingleTapClose)
+        );
+        assert_eq!(d.on_key_down(VK_LCONTROL_U32, 1680, false), None);
+        assert_eq!(d.poll_hold(1910, false, false), Some(CtrlEvent::HoldStart));
         assert!(d.is_pen_open());
         assert_eq!(
-            d.on_key_up(VK_LCONTROL_U32, 1600, true),
+            d.on_key_up(VK_LCONTROL_U32, 2200, true),
             Some(CtrlEvent::HoldEnd {
                 cancelled_by_other_key: false
             })
         );
 
-        // And single-tap Ctrl closes immediately!
-        assert_eq!(d.on_key_down(VK_LCONTROL_U32, 2000, false), None);
+        // And single-tap Ctrl closes immediately when unpinned!
+        assert_eq!(d.on_key_down(VK_LCONTROL_U32, 2600, false), None);
         assert_eq!(
-            d.on_key_up(VK_LCONTROL_U32, 2090, true),
+            d.on_key_up(VK_LCONTROL_U32, 2690, true),
             Some(CtrlEvent::SingleTapClose)
+        );
+    }
+
+    #[test]
+    fn double_ctrl_never_deadlocks_when_bar_is_pinned_or_already_summoned() {
+        let mut d = DoubleCtrlDetector::new(400, 220);
+
+        // Case A: Bar is Pinned (can_single_tap_close == false):
+        // Single Ctrl tap does NOT close, and 2nd Ctrl tap within double_tap_ms fires DoubleTapOpen!
+        assert_eq!(d.on_key_down(VK_LCONTROL_U32, 100, false), None);
+        assert_eq!(d.on_key_up(VK_LCONTROL_U32, 170, false), None);
+        assert_eq!(d.on_key_down(VK_LCONTROL_U32, 260, false), None);
+        assert_eq!(
+            d.on_key_up(VK_LCONTROL_U32, 330, false),
+            Some(CtrlEvent::DoubleTapOpen)
+        );
+
+        // Case B: Bar is marked summoned & unpinned (can_single_tap_close == true), e.g. covered behind
+        // another window: 1st tap emits SingleTapClose AND still arms WaitingSecond so 2nd tap fires DoubleTapOpen!
+        assert_eq!(d.on_key_down(VK_LCONTROL_U32, 1000, false), None);
+        assert_eq!(
+            d.on_key_up(VK_LCONTROL_U32, 1080, true),
+            Some(CtrlEvent::SingleTapClose)
+        );
+        assert_eq!(d.on_key_down(VK_LCONTROL_U32, 1170, false), None);
+        assert_eq!(
+            d.on_key_up(VK_LCONTROL_U32, 1250, true),
+            Some(CtrlEvent::DoubleTapOpen)
         );
     }
 
@@ -1999,9 +2033,9 @@ mod tests {
     }
 
     #[test]
-    fn fast_click_outside_opens_pen_on_second_ctrl_or_summoned_first_ctrl() {
+    fn fast_click_outside_opens_pen_only_on_second_ctrl_never_first_ctrl() {
         let mut d = DoubleCtrlDetector::new(400, 220);
-        // Second Ctrl fast click (Bar hidden)
+        // Second Ctrl fast click (Double-Ctrl-Hold) -> opens pen
         d.on_key_down(VK_LCONTROL_U32, 100, false);
         d.on_key_up(VK_LCONTROL_U32, 160, false);
         d.on_key_down(VK_LCONTROL_U32, 260, false);
@@ -2014,16 +2048,12 @@ mod tests {
             })
         );
 
-        // First Ctrl fast click when Bar is Summon
+        // First Ctrl fast click MUST NEVER open pen even when Bar is Summon!
         d.on_key_down(VK_LCONTROL_U32, 1000, false);
-        assert!(d.force_open_on_click(true));
-        assert!(d.is_pen_open());
-        assert_eq!(
-            d.on_key_up(VK_LCONTROL_U32, 1200, true),
-            Some(CtrlEvent::HoldEnd {
-                cancelled_by_other_key: false
-            })
-        );
+        assert!(!d.force_open_on_click(true));
+        assert!(!d.is_pen_open());
+        d.on_non_pen_mouse_button();
+        assert_eq!(d.on_key_up(VK_LCONTROL_U32, 1200, true), None);
     }
 
     #[test]
@@ -2085,12 +2115,14 @@ mod tests {
         assert_eq!(d.on_key_up(VK_MENU.0 as u32, 2090, true), None);
         assert_eq!(d.on_key_up(VK_LCONTROL_U32, 2095, true), None); // Never fires SingleTapClose!
 
-        // Case 3: Slow Ctrl hold (>= hold_ms) enters Pen, then pressing Alt cancels silently
+        // Case 3: Double-Ctrl-Hold enters Pen, then pressing Alt cancels silently
         assert_eq!(d.on_key_down(VK_LCONTROL_U32, 3000, false), None);
-        assert_eq!(d.poll_hold(3240, true, false), Some(CtrlEvent::HoldStart));
+        assert_eq!(d.on_key_up(VK_LCONTROL_U32, 3060, false), None);
+        assert_eq!(d.on_key_down(VK_LCONTROL_U32, 3150, false), None);
+        assert_eq!(d.poll_hold(3390, false, false), Some(CtrlEvent::HoldStart));
         assert!(d.is_pen_open());
         assert_eq!(
-            d.on_key_down(VK_MENU.0 as u32, 3260, true),
+            d.on_key_down(VK_MENU.0 as u32, 3410, true),
             Some(CtrlEvent::HoldEnd {
                 cancelled_by_other_key: true
             })

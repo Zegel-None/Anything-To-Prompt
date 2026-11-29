@@ -2393,8 +2393,9 @@ pub(super) fn inject_capsule_into_bar_with_meta(
     // Full-Stage Bar UI direct injection: emit compact pick pill straight into bar-ui.html!
     if crate::window::is_full_stage_bar_active() {
         if let Some(bar_win) = app.get_webview_window("bar") {
-            let _ = bar_win.emit(
-                "atp:pick-captured",
+            crate::window::push_bar_lifecycle(
+                &bar_win,
+                "pick-captured",
                 serde_json::json!({
                     "id": _capsule_id,
                     "title": capsule.summary.title,

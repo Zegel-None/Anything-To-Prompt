@@ -407,13 +407,18 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
                 type="button"
                 onClick={onTogglePin}
                 style={pinned ? tokens.pinnedStyle : undefined}
-                title={pinned ? "已固定（移出不自动收起）" : "固定"}
+                title={
+                  pinned
+                    ? "已固定置顶（点击外部与单击 Ctrl 均不隐藏）"
+                    : "固定置顶（保持常驻不隐藏）"
+                }
                 aria-label={pinned ? "已固定" : "固定"}
+                aria-pressed={pinned}
                 className={`flex size-8 items-center justify-center rounded-full transition-colors ${
                   pinned ? "" : quietIconBtn
                 }`}
               >
-                <Pin className="size-3.5" />
+                <Pin className={pinned ? "size-3.5 fill-current" : "size-3.5"} />
               </button>
 
               <AuiIf condition={(s) => s.thread.isRunning}>
@@ -1046,8 +1051,13 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
               type="button"
               onClick={onTogglePin}
               style={pinned ? tokens.pinnedStyle : undefined}
-              title={pinned ? "已固定（移出不自动收起）" : "固定"}
+              title={
+                pinned
+                  ? "已固定置顶（点击外部与单击 Ctrl 均不隐藏）"
+                  : "固定置顶（保持常驻不隐藏）"
+              }
               aria-label={pinned ? "已固定" : "固定"}
+              aria-pressed={pinned}
               className={`flex size-6 shrink-0 items-center justify-center rounded-md transition-colors ${
                 pinned
                   ? ""
@@ -1056,7 +1066,7 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
                     : "text-[#8B93A1] hover:bg-white/[0.10]"
               }`}
             >
-              <Pin className="size-3.5" />
+              <Pin className={pinned ? "size-3.5 fill-current" : "size-3.5"} />
             </button>
             <button
               type="button"

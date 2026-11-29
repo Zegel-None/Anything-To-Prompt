@@ -166,6 +166,12 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
 
   const busy =
     interactionLocked || lockedOpen || isDragging || isResizing !== null;
+  const pinnedLiveRef = useRef(pinned);
+  const busyLiveRef = useRef(busy);
+  const edgeLiveRef = useRef(edge);
+  pinnedLiveRef.current = pinned;
+  busyLiveRef.current = busy;
+  edgeLiveRef.current = edge;
 
   useEffect(() => {
     if (pinned || busy || edge === "floating") {
@@ -176,6 +182,27 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
       setRetractCountdown(false);
     }
   }, [pinned, busy, edge]);
+
+  // Safety cleanup so drag/resize state can NEVER get stuck if pointer releases outside WebView or window blurs
+  useEffect(() => {
+    if (!isDragging && isResizing === null) return;
+    const cancelAll = () => {
+      dragStartRef.current = null;
+      resizeStartRef.current = null;
+      setIsDragging(false);
+      setIsResizing(null);
+      setSnapPreviewEdge(null);
+      onDragStateChange?.(false);
+    };
+    window.addEventListener("pointerup", cancelAll);
+    window.addEventListener("pointercancel", cancelAll);
+    window.addEventListener("blur", cancelAll);
+    return () => {
+      window.removeEventListener("pointerup", cancelAll);
+      window.removeEventListener("pointercancel", cancelAll);
+      window.removeEventListener("blur", cancelAll);
+    };
+  }, [isDragging, isResizing, onDragStateChange]);
 
   const handleEdgeEnter = () => {
     setHandleHovered(true);
@@ -210,6 +237,13 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     leaveTimerRef.current = window.setTimeout(() => {
       leaveTimerRef.current = undefined;
       setRetractCountdown(false);
+      if (
+        pinnedLiveRef.current ||
+        busyLiveRef.current ||
+        edgeLiveRef.current === "floating"
+      ) {
+        return;
+      }
       onRetract("leave-retract");
     }, motion.leaveRetractDelayMs);
   };

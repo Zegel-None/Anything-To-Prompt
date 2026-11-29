@@ -24,6 +24,7 @@ struct CachedDshAuth {
 }
 
 static DSH_AUTH_CACHE: OnceLock<Mutex<Option<CachedDshAuth>>> = OnceLock::new();
+static DSH_VERIFIED_LAUNCH_URL: OnceLock<Mutex<Option<(u16, String)>>> = OnceLock::new();
 static DSH_RPC_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct ActiveDshTurn {
@@ -53,6 +54,12 @@ pub fn clear_dsh_auth_cache() {
     if let Ok(mut guard) = DSH_AUTH_CACHE.get_or_init(|| Mutex::new(None)).lock() {
         *guard = None;
     }
+    if let Ok(mut guard) = DSH_VERIFIED_LAUNCH_URL
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+    {
+        *guard = None;
+    }
 }
 
 fn attach_token_if_missing(raw_url: &str, token: Option<&str>) -> String {
@@ -77,11 +84,40 @@ fn is_loopback_host(host: &str) -> bool {
     )
 }
 
-/// Resolve a live, listening DSH launch URL (with `?token=...` when available).
-/// Supports user connection profile (`endpoint_url` / `auth_token` / custom `config_dir`),
-/// `$DSH_HOME`, stock `dsh web` (`LAST-WEB-URL.txt`), and plugin discovery JSON.
-pub fn resolve_live_dsh_launch_url(preferred_url: Option<&str>) -> Option<(u16, String)> {
+/// Collects ALL live, listening DSH launch URL candidates in priority order so that if a cached
+/// or older discovery file has a stale `?token=...` (returning HTTP 401/403), RPC calls seamlessly
+/// fall through to newer tokens (`instances/*.json`, `web.stdout.log`, `LAST-WEB-URL.txt`, `config.dsh_url`, `profile`).
+pub fn collect_live_dsh_launch_candidates(preferred_url: Option<&str>) -> Vec<(u16, String)> {
     let profile = super::env::profile_for("dsh");
+    let cfg = AppConfig::load_or_create();
+    let dsh_home = super::env::resolve_dsh_home(Some(&profile));
+    let mut out: Vec<(u16, String)> = Vec::new();
+
+    let mut push_if_reachable = |raw: &str, timeout_ms: u64| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(parsed) = Url::parse(trimmed) {
+            let port = parsed.port_or_known_default().unwrap_or(3080);
+            let host = parsed.host_str().unwrap_or("127.0.0.1");
+            if (!is_loopback_host(host) || dsh::is_port_listening(port, timeout_ms))
+                && !out.iter().any(|(_, u)| u == trimmed)
+            {
+                out.push((port, trimmed.to_string()));
+            }
+        }
+    };
+
+    // 0. Previously verified working URL in this session
+    if let Ok(guard) = DSH_VERIFIED_LAUNCH_URL
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+    {
+        if let Some((_, ref verified_url)) = *guard {
+            push_if_reachable(verified_url, 180);
+        }
+    }
 
     // 1. Explicit remote/custom endpoint from user's DSH connection profile
     if let Some(ep) = profile
@@ -91,51 +127,74 @@ pub fn resolve_live_dsh_launch_url(preferred_url: Option<&str>) -> Option<(u16, 
         .filter(|s| !s.is_empty())
     {
         let full = attach_token_if_missing(ep, profile.auth_token.as_deref());
-        if let Ok(parsed) = Url::parse(&full) {
-            let port = parsed.port_or_known_default().unwrap_or(3080);
-            let host = parsed.host_str().unwrap_or("127.0.0.1");
-            if !is_loopback_host(host) || dsh::is_port_listening(port, 300) {
-                return Some((port, full));
-            }
+        push_if_reachable(&full, 250);
+    }
+
+    // 2. Live instance JSON records where PID is verified alive (newest mtime first)
+    let all_records = dsh::scan_listening_instance_records(&dsh_home, cfg.preferred_port);
+    for (alive, rec) in &all_records {
+        if *alive {
+            let full = attach_token_if_missing(&rec.launch_url, profile.auth_token.as_deref());
+            push_if_reachable(&full, 180);
         }
     }
 
-    // 2. Caller-provided preferred URL (e.g. from active AppShared connection)
-    if let Some(raw) = preferred_url.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(parsed) = Url::parse(raw) {
-            if let Some(port) = parsed.port_or_known_default() {
-                let host = parsed.host_str().unwrap_or("127.0.0.1");
-                if !is_loopback_host(host) || dsh::is_port_listening(port, 220) {
-                    return Some((port, raw.to_string()));
-                }
-            }
+    // 3. Caller-provided preferred URL IF it carries an explicit `?token=...`
+    if let Some(raw) = preferred_url.map(str::trim).filter(|s| s.contains("token=")) {
+        push_if_reachable(raw, 180);
+    }
+
+    // 4. Latest `dsh web: http://.../?token=...` from `<dsh_home>/web.stdout.log`
+    if let Ok(raw) = std::fs::read_to_string(dsh_home.join("web.stdout.log")) {
+        if let Some(url_str) = dsh::extract_latest_url_from_web_stdout_log(&raw) {
+            let full = attach_token_if_missing(&url_str, profile.auth_token.as_deref());
+            push_if_reachable(&full, 200);
         }
     }
 
-    // 3. Resolved DSH home directory (profile.config_dir -> $DSH_HOME -> ~/.dsh)
-    let dsh_home = super::env::resolve_dsh_home(Some(&profile));
-    let preferred_port = AppConfig::load_or_create().preferred_port;
-
-    if let Some(inst) = dsh::scan_live_instances(&dsh_home, preferred_port) {
-        return Some((inst.port, inst.launch_url));
+    // 5. Instance JSON records whose wrapper PID exited while child node kept port listening
+    for (alive, rec) in &all_records {
+        if !*alive {
+            let full = attach_token_if_missing(&rec.launch_url, profile.auth_token.as_deref());
+            push_if_reachable(&full, 180);
+        }
     }
 
-    let last_web_file = dsh_home.join("LAST-WEB-URL.txt");
-    if let Ok(raw) = std::fs::read_to_string(last_web_file) {
+    // 6. Explicit `config.dsh_url`
+    if let Some(ref custom) = cfg.dsh_url {
+        let full = attach_token_if_missing(custom, profile.auth_token.as_deref());
+        push_if_reachable(&full, 200);
+    }
+
+    // 7. `<dsh_home>/LAST-WEB-URL.txt`
+    if let Ok(raw) = std::fs::read_to_string(dsh_home.join("LAST-WEB-URL.txt")) {
         if let Some(url_str) = dsh::extract_url_from_last_web_txt(&raw) {
             let full = attach_token_if_missing(&url_str, profile.auth_token.as_deref());
-            if let Ok(parsed) = Url::parse(&full) {
-                if let Some(port) = parsed.port_or_known_default() {
-                    let host = parsed.host_str().unwrap_or("127.0.0.1");
-                    if !is_loopback_host(host) || dsh::is_port_listening(port, 250) {
-                        return Some((port, full));
-                    }
-                }
-            }
+            push_if_reachable(&full, 200);
         }
     }
 
-    None
+    // 8. Caller-provided preferred URL without token / bare preferred port (for auth-disabled local dev)
+    if let Some(raw) = preferred_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let full = attach_token_if_missing(raw, profile.auth_token.as_deref());
+        push_if_reachable(&full, 180);
+    }
+    drop(push_if_reachable);
+    if out.is_empty() && dsh::is_port_listening(cfg.preferred_port, 200) {
+        let bare = attach_token_if_missing(
+            &format!("http://127.0.0.1:{}/", cfg.preferred_port),
+            profile.auth_token.as_deref(),
+        );
+        out.push((cfg.preferred_port, bare));
+    }
+
+    out
+}
+
+pub fn resolve_live_dsh_launch_url(preferred_url: Option<&str>) -> Option<(u16, String)> {
+    collect_live_dsh_launch_candidates(preferred_url)
+        .into_iter()
+        .next()
 }
 
 fn parse_origin_and_token(launch_url: &str) -> Result<(String, String), String> {
@@ -169,6 +228,18 @@ pub(crate) fn extract_cookie_header_from_set_cookies(set_cookies: &[String]) -> 
     pairs.join("; ")
 }
 
+pub(crate) fn build_token_exchange_endpoints(origin: &str, token: &str) -> [String; 2] {
+    let encoded_token: String = url::form_urlencoded::byte_serialize(token.as_bytes()).collect();
+    // CRITICAL: `GET /?token=...` MUST come FIRST!
+    // In `@deepseek-ai/dsh-host-authentication-token` (`BrowserAuth`), `GET /?token=...` mints a
+    // durable `version: 1` browser-session cookie accepted by `auth.isAuthenticated()` on all HTTP
+    // `/api/*` RPC routes, whereas `/connect` mints a `version: 2` WebSocket-peer cookie rejected on HTTP `/api/*`.
+    [
+        format!("{origin}/?token={encoded_token}"),
+        format!("{origin}/connect?token={encoded_token}&interactions=none"),
+    ]
+}
+
 fn exchange_token_for_cookie(origin: &str, token: &str) -> Result<String, String> {
     if token.is_empty() {
         return Ok(String::new());
@@ -178,11 +249,7 @@ fn exchange_token_for_cookie(origin: &str, token: &str) -> Result<String, String
         .timeout(Duration::from_secs(4))
         .build();
 
-    let encoded_token: String = url::form_urlencoded::byte_serialize(token.as_bytes()).collect();
-    let candidates = [
-        format!("{origin}/connect?token={encoded_token}&interactions=none"),
-        format!("{origin}/?token={encoded_token}"),
-    ];
+    let candidates = build_token_exchange_endpoints(origin, token);
 
     let mut last_err = String::new();
     for endpoint in candidates {
@@ -311,12 +378,77 @@ fn call_dsh_rpc_with_timeout(
     Err(format!("DSH RPC `{endpoint}` 重试后仍失败"))
 }
 
+fn is_dsh_auth_error(err: &str) -> bool {
+    err.contains("HTTP 401")
+        || err.contains("HTTP 403")
+        || err.contains("鉴权被拒")
+        || err.contains("鉴权失败")
+        || err.contains("缺少 Set-Cookie")
+}
+
 fn call_dsh_rpc(
     launch_url: &str,
     endpoint: &str,
     args: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     call_dsh_rpc_with_timeout(launch_url, endpoint, args, Duration::from_secs(8))
+}
+
+/// Tries all discovered DSH launch URLs in priority order, automatically failing over when an
+/// older discovery file/cache entry returns HTTP 401/403, and caches the working URL once verified.
+fn call_dsh_rpc_smart(
+    preferred_url: Option<&str>,
+    endpoint: &str,
+    args: serde_json::Value,
+) -> Result<(u16, String, serde_json::Value), String> {
+    let candidates = collect_live_dsh_launch_candidates(preferred_url);
+    if candidates.is_empty() {
+        return Err("未检测到运行中的 DeepSeek Harness，请先启动 dsh web".to_string());
+    }
+
+    let mut saw_auth_err = false;
+    let mut last_err = String::new();
+    for (port, candidate_url) in candidates {
+        match call_dsh_rpc_with_timeout(
+            &candidate_url,
+            endpoint,
+            args.clone(),
+            Duration::from_secs(8),
+        ) {
+            Ok(val) => {
+                if let Ok(mut guard) = DSH_VERIFIED_LAUNCH_URL
+                    .get_or_init(|| Mutex::new(None))
+                    .lock()
+                {
+                    *guard = Some((port, candidate_url.clone()));
+                }
+                return Ok((port, candidate_url, val));
+            }
+            Err(err) => {
+                if is_dsh_auth_error(&err) {
+                    saw_auth_err = true;
+                    last_err = err;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    if saw_auth_err {
+        if let Ok(mut guard) = DSH_VERIFIED_LAUNCH_URL
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+        {
+            *guard = None;
+        }
+        return Err(
+            "DSH 登录令牌已失效 (HTTP 401)：请重启一次 dsh web 自动同步新令牌，或在「连接/环境」粘贴带 ?token= 的完整链接"
+                .to_string(),
+        );
+    }
+
+    Err(last_err)
 }
 
 fn read_projection_value<'a>(proj: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
@@ -425,22 +557,16 @@ pub(crate) fn parse_dsh_catalog_from_session_list(
 }
 
 pub fn load_dsh_catalog(preferred_url: Option<&str>) -> ExternalHarnessCatalog {
-    let Some((port, launch_url)) = resolve_live_dsh_launch_url(preferred_url) else {
-        return ExternalHarnessCatalog {
-            harness: "dsh".to_string(),
-            available: false,
-            exe_path: None,
-            groups: Vec::new(),
-            error: Some("未检测到运行中的 DeepSeek Harness，请先启动 dsh web".to_string()),
-        };
-    };
+    let fallback_port = collect_live_dsh_launch_candidates(preferred_url)
+        .first()
+        .map(|(p, _)| *p);
 
-    match call_dsh_rpc(
-        &launch_url,
+    match call_dsh_rpc_smart(
+        preferred_url,
         "session/list",
         serde_json::json!({ "_request": {} }),
     ) {
-        Ok(val) => ExternalHarnessCatalog {
+        Ok((port, _url, val)) => ExternalHarnessCatalog {
             harness: "dsh".to_string(),
             available: true,
             exe_path: Some(format!("http://127.0.0.1:{port}")),
@@ -450,7 +576,7 @@ pub fn load_dsh_catalog(preferred_url: Option<&str>) -> ExternalHarnessCatalog {
         Err(err) => ExternalHarnessCatalog {
             harness: "dsh".to_string(),
             available: false,
-            exe_path: Some(format!("http://127.0.0.1:{port}")),
+            exe_path: fallback_port.map(|p| format!("http://127.0.0.1:{p}")),
             groups: Vec::new(),
             error: Some(err),
         },
@@ -700,26 +826,29 @@ pub(crate) fn parse_dsh_options_from_catalogs(
 }
 
 pub fn load_dsh_composer_options(preferred_url: Option<&str>) -> HarnessComposerOptions {
-    let Some((_port, launch_url)) = resolve_live_dsh_launch_url(preferred_url) else {
-        return HarnessComposerOptions {
-            harness: "dsh".to_string(),
-            models: Vec::new(),
-            efforts: Vec::new(),
-            modes: Vec::new(),
-            plugins: Vec::new(),
-            actions: Vec::new(),
-            default_model: String::new(),
-            default_effort: String::new(),
-            default_mode: String::new(),
-            model_meta: HashMap::new(),
-            connected: false,
-            source_note: "未检测到运行中的 DeepSeek Harness，请先启动 dsh web".to_string(),
-        };
+    let mut last_err = String::new();
+    let (verified_url, model_catalog) = match call_dsh_rpc_smart(
+        preferred_url,
+        "session/modelCatalog",
+        serde_json::json!({}),
+    ) {
+        Ok((_p, url, val)) => (Some(url), Some(val)),
+        Err(e) => {
+            last_err = e;
+            (None, None)
+        }
     };
 
-    let model_catalog = call_dsh_rpc(&launch_url, "session/modelCatalog", serde_json::json!({})).ok();
-    let perm_catalog =
-        call_dsh_rpc(&launch_url, "permissionPresets/catalog", serde_json::json!({})).ok();
+    let perm_catalog = match verified_url.as_deref() {
+        Some(url) => call_dsh_rpc(url, "permissionPresets/catalog", serde_json::json!({})).ok(),
+        None => call_dsh_rpc_smart(
+            preferred_url,
+            "permissionPresets/catalog",
+            serde_json::json!({}),
+        )
+        .map(|(_, _, v)| v)
+        .ok(),
+    };
 
     if model_catalog.is_none() && perm_catalog.is_none() {
         return HarnessComposerOptions {
@@ -734,7 +863,11 @@ pub fn load_dsh_composer_options(preferred_url: Option<&str>) -> HarnessComposer
             default_mode: String::new(),
             model_meta: HashMap::new(),
             connected: false,
-            source_note: "已发现 DSH 端口，但鉴权或读取目录失败，请重启 DSH 或重新刷新".to_string(),
+            source_note: if last_err.is_empty() {
+                "已发现 DSH 端口，但鉴权或读取目录失败，请重启 dsh web 或重新刷新".to_string()
+            } else {
+                last_err
+            },
         };
     }
 
@@ -827,11 +960,8 @@ pub fn load_dsh_messages(preferred_url: Option<&str>, session_id: &str) -> Vec<E
     if sid.is_empty() || sid == "__new__" {
         return Vec::new();
     }
-    let Some((_port, launch_url)) = resolve_live_dsh_launch_url(preferred_url) else {
-        return Vec::new();
-    };
-    let Ok(val) = call_dsh_rpc(
-        &launch_url,
+    let Ok((_port, _url, val)) = call_dsh_rpc_smart(
+        preferred_url,
         "session/events",
         serde_json::json!({
             "request": {
@@ -911,7 +1041,7 @@ pub fn load_dsh_session_state(preferred_url: Option<&str>, session_id: &str) -> 
             ..Default::default()
         };
     }
-    let Some((_port, launch_url)) = resolve_live_dsh_launch_url(preferred_url) else {
+    if collect_live_dsh_launch_candidates(preferred_url).is_empty() {
         return HarnessSessionState {
             harness: "dsh".to_string(),
             session_id: sid.to_string(),
@@ -919,14 +1049,14 @@ pub fn load_dsh_session_state(preferred_url: Option<&str>, session_id: &str) -> 
             source_note: "未连接到 DeepSeek Harness".to_string(),
             ..Default::default()
         };
-    };
+    }
 
-    match call_dsh_rpc(
-        &launch_url,
+    match call_dsh_rpc_smart(
+        preferred_url,
         "session/projections",
         serde_json::json!({ "request": { "sessionId": sid } }),
     ) {
-        Ok(val) if !val.is_null() => parse_dsh_session_state_from_projections(sid, &val),
+        Ok((_p, _url, val)) if !val.is_null() => parse_dsh_session_state_from_projections(sid, &val),
         _ => HarnessSessionState {
             harness: "dsh".to_string(),
             session_id: sid.to_string(),
@@ -955,9 +1085,9 @@ pub fn sync_dsh_prefs(
     effort: Option<&str>,
     mode: Option<&str>,
 ) -> Result<HarnessSessionState, String> {
-    let Some((_port, launch_url)) = resolve_live_dsh_launch_url(preferred_url) else {
+    if collect_live_dsh_launch_candidates(preferred_url).is_empty() {
         return Err("未检测到运行中的 DeepSeek Harness，无法同步设置".to_string());
-    };
+    }
     let sid = session_id
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "__new__");
@@ -986,14 +1116,14 @@ pub fn sync_dsh_prefs(
             if let Some(eff) = effort.map(str::trim).filter(|s| !s.is_empty()) {
                 req["reasoningEffort"] = serde_json::json!(eff);
             }
-            call_dsh_rpc(&launch_url, "session/selectModel", serde_json::json!({ "request": req }))?;
+            call_dsh_rpc_smart(preferred_url, "session/selectModel", serde_json::json!({ "request": req }))?;
             synced_parts.push("模型/思考等级");
         }
     }
 
     if let Some(preset) = mode.map(str::trim).filter(|s| !s.is_empty()) {
-        call_dsh_rpc(
-            &launch_url,
+        call_dsh_rpc_smart(
+            preferred_url,
             "permissionPresets/set",
             serde_json::json!({
                 "request": {
@@ -1017,11 +1147,8 @@ pub fn create_dsh_workspace(preferred_url: Option<&str>, path: &str) -> Result<S
     if trimmed.is_empty() {
         return Err("工作区路径不能为空".to_string());
     }
-    let Some((_port, launch_url)) = resolve_live_dsh_launch_url(preferred_url) else {
-        return Err("未检测到运行中的 DeepSeek Harness".to_string());
-    };
-    let val = call_dsh_rpc(
-        &launch_url,
+    let (_port, _url, val) = call_dsh_rpc_smart(
+        preferred_url,
         "workspace/create",
         serde_json::json!({ "request": { "path": trimmed } }),
     )?;
@@ -1037,15 +1164,12 @@ pub fn create_dsh_session(
     preferred_url: Option<&str>,
     cwd: Option<&str>,
 ) -> Result<String, String> {
-    let Some((_port, launch_url)) = resolve_live_dsh_launch_url(preferred_url) else {
-        return Err("未检测到运行中的 DeepSeek Harness".to_string());
-    };
     let req = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
         Some(dir) => serde_json::json!({ "cwd": dir }),
         None => serde_json::json!({}),
     };
-    let val = call_dsh_rpc(
-        &launch_url,
+    let (_port, _url, val) = call_dsh_rpc_smart(
+        preferred_url,
         "session/create",
         serde_json::json!({ "request": req }),
     )?;
@@ -1073,8 +1197,8 @@ pub fn cancel_dsh_turn(turn_id: &str) -> bool {
     if !sid.is_empty() {
         let launch_url = active.launch_url.clone();
         std::thread::spawn(move || {
-            let _ = call_dsh_rpc(
-                &launch_url,
+            let _ = call_dsh_rpc_smart(
+                Some(&launch_url),
                 "session/cancel",
                 serde_json::json!({ "request": { "sessionId": sid } }),
             );
@@ -1096,9 +1220,12 @@ pub fn start_dsh_turn(
     attachments: Vec<TurnAttachment>,
     prompt: String,
 ) -> Result<(), String> {
-    let Some((_port, launch_url)) = resolve_live_dsh_launch_url(preferred_url.as_deref()) else {
-        return Err("未检测到运行中的 DeepSeek Harness，请先启动 dsh web".to_string());
-    };
+    // Verify/failover across all candidate tokens upfront so streaming uses an authenticated URL!
+    let (_port, launch_url, _) = call_dsh_rpc_smart(
+        preferred_url.as_deref(),
+        "session/list",
+        serde_json::json!({ "_request": {} }),
+    )?;
     let (origin, _) = parse_origin_and_token(&launch_url)?;
 
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -1365,7 +1492,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_cookie_pairs_from_set_cookie_headers() {
+    fn extracts_cookie_pairs_from_set_cookie_headers_and_prioritizes_v1_root_token_exchange() {
         let headers = vec![
             "dsh_sess_abc=token123.sig; Path=/; HttpOnly; SameSite=Lax".to_string(),
             "dsh_old=; Max-Age=0; Path=/".to_string(),
@@ -1373,6 +1500,16 @@ mod tests {
         assert_eq!(
             extract_cookie_header_from_set_cookies(&headers),
             "dsh_sess_abc=token123.sig"
+        );
+
+        let endpoints = build_token_exchange_endpoints("http://127.0.0.1:3080", "SAN_gAsn+1");
+        assert_eq!(
+            endpoints[0],
+            "http://127.0.0.1:3080/?token=SAN_gAsn%2B1"
+        );
+        assert_eq!(
+            endpoints[1],
+            "http://127.0.0.1:3080/connect?token=SAN_gAsn%2B1&interactions=none"
         );
     }
 

@@ -83,7 +83,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<TrayHandles> {
     let toggle_item = MenuItem::with_id(
         app,
         "toggle",
-        "显示 / 隐藏 Anything-to-Prompt (双击 Ctrl 唤出 · 单击退出 · 长按选区)",
+        "显示 / 隐藏 Anything-to-Prompt (双击 Ctrl 唤出 · 双击不松选区 · 单击收起)",
         true,
         None::<&str>,
     )?;

@@ -247,8 +247,10 @@ export function DesktopBarApp() {
   const interactingRef = useRef<boolean>(interacting);
   const draggingRef = useRef<boolean>(false);
   const selectionRef = useRef<CommandSelection>(selection);
+  const liveCatalogRef = useRef(liveCatalog);
+  const lastLifecycleSeqRef = useRef<number>(0);
   const syncTimerRef = useRef<number | undefined>(undefined);
-  const lastHitSignatureRef = useRef<string>("");
+  const lastHitSignatureRef = useRef<string>("__init__");
   const pickSeqRef = useRef<number>(1);
   const leaveFallbackTimerRef = useRef<number | undefined>(undefined);
 
@@ -258,6 +260,7 @@ export function DesktopBarApp() {
   pinnedRef.current = pinned;
   interactingRef.current = interacting;
   selectionRef.current = selection;
+  liveCatalogRef.current = liveCatalog;
 
   // Enable transparent desktop root CSS
   useEffect(() => {
@@ -315,7 +318,7 @@ export function DesktopBarApp() {
     selection.harness,
   ]);
 
-  // Sync bar visibility state back to Rust so Ctrl hook knows whether Single-Ctrl should close vs Double-Ctrl should open
+  // Sync bar visibility AND pinned state back to Rust so Ctrl hook & Z-order topmost guard stay 100% in sync.
   // Also blur any focused input when collapsing so stale DOM focus never blocks subsequent pure hover-peek retract.
   useEffect(() => {
     if (!expanded && typeof document !== "undefined") {
@@ -323,8 +326,8 @@ export function DesktopBarApp() {
       if (ae && typeof ae.blur === "function") ae.blur();
     }
     if (!tauriMode) return;
-    void setBarVisibilityState(expanded);
-  }, [expanded, tauriMode]);
+    void setBarVisibilityState(expanded, pinned);
+  }, [expanded, pinned, tauriMode]);
 
   // Query real Windows monitor / taskbar metrics on mount
   useEffect(() => {
@@ -571,28 +574,36 @@ export function DesktopBarApp() {
     }, 55);
   }, []);
 
-  // Listen to native Rust lifecycle events (Double-Ctrl, Single-Ctrl, OutsideClick, PickCaptured, CursorLeft, Tray)
+  // Listen to native Rust lifecycle events via synchronous window.__ATP_LIFECYCLE__ (zero subscription race,
+  // zero teardown on catalog refresh) + Tauri event bridge for external harness notifications.
   useEffect(() => {
     if (!tauriMode) return;
     let disposed = false;
     const unsubs: (() => void)[] = [];
 
-    const bind = async () => {
-      unsubs.push(
-        await listenTauriEvent("atp:double-ctrl", () => {
+    const handleLifecycleAction = (
+      action: string,
+      rawPayload?: unknown,
+      seq?: number,
+    ) => {
+      if (typeof seq === "number" && seq > 0) {
+        if (seq <= lastLifecycleSeqRef.current) return;
+        lastLifecycleSeqRef.current = seq;
+      }
+
+      switch (action) {
+        case "double-ctrl": {
           if (leaveFallbackTimerRef.current) {
             window.clearTimeout(leaveFallbackTimerRef.current);
             leaveFallbackTimerRef.current = undefined;
           }
-          // Legacy BarStateMachine::DoubleCtrlOpen parity: ALWAYS open & lock open (never toggle closed on Double-Ctrl!)
+          // ALWAYS open, lock open & bring to foreground (never toggle closed on Double-Ctrl!)
           setExpanded(true);
           setLockedOpen(true);
           focusComposerSoon();
-        }),
-      );
-
-      unsubs.push(
-        await listenTauriEvent("atp:tray-toggle", () => {
+          break;
+        }
+        case "tray-toggle": {
           if (leaveFallbackTimerRef.current) {
             window.clearTimeout(leaveFallbackTimerRef.current);
             leaveFallbackTimerRef.current = undefined;
@@ -603,29 +614,17 @@ export function DesktopBarApp() {
             if (next) focusComposerSoon();
             return next;
           });
-        }),
-      );
-
-      unsubs.push(
-        await listenTauriEvent("atp:single-ctrl", () => {
+          break;
+        }
+        case "single-ctrl":
+        case "outside-click": {
           if (pinnedRef.current || draggingRef.current) return;
           setLockedOpen(false);
           setExpanded(false);
-        }),
-      );
-
-      unsubs.push(
-        await listenTauriEvent("atp:outside-click", () => {
-          if (pinnedRef.current || draggingRef.current) return;
-          setLockedOpen(false);
-          setExpanded(false);
-        }),
-      );
-
-      unsubs.push(
-        await listenTauriEvent("atp:cursor-left", () => {
-          // Legacy BarStateMachine::DockAutoCollapseIfUnlocked parity:
-          // NEVER retract on mouse leave when summoned / clicked / docked-after-drag (lockedOpen=true)!
+          break;
+        }
+        case "cursor-left": {
+          // NEVER retract on mouse leave when floating, pinned, or lockedOpen (summoned/clicked/docked)!
           if (
             edgeRef.current === "floating" ||
             !expandedRef.current ||
@@ -652,37 +651,32 @@ export function DesktopBarApp() {
               setExpanded(false);
             }
           }, DEFAULT_MOTION_PARAMS.leaveRetractDelayMs);
-        }),
-      );
-
-      unsubs.push(
-        await listenTauriEvent<PickCapturedPayload>(
-          "atp:pick-captured",
-          (payload) => {
-            if (!payload || !payload.title) return;
-            pickSeqRef.current += 1;
-            const accentPalette = ["#2563EB", "#D97706", "#059669", "#7C3AED"];
-            const item: PickAttachment = {
-              id: payload.id || `pick-${Date.now()}-${pickSeqRef.current}`,
-              title: payload.title,
-              appName: payload.appName || "屏幕拾取",
-              kind: payload.kind || "region",
-              resolution: payload.resolution || "已截取",
-              accentColor:
-                accentPalette[pickSeqRef.current % accentPalette.length],
-              imagePaths: payload.imagePaths ?? [],
-              promptText: payload.promptText,
-            };
-            setPicks((prev) => [...prev, item]);
-            setExpanded(true);
-            setLockedOpen(true);
-            focusComposerSoon();
-          },
-        ),
-      );
-
-      unsubs.push(
-        await listenTauriEvent<{ edge: string }>("atp:dock-edge", (p) => {
+          break;
+        }
+        case "pick-captured": {
+          const payload = rawPayload as PickCapturedPayload | undefined;
+          if (!payload || !payload.title) return;
+          pickSeqRef.current += 1;
+          const accentPalette = ["#2563EB", "#D97706", "#059669", "#7C3AED"];
+          const item: PickAttachment = {
+            id: payload.id || `pick-${Date.now()}-${pickSeqRef.current}`,
+            title: payload.title,
+            appName: payload.appName || "屏幕拾取",
+            kind: payload.kind || "region",
+            resolution: payload.resolution || "已截取",
+            accentColor:
+              accentPalette[pickSeqRef.current % accentPalette.length],
+            imagePaths: payload.imagePaths ?? [],
+            promptText: payload.promptText,
+          };
+          setPicks((prev) => [...prev, item]);
+          setExpanded(true);
+          setLockedOpen(true);
+          focusComposerSoon();
+          break;
+        }
+        case "dock-edge": {
+          const p = rawPayload as { edge?: string } | undefined;
           const raw = (p?.edge || "").toLowerCase();
           const mapped: DockEdge =
             raw === "top" ||
@@ -698,19 +692,45 @@ export function DesktopBarApp() {
             setLockedOpen(true);
             return curOri;
           });
-        }),
-      );
-
-      unsubs.push(
-        await listenTauriEvent<{ harness: string }>("atp:active-harness", (p) => {
+          break;
+        }
+        case "active-harness": {
+          const p = rawPayload as { harness?: string } | undefined;
           if (!p?.harness) return;
           const hid = fromBackendHarness(p.harness);
           setSelection((prev) =>
-            prev.harness === hid ? prev : makeDefaultSelection(hid, liveCatalog),
+            prev.harness === hid
+              ? prev
+              : makeDefaultSelection(hid, liveCatalogRef.current),
           );
-        }),
-      );
+          break;
+        }
+      }
+    };
 
+    const syncReceiver = (msg: {
+      seq?: number;
+      action: string;
+      payload?: unknown;
+    }) => {
+      if (!msg || typeof msg.action !== "string") return;
+      handleLifecycleAction(msg.action, msg.payload, msg.seq);
+    };
+
+    window.__ATP_LIFECYCLE__ = syncReceiver;
+    if (Array.isArray(window.__ATP_PENDING_LIFECYCLE__)) {
+      const queued = window.__ATP_PENDING_LIFECYCLE__.splice(0);
+      for (const item of queued) {
+        syncReceiver(item);
+      }
+    }
+
+    const bind = async () => {
+      unsubs.push(
+        await listenTauriEvent<{ harness: string }>("atp:active-harness", (p) =>
+          handleLifecycleAction("active-harness", p),
+        ),
+      );
       if (disposed) {
         unsubs.forEach((u) => u());
       }
@@ -719,12 +739,15 @@ export function DesktopBarApp() {
     void bind();
     return () => {
       disposed = true;
+      if (window.__ATP_LIFECYCLE__ === syncReceiver) {
+        delete window.__ATP_LIFECYCLE__;
+      }
       if (leaveFallbackTimerRef.current) {
         window.clearTimeout(leaveFallbackTimerRef.current);
       }
       unsubs.forEach((u) => u());
     };
-  }, [focusComposerSoon, liveCatalog, tauriMode]);
+  }, [focusComposerSoon, tauriMode]);
 
   // Report live interactive hit rects to Rust 60Hz click-through controller
   const reportHitRectsNow = useCallback(() => {
@@ -737,7 +760,6 @@ export function DesktopBarApp() {
       const cs = window.getComputedStyle(el);
       if (cs.display === "none" || cs.visibility === "hidden") return;
       if (cs.pointerEvents === "none") return;
-      if (parseFloat(cs.opacity || "1") < 0.02) return;
 
       const r = el.getBoundingClientRect();
       if (r.width < 2 || r.height < 2) return;
@@ -797,6 +819,7 @@ export function DesktopBarApp() {
     }
 
     window.addEventListener("resize", schedule);
+    window.addEventListener("transitionend", schedule, true);
     return () => {
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       window.clearTimeout(t1);
@@ -805,6 +828,7 @@ export function DesktopBarApp() {
       mo.disconnect();
       ro.disconnect();
       window.removeEventListener("resize", schedule);
+      window.removeEventListener("transitionend", schedule, true);
     };
   }, [
     tauriMode,
@@ -851,9 +875,31 @@ export function DesktopBarApp() {
     [focusComposerSoon],
   );
 
-  const handleRetract = useCallback((_reason: TriggerReason) => {
+  const handleRetract = useCallback((reason: TriggerReason) => {
+    if (
+      (reason === "leave-retract" || reason === "blur-dismiss") &&
+      (pinnedRef.current || lockedOpenRef.current || draggingRef.current)
+    ) {
+      return;
+    }
+    if (pinnedRef.current) return;
     setLockedOpen(false);
     setExpanded(false);
+  }, []);
+
+  const handleTogglePin = useCallback(() => {
+    if (leaveFallbackTimerRef.current) {
+      window.clearTimeout(leaveFallbackTimerRef.current);
+      leaveFallbackTimerRef.current = undefined;
+    }
+    setPinned((prev) => {
+      const next = !prev;
+      if (next) {
+        setExpanded(true);
+        setLockedOpen(true);
+      }
+      return next;
+    });
   }, []);
 
   const handleLockOpen = useCallback(() => {
@@ -1327,7 +1373,7 @@ export function DesktopBarApp() {
               onAddPick={handleAddPick}
               onRemovePick={handleRemovePick}
               onClearPicks={handleClearPicks}
-              onTogglePin={() => setPinned((v) => !v)}
+              onTogglePin={handleTogglePin}
               onSwitchOrientation={handleSwitchOrientation}
               onClearThread={handleClearThread}
               onInteractChange={setInteracting}
@@ -1364,9 +1410,14 @@ export function DesktopBarApp() {
               onAddPick={handleAddPick}
               onRemovePick={handleRemovePick}
               onClearPicks={handleClearPicks}
-              onTogglePin={() => setPinned((v) => !v)}
+              onTogglePin={handleTogglePin}
               onSwitchOrientation={handleSwitchOrientation}
               onClearThread={handleClearThread}
+              onDismiss={() => {
+                setPinned(false);
+                setLockedOpen(false);
+                setExpanded(false);
+              }}
               onInteractChange={setInteracting}
               verticalHeightClass="h-[540px]"
             />

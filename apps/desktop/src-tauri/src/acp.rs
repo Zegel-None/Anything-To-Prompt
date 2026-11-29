@@ -1037,7 +1037,7 @@ pub fn probe_acp_options_via_command(
 ) -> Option<HarnessComposerOptions> {
     if let Ok(cache) = caps_cache().lock() {
         if let Some((ts, caps)) = cache.get(cache_key) {
-            if ts.elapsed() < Duration::from_secs(300) && (!caps.models.is_empty() || !caps.agent_name.is_empty()) {
+            if ts.elapsed() < Duration::from_secs(300) && !caps.models.is_empty() {
                 return Some(HarnessComposerOptions {
                     harness: harness_id.to_string(),
                     models: caps.models.clone(),
@@ -1110,7 +1110,10 @@ pub fn probe_acp_options_via_command(
 
     while Instant::now() < deadline {
         let remain = deadline.saturating_duration_since(Instant::now());
-        let Ok(line) = rx.recv_timeout(remain.min(Duration::from_millis(500))) else {
+        if remain.is_zero() {
+            break;
+        }
+        let Ok(line) = rx.recv_timeout(remain) else {
             break;
         };
         let trimmed = line.trim();
@@ -1174,8 +1177,11 @@ pub fn probe_acp_options_via_command(
         return None;
     }
 
-    if let Ok(mut cache) = caps_cache().lock() {
-        cache.insert(cache_key.to_string(), (Instant::now(), probed.clone()));
+    // Only cache when non-empty models were discovered so transient/partial probes never poison the 5-min cache
+    if !probed.models.is_empty() {
+        if let Ok(mut cache) = caps_cache().lock() {
+            cache.insert(cache_key.to_string(), (Instant::now(), probed.clone()));
+        }
     }
 
     Some(HarnessComposerOptions {
