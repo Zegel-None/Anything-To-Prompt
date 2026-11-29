@@ -5,7 +5,7 @@ pub fn load_external_messages(harness: HarnessKind, session_id: &str) -> Vec<Ext
         return Vec::new();
     }
     match harness {
-        HarnessKind::Dsh => Vec::new(),
+        HarnessKind::Dsh => dsh_api::load_dsh_messages(None, session_id),
         HarnessKind::Antigravity => load_antigravity_transcript(session_id),
         HarnessKind::Codex => load_codex_transcript(session_id),
         HarnessKind::ClaudeCode => load_claude_code_transcript(session_id),
@@ -92,18 +92,19 @@ pub fn parse_antigravity_transcript_lines(raw: &str) -> Vec<ExternalChatMessage>
 }
 
 pub(super) fn load_antigravity_transcript(session_id: &str) -> Vec<ExternalChatMessage> {
-    let Some(home) = dirs::home_dir() else {
+    let profile = env::profile_for("antigravity");
+    let Some(gemini_dir) = env::resolve_antigravity_gemini_dir(Some(&profile)) else {
         return Vec::new();
     };
     let candidates = [
-        home.join(".gemini")
+        gemini_dir
             .join("antigravity")
             .join("brain")
             .join(session_id)
             .join(".system_generated")
             .join("logs")
             .join("transcript.jsonl"),
-        home.join(".gemini")
+        gemini_dir
             .join("antigravity-cli")
             .join("brain")
             .join(session_id)
@@ -175,10 +176,11 @@ pub fn parse_codex_rollout_lines(raw: &str) -> Vec<ExternalChatMessage> {
 }
 
 pub(super) fn load_codex_transcript(session_id: &str) -> Vec<ExternalChatMessage> {
-    let Some(home) = dirs::home_dir() else {
+    let profile = env::profile_for("codex");
+    let Some(codex_dir) = env::resolve_codex_home(Some(&profile)) else {
         return Vec::new();
     };
-    let db_path = home.join(".codex").join("state_5.sqlite");
+    let db_path = codex_dir.join("state_5.sqlite");
     let Some(conn) = open_sqlite_readonly(&db_path) else {
         return Vec::new();
     };
@@ -274,10 +276,19 @@ pub fn parse_claude_code_transcript_lines(raw: &str) -> Vec<ExternalChatMessage>
 }
 
 pub(super) fn load_claude_code_transcript(session_id: &str) -> Vec<ExternalChatMessage> {
-    let Some(home) = dirs::home_dir() else {
+    let profile = env::profile_for("claude_code");
+    let claude_dir_opt = env::resolve_claude_home(Some(&profile));
+    if matches!(profile.effective_mode(), "docker" | "wsl" | "ssh")
+        && !claude_dir_opt
+            .as_ref()
+            .is_some_and(|d| d.join("projects").is_dir())
+    {
+        return remote::load_claude_remote_transcript(&profile, session_id);
+    }
+    let Some(claude_dir) = claude_dir_opt else {
         return Vec::new();
     };
-    let projects_root = home.join(".claude").join("projects");
+    let projects_root = claude_dir.join("projects");
     let target_name = format!("{}.jsonl", session_id.trim());
     let Ok(proj_dirs) = fs::read_dir(&projects_root) else {
         return Vec::new();
@@ -397,19 +408,19 @@ pub fn load_session_stats(kind: HarnessKind, session_id: &str) -> HarnessSession
             "当前为全新对话，尚未产生会话 Token 消耗记录。",
         );
     }
-    let Some(home) = dirs::home_dir() else {
-        return empty(kind.as_str(), "无法定位本地会话存储目录。");
-    };
     match kind {
         HarnessKind::ClaudeCode => {
-            let projects_root = home.join(".claude").join("projects");
-            let target_name = format!("{sid}.jsonl");
-            if let Ok(proj_dirs) = fs::read_dir(&projects_root) {
-                for proj in proj_dirs.flatten() {
-                    let candidate = proj.path().join(&target_name);
-                    if candidate.is_file() {
-                        if let Ok(raw) = fs::read_to_string(&candidate) {
-                            return parse_claude_session_stats_lines(sid, &raw);
+            let profile = env::profile_for("claude_code");
+            if let Some(claude_dir) = env::resolve_claude_home(Some(&profile)) {
+                let projects_root = claude_dir.join("projects");
+                let target_name = format!("{sid}.jsonl");
+                if let Ok(proj_dirs) = fs::read_dir(&projects_root) {
+                    for proj in proj_dirs.flatten() {
+                        let candidate = proj.path().join(&target_name);
+                        if candidate.is_file() {
+                            if let Ok(raw) = fs::read_to_string(&candidate) {
+                                return parse_claude_session_stats_lines(sid, &raw);
+                            }
                         }
                     }
                 }
@@ -417,8 +428,10 @@ pub fn load_session_stats(kind: HarnessKind, session_id: &str) -> HarnessSession
             empty("claude_code", "未找到该 Claude Code 会话的本地 JSONL 用量日志。")
         }
         HarnessKind::Codex => {
-            let db_path = home.join(".codex").join("state_5.sqlite");
-            if let Some(conn) = open_sqlite_readonly(&db_path) {
+            let profile = env::profile_for("codex");
+            if let Some(codex_dir) = env::resolve_codex_home(Some(&profile)) {
+                let db_path = codex_dir.join("state_5.sqlite");
+                if let Some(conn) = open_sqlite_readonly(&db_path) {
                 if let Ok((tokens, provider)) = conn.query_row(
                     "SELECT COALESCE(tokens_used, 0), COALESCE(model_provider, 'openai') FROM threads WHERE id = ?1 LIMIT 1",
                     [sid],
@@ -444,6 +457,7 @@ pub fn load_session_stats(kind: HarnessKind, session_id: &str) -> HarnessSession
                         ),
                     };
                 }
+            }
             }
             empty("codex", "未找到该 Codex 会话的本地统计记录。")
         }
@@ -625,8 +639,11 @@ pub(super) fn map_codex_agent_mode_str(raw: &str) -> Option<String> {
 /// Strictly read-only lookup of Codex Desktop 26.1120's live permission selection from
 /// `~/.codex/.codex-global-state.sqlite` (`heartbeat-thread-permissions-by-id` ->
 /// `permission-selection-by-host-id:local` -> `agent-mode-by-host-id`).
-pub(super) fn read_codex_global_state_permission_mode(home: &Path, sid: &str) -> Option<String> {
-    let gs_db = home.join(".codex").join(".codex-global-state.sqlite");
+pub(super) fn read_codex_global_state_permission_mode_in_dir(
+    codex_dir: &Path,
+    sid: &str,
+) -> Option<String> {
+    let gs_db = codex_dir.join(".codex-global-state.sqlite");
     let conn = open_sqlite_readonly(&gs_db)?;
 
     if !sid.is_empty() {
@@ -832,23 +849,27 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
         session_id: sid.to_string(),
         ..Default::default()
     };
-    if kind == HarnessKind::Dsh || (sid.is_empty() && kind != HarnessKind::Codex) {
+    if kind == HarnessKind::Dsh {
+        return dsh_api::load_dsh_session_state(None, sid);
+    }
+    if sid.is_empty() && kind != HarnessKind::Codex {
         return out;
     }
-    let Some(home) = dirs::home_dir() else {
-        return out;
-    };
 
     match kind {
         HarnessKind::Codex => {
-            let cfg = read_codex_config_values(&home);
+            let profile = env::profile_for("codex");
+            let Some(codex_dir) = env::resolve_codex_home(Some(&profile)) else {
+                return out;
+            };
+            let cfg = remote::read_codex_config_values_in_dir(&codex_dir);
             let mut db_model = None;
             let mut db_effort = None;
             let mut db_approval = None;
             let mut db_sandbox = None;
             let mut rollout_path = None;
             if !sid.is_empty() {
-                let db_path = home.join(".codex").join("state_5.sqlite");
+                let db_path = codex_dir.join("state_5.sqlite");
                 if let Some(conn) = open_sqlite_readonly(&db_path) {
                     if let Ok((m, e, ap, sb, rp)) = conn.query_row(
                         "SELECT COALESCE(model, ''), COALESCE(reasoning_effort, ''), \
@@ -895,7 +916,7 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
                     db_approval.as_deref(),
                     db_sandbox.as_deref(),
                 );
-            let gs_mode = read_codex_global_state_permission_mode(&home, sid);
+            let gs_mode = read_codex_global_state_permission_mode_in_dir(&codex_dir, sid);
             let cfg_mode = map_codex_permission_mode(
                 cfg.approval_policy.as_deref(),
                 cfg.sandbox_mode.as_deref(),
@@ -921,7 +942,11 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
             }
         }
         HarnessKind::ClaudeCode => {
-            let projects_root = home.join(".claude").join("projects");
+            let profile = env::profile_for("claude_code");
+            let Some(claude_dir) = env::resolve_claude_home(Some(&profile)) else {
+                return out;
+            };
+            let projects_root = claude_dir.join("projects");
             let target_name = format!("{sid}.jsonl");
             if let Ok(proj_dirs) = fs::read_dir(&projects_root) {
                 for proj in proj_dirs.flatten() {
@@ -936,7 +961,6 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
                     }
                 }
             }
-            let claude_dir = home.join(".claude");
             for file_name in ["settings.local.json", "settings.json"] {
                 let Ok(text) = fs::read_to_string(claude_dir.join(file_name)) else {
                     continue;
@@ -972,44 +996,44 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
                 }
             }
             if out.model.is_some() || out.effort.is_some() || out.mode.is_some() {
-                out.source_note = "已同步 Claude Code 当前对话（发消息时生效并同步回对话）".to_string();
+                out.source_note = "已实时同步 Claude Code settings.json 与当前对话".to_string();
             }
         }
         HarnessKind::Antigravity => {
-            // Official `agy acp` natively supports `session/resume` + `session/set_model` + `session/set_mode`
-            // on ALL Antigravity conversations (both Desktop and CLI), so model & mode are fully editable!
             out.read_only_in_desktop = false;
-            let anno_path = home
-                .join(".gemini")
-                .join("antigravity")
-                .join("annotations")
-                .join(format!("{sid}.pbtxt"));
-            if let Ok(pbtxt) = fs::read_to_string(&anno_path) {
-                out.mode = parse_antigravity_permission_preset(&pbtxt);
-            }
-            let transcript_candidates = [
-                home.join(".gemini")
+            let profile = env::profile_for("antigravity");
+            if let Some(gemini_dir) = env::resolve_antigravity_gemini_dir(Some(&profile)) {
+                let anno_path = gemini_dir
                     .join("antigravity")
-                    .join("brain")
-                    .join(sid)
-                    .join(".system_generated")
-                    .join("logs")
-                    .join("transcript.jsonl"),
-                home.join(".gemini")
-                    .join("antigravity-cli")
-                    .join("brain")
-                    .join(sid)
-                    .join(".system_generated")
-                    .join("logs")
-                    .join("transcript.jsonl"),
-            ];
-            for tp in transcript_candidates {
-                if let Some(raw_tail) = read_file_tail_utf8(&tp, 131_072) {
-                    if let Some(raw_model) = parse_antigravity_latest_model_from_transcript(&raw_tail) {
-                        let (canon_model, eff) = parse_antigravity_model_and_effort(&raw_model);
-                        out.model = canon_model;
-                        out.effort = eff;
-                        break;
+                    .join("annotations")
+                    .join(format!("{sid}.pbtxt"));
+                if let Ok(pbtxt) = fs::read_to_string(&anno_path) {
+                    out.mode = parse_antigravity_permission_preset(&pbtxt);
+                }
+                let transcript_candidates = [
+                    gemini_dir
+                        .join("antigravity")
+                        .join("brain")
+                        .join(sid)
+                        .join(".system_generated")
+                        .join("logs")
+                        .join("transcript.jsonl"),
+                    gemini_dir
+                        .join("antigravity-cli")
+                        .join("brain")
+                        .join(sid)
+                        .join(".system_generated")
+                        .join("logs")
+                        .join("transcript.jsonl"),
+                ];
+                for tp in transcript_candidates {
+                    if let Some(raw_tail) = read_file_tail_utf8(&tp, 131_072) {
+                        if let Some(raw_model) = parse_antigravity_latest_model_from_transcript(&raw_tail) {
+                            let (canon_model, eff) = parse_antigravity_model_and_effort(&raw_model);
+                            out.model = canon_model;
+                            out.effort = eff;
+                            break;
+                        }
                     }
                 }
             }

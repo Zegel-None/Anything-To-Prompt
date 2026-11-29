@@ -189,18 +189,17 @@ pub fn discover_or_start_dsh(
         }
     }
 
-    // Preferred port is listening WITHOUT @local/deepseek-bar discovery JSON ->
-    // never load unstyled raw DSH page (which would expose its top header bar in 56px window).
-    if is_port_listening(config.preferred_port, 300) {
-        return DiscoveryOutcome::MissingPlugin {
-            port: config.preferred_port,
-        };
-    }
-
     if let Some((port, url)) = read_fallback_url(config, &dsh_home) {
         return DiscoveryOutcome::Connected {
             port,
             launch_url: url,
+        };
+    }
+
+    if is_port_listening(config.preferred_port, 300) {
+        return DiscoveryOutcome::Connected {
+            port: config.preferred_port,
+            launch_url: format!("http://127.0.0.1:{}/", config.preferred_port),
         };
     }
 

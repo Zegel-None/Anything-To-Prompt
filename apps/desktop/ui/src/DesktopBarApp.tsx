@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  HARNESS_LIST,
   HARNESS_MATRIX,
   INITIAL_MESSAGES,
   PICK_POOL_12,
   makeDefaultSelection,
+  makeEmptyLiveHarnessDef,
   resolveSelectionLabels,
   type CommandSelection,
   type CompanyHarnessId,
@@ -32,18 +34,30 @@ import {
 import { HarnessRuntime } from "./components/HarnessRuntime";
 import {
   cancelHarnessTurn,
+  createHarnessSession,
+  detectRuntimeEnvironments,
+  focusBarWindow,
   fromBackendHarness,
   getActiveHarness,
+  getHarnessProfiles,
   getMonitorMetrics,
   isTauriRuntime,
   listenTauriEvent,
+  loadHarnessAvailability,
   loadHarnessLiveMatrix,
   loadHarnessMessages,
+  loadHarnessSessionState,
+  pickWorkspaceFolder,
+  registerHarnessWorkspace,
+  saveHarnessProfile,
   sendHarnessPrompt,
   setActiveHarness,
   setBarHitRects,
   setBarVisibilityState,
-  focusBarWindow,
+  syncHarnessPrefs,
+  type DetectedRuntimeEnvironmentsDto,
+  type HarnessAvailabilityDto,
+  type HarnessConnectionProfileDto,
   type HarnessStreamEventPayload,
   type HitRectDip,
   type PickCapturedPayload,
@@ -177,9 +191,30 @@ export function DesktopBarApp() {
     DEFAULT_MOTION_PARAMS.taskbarHeightPx,
   );
 
+  const initialLiveCatalog = useMemo<
+    Partial<Record<CompanyHarnessId, HarnessMatrixDef>>
+  >(() => {
+    if (!tauriMode) return {};
+    const empty: Partial<Record<CompanyHarnessId, HarnessMatrixDef>> = {};
+    for (const hid of HARNESS_LIST) {
+      empty[hid] = makeEmptyLiveHarnessDef(hid);
+    }
+    return empty;
+  }, [tauriMode]);
+
   const [liveCatalog, setLiveCatalog] = useState<
     Partial<Record<CompanyHarnessId, HarnessMatrixDef>>
+  >(initialLiveCatalog);
+  const [availability, setAvailability] = useState<
+    Partial<Record<CompanyHarnessId, HarnessAvailabilityDto>>
   >({});
+  const [profiles, setProfiles] = useState<
+    Partial<Record<CompanyHarnessId, HarnessConnectionProfileDto>>
+  >({});
+  const [detectedEnv, setDetectedEnv] =
+    useState<DetectedRuntimeEnvironmentsDto | null>(null);
+  const [syncStatusText, setSyncStatusText] = useState<string>("");
+  const [syncing, setSyncing] = useState<boolean>(false);
   const workspacePathsRef = useRef<
     Record<CompanyHarnessId, Record<string, string>>
   >({
@@ -190,7 +225,7 @@ export function DesktopBarApp() {
   });
 
   const [selection, setSelection] = useState<CommandSelection>(() =>
-    makeDefaultSelection(initial.harness),
+    makeDefaultSelection(initial.harness, initialLiveCatalog),
   );
   const [messages, setMessages] = useState<ChatTurn[]>(() =>
     tauriMode ? [] : [...INITIAL_MESSAGES],
@@ -208,6 +243,8 @@ export function DesktopBarApp() {
   const edgeRef = useRef<DockEdge>(edge);
   const pinnedRef = useRef<boolean>(pinned);
   const interactingRef = useRef<boolean>(interacting);
+  const selectionRef = useRef<CommandSelection>(selection);
+  const syncTimerRef = useRef<number | undefined>(undefined);
   const lastHitSignatureRef = useRef<string>("");
   const pickSeqRef = useRef<number>(1);
   const leaveFallbackTimerRef = useRef<number | undefined>(undefined);
@@ -216,6 +253,7 @@ export function DesktopBarApp() {
   edgeRef.current = edge;
   pinnedRef.current = pinned;
   interactingRef.current = interacting;
+  selectionRef.current = selection;
 
   // Enable transparent desktop root CSS
   useEffect(() => {
@@ -294,72 +332,127 @@ export function DesktopBarApp() {
     };
   }, [tauriMode]);
 
-  // Hydrate active harness from Rust config on startup
+  // Hydrate active harness, availability, saved profiles & runtime environment scan on startup
   useEffect(() => {
     if (!tauriMode) return;
     let alive = true;
-    void getActiveHarness().then((hid) => {
-      if (!alive || !hid) return;
-      setSelection((prev) =>
-        prev.harness === hid ? prev : makeDefaultSelection(hid),
-      );
+    void Promise.all([
+      getActiveHarness(),
+      loadHarnessAvailability(),
+      getHarnessProfiles(),
+      detectRuntimeEnvironments(),
+    ]).then(([hid, avail, profs, env]) => {
+      if (!alive) return;
+      setAvailability(avail);
+      setProfiles(profs);
+      if (env) setDetectedEnv(env);
+      if (hid) {
+        setSelection((prev) =>
+          prev.harness === hid
+            ? prev
+            : makeDefaultSelection(hid, initialLiveCatalog),
+        );
+      }
     });
     return () => {
       alive = false;
     };
-  }, [tauriMode]);
+  }, [initialLiveCatalog, tauriMode]);
+
+  const refreshActiveHarness = useCallback(
+    async (hid: CompanyHarnessId, preferredWorkspace?: string) => {
+      if (!tauriMode) return;
+      const [live, avail] = await Promise.all([
+        loadHarnessLiveMatrix(hid),
+        loadHarnessAvailability(),
+      ]);
+      setAvailability(avail);
+      workspacePathsRef.current[hid] = live.workspacePaths;
+      setLiveCatalog((prev) => ({ ...prev, [hid]: live.def }));
+      if (live.def.sourceNote) {
+        setSyncStatusText(live.def.sourceNote);
+      }
+      setSelection((prev) => {
+        if (prev.harness !== hid) return prev;
+        const targetWsId = preferredWorkspace || prev.workspace;
+        const ws =
+          live.def.workspaces.find((w) => w.id === targetWsId) ??
+          live.def.workspaces[0];
+        const sess =
+          ws?.sessions.find((s) => s.id === prev.session) ?? ws?.sessions[0];
+        const model =
+          live.def.models.find((m) => m.id === prev.model) ??
+          (live.defaultModel
+            ? live.def.models.find((m) => m.id === live.defaultModel)
+            : undefined) ??
+          live.def.models[0];
+        const effort =
+          model?.efforts.find((e) => e.id === prev.effort) ??
+          (live.defaultEffort
+            ? model?.efforts.find((e) => e.id === live.defaultEffort)
+            : undefined) ??
+          model?.efforts.find((e) => e.id === model.defaultEffort) ??
+          model?.efforts[0];
+        const perm =
+          live.def.permissions.find((p) => p.id === prev.permission) ??
+          live.def.permissions.find((p) => p.id === live.def.defaultPermission) ??
+          live.def.permissions[0];
+        return {
+          harness: hid,
+          workspace: ws?.id ?? "",
+          session:
+            prev.session === "__new__" ? "__new__" : (sess?.id ?? "__new__"),
+          model: model?.id ?? "",
+          effort: effort?.id ?? "",
+          permission: perm?.id ?? "",
+        };
+      });
+    },
+    [tauriMode],
+  );
 
   // Load live catalog (workspaces / conversations / models / efforts / permissions) whenever harness changes
   useEffect(() => {
     if (!tauriMode) return;
-    let alive = true;
     const hid = selection.harness;
     void setActiveHarness(hid);
-    void loadHarnessLiveMatrix(hid).then(({ def, workspacePaths }) => {
-      if (!alive) return;
-      workspacePathsRef.current[hid] = workspacePaths;
-      setLiveCatalog((prev) => ({ ...prev, [hid]: def }));
-      setSelection((prev) => {
-        if (prev.harness !== hid) return prev;
-        const ws =
-          def.workspaces.find((w) => w.id === prev.workspace) ??
-          def.workspaces[0];
-        const sess =
-          ws.sessions.find((s) => s.id === prev.session) ?? ws.sessions[0];
-        const model =
-          def.models.find((m) => m.id === prev.model) ?? def.models[0];
-        const effort =
-          model.efforts.find((e) => e.id === prev.effort) ??
-          model.efforts.find((e) => e.id === model.defaultEffort) ??
-          model.efforts[0];
-        const perm =
-          def.permissions.find((p) => p.id === prev.permission) ??
-          def.permissions.find((p) => p.id === def.defaultPermission) ??
-          def.permissions[0];
-        return {
-          harness: hid,
-          workspace: ws.id,
-          session: sess.id,
-          model: model.id,
-          effort: effort.id,
-          permission: perm.id,
-        };
-      });
-    });
-    return () => {
-      alive = false;
-    };
-  }, [selection.harness, tauriMode]);
+    void refreshActiveHarness(hid);
+  }, [selection.harness, refreshActiveHarness, tauriMode]);
 
-  // Load external messages whenever active session changes
+  // Load external messages & real per-session model/effort/mode whenever active session changes
   useEffect(() => {
     if (!tauriMode) return;
     let alive = true;
     const hid = selection.harness;
     const sid = selection.session;
+    void loadHarnessSessionState(hid, sid).then((st) => {
+      if (!alive || !st) return;
+      if (st.sourceNote) setSyncStatusText(st.sourceNote);
+      setSelection((prev) => {
+        if (prev.harness !== hid || prev.session !== sid) return prev;
+        const nextModel = st.model?.trim() || prev.model;
+        const nextEffort = st.effort?.trim() || prev.effort;
+        const nextPerm = st.mode?.trim() || prev.permission;
+        if (
+          nextModel === prev.model &&
+          nextEffort === prev.effort &&
+          nextPerm === prev.permission
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          model: nextModel,
+          effort: nextEffort,
+          permission: nextPerm,
+        };
+      });
+    });
     if (!sid || sid === "__new__") {
       setMessages([]);
-      return;
+      return () => {
+        alive = false;
+      };
     }
     void loadHarnessMessages(hid, sid).then((rows) => {
       if (!alive || !rows) return;
@@ -376,6 +469,7 @@ export function DesktopBarApp() {
       if (!evt) return;
       if (evt.kind === "session" && evt.sessionId) {
         setSelection((prev) => ({ ...prev, session: evt.sessionId! }));
+        void refreshActiveHarness(selectionRef.current.harness);
         return;
       }
       if (evt.kind === "delta" || evt.kind === "replace") {
@@ -457,7 +551,7 @@ export function DesktopBarApp() {
         delete window.__DSB_HARNESS_EVENT__;
       }
     };
-  }, []);
+  }, [refreshActiveHarness]);
 
   // Helper to focus composer textarea smoothly after waking bar
   const focusComposerSoon = useCallback(() => {
@@ -656,14 +750,12 @@ export function DesktopBarApp() {
     const t3 = window.setTimeout(schedule, 420);
 
     const mo = new MutationObserver(schedule);
-    if (stageRef.current) {
-      mo.observe(stageRef.current, {
-        subtree: true,
-        childList: true,
-        attributes: true,
-        attributeFilter: ["style", "class", "data-atp-hit"],
-      });
-    }
+    mo.observe(document.body, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["style", "class", "data-atp-hit"],
+    });
 
     const ro = new ResizeObserver(schedule);
     if (stageRef.current) {
@@ -777,7 +869,129 @@ export function DesktopBarApp() {
 
   const handleClearPicks = useCallback(() => setPicks([]), []);
 
-  const handleClearThread = useCallback(() => {
+  const handleSelectionChange = useCallback(
+    (next: CommandSelection) => {
+      const prev = selectionRef.current;
+      setSelection(next);
+      if (!tauriMode) return;
+      if (
+        next.harness === prev.harness &&
+        (next.model !== prev.model ||
+          next.effort !== prev.effort ||
+          next.permission !== prev.permission)
+      ) {
+        if (syncTimerRef.current) {
+          window.clearTimeout(syncTimerRef.current);
+        }
+        syncTimerRef.current = window.setTimeout(() => {
+          syncTimerRef.current = undefined;
+          setSyncing(true);
+          void syncHarnessPrefs(next.harness, {
+            sessionId: next.session,
+            model: next.model,
+            effort: next.effort,
+            mode: next.permission,
+          }).then((res) => {
+            setSyncing(false);
+            if (res.ok) {
+              setSyncStatusText(
+                res.state?.sourceNote || "已同步至 Harness 配置",
+              );
+            } else {
+              setSyncStatusText(`同步失败: ${res.error || "未知错误"}`);
+            }
+          });
+        }, 240);
+      }
+    },
+    [tauriMode],
+  );
+
+  const handleDetectEnv = useCallback(() => {
+    if (!tauriMode) return;
+    void detectRuntimeEnvironments().then((env) => {
+      if (env) setDetectedEnv(env);
+    });
+  }, [tauriMode]);
+
+  const handleSaveProfile = useCallback(
+    async (hid: CompanyHarnessId, profile: HarnessConnectionProfileDto) => {
+      setProfiles((prev) => ({ ...prev, [hid]: profile }));
+      if (!tauriMode) {
+        setSyncStatusText(`预览：已更新 ${HARNESS_MATRIX[hid].name} 连接配置`);
+        return;
+      }
+      setSyncing(true);
+      const res = await saveHarnessProfile(hid, profile);
+      setSyncing(false);
+      if (res.ok) {
+        setSyncStatusText("连接配置已保存，正在重新探测…");
+        await refreshActiveHarness(hid);
+      } else {
+        setSyncStatusText(`保存配置失败: ${res.error || "未知错误"}`);
+      }
+    },
+    [refreshActiveHarness, tauriMode],
+  );
+
+  const handleAddWorkspace = useCallback(async () => {
+    const hid = selectionRef.current.harness;
+    const prof = profiles[hid];
+    const isRemote =
+      prof &&
+      (prof.mode === "docker" ||
+        prof.mode === "wsl" ||
+        prof.mode === "ssh" ||
+        Boolean(prof.dockerContainer?.trim()) ||
+        Boolean(prof.wslDistro?.trim()) ||
+        Boolean(prof.sshHost?.trim()));
+
+    let chosenPath: string | null = null;
+    if (tauriMode && !isRemote) {
+      chosenPath = await pickWorkspaceFolder();
+    } else {
+      const hint = isRemote
+        ? "请输入容器 / WSL / SSH 远程工作区路径（例如 /workspace/app 或 ~/project）："
+        : "请输入工作区绝对路径（例如 D:/Projects/my-app）：";
+      const val = window.prompt(hint, prof?.containerWorkdir || "");
+      chosenPath = val?.trim() || null;
+    }
+    if (!chosenPath) return;
+
+    if (!tauriMode) {
+      const label = chosenPath.split(/[\\/]/).filter(Boolean).pop() || chosenPath;
+      setLiveCatalog((prev) => {
+        const cur = prev[hid] ?? HARNESS_MATRIX[hid];
+        const exists = cur.workspaces.some((w) => w.id === chosenPath);
+        const nextWs = exists
+          ? cur.workspaces
+          : [
+              { id: chosenPath!, label, sessions: [] },
+              ...cur.workspaces,
+            ];
+        return { ...prev, [hid]: { ...cur, workspaces: nextWs } };
+      });
+      setSelection((prev) => ({
+        ...prev,
+        workspace: chosenPath!,
+        session: "__new__",
+      }));
+      setSyncStatusText(`预览：已添加工作区 ${label}`);
+      return;
+    }
+
+    setSyncing(true);
+    const res = await registerHarnessWorkspace(hid, chosenPath);
+    setSyncing(false);
+    if (res.ok) {
+      setSyncStatusText("已添加工作区");
+      await refreshActiveHarness(hid, chosenPath);
+    } else {
+      setSyncStatusText(`添加工作区失败: ${res.error || "未知错误"}`);
+    }
+  }, [profiles, refreshActiveHarness, tauriMode]);
+
+  const handleCreateSession = useCallback(async () => {
     if (activeTurnIdRef.current) {
       void cancelHarnessTurn(activeTurnIdRef.current);
       activeTurnIdRef.current = null;
@@ -785,8 +999,36 @@ export function DesktopBarApp() {
     activeAssistantMsgIdRef.current = null;
     setIsRunning(false);
     setMessages([]);
-    setSelection((prev) => ({ ...prev, session: "__new__" }));
-  }, []);
+
+    const cur = selectionRef.current;
+    if (!tauriMode) {
+      setSelection((prev) => ({ ...prev, session: "__new__" }));
+      setSyncStatusText("已新建空白对话");
+      return;
+    }
+    const cwd = workspacePathsRef.current[cur.harness]?.[cur.workspace];
+    setSyncing(true);
+    const res = await createHarnessSession(cur.harness, cwd);
+    setSyncing(false);
+    if (res.ok && res.sessionId) {
+      setSelection((prev) => ({ ...prev, session: res.sessionId! }));
+      if (res.sessionId !== "__new__") {
+        setSyncStatusText("已在主程序新建对话");
+        await refreshActiveHarness(cur.harness);
+      } else {
+        setSyncStatusText("已就绪：发送首条消息时自动创建会话");
+      }
+    } else {
+      setSelection((prev) => ({ ...prev, session: "__new__" }));
+      setSyncStatusText(
+        res.error ? `新建对话提示: ${res.error}` : "已切换至新对话",
+      );
+    }
+  }, [refreshActiveHarness, tauriMode]);
+
+  const handleClearThread = useCallback(() => {
+    void handleCreateSession();
+  }, [handleCreateSession]);
 
   const handleCancelReply = useCallback(() => {
     if (activeTurnIdRef.current) {
@@ -952,6 +1194,17 @@ export function DesktopBarApp() {
               themePreference={themePreference}
               selection={selection}
               catalogOverride={liveCatalog}
+              availability={availability}
+              syncStatusText={syncStatusText}
+              syncing={syncing}
+              onRefreshCatalog={() => void refreshActiveHarness(selection.harness)}
+              onAddWorkspace={() => void handleAddWorkspace()}
+              onCreateSession={() => void handleCreateSession()}
+              profiles={profiles}
+              detectedEnv={detectedEnv}
+              onDetectEnv={handleDetectEnv}
+              onSaveProfile={handleSaveProfile}
+              onPickFolder={tauriMode ? pickWorkspaceFolder : undefined}
               picks={picks}
               pinned={pinned}
               dockEdge={edge}
@@ -963,7 +1216,7 @@ export function DesktopBarApp() {
               unreadCount={unreadCount}
               latestAssistantText={latestAssistantText}
               onMarkRead={() => setUnreadCount(0)}
-              onSelectionChange={setSelection}
+              onSelectionChange={handleSelectionChange}
               onSchemeChange={setScheme}
               onPolarityChange={setThemePreference}
               onThemePreferenceChange={setThemePreference}
@@ -982,6 +1235,17 @@ export function DesktopBarApp() {
               themePreference={themePreference}
               selection={selection}
               catalogOverride={liveCatalog}
+              availability={availability}
+              syncStatusText={syncStatusText}
+              syncing={syncing}
+              onRefreshCatalog={() => void refreshActiveHarness(selection.harness)}
+              onAddWorkspace={() => void handleAddWorkspace()}
+              onCreateSession={() => void handleCreateSession()}
+              profiles={profiles}
+              detectedEnv={detectedEnv}
+              onDetectEnv={handleDetectEnv}
+              onSaveProfile={handleSaveProfile}
+              onPickFolder={tauriMode ? pickWorkspaceFolder : undefined}
               picks={picks}
               pinned={pinned}
               dockSide={verticalDockSide}
@@ -989,7 +1253,7 @@ export function DesktopBarApp() {
               onDockEdgeChange={handleDockEdgeChange}
               onResetCenter={handleResetCenter}
               defaultPanelOpen={false}
-              onSelectionChange={setSelection}
+              onSelectionChange={handleSelectionChange}
               onSchemeChange={setScheme}
               onPolarityChange={setThemePreference}
               onThemePreferenceChange={setThemePreference}

@@ -96,6 +96,7 @@ interface ExternalWorkspaceGroupDto {
 interface ExternalHarnessCatalogDto {
   harness: string;
   available: boolean;
+  exePath?: string | null;
   groups: ExternalWorkspaceGroupDto[];
   error?: string | null;
 }
@@ -106,6 +107,14 @@ interface HarnessOptionItemDto {
   desc: string;
 }
 
+export interface HarnessModelMetaDto {
+  providerId?: string | null;
+  providerName?: string | null;
+  efforts?: string[];
+  defaultEffort?: string | null;
+  badge?: string | null;
+}
+
 interface HarnessComposerOptionsDto {
   harness: string;
   models: HarnessOptionItemDto[];
@@ -114,6 +123,75 @@ interface HarnessComposerOptionsDto {
   defaultModel: string;
   defaultEffort: string;
   defaultMode: string;
+  modelMeta?: Record<string, HarnessModelMetaDto>;
+  connected?: boolean;
+  sourceNote?: string;
+}
+
+export interface HarnessAvailabilityDto {
+  id: string;
+  label: string;
+  subtitle: string;
+  available: boolean;
+  running: boolean;
+  exePath?: string | null;
+  syncNote: string;
+  modelLabel: string;
+  effortLabel: string;
+  accessLabel: string;
+}
+
+export interface HarnessSessionStateDto {
+  harness: string;
+  sessionId: string;
+  model?: string | null;
+  effort?: string | null;
+  mode?: string | null;
+  fastSpeed?: boolean | null;
+  planMode?: boolean | null;
+  readOnlyInDesktop?: boolean;
+  sourceNote?: string;
+}
+
+export type HarnessTransportMode =
+  | "auto"
+  | "local"
+  | "docker"
+  | "wsl"
+  | "ssh"
+  | "remote_http";
+
+export interface HarnessConnectionProfileDto {
+  mode: HarnessTransportMode | string;
+  configDir?: string | null;
+  binaryPath?: string | null;
+  dockerContainer?: string | null;
+  containerWorkdir?: string | null;
+  hostMountPrefix?: string | null;
+  wslDistro?: string | null;
+  sshHost?: string | null;
+  sshPort?: number | null;
+  sshKeyPath?: string | null;
+  endpointUrl?: string | null;
+  authToken?: string | null;
+}
+
+export interface DetectedDockerContainerDto {
+  id: string;
+  name: string;
+  image: string;
+  status: string;
+}
+
+export interface DetectedRuntimeEnvironmentsDto {
+  dockerAvailable: boolean;
+  dockerContainers: DetectedDockerContainerDto[];
+  wslAvailable: boolean;
+  wslDistros: string[];
+  sshAvailable: boolean;
+  sshHosts: string[];
+  detectedEnvVars: Record<string, string>;
+  resolvedDirs: Record<string, string>;
 }
 
 interface ExternalChatMessageDto {
@@ -213,6 +291,8 @@ export async function loadHarnessLiveMatrix(
 ): Promise<{
   def: HarnessMatrixDef;
   workspacePaths: Record<string, string>;
+  defaultModel?: string;
+  defaultEffort?: string;
 }> {
   const base = HARNESS_MATRIX[id];
   const backendId = toBackendHarness(id);
@@ -231,79 +311,98 @@ export async function loadHarnessLiveMatrix(
     }),
   ]);
 
-  let workspaces: WorkspaceDef[] = base.workspaces;
-  if (catalog && Array.isArray(catalog.groups) && catalog.groups.length > 0) {
-    const mapped: WorkspaceDef[] = catalog.groups.map((g, idx) => {
-      const wsId = g.workspaceId || g.path || `ws-${idx}`;
-      if (g.path) workspacePaths[wsId] = g.path;
-      const sessions =
-        g.convs && g.convs.length > 0
-          ? g.convs.slice(0, 30).map((c) => {
-              if (c.cwd && !workspacePaths[wsId]) workspacePaths[wsId] = c.cwd;
-              return {
-                id: c.id,
-                label: c.title || "未命名对话",
-                time: formatRelativeTime(c.updatedAt),
-              };
-            })
-          : [{ id: "__new__", label: "新建对话", time: "现在" }];
-      return {
-        id: wsId,
-        label: g.label || g.path || "默认工作区",
-        sessions,
-      };
-    });
-    if (mapped.length > 0) {
-      workspaces = mapped;
-    }
-  }
+  // STRICT ZERO MOCK FALLBACK in real Tauri runtime:
+  // Never substitute HARNESS_MATRIX demo workspaces / models / permissions when backend returns empty.
+  const workspaces: WorkspaceDef[] =
+    catalog && Array.isArray(catalog.groups)
+      ? catalog.groups.map((g, idx) => {
+          const wsId = g.workspaceId || g.path || `ws-${idx}`;
+          if (g.path) workspacePaths[wsId] = g.path;
+          const sessions = (g.convs ?? []).slice(0, 40).map((c) => {
+            if (c.cwd && !workspacePaths[wsId]) workspacePaths[wsId] = c.cwd;
+            return {
+              id: c.id,
+              label: c.title || "未命名对话",
+              time: formatRelativeTime(c.updatedAt),
+            };
+          });
+          return {
+            id: wsId,
+            label: g.label || g.path || "默认工作区",
+            sessions,
+          };
+        })
+      : [];
 
-  let models: ModelDef[] = base.models;
-  let permissions: PermissionDef[] = base.permissions;
-  let defaultPermission = base.defaultPermission;
+  const allEfforts: EffortOption[] =
+    options && Array.isArray(options.efforts)
+      ? options.efforts.map((e) => ({
+          id: e.id,
+          label: e.label,
+          note: e.desc || e.label,
+        }))
+      : [];
+  const effortById = new Map(allEfforts.map((e) => [e.id.toLowerCase(), e]));
+  const metaMap = options?.modelMeta ?? {};
 
-  if (options) {
-    const liveEfforts: EffortOption[] =
-      options.efforts && options.efforts.length > 0
-        ? options.efforts.map((e) => ({
-            id: e.id,
-            label: e.label,
-            note: e.desc || e.label,
-          }))
-        : base.models[0]?.efforts ?? [
-            { id: "medium", label: "Medium", note: "默认思考等级" },
-          ];
-    const fallbackEffort =
-      options.defaultEffort || liveEfforts[0]?.id || "medium";
+  const models: ModelDef[] =
+    options && Array.isArray(options.models)
+      ? options.models.map((m) => {
+          const meta = metaMap[m.id];
+          let modelEfforts: EffortOption[] = allEfforts;
+          if (meta?.efforts && meta.efforts.length > 0) {
+            const matched = meta.efforts.map((eid) => {
+              const found = effortById.get(eid.toLowerCase());
+              return (
+                found ?? {
+                  id: eid,
+                  label: eid.charAt(0).toUpperCase() + eid.slice(1),
+                  note: eid,
+                }
+              );
+            });
+            if (matched.length > 0) modelEfforts = matched;
+          }
+          const defEffort =
+            meta?.defaultEffort ||
+            options.defaultEffort ||
+            modelEfforts[0]?.id ||
+            "";
+          return {
+            id: m.id,
+            label: m.label,
+            note: m.desc || m.label,
+            efforts: modelEfforts,
+            defaultEffort: defEffort,
+            providerId: meta?.providerId ?? undefined,
+            providerName: meta?.providerName ?? undefined,
+            badge: meta?.badge ?? undefined,
+          };
+        })
+      : [];
 
-    if (options.models && options.models.length > 0) {
-      models = options.models.map((m) => ({
-        id: m.id,
-        label: m.label,
-        note: m.desc || m.label,
-        efforts: liveEfforts,
-        defaultEffort: fallbackEffort,
-      }));
-    }
+  const permissions: PermissionDef[] =
+    options && Array.isArray(options.modes)
+      ? options.modes.map((p) => {
+          const low = `${p.id} ${p.label}`.toLowerCase();
+          return {
+            id: p.id,
+            label: p.label,
+            note: p.desc || p.label,
+            elevated:
+              low.includes("full") ||
+              low.includes("turbo") ||
+              low.includes("bypass") ||
+              low.includes("danger") ||
+              low.includes("完全"),
+          };
+        })
+      : [];
 
-    if (options.modes && options.modes.length > 0) {
-      permissions = options.modes.map((p) => {
-        const low = `${p.id} ${p.label}`.toLowerCase();
-        return {
-          id: p.id,
-          label: p.label,
-          note: p.desc || p.label,
-          elevated:
-            low.includes("full") ||
-            low.includes("turbo") ||
-            low.includes("bypass") ||
-            low.includes("danger") ||
-            low.includes("完全"),
-        };
-      });
-      defaultPermission = options.defaultMode || permissions[0].id;
-    }
-  }
+  const defaultPermission = options?.defaultMode || permissions[0]?.id || "";
+  const connected = Boolean(catalog?.available || options?.connected);
+  const statusError = catalog?.error || undefined;
+  const sourceNote = options?.sourceNote || undefined;
 
   return {
     def: {
@@ -312,9 +411,152 @@ export async function loadHarnessLiveMatrix(
       models,
       permissions,
       defaultPermission,
+      connected,
+      statusError,
+      sourceNote,
     },
     workspacePaths,
+    defaultModel: options?.defaultModel || undefined,
+    defaultEffort: options?.defaultEffort || undefined,
   };
+}
+
+export async function loadHarnessAvailability(): Promise<
+  Partial<Record<CompanyHarnessId, HarnessAvailabilityDto>>
+> {
+  const rows = await invokeTauri<HarnessAvailabilityDto[]>(
+    "harness_list_available",
+  );
+  const out: Partial<Record<CompanyHarnessId, HarnessAvailabilityDto>> = {};
+  if (!rows) return out;
+  for (const row of rows) {
+    if (
+      row.id === "dsh" ||
+      row.id === "antigravity" ||
+      row.id === "codex" ||
+      row.id === "claude_code"
+    ) {
+      out[fromBackendHarness(row.id)] = row;
+    }
+  }
+  return out;
+}
+
+export async function loadHarnessSessionState(
+  id: CompanyHarnessId,
+  sessionId: string,
+): Promise<HarnessSessionStateDto | null> {
+  if (!isTauriRuntime()) return null;
+  return invokeTauri<HarnessSessionStateDto>("harness_session_state", {
+    harness: toBackendHarness(id),
+    sessionId: sessionId === "__new__" ? "" : sessionId,
+  });
+}
+
+export async function syncHarnessPrefs(
+  id: CompanyHarnessId,
+  params: {
+    sessionId?: string;
+    model?: string;
+    effort?: string;
+    mode?: string;
+  },
+): Promise<{ ok: boolean; state?: HarnessSessionStateDto; error?: string }> {
+  const fn = window.__TAURI__?.core?.invoke;
+  if (typeof fn !== "function") return { ok: false, error: "not-tauri" };
+  try {
+    const state = await fn<HarnessSessionStateDto>("harness_sync_prefs", {
+      harness: toBackendHarness(id),
+      sessionId:
+        params.sessionId && params.sessionId !== "__new__"
+          ? params.sessionId
+          : null,
+      model: params.model || null,
+      effort: params.effort || null,
+      mode: params.mode || null,
+      fastSpeed: null,
+      planMode: null,
+    });
+    return { ok: true, state };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+export async function pickWorkspaceFolder(): Promise<string | null> {
+  return invokeTauri<string | null>("app_pick_folder");
+}
+
+export async function registerHarnessWorkspace(
+  id: CompanyHarnessId,
+  path: string,
+): Promise<{ ok: boolean; error?: string }> {
+  const fn = window.__TAURI__?.core?.invoke;
+  if (typeof fn !== "function") return { ok: false, error: "not-tauri" };
+  try {
+    await fn("harness_register_workspace", {
+      harness: toBackendHarness(id),
+      path,
+    });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+export async function createHarnessSession(
+  id: CompanyHarnessId,
+  cwd?: string,
+): Promise<{ ok: boolean; sessionId?: string; error?: string }> {
+  const fn = window.__TAURI__?.core?.invoke;
+  if (typeof fn !== "function") return { ok: false, error: "not-tauri" };
+  try {
+    const sessionId = await fn<string>("harness_create_session", {
+      harness: toBackendHarness(id),
+      cwd: cwd || null,
+    });
+    return { ok: true, sessionId };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+export async function getHarnessProfiles(): Promise<
+  Partial<Record<CompanyHarnessId, HarnessConnectionProfileDto>>
+> {
+  const raw = await invokeTauri<Record<string, HarnessConnectionProfileDto>>(
+    "harness_get_profiles",
+  );
+  const out: Partial<Record<CompanyHarnessId, HarnessConnectionProfileDto>> =
+    {};
+  if (!raw) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    out[fromBackendHarness(k)] = v;
+  }
+  return out;
+}
+
+export async function saveHarnessProfile(
+  id: CompanyHarnessId,
+  profile: HarnessConnectionProfileDto,
+): Promise<{ ok: boolean; error?: string }> {
+  const fn = window.__TAURI__?.core?.invoke;
+  if (typeof fn !== "function") return { ok: false, error: "not-tauri" };
+  try {
+    await fn("harness_save_profile", {
+      harness: toBackendHarness(id),
+      profile,
+    });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+export async function detectRuntimeEnvironments(): Promise<DetectedRuntimeEnvironmentsDto | null> {
+  return invokeTauri<DetectedRuntimeEnvironmentsDto>(
+    "harness_detect_environments",
+  );
 }
 
 export async function loadHarnessMessages(

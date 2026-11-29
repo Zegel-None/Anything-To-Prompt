@@ -1,11 +1,17 @@
 mod catalog;
+pub mod dsh_api;
+pub mod env;
 mod executors;
 mod focus;
+pub mod remote;
 mod transcript;
 
 pub use catalog::*;
+pub use dsh_api::*;
+pub use env::*;
 pub use executors::*;
 pub use focus::*;
+pub use remote::*;
 pub use transcript::*;
 
 use crate::broker::{BrokerClient, BrokerRequest};
@@ -150,6 +156,21 @@ pub struct HarnessOptionItem {
     pub desc: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessModelMeta {
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub provider_name: Option<String>,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
+    #[serde(default)]
+    pub badge: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HarnessComposerOptions {
@@ -162,6 +183,12 @@ pub struct HarnessComposerOptions {
     pub default_model: String,
     pub default_effort: String,
     pub default_mode: String,
+    #[serde(default)]
+    pub model_meta: HashMap<String, HarnessModelMeta>,
+    #[serde(default)]
+    pub connected: bool,
+    #[serde(default)]
+    pub source_note: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -470,8 +497,8 @@ fn read_claude_code_config_display() -> (String, String, String) {
     let mut effort_raw = String::new();
     let mut perm_raw = String::new();
 
-    if let Some(home) = dirs::home_dir() {
-        let claude_dir = home.join(".claude");
+    let profile = env::profile_for("claude_code");
+    if let Some(claude_dir) = env::resolve_claude_home(Some(&profile)) {
         for file_name in ["settings.local.json", "settings.json"] {
             let path = claude_dir.join(file_name);
             let Ok(text) = fs::read_to_string(&path) else {
@@ -672,21 +699,22 @@ fn format_codex_model_display(slug: &str, raw_display: Option<&str>) -> String {
     }
 }
 
-pub(super) fn read_codex_models_from_cache(home: &Path) -> Vec<HarnessOptionItem> {
-    let mut out = vec![HarnessOptionItem {
-        id: "default".into(),
-        label: "默认".into(),
-        desc: "推荐模型集".into(),
-    }];
-    let path = home.join(".codex").join("models_cache.json");
+pub(super) fn read_codex_models_from_cache_in_dir(
+    codex_dir: &Path,
+    provider_id: &str,
+    provider_name: &str,
+) -> (Vec<HarnessOptionItem>, HashMap<String, HarnessModelMeta>) {
+    let mut out = Vec::new();
+    let mut meta = HashMap::new();
+    let path = codex_dir.join("models_cache.json");
     let Ok(raw) = fs::read_to_string(&path) else {
-        return Vec::new();
+        return (out, meta);
     };
     let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return Vec::new();
+        return (out, meta);
     };
     let Some(arr) = doc.get("models").and_then(|v| v.as_array()) else {
-        return Vec::new();
+        return (out, meta);
     };
     let mut seen = HashSet::new();
     for item in arr {
@@ -727,8 +755,13 @@ pub(super) fn read_codex_models_from_cache(home: &Path) -> Vec<HarnessOptionItem
                     .collect()
             })
             .unwrap_or_default();
+        let def_eff = item
+            .get("default_reasoning_effort")
+            .and_then(|s| s.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         let desc = if efforts.is_empty() {
-            String::new()
+            provider_name.to_string()
         } else {
             format!("efforts:{}", efforts.join(","))
         };
@@ -737,17 +770,24 @@ pub(super) fn read_codex_models_from_cache(home: &Path) -> Vec<HarnessOptionItem
             label,
             desc,
         });
+        meta.insert(
+            slug.to_string(),
+            HarnessModelMeta {
+                provider_id: Some(provider_id.to_string()),
+                provider_name: Some(provider_name.to_string()),
+                efforts,
+                default_effort: def_eff,
+                badge: None,
+            },
+        );
     }
-    if out.len() <= 1 {
-        Vec::new()
-    } else {
-        out
-    }
+    (out, meta)
 }
 
 fn read_codex_config_display() -> (String, String, String) {
-    let cfg = dirs::home_dir()
-        .map(|h| read_codex_config_values(&h))
+    let profile = env::profile_for("codex");
+    let cfg = env::resolve_codex_home(Some(&profile))
+        .map(|d| remote::read_codex_config_values_in_dir(&d))
         .unwrap_or_default();
     let model_raw = cfg.model.unwrap_or_default();
     let effort_raw = cfg.effort.unwrap_or_default();
@@ -782,10 +822,11 @@ fn read_codex_config_display() -> (String, String, String) {
 
 fn read_codex_enabled_plugins() -> Vec<HarnessOptionItem> {
     let mut out = Vec::new();
-    let Some(home) = dirs::home_dir() else {
+    let profile = env::profile_for("codex");
+    let Some(codex_dir) = env::resolve_codex_home(Some(&profile)) else {
         return out;
     };
-    let path = home.join(".codex").join("config.toml");
+    let path = codex_dir.join("config.toml");
     let Ok(raw) = fs::read_to_string(&path) else {
         return out;
     };
@@ -888,74 +929,128 @@ pub fn resolve_antigravity_model_for_effort(model_id: &str, effort: Option<&str>
 
 pub fn load_harness_composer_options(kind: HarnessKind) -> HarnessComposerOptions {
     match kind {
-        HarnessKind::Antigravity => HarnessComposerOptions {
-            harness: "antigravity".to_string(),
-            models: vec![
-                HarnessOptionItem { id: "gemini-4-neon-high".into(), label: "Gemini 4 Neon".into(), desc: "High|New|info".into() },
-                HarnessOptionItem { id: "gemini-4-carbon-medium".into(), label: "Gemini 4 Carbon".into(), desc: "Medium|New|info".into() },
-                HarnessOptionItem { id: "gemini-4-argon-medium".into(), label: "Gemini 4 Argon".into(), desc: "Medium|Leaving Soon|info".into() },
-                HarnessOptionItem { id: "gemini-4-hydrogen-medium".into(), label: "Gemini 4 Hydrogen".into(), desc: "Medium|New|info".into() },
-                HarnessOptionItem { id: "gemini-pro-orchestrator-neon".into(), label: "Orchestrator".into(), desc: "Claude Opus 5.5 High|New|info".into() },
-                HarnessOptionItem { id: "gemini-3.8-flash-medium".into(), label: "Gemini 3.8 Flash".into(), desc: "Medium|Leaving Soon|info".into() },
-                HarnessOptionItem { id: "claude-opus-5-5-medium".into(), label: "Claude Opus 5.5".into(), desc: "Medium|New".into() },
-                HarnessOptionItem { id: "claude-sonnet-5-5-medium".into(), label: "Claude Sonnet 5.5".into(), desc: "Medium|New".into() },
-                HarnessOptionItem { id: "gpt-oss-120b-medium".into(), label: "GPT-OSS 120B (Medium)".into(), desc: "|Notice|info".into() },
-            ],
-            efforts: vec![
-                HarnessOptionItem { id: "low".into(), label: "Low".into(), desc: "Fast low-latency".into() },
-                HarnessOptionItem { id: "medium".into(), label: "Medium".into(), desc: "Balanced reasoning".into() },
-                HarnessOptionItem { id: "high".into(), label: "High".into(), desc: "Deep complex reasoning".into() },
-                HarnessOptionItem { id: "xhigh".into(), label: "XHigh".into(), desc: "Extended thinking budget".into() },
-                HarnessOptionItem { id: "max".into(), label: "Max".into(), desc: "Maximum thinking budget".into() },
-            ],
-            modes: vec![
-                HarnessOptionItem { id: "turbo".into(), label: "Turbo".into(), desc: "--dangerously-skip-permissions · 无限制执行".into() },
-                HarnessOptionItem { id: "auto".into(), label: "Auto".into(), desc: "--mode auto · 自动评估风险执行".into() },
-                HarnessOptionItem { id: "default".into(), label: "Default".into(), desc: "--mode accept-edits · 敏感操作前询问".into() },
-                HarnessOptionItem { id: "request-review".into(), label: "Request Review".into(), desc: "--sandbox --mode plan · 沙箱与规划审批".into() },
-            ],
-            plugins: Vec::new(),
-            actions: vec![
-                HarnessOptionItem { id: "/plan".into(), label: "/plan".into(), desc: "先制定分步执行计划".into() },
-                HarnessOptionItem { id: "/goal".into(), label: "/goal".into(), desc: "开启长周期目标模式".into() },
-                HarnessOptionItem { id: "/browser".into(), label: "/browser".into(), desc: "使用内置浏览器查验网页".into() },
-                HarnessOptionItem { id: "/compact".into(), label: "/compact".into(), desc: "压缩上下文释放窗口".into() },
-                HarnessOptionItem { id: "/boost".into(), label: "/boost".into(), desc: "深度多视角思考与验证".into() },
-                HarnessOptionItem { id: "/grill-me".into(), label: "/grill-me".into(), desc: "通过追问澄清设计决策".into() },
-                HarnessOptionItem { id: "/learn".into(), label: "/learn".into(), desc: "沉淀规则到长期记忆".into() },
-            ],
-            default_model: "gemini-4-neon-high".to_string(),
-            default_effort: "high".to_string(),
-            default_mode: "turbo".to_string(),
-        },
+        HarnessKind::Antigravity => {
+            let profile = env::profile_for("antigravity");
+            remote::load_antigravity_options_dynamic(&profile)
+        }
         HarnessKind::Codex => {
-            let home_opt = dirs::home_dir();
-            let cfg = home_opt
+            let profile = env::profile_for("codex");
+            let mode = profile.effective_mode();
+            let badge = remote::profile_mode_badge(&profile);
+            let local_exe = profile
+                .binary_path
                 .as_deref()
-                .map(read_codex_config_values)
-                .unwrap_or_default();
-            let cached_models = home_opt
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .or_else(resolve_codex_exe);
+
+            // Remote Docker/WSL/SSH: live-probe `codex app-server` first
+            if matches!(mode, "docker" | "wsl" | "ssh") {
+                if let Some(opts) = remote::probe_codex_options_via_app_server(&profile, None) {
+                    return opts;
+                }
+            }
+
+            let codex_dir_opt = env::resolve_codex_home(Some(&profile));
+            let has_local_dir = codex_dir_opt.as_ref().is_some_and(|d| d.is_dir());
+
+            if matches!(mode, "docker" | "wsl" | "ssh") && !has_local_dir {
+                return HarnessComposerOptions {
+                    harness: "codex".to_string(),
+                    models: Vec::new(),
+                    efforts: remote::codex_standard_efforts(),
+                    modes: remote::codex_standard_modes(),
+                    plugins: Vec::new(),
+                    actions: vec![
+                        HarnessOptionItem { id: "/plan".into(), label: "计划模式".into(), desc: "开启只读计划模式".into() },
+                        HarnessOptionItem { id: "/goal".into(), label: "目标".into(), desc: "设置要持续追求的目标".into() },
+                    ],
+                    default_model: String::new(),
+                    default_effort: "high".to_string(),
+                    default_mode: "danger-full-access".to_string(),
+                    model_meta: HashMap::new(),
+                    connected: false,
+                    source_note: format!(
+                        "未能连上远程 Codex ({})，请检查容器/WSL/SSH 内 codex 命令",
+                        badge.unwrap_or_else(|| mode.to_string())
+                    ),
+                };
+            }
+
+            let cfg_text = codex_dir_opt
                 .as_deref()
-                .map(read_codex_models_from_cache)
+                .and_then(|d| fs::read_to_string(d.join("config.toml")).ok())
                 .unwrap_or_default();
-            let models = if !cached_models.is_empty() {
-                cached_models
-            } else {
-                vec![
-                    HarnessOptionItem { id: "default".into(), label: "默认".into(), desc: "推荐模型集".into() },
-                    HarnessOptionItem { id: "gpt-6.2-sol".into(), label: "GPT-6.2 Sol".into(), desc: "efforts:low,medium,high,xhigh,max,ultra".into() },
-                    HarnessOptionItem { id: "gpt-6.2-astra".into(), label: "GPT-6.2 Astra".into(), desc: "efforts:low,medium,high,xhigh,max,ultra".into() },
-                    HarnessOptionItem { id: "gpt-6.1-terra".into(), label: "GPT-6.1 Terra".into(), desc: "efforts:low,medium,high,xhigh,max,ultra".into() },
-                    HarnessOptionItem { id: "gpt-6.1-sol".into(), label: "GPT-6.1 Sol".into(), desc: "efforts:low,medium,high,xhigh,max,ultra".into() },
-                    HarnessOptionItem { id: "gpt-6-astra".into(), label: "GPT-6 Astra".into(), desc: "efforts:low,medium,high,xhigh,max,ultra".into() },
-                    HarnessOptionItem { id: "gpt-6-sol".into(), label: "GPT-6 Sol".into(), desc: "efforts:low,medium,high,xhigh,max,ultra".into() },
-                    HarnessOptionItem { id: "gpt-6-luna".into(), label: "GPT-6 Luna".into(), desc: "efforts:low,medium,high,xhigh,max".into() },
-                    HarnessOptionItem { id: "gpt-5.6-sol".into(), label: "GPT-5.6 Sol".into(), desc: "efforts:low,medium,high,xhigh,max,ultra".into() },
-                    HarnessOptionItem { id: "gpt-5.6-terra".into(), label: "GPT-5.6 Terra".into(), desc: "efforts:low,medium,high,xhigh,max,ultra".into() },
-                    HarnessOptionItem { id: "gpt-5.6-luna".into(), label: "GPT-5.6 Luna".into(), desc: "efforts:low,medium,high,xhigh,max".into() },
-                ]
-            };
-            let default_model = cfg.model.clone().unwrap_or_else(|| "default".to_string());
+            let cfg = parse_codex_config_toml_top_level(&cfg_text);
+            let (active_provider_opt, provider_names) =
+                remote::parse_codex_providers_from_toml(&cfg_text);
+            let provider_id = active_provider_opt.unwrap_or_else(|| "openai".to_string());
+            let provider_name = provider_names
+                .get(&provider_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    if provider_id.eq_ignore_ascii_case("openai") {
+                        "OpenAI".to_string()
+                    } else {
+                        provider_id.clone()
+                    }
+                });
+
+            let (mut models, mut model_meta) = codex_dir_opt
+                .as_deref()
+                .map(|d| read_codex_models_from_cache_in_dir(d, &provider_id, &provider_name))
+                .unwrap_or_default();
+
+            // If local `models_cache.json` is absent but `codex` CLI is available, live-probe app-server
+            if models.is_empty() {
+                if let Some(ref exe) = local_exe {
+                    if let Some(opts) = remote::probe_codex_options_via_app_server(
+                        &profile,
+                        Some(&exe.to_string_lossy()),
+                    ) {
+                        return opts;
+                    }
+                }
+            }
+
+            // Ensure the user's configured `model` in config.toml is always selectable even without models_cache.json
+            if let Some(ref cfg_m) = cfg.model {
+                if !models.iter().any(|m| m.id == *cfg_m) {
+                    models.insert(
+                        0,
+                        HarnessOptionItem {
+                            id: cfg_m.clone(),
+                            label: format_codex_model_display(cfg_m, None),
+                            desc: format!("来自 config.toml · {provider_name}"),
+                        },
+                    );
+                    model_meta.insert(
+                        cfg_m.clone(),
+                        HarnessModelMeta {
+                            provider_id: Some(provider_id.clone()),
+                            provider_name: Some(provider_name.clone()),
+                            efforts: vec![
+                                "low".into(),
+                                "medium".into(),
+                                "high".into(),
+                                "xhigh".into(),
+                                "max".into(),
+                            ],
+                            default_effort: cfg.effort.clone(),
+                            badge: Some("当前".to_string()),
+                        },
+                    );
+                }
+            }
+
+            let connected = local_exe.is_some() || has_local_dir || !models.is_empty();
+            let default_model = cfg
+                .model
+                .clone()
+                .or_else(|| models.first().map(|m| m.id.clone()))
+                .unwrap_or_default();
             let default_effort = match cfg.effort.as_deref().unwrap_or("high") {
                 "minimal" | "low" => "low",
                 "medium" => "medium",
@@ -966,9 +1061,9 @@ pub fn load_harness_composer_options(kind: HarnessKind) -> HarnessComposerOption
                 _ => "high",
             }
             .to_string();
-            let default_mode = home_opt
+            let default_mode = codex_dir_opt
                 .as_deref()
-                .and_then(|h| transcript::read_codex_global_state_permission_mode(h, ""))
+                .and_then(|d| transcript::read_codex_global_state_permission_mode_in_dir(d, ""))
                 .or_else(|| {
                     transcript::map_codex_permission_mode(
                         cfg.approval_policy.as_deref(),
@@ -977,22 +1072,21 @@ pub fn load_harness_composer_options(kind: HarnessKind) -> HarnessComposerOption
                     )
                 })
                 .unwrap_or_else(|| "danger-full-access".to_string());
+
+            let source_note = if !connected {
+                "未检测到本机 Codex；可在「连接/环境」指定自定义 CODEX_HOME 或 Docker/WSL/SSH".to_string()
+            } else {
+                match badge {
+                    Some(b) => format!("已读取 Codex ({b}) · 支持实时双向写回"),
+                    None => "已读取 Codex 配置 · 支持实时双向写回".to_string(),
+                }
+            };
+
             HarnessComposerOptions {
                 harness: "codex".to_string(),
                 models,
-                efforts: vec![
-                    HarnessOptionItem { id: "low".into(), label: "轻度".into(), desc: "快速轻量推理".into() },
-                    HarnessOptionItem { id: "medium".into(), label: "中".into(), desc: "均衡工程推理".into() },
-                    HarnessOptionItem { id: "high".into(), label: "高".into(), desc: "深度工程推理".into() },
-                    HarnessOptionItem { id: "xhigh".into(), label: "极高".into(), desc: "超深度思考预算".into() },
-                    HarnessOptionItem { id: "max".into(), label: "Max".into(), desc: "最大思考预算".into() },
-                    HarnessOptionItem { id: "ultra".into(), label: "Ultra".into(), desc: "旗舰多代理深度推理".into() },
-                ],
-                modes: vec![
-                    HarnessOptionItem { id: "request-approval".into(), label: "请求批准".into(), desc: "编辑外部文件和使用互联网时始终询问".into() },
-                    HarnessOptionItem { id: "help-approve".into(), label: "帮我批准".into(), desc: "仅对检测到的风险操作请求批准".into() },
-                    HarnessOptionItem { id: "danger-full-access".into(), label: "完全访问权限".into(), desc: "可不受限制地访问互联网和你电脑上的任何文件".into() },
-                ],
+                efforts: remote::codex_standard_efforts(),
+                modes: remote::codex_standard_modes(),
                 plugins: read_codex_enabled_plugins(),
                 actions: vec![
                     HarnessOptionItem { id: "/plan".into(), label: "计划模式".into(), desc: "开启只读计划模式".into() },
@@ -1001,65 +1095,16 @@ pub fn load_harness_composer_options(kind: HarnessKind) -> HarnessComposerOption
                 default_model,
                 default_effort,
                 default_mode,
+                model_meta,
+                connected,
+                source_note,
             }
         }
         HarnessKind::ClaudeCode => {
-            let (_m_label, e_label, _) = read_claude_code_config_display();
-            let default_effort = match e_label.as_str() {
-                "低" => "low",
-                "中" => "medium",
-                "极高" => "xhigh",
-                "Max" => "max",
-                _ => "high",
-            }
-            .to_string();
-            HarnessComposerOptions {
-                harness: "claude_code".to_string(),
-                models: vec![
-                    HarnessOptionItem { id: "claude-opus-5-5".into(), label: "Opus 5.5".into(), desc: "Default · Best for everyday, complex tasks".into() },
-                    HarnessOptionItem { id: "claude-fable-5-2".into(), label: "Fable 5.2".into(), desc: "Most capable for hardest, longest-running tasks".into() },
-                    HarnessOptionItem { id: "claude-sonnet-5-5".into(), label: "Sonnet 5.5".into(), desc: "Efficient for routine tasks".into() },
-                    HarnessOptionItem { id: "claude-haiku-5-5".into(), label: "Haiku 5.5".into(), desc: "Fastest for quick answers".into() },
-                ],
-                efforts: vec![
-                    HarnessOptionItem { id: "low".into(), label: "Low".into(), desc: "快速响应".into() },
-                    HarnessOptionItem { id: "medium".into(), label: "Medium".into(), desc: "常规推理".into() },
-                    HarnessOptionItem { id: "high".into(), label: "High".into(), desc: "深度推理".into() },
-                    HarnessOptionItem { id: "xhigh".into(), label: "XHigh".into(), desc: "超高深度推理".into() },
-                    HarnessOptionItem { id: "max".into(), label: "Max".into(), desc: "最大思考深度".into() },
-                ],
-                modes: vec![
-                    HarnessOptionItem { id: "auto".into(), label: "Auto".into(), desc: "--permission-mode auto · 智能自动执行并拦截高危".into() },
-                    HarnessOptionItem { id: "acceptEdits".into(), label: "Accept Edits".into(), desc: "--permission-mode acceptEdits · 自动写入文件".into() },
-                    HarnessOptionItem { id: "plan".into(), label: "Plan".into(), desc: "--permission-mode plan · 只读分析与规划".into() },
-                    HarnessOptionItem { id: "manual".into(), label: "Manual".into(), desc: "--permission-mode manual · 每步手动审批".into() },
-                    HarnessOptionItem { id: "dontAsk".into(), label: "Don't Ask".into(), desc: "--permission-mode dontAsk · 仅允许预授权工具".into() },
-                    HarnessOptionItem { id: "bypassPermissions".into(), label: "Bypass All".into(), desc: "--permission-mode bypassPermissions · 跳过全部权限检查".into() },
-                ],
-                plugins: Vec::new(),
-                actions: vec![
-                    HarnessOptionItem { id: "/plan".into(), label: "/plan".into(), desc: "切换到只读规划模式".into() },
-                    HarnessOptionItem { id: "/compact".into(), label: "/compact".into(), desc: "立即压缩当前会话上下文".into() },
-                    HarnessOptionItem { id: "/review".into(), label: "/review".into(), desc: "审查当前代码变更".into() },
-                    HarnessOptionItem { id: "/cost".into(), label: "/cost".into(), desc: "查看当前会话真实 Token 用量".into() },
-                    HarnessOptionItem { id: "/clear".into(), label: "/clear".into(), desc: "清空会话并开启新对话".into() },
-                ],
-                default_model: "claude-opus-5-5".to_string(),
-                default_effort,
-                default_mode: "auto".to_string(),
-            }
+            let profile = env::profile_for("claude_code");
+            remote::load_claude_code_options_dynamic(&profile)
         }
-        HarnessKind::Dsh => HarnessComposerOptions {
-            harness: "dsh".to_string(),
-            models: Vec::new(),
-            efforts: Vec::new(),
-            modes: Vec::new(),
-            plugins: Vec::new(),
-            actions: Vec::new(),
-            default_model: String::new(),
-            default_effort: String::new(),
-            default_mode: String::new(),
-        },
+        HarnessKind::Dsh => dsh_api::load_dsh_composer_options(None),
     }
 }
 
@@ -1068,28 +1113,68 @@ pub fn list_harness_availability(
     custom_acp: &[crate::config::CustomAcpHarness],
     target_window_label: Option<&str>,
 ) -> Vec<HarnessAvailability> {
-    let agy = resolve_agy_exe();
-    let codex = resolve_codex_exe();
-    let claude = resolve_claude_exe();
+    let dsh_profile = env::profile_for("dsh");
+    let agy_profile = env::profile_for("antigravity");
+    let codex_profile = env::profile_for("codex");
+    let claude_profile = env::profile_for("claude_code");
+
+    let dsh_live = dsh_connected || dsh_api::resolve_live_dsh_launch_url(None).is_some();
+    let agy = agy_profile
+        .binary_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(resolve_agy_exe);
+    let codex = codex_profile
+        .binary_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(resolve_codex_exe);
+    let claude = claude_profile
+        .binary_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(resolve_claude_exe);
+
     let agy_running = find_main_window_for_exe("antigravity.exe").is_some()
         || is_process_name_running("antigravity.exe");
     let codex_running = find_codex_desktop_window().is_some();
     let claude_running = find_main_window_for_exe("claude.exe").is_some();
     let (codex_model, codex_effort, codex_access) = read_codex_config_display();
     let (claude_model, claude_effort, claude_access) = read_claude_code_config_display();
+
+    let agy_remote = remote::is_profile_remotely_configured(&agy_profile);
+    let codex_remote = remote::is_profile_remotely_configured(&codex_profile);
+    let claude_remote = remote::is_profile_remotely_configured(&claude_profile);
+
+    let dsh_badge = remote::profile_mode_badge(&dsh_profile);
+    let agy_badge = remote::profile_mode_badge(&agy_profile);
+    let codex_badge = remote::profile_mode_badge(&codex_profile);
+    let claude_badge = remote::profile_mode_badge(&claude_profile);
+
     let mut list = vec![
         HarnessAvailability {
             id: "dsh".to_string(),
             label: "DeepSeek Harness".to_string(),
-            subtitle: if dsh_connected {
-                "本地 WebUI 实时双向孪生".to_string()
+            subtitle: if dsh_live {
+                dsh_badge
+                    .map(|b| format!("已连接 · {b}"))
+                    .unwrap_or_else(|| "实时 HTTP RPC 双向同步".to_string())
             } else {
-                "未连接本地 DSH 服务".to_string()
+                "未连接 DSH 服务（可启动 dsh web 或配置远程地址）".to_string()
             },
-            available: dsh_connected,
-            running: dsh_connected,
-            exe_path: None,
-            sync_note: "毫秒级双向同步".to_string(),
+            available: dsh_live,
+            running: dsh_live,
+            exe_path: dsh_profile.endpoint_url.clone(),
+            sync_note: "实时双向同步主程序".to_string(),
             model_label: String::new(),
             effort_label: String::new(),
             access_label: String::new(),
@@ -1103,12 +1188,19 @@ pub fn list_harness_availability(
         HarnessAvailability {
             id: "antigravity".to_string(),
             label: "Antigravity".to_string(),
-            subtitle: "CLI Project 原生同步桌面端".to_string(),
-            available: agy.is_some() || resolve_antigravity_desktop_exe().is_some(),
-            running: agy_running,
+            subtitle: agy_badge
+                .unwrap_or_else(|| "CLI / ACP 原生同步".to_string()),
+            available: agy_remote
+                || agy.is_some()
+                || resolve_antigravity_desktop_exe().is_some(),
+            running: agy_running || agy_remote,
             exe_path: agy.map(|p| p.to_string_lossy().to_string()),
-            sync_note: "自动同步至桌面端 CLI Project".to_string(),
-            model_label: "Gemini 4 Neon".to_string(),
+            sync_note: if agy_remote {
+                "远程 ACP / HTTP 实时执行".to_string()
+            } else {
+                "发消息时同步模型与权限".to_string()
+            },
+            model_label: "Antigravity".to_string(),
             effort_label: "High".to_string(),
             access_label: "Turbo".to_string(),
             provider_kind: "native".to_string(),
@@ -1121,11 +1213,12 @@ pub fn list_harness_availability(
         HarnessAvailability {
             id: "codex".to_string(),
             label: "Codex".to_string(),
-            subtitle: "app-server 同库共享历史".to_string(),
-            available: codex.is_some(),
-            running: codex_running,
+            subtitle: codex_badge
+                .unwrap_or_else(|| "app-server 双向同步".to_string()),
+            available: codex_remote || codex.is_some(),
+            running: codex_running || codex_remote,
             exe_path: codex.map(|p| p.to_string_lossy().to_string()),
-            sync_note: "写入 ~/.codex 历史（桌面端刷新可见）".to_string(),
+            sync_note: "通过 app-server 实时写回配置与对话".to_string(),
             model_label: codex_model,
             effort_label: codex_effort,
             access_label: codex_access,
@@ -1139,11 +1232,12 @@ pub fn list_harness_availability(
         HarnessAvailability {
             id: "claude_code".to_string(),
             label: "Claude Code".to_string(),
-            subtitle: "CLI 原生流式 & 同库共享历史".to_string(),
-            available: claude.is_some(),
-            running: claude_running,
+            subtitle: claude_badge
+                .unwrap_or_else(|| "CLI 流式 & settings.json 同步".to_string()),
+            available: claude_remote || claude.is_some(),
+            running: claude_running || claude_remote,
             exe_path: claude.map(|p| p.to_string_lossy().to_string()),
-            sync_note: "与 ~/.claude/projects 共享会话历史".to_string(),
+            sync_note: "实时同步 settings.json 并在对话生效".to_string(),
             model_label: claude_model,
             effort_label: claude_effort,
             access_label: claude_access,

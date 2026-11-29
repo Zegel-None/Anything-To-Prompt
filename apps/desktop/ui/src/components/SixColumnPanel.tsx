@@ -4,10 +4,14 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  FolderPlus,
   Monitor,
   Moon,
   Palette,
+  Plus,
+  RefreshCw,
   ShieldAlert,
+  SlidersHorizontal,
   Sun,
 } from "lucide-react";
 import {
@@ -20,13 +24,20 @@ import {
   type CompanyHarnessId,
   type DockSide,
   type HarnessMatrixDef,
+  type ModelDef,
   type SchemeId,
   type ThemePolarity,
   type ThemePreference,
 } from "../commandMatrix";
 import type { DockEdge } from "../motionConfig";
 import { getBrandTokens } from "../brandThemes";
+import type {
+  DetectedRuntimeEnvironmentsDto,
+  HarnessAvailabilityDto,
+  HarnessConnectionProfileDto,
+} from "../tauriBridge";
 import { CompanyLogo } from "./CompanyLogos";
+import { HarnessEnvModal } from "./HarnessEnvModal";
 
 interface SixColumnPanelProps {
   scheme: SchemeId;
@@ -34,6 +45,20 @@ interface SixColumnPanelProps {
   themePreference?: ThemePreference;
   selection: CommandSelection;
   catalogOverride?: Partial<Record<CompanyHarnessId, HarnessMatrixDef>>;
+  availability?: Partial<Record<CompanyHarnessId, HarnessAvailabilityDto>>;
+  syncStatusText?: string;
+  syncing?: boolean;
+  onRefreshCatalog?: () => void;
+  onAddWorkspace?: () => void;
+  onCreateSession?: () => void;
+  profiles?: Partial<Record<CompanyHarnessId, HarnessConnectionProfileDto>>;
+  detectedEnv?: DetectedRuntimeEnvironmentsDto | null;
+  onDetectEnv?: () => void;
+  onSaveProfile?: (
+    harness: CompanyHarnessId,
+    profile: HarnessConnectionProfileDto,
+  ) => Promise<void> | void;
+  onPickFolder?: () => Promise<string | null>;
   onChange: (next: CommandSelection) => void;
   onSchemeChange?: (next: SchemeId) => void;
   onPolarityChange?: (next: ThemePolarity) => void;
@@ -83,6 +108,17 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
   themePreference,
   selection,
   catalogOverride,
+  availability,
+  syncStatusText,
+  syncing,
+  onRefreshCatalog,
+  onAddWorkspace,
+  onCreateSession,
+  profiles,
+  detectedEnv,
+  onDetectEnv,
+  onSaveProfile,
+  onPickFolder,
   onChange,
   onSchemeChange,
   onPolarityChange,
@@ -96,6 +132,8 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
 }) => {
   const [hoveredSection, setHoveredSection] = useState<SectionKey | null>(null);
   const [hoveredRowTop, setHoveredRowTop] = useState<number>(42);
+  const [envModalHarness, setEnvModalHarness] =
+    useState<CompanyHarnessId | null>(null);
   const railRef = useRef<HTMLDivElement>(null);
   const isLight = polarity === "light";
   const activeThemePref: ThemePreference = themePreference ?? polarity;
@@ -128,20 +166,43 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
 
   const selectWorkspace = (wsId: string) => {
     const nextWs = h.workspaces.find((w) => w.id === wsId) ?? h.workspaces[0];
+    if (!nextWs) return;
     onChange({
       ...selection,
       workspace: nextWs.id,
-      session: nextWs.sessions[0].id,
+      session: nextWs.sessions[0]?.id ?? "__new__",
     });
   };
 
   const selectModel = (modelId: string) => {
     const nextM = h.models.find((m) => m.id === modelId) ?? h.models[0];
+    if (!nextM) return;
     onChange({
       ...selection,
       model: nextM.id,
-      effort: nextM.defaultEffort,
+      effort: nextM.defaultEffort || nextM.efforts[0]?.id || "",
     });
+  };
+
+  const modeBadgeOf = (hid: CompanyHarnessId): string | null => {
+    const prof = profiles?.[hid];
+    if (prof) {
+      if (prof.mode === "docker" || prof.dockerContainer?.trim()) return "Docker";
+      if (prof.mode === "ssh" || prof.sshHost?.trim()) return "SSH";
+      if (prof.mode === "wsl" || prof.wslDistro?.trim()) return "WSL";
+      if (prof.mode === "remote_http" || prof.endpointUrl?.trim()) return "HTTP";
+      if (
+        prof.mode === "local" &&
+        (prof.configDir?.trim() || prof.binaryPath?.trim())
+      )
+        return "自定义";
+    }
+    const exe = availability?.[hid]?.exePath || "";
+    if (exe.startsWith("[Docker]")) return "Docker";
+    if (exe.startsWith("[SSH]")) return "SSH";
+    if (exe.startsWith("[WSL]")) return "WSL";
+    if (exe.startsWith("[HTTP]")) return "HTTP";
+    return null;
   };
 
   const shellCls =
@@ -187,6 +248,51 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
 
   const subTextCls = isLight ? "text-[#64748B]" : "text-[#838D9F]";
 
+  const actionBtnCls = isLight
+    ? "border-black/[0.08] bg-black/[0.025] text-[#334155] hover:bg-black/[0.06]"
+    : "border-white/[0.10] bg-white/[0.04] text-[#CBD5E1] hover:bg-white/[0.09] hover:text-white";
+
+  const renderModelRow = (m: ModelDef) => {
+    const active = m.id === model.id;
+    return (
+      <button
+        key={m.id}
+        type="button"
+        onClick={() => selectModel(m.id)}
+        style={active ? tokens.panelActiveRowStyle : undefined}
+        className={`flex w-full flex-col ${itemBase} ${
+          active ? activeItemCls : idleItemCls
+        }`}
+      >
+        <span className="flex w-full items-center justify-between gap-1">
+          <span className="flex min-w-0 items-center gap-1">
+            <span className="truncate text-xs">{m.label}</span>
+            {m.badge && (
+              <span
+                className={`shrink-0 rounded px-1 py-0.2 text-[9px] font-medium ${
+                  isLight
+                    ? "bg-black/[0.06] text-[#475569]"
+                    : "bg-white/[0.10] text-[#CBD5E1]"
+                }`}
+              >
+                {m.badge}
+              </span>
+            )}
+          </span>
+          {active && (
+            <Check
+              className="size-3 shrink-0"
+              style={{ color: tokens.accentColor }}
+            />
+          )}
+        </span>
+        {m.note && m.note !== m.label && (
+          <span className={`truncate text-[10px] ${subTextCls}`}>{m.note}</span>
+        )}
+      </button>
+    );
+  };
+
   const renderSectionList = (key: SectionKey) => {
     switch (key) {
       case "harness":
@@ -195,17 +301,39 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
             {HARNESS_LIST.map((hid) => {
               const item = HARNESS_MATRIX[hid];
               const active = hid === selection.harness;
+              const avail =
+                availability?.[hid]?.available ??
+                catalogOverride?.[hid]?.connected;
+              const modeTag = modeBadgeOf(hid);
               return (
                 <button
                   key={hid}
                   type="button"
                   onClick={() => selectHarness(hid)}
                   style={active ? tokens.panelActiveRowStyle : undefined}
-                  className={`flex w-full items-center justify-between gap-2 ${itemBase} ${
+                  className={`flex w-full items-center justify-between gap-1.5 ${itemBase} ${
                     active ? activeItemCls : idleItemCls
                   }`}
                 >
-                  <span className="flex min-w-0 items-center gap-2">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <span
+                      title={
+                        avail === true
+                          ? "已连接 / 可用"
+                          : avail === false
+                            ? "未连接或未检测到"
+                            : "预览模式"
+                      }
+                      className={`size-1.5 shrink-0 rounded-full ${
+                        avail === true
+                          ? "bg-emerald-500"
+                          : avail === false
+                            ? isLight
+                              ? "bg-slate-300"
+                              : "bg-slate-600"
+                            : "bg-emerald-500/70"
+                      }`}
+                    />
                     <CompanyLogo
                       id={hid}
                       className={`size-3.5 shrink-0 ${
@@ -218,112 +346,222 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                     />
                     <span className="truncate text-xs">{item.name}</span>
                   </span>
-                  {active && (
-                    <Check
-                      className="size-3 shrink-0"
-                      style={{ color: tokens.accentColor }}
-                    />
-                  )}
+                  <span className="flex shrink-0 items-center gap-1">
+                    {modeTag && (
+                      <span
+                        className={`rounded px-1 text-[9px] font-medium ${
+                          isLight
+                            ? "bg-black/[0.06] text-[#475569]"
+                            : "bg-white/[0.10] text-[#CBD5E1]"
+                        }`}
+                      >
+                        {modeTag}
+                      </span>
+                    )}
+                    {active && (
+                      <Check
+                        className="size-3 shrink-0"
+                        style={{ color: tokens.accentColor }}
+                      />
+                    )}
+                  </span>
                 </button>
               );
             })}
+
+            <div
+              className={`mt-1.5 flex items-center gap-1 border-t pt-1.5 ${dividerCls}`}
+            >
+              <button
+                type="button"
+                data-atp-action="open-env-modal"
+                onClick={() => setEnvModalHarness(selection.harness)}
+                className={`flex h-6 flex-1 items-center justify-center gap-1 rounded-lg border px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors ${actionBtnCls}`}
+              >
+                <SlidersHorizontal className="size-2.5 shrink-0" />
+                <span>连接/环境</span>
+              </button>
+              {onRefreshCatalog && (
+                <button
+                  type="button"
+                  title="刷新工作区、对话与模型列表"
+                  onClick={onRefreshCatalog}
+                  className={`flex h-6 items-center justify-center gap-1 rounded-lg border px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors ${actionBtnCls}`}
+                >
+                  <RefreshCw className="size-2.5 shrink-0" />
+                </button>
+              )}
+            </div>
           </div>
         );
 
       case "workspace":
         return (
           <div className="flex flex-col gap-0.5">
-            {h.workspaces.map((w) => {
-              const active = w.id === ws.id;
-              return (
+            {onAddWorkspace && (
+              <button
+                type="button"
+                data-atp-action="add-workspace"
+                onClick={onAddWorkspace}
+                className={`mb-1 flex h-6.5 w-full items-center justify-center gap-1 rounded-lg border border-dashed px-2 text-[10.5px] font-medium transition-colors ${actionBtnCls}`}
+              >
+                <FolderPlus className="size-3 shrink-0" />
+                <span>添加工作区</span>
+              </button>
+            )}
+            {h.workspaces.length === 0 ? (
+              <div
+                className={`rounded-lg border border-dashed p-2 text-[10.5px] leading-relaxed ${dividerCls} ${subTextCls}`}
+              >
+                <div>{h.statusError || "尚未发现工作区"}</div>
                 <button
-                  key={w.id}
                   type="button"
-                  onClick={() => selectWorkspace(w.id)}
-                  style={active ? tokens.panelActiveRowStyle : undefined}
-                  className={`flex w-full items-center justify-between gap-2 ${itemBase} ${
-                    active ? activeItemCls : idleItemCls
-                  }`}
+                  onClick={() => setEnvModalHarness(selection.harness)}
+                  style={{ color: tokens.accentColor }}
+                  className="mt-1 font-medium hover:underline"
                 >
-                  <span className="truncate text-xs">{w.label}</span>
-                  <span className="flex shrink-0 items-center gap-1">
-                    <span className={`text-[10px] ${subTextCls}`}>
-                      {w.sessions.length}
-                    </span>
-                    {active && (
-                      <Check
-                        className="size-3 shrink-0"
-                        style={{ color: tokens.accentColor }}
-                      />
-                    )}
-                  </span>
+                  配置目录 / Docker / SSH
                 </button>
-              );
-            })}
+              </div>
+            ) : (
+              h.workspaces.map((w) => {
+                const active = w.id === ws.id;
+                return (
+                  <button
+                    key={w.id}
+                    type="button"
+                    onClick={() => selectWorkspace(w.id)}
+                    style={active ? tokens.panelActiveRowStyle : undefined}
+                    className={`flex w-full items-center justify-between gap-2 ${itemBase} ${
+                      active ? activeItemCls : idleItemCls
+                    }`}
+                  >
+                    <span className="truncate text-xs">{w.label}</span>
+                    <span className="flex shrink-0 items-center gap-1">
+                      <span className={`text-[10px] ${subTextCls}`}>
+                        {w.sessions.length}
+                      </span>
+                      {active && (
+                        <Check
+                          className="size-3 shrink-0"
+                          style={{ color: tokens.accentColor }}
+                        />
+                      )}
+                    </span>
+                  </button>
+                );
+              })
+            )}
           </div>
         );
 
       case "session":
         return (
           <div className="flex flex-col gap-0.5">
-            {ws.sessions.map((s) => {
-              const active = s.id === sess.id;
-              return (
-                <button
-                  key={s.id}
-                  type="button"
-                  onClick={() => onChange({ ...selection, session: s.id })}
-                  style={active ? tokens.panelActiveRowStyle : undefined}
-                  className={`flex w-full items-center justify-between gap-2 ${itemBase} ${
-                    active ? activeItemCls : idleItemCls
-                  }`}
-                >
-                  <span className="truncate text-xs">{s.label}</span>
-                  {s.time && (
-                    <span className={`shrink-0 text-[10px] ${subTextCls}`}>
-                      {s.time}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
+            {onCreateSession && (
+              <button
+                type="button"
+                data-atp-action="create-session"
+                onClick={onCreateSession}
+                className={`mb-1 flex h-6.5 w-full items-center justify-center gap-1 rounded-lg border border-dashed px-2 text-[10.5px] font-medium transition-colors ${actionBtnCls}`}
+              >
+                <Plus className="size-3 shrink-0" />
+                <span>新建对话</span>
+              </button>
+            )}
+            {ws.sessions.length === 0 ? (
+              <div
+                className={`rounded-lg border border-dashed p-2 text-[10.5px] leading-relaxed ${dividerCls} ${subTextCls}`}
+              >
+                当前工作区暂无历史对话，点上方新建或直接发送首条消息。
+              </div>
+            ) : (
+              ws.sessions.map((s) => {
+                const active = s.id === sess.id;
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => onChange({ ...selection, session: s.id })}
+                    style={active ? tokens.panelActiveRowStyle : undefined}
+                    className={`flex w-full items-center justify-between gap-2 ${itemBase} ${
+                      active ? activeItemCls : idleItemCls
+                    }`}
+                  >
+                    <span className="truncate text-xs">{s.label}</span>
+                    {s.time && (
+                      <span className={`shrink-0 text-[10px] ${subTextCls}`}>
+                        {s.time}
+                      </span>
+                    )}
+                  </button>
+                );
+              })
+            )}
           </div>
         );
 
-      case "model":
+      case "model": {
+        if (h.models.length === 0) {
+          return (
+            <div
+              className={`rounded-lg border border-dashed p-2 text-[10.5px] leading-relaxed ${dividerCls} ${subTextCls}`}
+            >
+              <div>
+                {h.statusError || h.sourceNote || "未读取到可用模型列表"}
+              </div>
+              <button
+                type="button"
+                onClick={() => setEnvModalHarness(selection.harness)}
+                style={{ color: tokens.accentColor }}
+                className="mt-1 font-medium hover:underline"
+              >
+                检查连接与配置目录
+              </button>
+            </div>
+          );
+        }
+        const hasProviders = h.models.some((m) => Boolean(m.providerName));
+        if (!hasProviders) {
+          return (
+            <div className="flex flex-col gap-0.5">
+              {h.models.map(renderModelRow)}
+            </div>
+          );
+        }
+        const groups = new Map<string, ModelDef[]>();
+        for (const m of h.models) {
+          const g = m.providerName || "默认";
+          const list = groups.get(g) ?? [];
+          list.push(m);
+          groups.set(g, list);
+        }
         return (
-          <div className="flex flex-col gap-0.5">
-            {h.models.map((m) => {
-              const active = m.id === model.id;
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => selectModel(m.id)}
-                  style={active ? tokens.panelActiveRowStyle : undefined}
-                  className={`flex w-full flex-col ${itemBase} ${
-                    active ? activeItemCls : idleItemCls
-                  }`}
+          <div className="flex flex-col gap-1">
+            {Array.from(groups.entries()).map(([prov, list]) => (
+              <div key={prov} className="flex flex-col gap-0.5">
+                <div
+                  className={`px-2 pt-1 text-[9.5px] font-semibold tracking-wide uppercase ${subTextCls}`}
                 >
-                  <span className="flex w-full items-center justify-between gap-1">
-                    <span className="truncate text-xs">{m.label}</span>
-                    {active && (
-                      <Check
-                        className="size-3 shrink-0"
-                        style={{ color: tokens.accentColor }}
-                      />
-                    )}
-                  </span>
-                  <span className={`truncate text-[10px] ${subTextCls}`}>
-                    {m.note}
-                  </span>
-                </button>
-              );
-            })}
+                  {prov}
+                </div>
+                {list.map(renderModelRow)}
+              </div>
+            ))}
           </div>
         );
+      }
 
       case "effort":
+        if (model.efforts.length === 0) {
+          return (
+            <div
+              className={`rounded-lg border border-dashed p-2 text-[10.5px] leading-relaxed ${dividerCls} ${subTextCls}`}
+            >
+              当前模型未暴露独立思考等级，将沿用软件默认档位。
+            </div>
+          );
+        }
         return (
           <div className="flex flex-col gap-0.5">
             {model.efforts.map((ef) => {
@@ -347,9 +585,11 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                       />
                     )}
                   </span>
-                  <span className={`truncate text-[10px] ${subTextCls}`}>
-                    {ef.note}
-                  </span>
+                  {ef.note && ef.note !== ef.label && (
+                    <span className={`truncate text-[10px] ${subTextCls}`}>
+                      {ef.note}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -357,6 +597,15 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
         );
 
       case "permission":
+        if (h.permissions.length === 0) {
+          return (
+            <div
+              className={`rounded-lg border border-dashed p-2 text-[10.5px] leading-relaxed ${dividerCls} ${subTextCls}`}
+            >
+              当前 Harness 使用默认权限策略。
+            </div>
+          );
+        }
         return (
           <div className="flex flex-col gap-0.5">
             {h.permissions.map((p) => {
@@ -377,9 +626,11 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                     )}
                     <span className="truncate">{p.label}</span>
                   </span>
-                  <span className={`truncate text-[10px] ${subTextCls}`}>
-                    {p.note}
-                  </span>
+                  {p.note && p.note !== p.label && (
+                    <span className={`truncate text-[10px] ${subTextCls}`}>
+                      {p.note}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -518,6 +769,37 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
     }
   };
 
+  const liveStatusLine = syncing
+    ? "正在同步至 Harness…"
+    : syncStatusText || h.sourceNote || "";
+
+  if (envModalHarness) {
+    return (
+      <div
+        className={
+          orientation === "horizontal"
+            ? "flex w-full justify-center"
+            : "relative flex items-end"
+        }
+      >
+        <HarnessEnvModal
+          harness={envModalHarness}
+          scheme={scheme}
+          polarity={polarity}
+          profile={profiles?.[envModalHarness]}
+          detectedEnv={detectedEnv}
+          onDetectEnv={onDetectEnv}
+          onPickFolder={onPickFolder}
+          onSave={async (hid, prof) => {
+            await onSaveProfile?.(hid, prof);
+            setEnvModalHarness(null);
+          }}
+          onClose={() => setEnvModalHarness(null)}
+        />
+      </div>
+    );
+  }
+
   /* ===== VERTICAL ORIENTATION: 2-Level Compact Header Rail + On-Hover Flyout Sub-Panel ===== */
   if (orientation === "vertical") {
     const summaryMap: Record<SectionKey, string> = {
@@ -535,10 +817,19 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
       session: ws.sessions.length,
     };
 
+    const rawFlyoutSide: DockSide =
+      dockSide === "right" &&
+      railRef.current &&
+      typeof window !== "undefined" &&
+      railRef.current.getBoundingClientRect().left < 268 &&
+      window.innerWidth - railRef.current.getBoundingClientRect().right >= 268
+        ? "left"
+        : dockSide;
+
     const flyoutPosCls =
-      dockSide === "right" ? "right-full mr-2" : "left-full ml-2";
+      rawFlyoutSide === "right" ? "right-full mr-2" : "left-full ml-2";
     const bridgePosCls =
-      dockSide === "right" ? "-right-2.5 w-3" : "-left-2.5 w-3";
+      rawFlyoutSide === "right" ? "-right-2.5 w-3" : "-left-2.5 w-3";
 
     // Align Level-2's FIRST option row horizontally with the hovered Level-1 header row (shortest cursor path!)
     // Level-2 has 2.5px accent strip + 6px top padding = 8.5px above Option #1, so top = hoveredRowTop - 8px puts Option #1 dead-level.
@@ -737,9 +1028,22 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
           </div>
 
           <div
-            className={`border-t px-2.5 py-1.5 text-[10px] ${dividerCls} ${subTextCls}`}
+            className={`flex items-center justify-between gap-1.5 border-t px-2.5 py-1.5 text-[10px] ${dividerCls} ${subTextCls}`}
           >
-            悬停任意表头向{dockSide === "right" ? "左" : "右"}展开选项
+            <span className="truncate">
+              {liveStatusLine ||
+                `悬停任意表头向${dockSide === "right" ? "左" : "右"}展开选项`}
+            </span>
+            <button
+              type="button"
+              title="配置连接与远程环境 (Docker / WSL / SSH / 自定义目录)"
+              onClick={() => setEnvModalHarness(selection.harness)}
+              className={`shrink-0 rounded p-0.5 transition-colors ${
+                isLight ? "hover:bg-black/[0.06]" : "hover:bg-white/[0.10]"
+              }`}
+            >
+              <SlidersHorizontal className="size-3" />
+            </button>
           </div>
         </div>
       </div>
@@ -791,7 +1095,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
         </div>
       </div>
 
-      {/* Footer breadcrumb + fold button */}
+      {/* Footer breadcrumb + live sync status + fold button */}
       <div
         className={`flex items-center justify-between gap-2 border-t px-3 py-1.5 text-[11px] ${dividerCls}`}
       >
@@ -812,18 +1116,28 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
           <span className="opacity-80">{activeSchemeMeta.name}</span>
         </div>
 
-        <button
-          type="button"
-          onClick={onClose}
-          className={`flex h-6 shrink-0 items-center gap-1 rounded-lg px-2 text-[11px] font-medium whitespace-nowrap transition-colors ${
-            isLight
-              ? "text-[#475569] hover:bg-black/[0.06] hover:text-[#0F172A]"
-              : "text-[#9CA3B2] hover:bg-white/[0.10] hover:text-white"
-          }`}
-        >
-          <ChevronUp className="size-3.5" />
-          <span>收起</span>
-        </button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {liveStatusLine && (
+            <span
+              title={liveStatusLine}
+              className={`max-w-[210px] truncate text-[10px] ${subTextCls}`}
+            >
+              {liveStatusLine}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className={`flex h-6 shrink-0 items-center gap-1 rounded-lg px-2 text-[11px] font-medium whitespace-nowrap transition-colors ${
+              isLight
+                ? "text-[#475569] hover:bg-black/[0.06] hover:text-[#0F172A]"
+                : "text-[#9CA3B2] hover:bg-white/[0.10] hover:text-white"
+            }`}
+          >
+            <ChevronUp className="size-3.5" />
+            <span>收起</span>
+          </button>
+        </div>
       </div>
     </div>
   );

@@ -1,0 +1,1535 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tauri::AppHandle;
+use url::Url;
+
+use crate::config::AppConfig;
+use crate::dsh;
+
+use super::{
+    basename_of_path, build_prompt_with_file_attachments, clean_windows_path,
+    push_harness_event_to_bar, sanitize_title, ExternalChatMessage, ExternalConversation,
+    ExternalHarnessCatalog, ExternalWorkspaceGroup, HarnessComposerOptions, HarnessModelMeta,
+    HarnessOptionItem, HarnessSessionState, HarnessStreamEvent, TurnAttachment,
+};
+
+#[derive(Debug, Clone)]
+struct CachedDshAuth {
+    origin: String,
+    token: String,
+    cookie_header: String,
+}
+
+static DSH_AUTH_CACHE: OnceLock<Mutex<Option<CachedDshAuth>>> = OnceLock::new();
+static DSH_RPC_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct ActiveDshTurn {
+    session_id: Mutex<String>,
+    origin: String,
+    launch_url: String,
+    cancelled: Arc<AtomicBool>,
+}
+
+static DSH_ACTIVE_TURNS: OnceLock<Mutex<HashMap<String, Arc<ActiveDshTurn>>>> = OnceLock::new();
+
+fn active_dsh_turns() -> &'static Mutex<HashMap<String, Arc<ActiveDshTurn>>> {
+    DSH_ACTIVE_TURNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_rpc_id() -> String {
+    let seq = DSH_RPC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    format!("atp-{pid:04x}-{:012x}-{seq:06x}", (nanos & 0xffff_ffff_ffff) as u64)
+}
+
+pub fn clear_dsh_auth_cache() {
+    if let Ok(mut guard) = DSH_AUTH_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = None;
+    }
+}
+
+fn attach_token_if_missing(raw_url: &str, token: Option<&str>) -> String {
+    let trimmed = raw_url.trim();
+    let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) else {
+        return trimmed.to_string();
+    };
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        let has_token = parsed.query_pairs().any(|(k, _)| k == "token");
+        if !has_token {
+            parsed.query_pairs_mut().append_pair("token", tok);
+        }
+        return parsed.to_string();
+    }
+    trimmed.to_string()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "[::1]"
+    )
+}
+
+/// Resolve a live, listening DSH launch URL (with `?token=...` when available).
+/// Supports user connection profile (`endpoint_url` / `auth_token` / custom `config_dir`),
+/// `$DSH_HOME`, stock `dsh web` (`LAST-WEB-URL.txt`), and plugin discovery JSON.
+pub fn resolve_live_dsh_launch_url(preferred_url: Option<&str>) -> Option<(u16, String)> {
+    let profile = super::env::profile_for("dsh");
+
+    // 1. Explicit remote/custom endpoint from user's DSH connection profile
+    if let Some(ep) = profile
+        .endpoint_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let full = attach_token_if_missing(ep, profile.auth_token.as_deref());
+        if let Ok(parsed) = Url::parse(&full) {
+            let port = parsed.port_or_known_default().unwrap_or(3080);
+            let host = parsed.host_str().unwrap_or("127.0.0.1");
+            if !is_loopback_host(host) || dsh::is_port_listening(port, 300) {
+                return Some((port, full));
+            }
+        }
+    }
+
+    // 2. Caller-provided preferred URL (e.g. from active AppShared connection)
+    if let Some(raw) = preferred_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(parsed) = Url::parse(raw) {
+            if let Some(port) = parsed.port_or_known_default() {
+                let host = parsed.host_str().unwrap_or("127.0.0.1");
+                if !is_loopback_host(host) || dsh::is_port_listening(port, 220) {
+                    return Some((port, raw.to_string()));
+                }
+            }
+        }
+    }
+
+    // 3. Resolved DSH home directory (profile.config_dir -> $DSH_HOME -> ~/.dsh)
+    let dsh_home = super::env::resolve_dsh_home(Some(&profile));
+    let preferred_port = AppConfig::load_or_create().preferred_port;
+
+    if let Some(inst) = dsh::scan_live_instances(&dsh_home, preferred_port) {
+        return Some((inst.port, inst.launch_url));
+    }
+
+    let last_web_file = dsh_home.join("LAST-WEB-URL.txt");
+    if let Ok(raw) = std::fs::read_to_string(last_web_file) {
+        if let Some(url_str) = dsh::extract_url_from_last_web_txt(&raw) {
+            let full = attach_token_if_missing(&url_str, profile.auth_token.as_deref());
+            if let Ok(parsed) = Url::parse(&full) {
+                if let Some(port) = parsed.port_or_known_default() {
+                    let host = parsed.host_str().unwrap_or("127.0.0.1");
+                    if !is_loopback_host(host) || dsh::is_port_listening(port, 250) {
+                        return Some((port, full));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn parse_origin_and_token(launch_url: &str) -> Result<(String, String), String> {
+    let parsed = Url::parse(launch_url).map_err(|e| format!("无效的 DSH 地址: {e}"))?;
+    let host = parsed.host_str().unwrap_or("127.0.0.1");
+    let scheme = parsed.scheme();
+    let origin = match parsed.port() {
+        Some(p) => format!("{scheme}://{host}:{p}"),
+        None => format!("{scheme}://{host}"),
+    };
+    let token = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "token")
+        .map(|(_, v)| v.into_owned())
+        .unwrap_or_default();
+    Ok((origin, token))
+}
+
+pub(crate) fn extract_cookie_header_from_set_cookies(set_cookies: &[String]) -> String {
+    let mut pairs = Vec::new();
+    for raw in set_cookies {
+        let first = raw.split(';').next().unwrap_or("").trim();
+        if let Some((name, value)) = first.split_once('=') {
+            let n = name.trim();
+            let v = value.trim();
+            if !n.is_empty() && !v.is_empty() {
+                pairs.push(format!("{n}={v}"));
+            }
+        }
+    }
+    pairs.join("; ")
+}
+
+fn exchange_token_for_cookie(origin: &str, token: &str) -> Result<String, String> {
+    if token.is_empty() {
+        return Ok(String::new());
+    }
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(Duration::from_secs(4))
+        .build();
+
+    let encoded_token: String = url::form_urlencoded::byte_serialize(token.as_bytes()).collect();
+    let candidates = [
+        format!("{origin}/connect?token={encoded_token}&interactions=none"),
+        format!("{origin}/?token={encoded_token}"),
+    ];
+
+    let mut last_err = String::new();
+    for endpoint in candidates {
+        let resp = match agent
+            .get(&endpoint)
+            .set("Origin", origin)
+            .call()
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(_, r)) => r,
+            Err(e) => {
+                last_err = format!("连接 DSH 鉴权接口失败: {e}");
+                continue;
+            }
+        };
+        let status = resp.status();
+        let set_cookies: Vec<String> = resp
+            .all("set-cookie")
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
+        let cookie = extract_cookie_header_from_set_cookies(&set_cookies);
+        if !cookie.is_empty() {
+            return Ok(cookie);
+        }
+        if status == 401 || status == 403 {
+            last_err = format!("DSH Token 鉴权被拒 (HTTP {status})");
+        } else {
+            last_err = format!("DSH 鉴权响应缺少 Set-Cookie (HTTP {status})");
+        }
+    }
+
+    Err(if last_err.is_empty() {
+        "DSH 鉴权失败".to_string()
+    } else {
+        last_err
+    })
+}
+
+fn get_or_refresh_cookie(origin: &str, token: &str, force_refresh: bool) -> Result<String, String> {
+    let lock = DSH_AUTH_CACHE.get_or_init(|| Mutex::new(None));
+    if !force_refresh {
+        if let Ok(guard) = lock.lock() {
+            if let Some(ref cached) = *guard {
+                if cached.origin == origin && cached.token == token {
+                    return Ok(cached.cookie_header.clone());
+                }
+            }
+        }
+    }
+    let cookie = exchange_token_for_cookie(origin, token)?;
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(CachedDshAuth {
+            origin: origin.to_string(),
+            token: token.to_string(),
+            cookie_header: cookie.clone(),
+        });
+    }
+    Ok(cookie)
+}
+
+fn call_dsh_rpc_with_timeout(
+    launch_url: &str,
+    endpoint: &str,
+    args: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let (origin, token) = parse_origin_and_token(launch_url)?;
+    let url = format!("{origin}/api/{endpoint}");
+    let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+
+    for attempt in 0..2 {
+        let cookie = get_or_refresh_cookie(&origin, &token, attempt > 0)?;
+        let rpc_id = next_rpc_id();
+        let body = serde_json::json!({
+            "type": "client-request",
+            "rpcId": rpc_id,
+            "method": endpoint,
+            "payload": { "args": args },
+        });
+
+        let mut req = agent
+            .post(&url)
+            .set("Content-Type", "application/json")
+            .set("Origin", &origin);
+        if !cookie.is_empty() {
+            req = req.set("Cookie", &cookie);
+        }
+
+        let resp = match req.send_json(body) {
+            Ok(r) => r,
+            Err(ureq::Error::Status(code, r)) => {
+                if (code == 401 || code == 403) && attempt == 0 && !token.is_empty() {
+                    continue;
+                }
+                let text = r.into_string().unwrap_or_default();
+                return Err(format!("DSH RPC `{endpoint}` HTTP {code}: {text}"));
+            }
+            Err(e) => return Err(format!("DSH RPC `{endpoint}` 网络错误: {e}")),
+        };
+
+        let parsed: serde_json::Value = resp
+            .into_json()
+            .map_err(|e| format!("解析 DSH RPC `{endpoint}` 响应失败: {e}"))?;
+
+        let result = parsed
+            .get("result")
+            .ok_or_else(|| format!("DSH RPC `{endpoint}` 缺少 result 字段"))?;
+        if result.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            return Ok(result
+                .get("value")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null));
+        }
+        let code = result
+            .pointer("/error/code")
+            .and_then(|v| v.as_str())
+            .unwrap_or("dsh/error");
+        let msg = result
+            .pointer("/error/message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("未知错误");
+        return Err(format!("DSH `{endpoint}` 返回错误 ({code}): {msg}"));
+    }
+
+    Err(format!("DSH RPC `{endpoint}` 重试后仍失败"))
+}
+
+fn call_dsh_rpc(
+    launch_url: &str,
+    endpoint: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    call_dsh_rpc_with_timeout(launch_url, endpoint, args, Duration::from_secs(8))
+}
+
+fn read_projection_value<'a>(proj: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    proj.get(key).or_else(|| proj.get("values").and_then(|v| v.get(key)))
+}
+
+pub(crate) fn parse_dsh_catalog_from_session_list(
+    list_val: &serde_json::Value,
+) -> Vec<ExternalWorkspaceGroup> {
+    let items = list_val
+        .get("items")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut groups_map: HashMap<String, ExternalWorkspaceGroup> = HashMap::new();
+
+    for item in items {
+        // Hide child subagent sessions from top-level sidebar list
+        if item
+            .get("parentSessionId")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let sid = item
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if sid.is_empty() {
+            continue;
+        }
+        let proj = item.get("projections").unwrap_or(&serde_json::Value::Null);
+        let raw_cwd = read_projection_value(proj, "workingDirectory")
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("cwd").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .trim();
+        let cwd = if raw_cwd.is_empty() {
+            String::new()
+        } else {
+            clean_windows_path(raw_cwd)
+        };
+        let ws_key = if cwd.is_empty() {
+            "dsh-default-workspace".to_string()
+        } else {
+            cwd.to_ascii_lowercase()
+        };
+        let ws_label = if cwd.is_empty() {
+            "默认工作区".to_string()
+        } else {
+            basename_of_path(&cwd)
+        };
+        let raw_title = read_projection_value(proj, "title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_title(s, "新对话"))
+            .unwrap_or_else(|| {
+                if item.get("blank").and_then(|v| v.as_bool()) == Some(true) {
+                    "新对话".to_string()
+                } else {
+                    format!("会话 {}", &sid[..sid.len().min(8)])
+                }
+            });
+        let updated_at = item
+            .get("updatedAt")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+
+        let entry = groups_map
+            .entry(ws_key.clone())
+            .or_insert_with(|| ExternalWorkspaceGroup {
+                workspace_id: if cwd.is_empty() {
+                    ws_key.clone()
+                } else {
+                    cwd.clone()
+                },
+                label: ws_label,
+                path: cwd.clone(),
+                convs: Vec::new(),
+            });
+        entry.convs.push(ExternalConversation {
+            id: sid.to_string(),
+            title: raw_title,
+            updated_at,
+            source: "dsh".to_string(),
+            cwd,
+            rollout_path: None,
+        });
+    }
+
+    let mut groups: Vec<ExternalWorkspaceGroup> = groups_map.into_values().collect();
+    for g in &mut groups {
+        g.convs.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    }
+    groups.sort_by(|a, b| {
+        let a_ts = a.convs.first().map(|c| c.updated_at).unwrap_or(0);
+        let b_ts = b.convs.first().map(|c| c.updated_at).unwrap_or(0);
+        b_ts.cmp(&a_ts)
+    });
+    groups
+}
+
+pub fn load_dsh_catalog(preferred_url: Option<&str>) -> ExternalHarnessCatalog {
+    let Some((port, launch_url)) = resolve_live_dsh_launch_url(preferred_url) else {
+        return ExternalHarnessCatalog {
+            harness: "dsh".to_string(),
+            available: false,
+            exe_path: None,
+            groups: Vec::new(),
+            error: Some("未检测到运行中的 DeepSeek Harness，请先启动 dsh web".to_string()),
+        };
+    };
+
+    match call_dsh_rpc(
+        &launch_url,
+        "session/list",
+        serde_json::json!({ "_request": {} }),
+    ) {
+        Ok(val) => ExternalHarnessCatalog {
+            harness: "dsh".to_string(),
+            available: true,
+            exe_path: Some(format!("http://127.0.0.1:{port}")),
+            groups: parse_dsh_catalog_from_session_list(&val),
+            error: None,
+        },
+        Err(err) => ExternalHarnessCatalog {
+            harness: "dsh".to_string(),
+            available: false,
+            exe_path: Some(format!("http://127.0.0.1:{port}")),
+            groups: Vec::new(),
+            error: Some(err),
+        },
+    }
+}
+
+fn friendly_dsh_permission_label(value: &str, raw_name: &str) -> String {
+    let trimmed = raw_name.trim();
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(value) {
+        return trimmed.to_string();
+    }
+    match value {
+        "read-only" => "只读模式".to_string(),
+        "workspace-write" => "工作区可写".to_string(),
+        "full-access" | "danger-full-access" => "完全访问".to_string(),
+        "auto" | "auto-review" => "智能审查".to_string(),
+        _ if !trimmed.is_empty() => trimmed.to_string(),
+        _ => value.to_string(),
+    }
+}
+
+pub(crate) fn parse_dsh_options_from_catalogs(
+    model_catalog: Option<&serde_json::Value>,
+    perm_catalog: Option<&serde_json::Value>,
+) -> HarnessComposerOptions {
+    let mut models = Vec::new();
+    let mut model_meta: HashMap<String, HarnessModelMeta> = HashMap::new();
+    let mut efforts_order: Vec<HarnessOptionItem> = Vec::new();
+    let mut seen_efforts: HashSet<String> = HashSet::new();
+    let mut default_model = String::new();
+    let mut default_effort = String::new();
+    let mut provider_count = 0usize;
+
+    if let Some(mc) = model_catalog {
+        if let Some(def) = mc.get("default") {
+            let dp = def.get("provider").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let dm = def.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if !dp.is_empty() && !dm.is_empty() {
+                default_model = format!("{dp}::{dm}");
+            }
+            if let Some(de) = def
+                .get("reasoningEffort")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                default_effort = de.to_string();
+            }
+        }
+
+        if let Some(groups) = mc.get("groups").and_then(|v| v.as_array()) {
+            for group in groups {
+                let provider_id = group
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if provider_id.is_empty() {
+                    continue;
+                }
+                let provider_name = group
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(provider_id);
+                let Some(group_models) = group.get("models").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                if group_models.is_empty() {
+                    continue;
+                }
+                provider_count += 1;
+
+                for m in group_models {
+                    let mid = m.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if mid.is_empty() {
+                        continue;
+                    }
+                    let composite_id = format!("{provider_id}::{mid}");
+                    let mname = m
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(mid);
+                    let mdesc = m
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let badge = m
+                        .pointer("/badge/label")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| m.get("badge").and_then(|v| v.as_str()))
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+
+                    let mut model_efforts = Vec::new();
+                    let mut model_default_effort = None;
+                    if let Some(reasoning) = m.get("reasoning") {
+                        if let Some(de) = reasoning
+                            .get("defaultEffort")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            model_default_effort = Some(de.to_string());
+                        }
+                        if let Some(eff_arr) = reasoning.get("efforts").and_then(|v| v.as_array()) {
+                            for eff in eff_arr {
+                                let eid = eff
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .trim();
+                                if eid.is_empty() {
+                                    continue;
+                                }
+                                let ename = eff
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or(eid);
+                                let edesc = eff
+                                    .get("description")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .unwrap_or("");
+                                model_efforts.push(eid.to_string());
+                                if seen_efforts.insert(eid.to_string()) {
+                                    efforts_order.push(HarnessOptionItem {
+                                        id: eid.to_string(),
+                                        label: ename.to_string(),
+                                        desc: edesc.to_string(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    models.push(HarnessOptionItem {
+                        id: composite_id.clone(),
+                        label: mname.to_string(),
+                        desc: if mdesc.is_empty() {
+                            provider_name.to_string()
+                        } else {
+                            mdesc.to_string()
+                        },
+                    });
+                    model_meta.insert(
+                        composite_id,
+                        HarnessModelMeta {
+                            provider_id: Some(provider_id.to_string()),
+                            provider_name: Some(provider_name.to_string()),
+                            efforts: model_efforts,
+                            default_effort: model_default_effort,
+                            badge,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    if default_model.is_empty() {
+        if let Some(first) = models.first() {
+            default_model = first.id.clone();
+        }
+    }
+    if default_effort.is_empty() {
+        if let Some(meta) = model_meta.get(&default_model) {
+            if let Some(ref de) = meta.default_effort {
+                default_effort = de.clone();
+            } else if let Some(first) = meta.efforts.first() {
+                default_effort = first.clone();
+            }
+        }
+    }
+
+    let mut modes = Vec::new();
+    let mut default_mode = String::new();
+    if let Some(pc) = perm_catalog {
+        if let Some(dp) = pc
+            .get("defaultPreset")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            default_mode = dp.to_string();
+        }
+        if let Some(opts) = pc.get("options").and_then(|v| v.as_array()) {
+            for opt in opts {
+                let val = opt
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if val.is_empty() || val == "custom" {
+                    continue;
+                }
+                let raw_name = opt.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let desc = opt
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                modes.push(HarnessOptionItem {
+                    id: val.to_string(),
+                    label: friendly_dsh_permission_label(val, raw_name),
+                    desc: desc.to_string(),
+                });
+            }
+        }
+    }
+    if default_mode.is_empty() {
+        if let Some(first) = modes.first() {
+            default_mode = first.id.clone();
+        }
+    }
+
+    let source_note = if !models.is_empty() {
+        format!(
+            "已从运行中的 DeepSeek Harness 读取 {} 个 Provider · {} 个模型（实时双向同步）",
+            provider_count,
+            models.len()
+        )
+    } else {
+        "未获取到 DeepSeek Harness 模型目录，请检查 DSH Provider 配置".to_string()
+    };
+
+    HarnessComposerOptions {
+        harness: "dsh".to_string(),
+        models,
+        efforts: efforts_order,
+        modes,
+        plugins: Vec::new(),
+        actions: Vec::new(),
+        default_model,
+        default_effort,
+        default_mode,
+        model_meta,
+        connected: model_catalog.is_some(),
+        source_note,
+    }
+}
+
+pub fn load_dsh_composer_options(preferred_url: Option<&str>) -> HarnessComposerOptions {
+    let Some((_port, launch_url)) = resolve_live_dsh_launch_url(preferred_url) else {
+        return HarnessComposerOptions {
+            harness: "dsh".to_string(),
+            models: Vec::new(),
+            efforts: Vec::new(),
+            modes: Vec::new(),
+            plugins: Vec::new(),
+            actions: Vec::new(),
+            default_model: String::new(),
+            default_effort: String::new(),
+            default_mode: String::new(),
+            model_meta: HashMap::new(),
+            connected: false,
+            source_note: "未检测到运行中的 DeepSeek Harness，请先启动 dsh web".to_string(),
+        };
+    };
+
+    let model_catalog = call_dsh_rpc(&launch_url, "session/modelCatalog", serde_json::json!({})).ok();
+    let perm_catalog =
+        call_dsh_rpc(&launch_url, "permissionPresets/catalog", serde_json::json!({})).ok();
+
+    if model_catalog.is_none() && perm_catalog.is_none() {
+        return HarnessComposerOptions {
+            harness: "dsh".to_string(),
+            models: Vec::new(),
+            efforts: Vec::new(),
+            modes: Vec::new(),
+            plugins: Vec::new(),
+            actions: Vec::new(),
+            default_model: String::new(),
+            default_effort: String::new(),
+            default_mode: String::new(),
+            model_meta: HashMap::new(),
+            connected: false,
+            source_note: "已发现 DSH 端口，但鉴权或读取目录失败，请重启 DSH 或重新刷新".to_string(),
+        };
+    }
+
+    parse_dsh_options_from_catalogs(model_catalog.as_ref(), perm_catalog.as_ref())
+}
+
+fn extract_content_blocks_text(val: &serde_json::Value) -> String {
+    if let Some(s) = val.as_str() {
+        return s.trim().to_string();
+    }
+    if let Some(arr) = val.as_array() {
+        let mut parts = Vec::new();
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if !s.trim().is_empty() {
+                    parts.push(s.trim().to_string());
+                }
+                continue;
+            }
+            let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if kind == "thinking" || kind == "reasoning" {
+                continue;
+            }
+            if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                if !t.trim().is_empty() {
+                    parts.push(t.trim().to_string());
+                }
+            }
+        }
+        return parts.join("\n");
+    }
+    String::new()
+}
+
+pub(crate) fn parse_dsh_messages_from_records(
+    records: &[serde_json::Value],
+) -> Vec<ExternalChatMessage> {
+    let mut out = Vec::new();
+    for rec in records {
+        let ev = rec.get("event").unwrap_or(rec);
+        let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let seq = ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(out.len() as i64);
+        let data = ev.get("data").unwrap_or(&serde_json::Value::Null);
+        match ev_type {
+            "user/message" => {
+                // Skip synthetic injected system contexts when source.kind != "user"
+                let src_kind = data
+                    .pointer("/source/kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("user");
+                if src_kind == "context" || src_kind == "system" {
+                    continue;
+                }
+                let text = data
+                    .get("content")
+                    .map(extract_content_blocks_text)
+                    .unwrap_or_default();
+                if !text.is_empty() {
+                    out.push(ExternalChatMessage {
+                        id: format!("dsh-u-{seq}"),
+                        role: "user".to_string(),
+                        text,
+                        streaming: false,
+                    });
+                }
+            }
+            "assistant/message" => {
+                let text = data
+                    .pointer("/message/content")
+                    .or_else(|| data.get("content"))
+                    .map(extract_content_blocks_text)
+                    .unwrap_or_default();
+                if !text.is_empty() {
+                    out.push(ExternalChatMessage {
+                        id: format!("dsh-a-{seq}"),
+                        role: "assistant".to_string(),
+                        text,
+                        streaming: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn load_dsh_messages(preferred_url: Option<&str>, session_id: &str) -> Vec<ExternalChatMessage> {
+    let sid = session_id.trim();
+    if sid.is_empty() || sid == "__new__" {
+        return Vec::new();
+    }
+    let Some((_port, launch_url)) = resolve_live_dsh_launch_url(preferred_url) else {
+        return Vec::new();
+    };
+    let Ok(val) = call_dsh_rpc(
+        &launch_url,
+        "session/events",
+        serde_json::json!({
+            "request": {
+                "address": { "kind": "session", "sessionId": sid },
+                "maxMessages": 60,
+            }
+        }),
+    ) else {
+        return Vec::new();
+    };
+    let records = val
+        .get("records")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    parse_dsh_messages_from_records(&records)
+}
+
+pub(crate) fn parse_dsh_session_state_from_projections(
+    session_id: &str,
+    proj_val: &serde_json::Value,
+) -> HarnessSessionState {
+    let mut state = HarnessSessionState {
+        harness: "dsh".to_string(),
+        session_id: session_id.to_string(),
+        read_only_in_desktop: false,
+        source_note: "已与 DeepSeek Harness 当前对话实时双向同步".to_string(),
+        ..Default::default()
+    };
+
+    if let Some(ms) = read_projection_value(proj_val, "modelSelection") {
+        let provider = ms
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let model = ms
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if !provider.is_empty() && !model.is_empty() {
+            state.model = Some(format!("{provider}::{model}"));
+        }
+        if let Some(eff) = ms
+            .get("reasoningEffort")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            state.effort = Some(eff.to_string());
+        }
+    }
+
+    if let Some(perm) = read_projection_value(proj_val, "permissions") {
+        if let Some(cur) = perm
+            .get("currentValue")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            state.mode = Some(cur.to_string());
+        }
+    }
+
+    state
+}
+
+pub fn load_dsh_session_state(preferred_url: Option<&str>, session_id: &str) -> HarnessSessionState {
+    let sid = session_id.trim();
+    if sid.is_empty() || sid == "__new__" {
+        return HarnessSessionState {
+            harness: "dsh".to_string(),
+            session_id: String::new(),
+            read_only_in_desktop: false,
+            source_note: "新建对话：模型与权限将在建会话及发送时实时同步至 DSH".to_string(),
+            ..Default::default()
+        };
+    }
+    let Some((_port, launch_url)) = resolve_live_dsh_launch_url(preferred_url) else {
+        return HarnessSessionState {
+            harness: "dsh".to_string(),
+            session_id: sid.to_string(),
+            read_only_in_desktop: false,
+            source_note: "未连接到 DeepSeek Harness".to_string(),
+            ..Default::default()
+        };
+    };
+
+    match call_dsh_rpc(
+        &launch_url,
+        "session/projections",
+        serde_json::json!({ "request": { "sessionId": sid } }),
+    ) {
+        Ok(val) if !val.is_null() => parse_dsh_session_state_from_projections(sid, &val),
+        _ => HarnessSessionState {
+            harness: "dsh".to_string(),
+            session_id: sid.to_string(),
+            read_only_in_desktop: false,
+            source_note: "已连接 DeepSeek Harness（实时双向同步）".to_string(),
+            ..Default::default()
+        },
+    }
+}
+
+fn split_dsh_model_route(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    let (p, m) = trimmed.split_once("::")?;
+    let p = p.trim();
+    let m = m.trim();
+    if p.is_empty() || m.is_empty() {
+        return None;
+    }
+    Some((p.to_string(), m.to_string()))
+}
+
+pub fn sync_dsh_prefs(
+    preferred_url: Option<&str>,
+    session_id: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    mode: Option<&str>,
+) -> Result<HarnessSessionState, String> {
+    let Some((_port, launch_url)) = resolve_live_dsh_launch_url(preferred_url) else {
+        return Err("未检测到运行中的 DeepSeek Harness，无法同步设置".to_string());
+    };
+    let sid = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "__new__");
+
+    let Some(sid) = sid else {
+        return Ok(HarnessSessionState {
+            harness: "dsh".to_string(),
+            session_id: String::new(),
+            model: model.map(|s| s.to_string()),
+            effort: effort.map(|s| s.to_string()),
+            mode: mode.map(|s| s.to_string()),
+            read_only_in_desktop: false,
+            source_note: "已暂存，新建对话并发送时将实时同步至 DeepSeek Harness".to_string(),
+            ..Default::default()
+        });
+    };
+
+    let mut synced_parts = Vec::new();
+    if let Some(raw_model) = model {
+        if let Some((provider, model_id)) = split_dsh_model_route(raw_model) {
+            let mut req = serde_json::json!({
+                "sessionId": sid,
+                "provider": provider,
+                "model": model_id,
+            });
+            if let Some(eff) = effort.map(str::trim).filter(|s| !s.is_empty()) {
+                req["reasoningEffort"] = serde_json::json!(eff);
+            }
+            call_dsh_rpc(&launch_url, "session/selectModel", serde_json::json!({ "request": req }))?;
+            synced_parts.push("模型/思考等级");
+        }
+    }
+
+    if let Some(preset) = mode.map(str::trim).filter(|s| !s.is_empty()) {
+        call_dsh_rpc(
+            &launch_url,
+            "permissionPresets/set",
+            serde_json::json!({
+                "request": {
+                    "sessionId": sid,
+                    "preset": preset,
+                }
+            }),
+        )?;
+        synced_parts.push("权限预设");
+    }
+
+    let mut state = load_dsh_session_state(preferred_url, sid);
+    if !synced_parts.is_empty() {
+        state.source_note = format!("已实时同步至 DeepSeek Harness（{}）", synced_parts.join(" + "));
+    }
+    Ok(state)
+}
+
+pub fn create_dsh_workspace(preferred_url: Option<&str>, path: &str) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("工作区路径不能为空".to_string());
+    }
+    let Some((_port, launch_url)) = resolve_live_dsh_launch_url(preferred_url) else {
+        return Err("未检测到运行中的 DeepSeek Harness".to_string());
+    };
+    let val = call_dsh_rpc(
+        &launch_url,
+        "workspace/create",
+        serde_json::json!({ "request": { "path": trimmed } }),
+    )?;
+    let ws_id = val
+        .pointer("/workspace/workspaceId")
+        .and_then(|v| v.as_str())
+        .unwrap_or(trimmed)
+        .to_string();
+    Ok(ws_id)
+}
+
+pub fn create_dsh_session(
+    preferred_url: Option<&str>,
+    cwd: Option<&str>,
+) -> Result<String, String> {
+    let Some((_port, launch_url)) = resolve_live_dsh_launch_url(preferred_url) else {
+        return Err("未检测到运行中的 DeepSeek Harness".to_string());
+    };
+    let req = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir) => serde_json::json!({ "cwd": dir }),
+        None => serde_json::json!({}),
+    };
+    let val = call_dsh_rpc(
+        &launch_url,
+        "session/create",
+        serde_json::json!({ "request": req }),
+    )?;
+    val.get("sessionId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "DSH session/create 未返回 sessionId".to_string())
+}
+
+pub fn cancel_dsh_turn(turn_id: &str) -> bool {
+    let entry = active_dsh_turns()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(turn_id).cloned());
+    let Some(active) = entry else {
+        return false;
+    };
+    active.cancelled.store(true, Ordering::Release);
+    let sid = active
+        .session_id
+        .lock()
+        .ok()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    if !sid.is_empty() {
+        let launch_url = active.launch_url.clone();
+        std::thread::spawn(move || {
+            let _ = call_dsh_rpc(
+                &launch_url,
+                "session/cancel",
+                serde_json::json!({ "request": { "sessionId": sid } }),
+            );
+        });
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_dsh_turn(
+    app: AppHandle,
+    preferred_url: Option<String>,
+    turn_id: String,
+    session_id: Option<String>,
+    cwd: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    mode: Option<String>,
+    attachments: Vec<TurnAttachment>,
+    prompt: String,
+) -> Result<(), String> {
+    let Some((_port, launch_url)) = resolve_live_dsh_launch_url(preferred_url.as_deref()) else {
+        return Err("未检测到运行中的 DeepSeek Harness，请先启动 dsh web".to_string());
+    };
+    let (origin, _) = parse_origin_and_token(&launch_url)?;
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let active = Arc::new(ActiveDshTurn {
+        session_id: Mutex::new(session_id.clone().unwrap_or_default()),
+        origin,
+        launch_url: launch_url.clone(),
+        cancelled: cancelled.clone(),
+    });
+    if let Ok(mut map) = active_dsh_turns().lock() {
+        map.insert(turn_id.clone(), active.clone());
+    }
+
+    std::thread::spawn(move || {
+        let res = (|| -> Result<(), String> {
+            // 1. Resolve or create session
+            let sid = match session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "__new__")
+            {
+                Some(existing) => existing.to_string(),
+                None => {
+                    let created = create_dsh_session(Some(&launch_url), cwd.as_deref())?;
+                    push_harness_event_to_bar(
+                        &app,
+                        &HarnessStreamEvent {
+                            turn_id: turn_id.clone(),
+                            harness: "dsh".to_string(),
+                            kind: "session".to_string(),
+                            session_id: Some(created.clone()),
+                            text: None,
+                            tool_name: None,
+                            error: None,
+                        },
+                    );
+                    created
+                }
+            };
+            if let Ok(mut guard) = active.session_id.lock() {
+                *guard = sid.clone();
+            }
+
+            // 2. Apply model + reasoning effort + permission preset before prompting
+            if let Some(raw_model) = model.as_deref() {
+                if let Some((provider, model_id)) = split_dsh_model_route(raw_model) {
+                    let mut req = serde_json::json!({
+                        "sessionId": sid,
+                        "provider": provider,
+                        "model": model_id,
+                    });
+                    if let Some(eff) = effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        req["reasoningEffort"] = serde_json::json!(eff);
+                    }
+                    let _ = call_dsh_rpc(
+                        &launch_url,
+                        "session/selectModel",
+                        serde_json::json!({ "request": req }),
+                    );
+                }
+            }
+            if let Some(preset) = mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = call_dsh_rpc(
+                    &launch_url,
+                    "permissionPresets/set",
+                    serde_json::json!({
+                        "request": {
+                            "sessionId": sid,
+                            "preset": preset,
+                        }
+                    }),
+                );
+            }
+
+            // 3. Read current cursor so wait() captures only this turn's new records
+            let mut cursor = call_dsh_rpc(
+                &launch_url,
+                "session/state",
+                serde_json::json!({ "request": { "sessionId": sid } }),
+            )
+            .ok()
+            .and_then(|v| v.get("cursor").and_then(|c| c.as_i64()))
+            .unwrap_or(0);
+
+            // 4. Submit prompt
+            let full_prompt = build_prompt_with_file_attachments(&prompt, &attachments, true);
+            let request_id = next_rpc_id();
+            call_dsh_rpc(
+                &launch_url,
+                "session/prompt",
+                serde_json::json!({
+                    "request": {
+                        "requestId": request_id,
+                        "sessionId": sid,
+                        "mode": "queue",
+                        "content": [{ "type": "text", "text": full_prompt }],
+                    }
+                }),
+            )?;
+
+            // 5. Wait & stream assistant output chunks until idle / input-required / cancelled
+            let started = Instant::now();
+            let mut accumulated = String::new();
+            let mut seen_seqs: HashSet<i64> = HashSet::new();
+
+            loop {
+                if cancelled.load(Ordering::Acquire) {
+                    push_harness_event_to_bar(
+                        &app,
+                        &HarnessStreamEvent {
+                            turn_id: turn_id.clone(),
+                            harness: "dsh".to_string(),
+                            kind: "completed".to_string(),
+                            session_id: Some(sid.clone()),
+                            text: Some(if accumulated.is_empty() {
+                                "已取消当前轮次".to_string()
+                            } else {
+                                accumulated.clone()
+                            }),
+                            tool_name: None,
+                            error: None,
+                        },
+                    );
+                    return Ok(());
+                }
+                if started.elapsed() > Duration::from_secs(600) {
+                    return Err("DeepSeek Harness 响应超时（超过 10 分钟）".to_string());
+                }
+
+                let wait_val = call_dsh_rpc_with_timeout(
+                    &launch_url,
+                    "session/wait",
+                    serde_json::json!({
+                        "request": {
+                            "sessionId": sid,
+                            "timeoutMs": 6000,
+                            "afterSeq": cursor,
+                            "maxMessages": 20,
+                        }
+                    }),
+                    Duration::from_secs(12),
+                )?;
+
+                if let Some(new_cursor) = wait_val
+                    .pointer("/state/cursor")
+                    .and_then(|v| v.as_i64())
+                {
+                    if new_cursor > cursor {
+                        cursor = new_cursor;
+                    }
+                }
+
+                // `output.records` is newest-first per DSH SessionWaitOutput contract
+                if let Some(records) = wait_val
+                    .pointer("/output/records")
+                    .and_then(|v| v.as_array())
+                {
+                    for rec in records.iter().rev() {
+                        let ev = rec.get("event").unwrap_or(rec);
+                        let seq = ev.get("seq").and_then(|v| v.as_i64()).unwrap_or(-1);
+                        if seq >= 0 && !seen_seqs.insert(seq) {
+                            continue;
+                        }
+                        if ev.get("type").and_then(|v| v.as_str()) == Some("assistant/message") {
+                            let text = ev
+                                .pointer("/data/message/content")
+                                .or_else(|| ev.pointer("/data/content"))
+                                .map(extract_content_blocks_text)
+                                .unwrap_or_default();
+                            if !text.is_empty() {
+                                if !accumulated.is_empty() {
+                                    accumulated.push_str("\n\n");
+                                }
+                                accumulated.push_str(&text);
+                                push_harness_event_to_bar(
+                                    &app,
+                                    &HarnessStreamEvent {
+                                        turn_id: turn_id.clone(),
+                                        harness: "dsh".to_string(),
+                                        kind: "replace".to_string(),
+                                        session_id: Some(sid.clone()),
+                                        text: Some(accumulated.clone()),
+                                        tool_name: None,
+                                        error: None,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+
+                let reason = wait_val
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("timeout");
+                match reason {
+                    "idle" => {
+                        push_harness_event_to_bar(
+                            &app,
+                            &HarnessStreamEvent {
+                                turn_id: turn_id.clone(),
+                                harness: "dsh".to_string(),
+                                kind: "completed".to_string(),
+                                session_id: Some(sid.clone()),
+                                text: Some(accumulated),
+                                tool_name: None,
+                                error: None,
+                            },
+                        );
+                        return Ok(());
+                    }
+                    "input-required" => {
+                        let note = if accumulated.is_empty() {
+                            "DeepSeek Harness 正在等待审批或提问确认，请在 DSH 界面处理。".to_string()
+                        } else {
+                            format!("{accumulated}\n\n> DeepSeek Harness 正在等待审批或提问确认，请在 DSH 界面处理。")
+                        };
+                        push_harness_event_to_bar(
+                            &app,
+                            &HarnessStreamEvent {
+                                turn_id: turn_id.clone(),
+                                harness: "dsh".to_string(),
+                                kind: "completed".to_string(),
+                                session_id: Some(sid.clone()),
+                                text: Some(note),
+                                tool_name: None,
+                                error: None,
+                            },
+                        );
+                        return Ok(());
+                    }
+                    _ => {
+                        // Still running, keep waiting
+                    }
+                }
+            }
+        })();
+
+        if let Err(err) = res {
+            push_harness_event_to_bar(
+                &app,
+                &HarnessStreamEvent {
+                    turn_id: turn_id.clone(),
+                    harness: "dsh".to_string(),
+                    kind: "error".to_string(),
+                    session_id: None,
+                    text: None,
+                    tool_name: None,
+                    error: Some(err),
+                },
+            );
+        }
+
+        if let Ok(mut map) = active_dsh_turns().lock() {
+            map.remove(&turn_id);
+        }
+    });
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_cookie_pairs_from_set_cookie_headers() {
+        let headers = vec![
+            "dsh_sess_abc=token123.sig; Path=/; HttpOnly; SameSite=Lax".to_string(),
+            "dsh_old=; Max-Age=0; Path=/".to_string(),
+        ];
+        assert_eq!(
+            extract_cookie_header_from_set_cookies(&headers),
+            "dsh_sess_abc=token123.sig"
+        );
+    }
+
+    #[test]
+    fn parses_multi_provider_dsh_model_catalog_and_permission_presets() {
+        let mc = serde_json::json!({
+            "default": {
+                "provider": "deepseek",
+                "model": "deepseek-reasoner",
+                "reasoningEffort": "high"
+            },
+            "groups": [
+                {
+                    "id": "deepseek",
+                    "name": "DeepSeek 官方",
+                    "models": [
+                        {
+                            "id": "deepseek-reasoner",
+                            "name": "DeepSeek R1",
+                            "description": "深度推理模型",
+                            "reasoning": {
+                                "defaultEffort": "high",
+                                "efforts": [
+                                    { "id": "low", "name": "低", "description": "轻量推理" },
+                                    { "id": "high", "name": "高", "description": "深度推理" }
+                                ]
+                            }
+                        },
+                        {
+                            "id": "deepseek-chat",
+                            "name": "DeepSeek V3",
+                            "description": "日常对话"
+                        }
+                    ]
+                },
+                {
+                    "id": "openrouter",
+                    "name": "OpenRouter 聚合",
+                    "models": [
+                        {
+                            "id": "anthropic/claude-opus-4",
+                            "name": "Claude Opus 4",
+                            "reasoning": {
+                                "defaultEffort": "medium",
+                                "efforts": [
+                                    { "id": "medium", "name": "中" },
+                                    { "id": "max", "name": "最大" }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ],
+            "failures": []
+        });
+        let pc = serde_json::json!({
+            "defaultPreset": "workspace-write",
+            "options": [
+                { "value": "read-only", "name": "read-only", "description": "仅读不写" },
+                { "value": "workspace-write", "name": "工作区可写", "description": "工作区内可写" },
+                { "value": "full-access", "name": "full-access", "description": "完全访问" }
+            ]
+        });
+
+        let opts = parse_dsh_options_from_catalogs(Some(&mc), Some(&pc));
+        assert!(opts.connected);
+        assert_eq!(opts.models.len(), 3);
+        assert_eq!(opts.default_model, "deepseek::deepseek-reasoner");
+        assert_eq!(opts.default_effort, "high");
+        assert_eq!(opts.default_mode, "workspace-write");
+        assert_eq!(opts.modes.len(), 3);
+        assert_eq!(opts.modes[0].label, "只读模式");
+        assert_eq!(opts.modes[2].label, "完全访问");
+
+        let r1_meta = opts.model_meta.get("deepseek::deepseek-reasoner").unwrap();
+        assert_eq!(r1_meta.provider_name.as_deref(), Some("DeepSeek 官方"));
+        assert_eq!(r1_meta.efforts, vec!["low", "high"]);
+
+        let or_meta = opts
+            .model_meta
+            .get("openrouter::anthropic/claude-opus-4")
+            .unwrap();
+        assert_eq!(or_meta.provider_name.as_deref(), Some("OpenRouter 聚合"));
+        assert_eq!(or_meta.efforts, vec!["medium", "max"]);
+    }
+
+    #[test]
+    fn parses_dsh_session_list_and_projections_and_messages() {
+        let list = serde_json::json!({
+            "items": [
+                {
+                    "sessionId": "sess-1",
+                    "updatedAt": 1700000002000i64,
+                    "running": false,
+                    "blank": false,
+                    "cwd": "D:\\Projects\\ATP",
+                    "projections": {
+                        "title": "重构 DSH 接入",
+                        "workingDirectory": "D:\\Projects\\ATP"
+                    }
+                },
+                {
+                    "sessionId": "sess-sub",
+                    "parentSessionId": "sess-1",
+                    "updatedAt": 1700000003000i64,
+                    "running": false,
+                    "blank": false
+                }
+            ]
+        });
+        let groups = parse_dsh_catalog_from_session_list(&list);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].label, "ATP");
+        assert_eq!(groups[0].convs.len(), 1);
+        assert_eq!(groups[0].convs[0].title, "重构 DSH 接入");
+
+        let proj = serde_json::json!({
+            "kind": "sequenced",
+            "values": {
+                "modelSelection": {
+                    "provider": "openrouter",
+                    "model": "deepseek/r1",
+                    "reasoningEffort": "max"
+                },
+                "permissions": {
+                    "currentValue": "workspace-write"
+                }
+            }
+        });
+        let st = parse_dsh_session_state_from_projections("sess-1", &proj);
+        assert_eq!(st.model.as_deref(), Some("openrouter::deepseek/r1"));
+        assert_eq!(st.effort.as_deref(), Some("max"));
+        assert_eq!(st.mode.as_deref(), Some("workspace-write"));
+
+        let records = vec![
+            serde_json::json!({
+                "type": "event",
+                "event": {
+                    "type": "user/message",
+                    "seq": 1,
+                    "data": { "content": [{ "type": "text", "text": "你好 DSH" }] }
+                }
+            }),
+            serde_json::json!({
+                "type": "event",
+                "event": {
+                    "type": "assistant/message",
+                    "seq": 2,
+                    "data": { "message": { "content": [{ "type": "thinking", "text": "思考..." }, { "type": "text", "text": "你好！我可以帮你。" }] } }
+                }
+            }),
+        ];
+        let msgs = parse_dsh_messages_from_records(&records);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].text, "你好 DSH");
+        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[1].text, "你好！我可以帮你。");
+    }
+}

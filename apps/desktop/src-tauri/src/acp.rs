@@ -593,8 +593,10 @@ fn spawn_acp_command(exe: &str, args: &[String], cwd: Option<&str>) -> std::io::
         }
         c
     };
-    if let Some(dir) = resolve_effective_workspace_dir(cwd) {
-        cmd.current_dir(dir);
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('/') && !s.starts_with('~')) {
+        if let Some(local_dir) = resolve_effective_workspace_dir(Some(dir)) {
+            cmd.current_dir(local_dir);
+        }
     }
     cmd.creation_flags(CREATE_NO_WINDOW.0)
         .stdin(Stdio::piped())
@@ -806,6 +808,9 @@ pub fn probe_acp_options(
         default_model: "default".to_string(),
         default_effort: String::new(),
         default_mode: "auto".to_string(),
+        model_meta: HashMap::new(),
+        connected: false,
+        source_note: "未连接到 ACP 进程".to_string(),
     };
 
     if let Ok(cache) = caps_cache().lock() {
@@ -836,6 +841,13 @@ pub fn probe_acp_options(
                         fallback.default_mode
                     } else {
                         caps.default_mode.clone()
+                    },
+                    model_meta: HashMap::new(),
+                    connected: !caps.models.is_empty() || !caps.agent_name.is_empty(),
+                    source_note: if caps.agent_name.is_empty() {
+                        "ACP 实时探测缓存".to_string()
+                    } else {
+                        format!("ACP 实时探测 · {}", caps.agent_name)
                     },
                 };
             }
@@ -998,7 +1010,192 @@ pub fn probe_acp_options(
         } else {
             probed.default_mode
         },
+        model_meta: HashMap::new(),
+        connected: !probed.agent_name.is_empty(),
+        source_note: if probed.agent_name.is_empty() {
+            "ACP 探测无响应，使用默认回退".to_string()
+        } else {
+            format!("ACP 实时探测 · {}", probed.agent_name)
+        },
     }
+}
+
+pub fn clear_acp_caps_cache() {
+    if let Ok(mut cache) = caps_cache().lock() {
+        cache.clear();
+    }
+}
+
+/// Probes any pre-built `Command` (local, Docker `docker exec -i`, WSL, or SSH) speaking ACP v1
+/// via `initialize` + `session/new` to discover live models, reasoning efforts, and modes.
+pub fn probe_acp_options_via_command(
+    cache_key: &str,
+    harness_id: &str,
+    mut cmd: Command,
+    cwd_for_session: &str,
+    timeout_ms: u64,
+) -> Option<HarnessComposerOptions> {
+    if let Ok(cache) = caps_cache().lock() {
+        if let Some((ts, caps)) = cache.get(cache_key) {
+            if ts.elapsed() < Duration::from_secs(300) && (!caps.models.is_empty() || !caps.agent_name.is_empty()) {
+                return Some(HarnessComposerOptions {
+                    harness: harness_id.to_string(),
+                    models: caps.models.clone(),
+                    efforts: caps.efforts.clone(),
+                    modes: caps.modes.clone(),
+                    plugins: Vec::new(),
+                    actions: Vec::new(),
+                    default_model: caps.default_model.clone(),
+                    default_effort: caps.default_effort.clone(),
+                    default_mode: caps.default_mode.clone(),
+                    model_meta: HashMap::new(),
+                    connected: true,
+                    source_note: if caps.agent_name.is_empty() {
+                        "ACP 实时探测（已缓存）".to_string()
+                    } else {
+                        format!("ACP 实时探测 · {}", caps.agent_name)
+                    },
+                });
+            }
+        }
+    }
+
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW.0);
+
+    let mut child = cmd.spawn().ok()?;
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        return None;
+    };
+
+    let init_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": { "readTextFile": false, "writeTextFile": false },
+                "terminal": false
+            },
+            "clientInfo": {
+                "name": "anything-to-prompt",
+                "title": "Anything-to-Prompt",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    });
+    if send_jsonrpc_line(&mut stdin, &init_req).is_err() {
+        let _ = child.kill();
+        return None;
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut probed = AcpProbedCapabilities::default();
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(2500));
+    let mut stage = 1u8;
+
+    while Instant::now() < deadline {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        let Ok(line) = rx.recv_timeout(remain.min(Duration::from_millis(500))) else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let id_num = v.get("id").and_then(|i| i.as_i64());
+        if id_num == Some(1) && stage == 1 {
+            if let Some(res) = v.get("result") {
+                probed.agent_name = res
+                    .pointer("/agentInfo/name")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                probed.agent_version = res
+                    .pointer("/agentInfo/version")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                probed.supports_load_session = res
+                    .pointer("/agentCapabilities/loadSession")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false);
+            }
+            let sess_req = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": {
+                    "cwd": cwd_for_session,
+                    "mcpServers": []
+                }
+            });
+            let _ = send_jsonrpc_line(&mut stdin, &sess_req);
+            stage = 2;
+        } else if id_num == Some(2) && stage == 2 {
+            if let Some(res) = v.get("result") {
+                let parsed = parse_acp_session_options_from_result(res);
+                probed.models = parsed.models;
+                probed.efforts = parsed.efforts;
+                probed.modes = parsed.modes;
+                probed.model_config_id = parsed.model_config_id;
+                probed.effort_config_id = parsed.effort_config_id;
+                probed.mode_config_id = parsed.mode_config_id;
+                probed.default_model = parsed.default_model;
+                probed.default_effort = parsed.default_effort;
+                probed.default_mode = parsed.default_mode;
+            }
+            break;
+        }
+    }
+
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    if probed.models.is_empty() && probed.agent_name.is_empty() {
+        return None;
+    }
+
+    if let Ok(mut cache) = caps_cache().lock() {
+        cache.insert(cache_key.to_string(), (Instant::now(), probed.clone()));
+    }
+
+    Some(HarnessComposerOptions {
+        harness: harness_id.to_string(),
+        models: probed.models,
+        efforts: probed.efforts,
+        modes: probed.modes,
+        plugins: Vec::new(),
+        actions: Vec::new(),
+        default_model: probed.default_model,
+        default_effort: probed.default_effort,
+        default_mode: probed.default_mode,
+        model_meta: HashMap::new(),
+        connected: true,
+        source_note: if probed.agent_name.is_empty() {
+            "ACP 实时探测".to_string()
+        } else {
+            format!("ACP 实时探测 · {}", probed.agent_name)
+        },
+    })
 }
 
 fn emit_stream_event(writer: &mut impl Write, evt: &HarnessStreamEvent) {
@@ -1027,10 +1224,18 @@ pub fn run_acp_turn_in_medium(
     pipe_writer: &mut impl Write,
     emit_pre_prompt_errors: bool,
 ) -> bool {
-    let effective_cwd = resolve_effective_workspace_dir(cwd)
-        .unwrap_or_else(|| ensure_default_workspace_dir().to_string_lossy().to_string());
+    let effective_cwd = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) if p.starts_with('/') || p.starts_with('~') => p.to_string(),
+        other => resolve_effective_workspace_dir(other)
+            .unwrap_or_else(|| ensure_default_workspace_dir().to_string_lossy().to_string()),
+    };
 
-    let mut child = match spawn_acp_command(exe, acp_args, Some(&effective_cwd)) {
+    let spawn_local_cwd = if effective_cwd.starts_with('/') || effective_cwd.starts_with('~') {
+        None
+    } else {
+        Some(effective_cwd.as_str())
+    };
+    let mut child = match spawn_acp_command(exe, acp_args, spawn_local_cwd) {
         Ok(c) => c,
         Err(e) => {
             if emit_pre_prompt_errors {

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-harness-save-profile"
+description = "Enables the harness_save_profile command without any pre-configured scope."
+commands.allow = ["harness_save_profile"]
+
+[[permission]]
+identifier = "deny-harness-save-profile"
+description = "Denies the harness_save_profile command without any pre-configured scope."
+commands.deny = ["harness_save_profile"]

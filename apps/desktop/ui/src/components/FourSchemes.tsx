@@ -39,6 +39,11 @@ import {
 } from "../commandMatrix";
 import type { DockEdge } from "../motionConfig";
 import type { PickAttachment } from "../harnesses";
+import type {
+  DetectedRuntimeEnvironmentsDto,
+  HarnessAvailabilityDto,
+  HarnessConnectionProfileDto,
+} from "../tauriBridge";
 import { getBrandTokens } from "../brandThemes";
 import { CompanyLogo } from "./CompanyLogos";
 import { PickPillStrip } from "./PickPillStrip";
@@ -50,6 +55,20 @@ export interface SchemeComponentProps {
   themePreference?: ThemePreference;
   selection: CommandSelection;
   catalogOverride?: Partial<Record<CompanyHarnessId, HarnessMatrixDef>>;
+  availability?: Partial<Record<CompanyHarnessId, HarnessAvailabilityDto>>;
+  syncStatusText?: string;
+  syncing?: boolean;
+  onRefreshCatalog?: () => void;
+  onAddWorkspace?: () => void;
+  onCreateSession?: () => void;
+  profiles?: Partial<Record<CompanyHarnessId, HarnessConnectionProfileDto>>;
+  detectedEnv?: DetectedRuntimeEnvironmentsDto | null;
+  onDetectEnv?: () => void;
+  onSaveProfile?: (
+    harness: CompanyHarnessId,
+    profile: HarnessConnectionProfileDto,
+  ) => Promise<void> | void;
+  onPickFolder?: () => Promise<string | null>;
   picks: PickAttachment[];
   pinned: boolean;
   defaultPanelOpen?: boolean;
@@ -101,6 +120,17 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
   themePreference,
   selection,
   catalogOverride,
+  availability,
+  syncStatusText,
+  syncing,
+  onRefreshCatalog,
+  onAddWorkspace,
+  onCreateSession,
+  profiles,
+  detectedEnv,
+  onDetectEnv,
+  onSaveProfile,
+  onPickFolder,
   picks,
   pinned,
   defaultPanelOpen = false,
@@ -156,6 +186,9 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
       }
     };
     const onDown = (e: MouseEvent) => {
+      if ((e.target as HTMLElement | null)?.closest?.('[data-atp-modal="env"]')) {
+        return;
+      }
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setPanelOpen(false);
       }
@@ -613,6 +646,17 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
             themePreference={themePreference}
             selection={selection}
             catalogOverride={catalogOverride}
+            availability={availability}
+            syncStatusText={syncStatusText}
+            syncing={syncing}
+            onRefreshCatalog={onRefreshCatalog}
+            onAddWorkspace={onAddWorkspace}
+            onCreateSession={onCreateSession}
+            profiles={profiles}
+            detectedEnv={detectedEnv}
+            onDetectEnv={onDetectEnv}
+            onSaveProfile={onSaveProfile}
+            onPickFolder={onPickFolder}
             dockEdge={dockEdge}
             onDockEdgeChange={onDockEdgeChange}
             onResetCenter={onResetCenter}
@@ -787,6 +831,17 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
   themePreference,
   selection,
   catalogOverride,
+  availability,
+  syncStatusText,
+  syncing,
+  onRefreshCatalog,
+  onAddWorkspace,
+  onCreateSession,
+  profiles,
+  detectedEnv,
+  onDetectEnv,
+  onSaveProfile,
+  onPickFolder,
   picks,
   pinned,
   defaultPanelOpen = false,
@@ -832,6 +887,9 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
       if (e.key === "Escape") setPanelOpen(false);
     };
     const onDown = (e: MouseEvent) => {
+      if ((e.target as HTMLElement | null)?.closest?.('[data-atp-modal="env"]')) {
+        return;
+      }
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
         setPanelOpen(false);
       }
@@ -897,6 +955,17 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
         themePreference={themePreference}
         selection={selection}
         catalogOverride={catalogOverride}
+        availability={availability}
+        syncStatusText={syncStatusText}
+        syncing={syncing}
+        onRefreshCatalog={onRefreshCatalog}
+        onAddWorkspace={onAddWorkspace}
+        onCreateSession={onCreateSession}
+        profiles={profiles}
+        detectedEnv={detectedEnv}
+        onDetectEnv={onDetectEnv}
+        onSaveProfile={onSaveProfile}
+        onPickFolder={onPickFolder}
         dockEdge={dockEdge}
         onDockEdgeChange={onDockEdgeChange}
         onResetCenter={onResetCenter}

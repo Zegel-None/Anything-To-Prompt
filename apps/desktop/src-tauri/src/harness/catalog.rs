@@ -24,9 +24,8 @@ pub(super) fn parse_first_workspace_uri(raw: &str) -> String {
     clean_windows_path(trimmed)
 }
 
-pub(super) fn is_antigravity_archived(home: &Path, conv_id: &str) -> bool {
-    let pbtxt = home
-        .join(".gemini")
+pub(super) fn is_antigravity_archived_in_gemini_dir(gemini_dir: &Path, conv_id: &str) -> bool {
+    let pbtxt = gemini_dir
         .join("antigravity")
         .join("annotations")
         .join(format!("{conv_id}.pbtxt"));
@@ -37,18 +36,37 @@ pub(super) fn is_antigravity_archived(home: &Path, conv_id: &str) -> bool {
 }
 
 pub fn load_antigravity_catalog() -> ExternalHarnessCatalog {
-    let exe = resolve_agy_exe();
-    let Some(home) = dirs::home_dir() else {
-        return ExternalHarnessCatalog {
-            harness: "antigravity".to_string(),
-            available: exe.is_some(),
-            exe_path: exe.map(|p| p.to_string_lossy().to_string()),
-            groups: Vec::new(),
-            error: Some("无法定位用户目录".to_string()),
-        };
+    let profile = env::profile_for("antigravity");
+    let mode = profile.effective_mode();
+    if mode == "remote_http" {
+        return remote::merge_custom_workspaces(
+            "antigravity",
+            remote::load_antigravity_remote_http_catalog(&profile),
+        );
+    }
+
+    let exe = profile
+        .binary_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(resolve_agy_exe);
+
+    let Some(gemini_dir) = env::resolve_antigravity_gemini_dir(Some(&profile)) else {
+        return remote::merge_custom_workspaces(
+            "antigravity",
+            ExternalHarnessCatalog {
+                harness: "antigravity".to_string(),
+                available: exe.is_some() || remote::is_profile_remotely_configured(&profile),
+                exe_path: exe.map(|p| p.to_string_lossy().to_string()),
+                groups: Vec::new(),
+                error: Some("无法定位 Antigravity 配置目录".to_string()),
+            },
+        );
     };
 
-    let gemini_dir = home.join(".gemini");
     // Use Antigravity Desktop's authoritative DB only so archived/deleted CLI probes never pollute the list
     let db_path = gemini_dir
         .join("antigravity")
@@ -97,7 +115,7 @@ pub fn load_antigravity_catalog() -> ExternalHarnessCatalog {
                     seen_conv_ids.insert(conv_id.clone(), 1);
 
                     // Match Antigravity Desktop sidebar: exclude archived conversations (stored in annotations/*.pbtxt)
-                    if is_antigravity_archived(&home, &conv_id) {
+                    if is_antigravity_archived_in_gemini_dir(&gemini_dir, &conv_id) {
                         continue;
                     }
 
@@ -187,13 +205,35 @@ pub fn load_antigravity_catalog() -> ExternalHarnessCatalog {
         })
     });
 
-    ExternalHarnessCatalog {
+    let mut cat = ExternalHarnessCatalog {
         harness: "antigravity".to_string(),
-        available: exe.is_some(),
-        exe_path: exe.map(|p| p.to_string_lossy().to_string()),
+        available: exe.is_some()
+            || resolve_antigravity_desktop_exe().is_some()
+            || remote::is_profile_remotely_configured(&profile),
+        exe_path: exe
+            .map(|p| p.to_string_lossy().to_string())
+            .or_else(|| remote::profile_mode_badge(&profile)),
         groups,
         error: None,
+    };
+    if matches!(mode, "docker" | "wsl" | "ssh") {
+        if let Some(wd) = profile
+            .container_workdir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !cat.groups.iter().any(|g| g.path == wd) {
+                cat.groups.push(ExternalWorkspaceGroup {
+                    workspace_id: wd.to_string(),
+                    label: basename_of_path(wd),
+                    path: wd.to_string(),
+                    convs: Vec::new(),
+                });
+            }
+        }
     }
+    remote::merge_custom_workspaces("antigravity", cat)
 }
 
 /// Read-only lookup of an Antigravity conversation's authoritative metadata
@@ -207,8 +247,8 @@ pub fn lookup_antigravity_conversation_meta(
     if cid.is_empty() {
         return None;
     }
-    let home = dirs::home_dir()?;
-    let gemini_dir = home.join(".gemini");
+    let profile = env::profile_for("antigravity");
+    let gemini_dir = env::resolve_antigravity_gemini_dir(Some(&profile))?;
     let dbs = [
         gemini_dir
             .join("antigravity")
@@ -263,9 +303,8 @@ pub fn lookup_antigravity_conversation_meta(
 /// Returns the most recently active Antigravity Desktop project_id (excluding CLI & free chats),
 /// used to pre-populate the official Plugin Sidecar's default `projectId` if unset.
 pub fn latest_antigravity_desktop_project_id() -> Option<String> {
-    let home = dirs::home_dir()?;
-    let db_path = home
-        .join(".gemini")
+    let profile = env::profile_for("antigravity");
+    let db_path = env::resolve_antigravity_gemini_dir(Some(&profile))?
         .join("antigravity")
         .join("conversation_summaries.db");
     let conn = open_sqlite_readonly(&db_path)?;
@@ -289,11 +328,11 @@ pub(super) fn is_antigravity_cli_conversation(session_id: &str) -> bool {
     if cid.is_empty() {
         return false;
     }
-    let Some(home) = dirs::home_dir() else {
+    let profile = env::profile_for("antigravity");
+    let Some(gemini_dir) = env::resolve_antigravity_gemini_dir(Some(&profile)) else {
         return false;
     };
-    if home
-        .join(".gemini")
+    if gemini_dir
         .join("antigravity-cli")
         .join("brain")
         .join(cid)
@@ -301,8 +340,7 @@ pub(super) fn is_antigravity_cli_conversation(session_id: &str) -> bool {
     {
         return true;
     }
-    let db_path = home
-        .join(".gemini")
+    let db_path = gemini_dir
         .join("antigravity")
         .join("conversation_summaries.db");
     if let Some(conn) = open_sqlite_readonly(&db_path) {
@@ -320,9 +358,9 @@ pub(super) fn is_antigravity_cli_conversation(session_id: &str) -> bool {
     false
 }
 
-pub(super) fn load_codex_session_index_names(home: &Path) -> HashMap<String, String> {
+pub(super) fn load_codex_session_index_names_in_dir(codex_dir: &Path) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let idx_path = home.join(".codex").join("session_index.jsonl");
+    let idx_path = codex_dir.join("session_index.jsonl");
     let Ok(raw) = fs::read_to_string(&idx_path) else {
         return map;
     };
@@ -353,8 +391,9 @@ pub fn lookup_codex_thread_name(thread_id: &str) -> Option<String> {
     if tid.is_empty() {
         return None;
     }
-    let home = dirs::home_dir()?;
-    let db_path = home.join(".codex").join("state_5.sqlite");
+    let profile = env::profile_for("codex");
+    let codex_dir = env::resolve_codex_home(Some(&profile))?;
+    let db_path = codex_dir.join("state_5.sqlite");
     if let Some(conn) = open_sqlite_readonly(&db_path) {
         if let Ok(name) = conn.query_row(
             "SELECT COALESCE(name, '') FROM threads WHERE id = ?1 LIMIT 1",
@@ -366,7 +405,7 @@ pub fn lookup_codex_thread_name(thread_id: &str) -> Option<String> {
             }
         }
     }
-    let idx = load_codex_session_index_names(&home);
+    let idx = load_codex_session_index_names_in_dir(&codex_dir);
     idx.get(tid).map(|n| sanitize_title(n, "Codex 会话"))
 }
 
@@ -379,31 +418,52 @@ pub(super) fn normalize_win_path_key(p: &str) -> String {
 }
 
 pub fn load_codex_catalog() -> ExternalHarnessCatalog {
-    let exe = resolve_codex_exe();
-    let Some(home) = dirs::home_dir() else {
-        return ExternalHarnessCatalog {
-            harness: "codex".to_string(),
-            available: exe.is_some(),
-            exe_path: exe.map(|p| p.to_string_lossy().to_string()),
-            groups: Vec::new(),
-            error: Some("无法定位用户目录".to_string()),
-        };
+    let profile = env::profile_for("codex");
+    let mode = profile.effective_mode();
+    let codex_dir_opt = env::resolve_codex_home(Some(&profile));
+
+    // Remote Docker/WSL/SSH without a mounted local SQLite DB -> query live `codex app-server` thread/list
+    if matches!(mode, "docker" | "wsl" | "ssh")
+        && !codex_dir_opt
+            .as_ref()
+            .is_some_and(|d| d.join("state_5.sqlite").is_file())
+    {
+        return remote::merge_custom_workspaces("codex", remote::load_codex_remote_catalog(&profile));
+    }
+
+    let exe = profile
+        .binary_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(resolve_codex_exe);
+    let Some(codex_dir) = codex_dir_opt else {
+        return remote::merge_custom_workspaces(
+            "codex",
+            ExternalHarnessCatalog {
+                harness: "codex".to_string(),
+                available: exe.is_some(),
+                exe_path: exe.map(|p| p.to_string_lossy().to_string()),
+                groups: Vec::new(),
+                error: Some("无法定位 Codex 配置目录".to_string()),
+            },
+        );
     };
 
-    let db_path = home.join(".codex").join("state_5.sqlite");
+    let db_path = codex_dir.join("state_5.sqlite");
     let Some(conn) = open_sqlite_readonly(&db_path) else {
-        return ExternalHarnessCatalog {
-            harness: "codex".to_string(),
-            available: exe.is_some(),
-            exe_path: exe.map(|p| p.to_string_lossy().to_string()),
-            groups: vec![ExternalWorkspaceGroup {
-                workspace_id: home.to_string_lossy().to_string(),
-                label: basename_of_path(&home.to_string_lossy()),
-                path: home.to_string_lossy().to_string(),
-                convs: Vec::new(),
-            }],
-            error: None,
-        };
+        return remote::merge_custom_workspaces(
+            "codex",
+            ExternalHarnessCatalog {
+                harness: "codex".to_string(),
+                available: exe.is_some(),
+                exe_path: exe.map(|p| p.to_string_lossy().to_string()),
+                groups: Vec::new(),
+                error: None,
+            },
+        );
     };
 
     // 1. Read Codex Desktop's `.codex-global-state.json` (read-only) for exact Projects / Assignments / Projectless IDs
@@ -417,7 +477,7 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
     let mut thread_proj_assign: HashMap<String, String> = HashMap::new();
     let mut projectless_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    let gs_path = home.join(".codex").join(".codex-global-state.json");
+    let gs_path = codex_dir.join(".codex-global-state.json");
     if let Ok(raw_gs) = fs::read_to_string(&gs_path) {
         if let Ok(gs) = serde_json::from_str::<serde_json::Value>(&raw_gs) {
             let order: Vec<String> = gs
@@ -503,7 +563,7 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
         }
     }
 
-    let index_names = load_codex_session_index_names(&home);
+    let index_names = load_codex_session_index_names_in_dir(&codex_dir);
     let mut all_threads: Vec<(ExternalConversation, String)> = Vec::new(); // (conv, db_project_id)
 
     if let Ok(mut stmt) = conn.prepare(
@@ -623,7 +683,10 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
         let mut by_cwd: BTreeMap<String, Vec<ExternalConversation>> = BTreeMap::new();
         for (conv, _) in all_threads {
             let key = if conv.cwd.is_empty() {
-                home.to_string_lossy().to_string()
+                dirs::home_dir()
+                    .unwrap_or_else(|| codex_dir.clone())
+                    .to_string_lossy()
+                    .to_string()
             } else {
                 conv.cwd.clone()
             };
@@ -649,7 +712,10 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
     }
 
     if groups.is_empty() {
-        let default_dir = home.to_string_lossy().to_string();
+        let default_dir = dirs::home_dir()
+            .unwrap_or_else(|| codex_dir.clone())
+            .to_string_lossy()
+            .to_string();
         groups.push(ExternalWorkspaceGroup {
             workspace_id: default_dir.clone(),
             label: basename_of_path(&default_dir),
@@ -658,13 +724,18 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
         });
     }
 
-    ExternalHarnessCatalog {
-        harness: "codex".to_string(),
-        available: exe.is_some(),
-        exe_path: exe.map(|p| p.to_string_lossy().to_string()),
-        groups,
-        error: None,
-    }
+    remote::merge_custom_workspaces(
+        "codex",
+        ExternalHarnessCatalog {
+            harness: "codex".to_string(),
+            available: exe.is_some() || remote::is_profile_remotely_configured(&profile),
+            exe_path: exe
+                .map(|p| p.to_string_lossy().to_string())
+                .or_else(|| remote::profile_mode_badge(&profile)),
+            groups,
+            error: None,
+        },
+    )
 }
 
 pub(super) fn extract_claude_content_text(content: &serde_json::Value) -> String {
@@ -825,18 +896,44 @@ pub(super) fn inspect_claude_session_file(path: &Path, fallback_cwd: &str) -> Op
 }
 
 pub fn load_claude_code_catalog() -> ExternalHarnessCatalog {
-    let exe = resolve_claude_exe();
-    let Some(home) = dirs::home_dir() else {
-        return ExternalHarnessCatalog {
-            harness: "claude_code".to_string(),
-            available: exe.is_some(),
-            exe_path: exe.map(|p| p.to_string_lossy().to_string()),
-            groups: Vec::new(),
-            error: Some("无法定位用户目录".to_string()),
-        };
+    let profile = env::profile_for("claude_code");
+    let mode = profile.effective_mode();
+    let claude_dir_opt = env::resolve_claude_home(Some(&profile));
+
+    // Remote Docker/WSL/SSH without a locally mounted projects dir -> probe remote `$CLAUDE_CONFIG_DIR/projects`
+    if matches!(mode, "docker" | "wsl" | "ssh")
+        && !claude_dir_opt
+            .as_ref()
+            .is_some_and(|d| d.join("projects").is_dir())
+    {
+        return remote::merge_custom_workspaces(
+            "claude_code",
+            remote::load_claude_remote_catalog(&profile),
+        );
+    }
+
+    let exe = profile
+        .binary_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(resolve_claude_exe);
+    let Some(claude_dir) = claude_dir_opt else {
+        return remote::merge_custom_workspaces(
+            "claude_code",
+            ExternalHarnessCatalog {
+                harness: "claude_code".to_string(),
+                available: exe.is_some(),
+                exe_path: exe.map(|p| p.to_string_lossy().to_string()),
+                groups: Vec::new(),
+                error: Some("无法定位 Claude Code 配置目录".to_string()),
+            },
+        );
     };
 
-    let projects_root = home.join(".claude").join("projects");
+    let projects_root = claude_dir.join("projects");
     let mut by_cwd: BTreeMap<String, Vec<ExternalConversation>> = BTreeMap::new();
 
     if let Ok(proj_dirs) = fs::read_dir(&projects_root) {
@@ -875,7 +972,7 @@ pub fn load_claude_code_catalog() -> ExternalHarnessCatalog {
         for (_, fp, fallback_cwd) in session_files {
             if let Some(conv) = inspect_claude_session_file(&fp, &fallback_cwd) {
                 let key = if conv.cwd.is_empty() {
-                    home.to_string_lossy().to_string()
+                    claude_dir.to_string_lossy().to_string()
                 } else {
                     conv.cwd.clone()
                 };
@@ -903,22 +1000,17 @@ pub fn load_claude_code_catalog() -> ExternalHarnessCatalog {
         b_ts.cmp(&a_ts)
     });
 
-    if groups.is_empty() {
-        let default_dir = home.to_string_lossy().to_string();
-        groups.push(ExternalWorkspaceGroup {
-            workspace_id: default_dir.clone(),
-            label: basename_of_path(&default_dir),
-            path: default_dir,
-            convs: Vec::new(),
-        });
-    }
-
-    ExternalHarnessCatalog {
-        harness: "claude_code".to_string(),
-        available: exe.is_some(),
-        exe_path: exe.map(|p| p.to_string_lossy().to_string()),
-        groups,
-        error: None,
-    }
+    remote::merge_custom_workspaces(
+        "claude_code",
+        ExternalHarnessCatalog {
+            harness: "claude_code".to_string(),
+            available: exe.is_some() || remote::is_profile_remotely_configured(&profile),
+            exe_path: exe
+                .map(|p| p.to_string_lossy().to_string())
+                .or_else(|| remote::profile_mode_badge(&profile)),
+            groups,
+            error: None,
+        },
+    )
 }
 

@@ -18,6 +18,9 @@ export interface ModelDef {
   note: string;
   efforts: EffortOption[];
   defaultEffort: string;
+  providerId?: string;
+  providerName?: string;
+  badge?: string;
 }
 
 export interface PermissionDef {
@@ -44,6 +47,10 @@ export interface HarnessMatrixDef {
   models: ModelDef[];
   permissions: PermissionDef[];
   defaultPermission: string;
+  connected?: boolean;
+  statusError?: string;
+  sourceNote?: string;
+  modeBadge?: string;
 }
 
 export interface CommandSelection {
@@ -361,21 +368,37 @@ export const HARNESS_LIST: CompanyHarnessId[] = [
   "claude",
 ];
 
+export function makeEmptyLiveHarnessDef(id: CompanyHarnessId): HarnessMatrixDef {
+  const base = HARNESS_MATRIX[id];
+  return {
+    ...base,
+    workspaces: [],
+    models: [],
+    permissions: [],
+    defaultPermission: "",
+    connected: false,
+    sourceNote: "正在读取真实配置…",
+  };
+}
+
 export function makeDefaultSelection(
   harness: CompanyHarnessId,
   catalogOverride?: Partial<Record<CompanyHarnessId, HarnessMatrixDef>>,
 ): CommandSelection {
   const def = catalogOverride?.[harness] ?? HARNESS_MATRIX[harness];
   const ws = def.workspaces[0];
-  const session = ws.sessions[0];
+  const session = ws?.sessions[0];
   const model = def.models[0];
+  const perm =
+    def.permissions.find((p) => p.id === def.defaultPermission) ??
+    def.permissions[0];
   return {
     harness,
-    workspace: ws.id,
-    session: session.id,
-    model: model.id,
-    effort: model.defaultEffort,
-    permission: def.defaultPermission,
+    workspace: ws?.id ?? "",
+    session: session?.id ?? "__new__",
+    model: model?.id ?? "",
+    effort: model?.defaultEffort ?? model?.efforts[0]?.id ?? "",
+    permission: perm?.id ?? def.defaultPermission ?? "",
   };
 }
 
@@ -384,13 +407,43 @@ export function resolveSelectionLabels(
   catalogOverride?: Partial<Record<CompanyHarnessId, HarnessMatrixDef>>,
 ) {
   const h = catalogOverride?.[sel.harness] ?? HARNESS_MATRIX[sel.harness];
-  const ws = h.workspaces.find((w) => w.id === sel.workspace) ?? h.workspaces[0];
-  const sess = ws.sessions.find((s) => s.id === sel.session) ?? ws.sessions[0];
-  const model = h.models.find((m) => m.id === sel.model) ?? h.models[0];
-  const effort =
-    model.efforts.find((e) => e.id === sel.effort) ?? model.efforts[0];
-  const perm =
-    h.permissions.find((p) => p.id === sel.permission) ?? h.permissions[0];
+  const ws: WorkspaceDef = h.workspaces.find((w) => w.id === sel.workspace) ??
+    h.workspaces[0] ?? {
+      id: "",
+      label: h.connected === false ? "未连接" : "暂无工作区",
+      sessions: [],
+    };
+  const sess =
+    ws.sessions.find((s) => s.id === sel.session) ??
+    ws.sessions[0] ?? {
+      id: sel.session || "__new__",
+      label: sel.session === "__new__" || !sel.session ? "新对话" : "未命名对话",
+      time: "",
+    };
+  const model: ModelDef = h.models.find((m) => m.id === sel.model) ??
+    h.models[0] ?? {
+      id: "",
+      label: h.connected === false ? "未连接" : "暂无模型",
+      note: h.sourceNote ?? "",
+      efforts: [],
+      defaultEffort: "",
+    };
+  const effort: EffortOption =
+    model.efforts.find((e) => e.id === sel.effort) ??
+    model.efforts.find((e) => e.id === model.defaultEffort) ??
+    model.efforts[0] ?? {
+      id: sel.effort || "",
+      label: sel.effort ? sel.effort : "默认",
+      note: "",
+    };
+  const perm: PermissionDef =
+    h.permissions.find((p) => p.id === sel.permission) ??
+    h.permissions.find((p) => p.id === h.defaultPermission) ??
+    h.permissions[0] ?? {
+      id: sel.permission || "",
+      label: sel.permission ? sel.permission : "默认",
+      note: "",
+    };
   return { h, ws, sess, model, effort, perm };
 }
 

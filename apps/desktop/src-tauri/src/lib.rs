@@ -1226,17 +1226,17 @@ fn harness_load_catalog(app: AppHandle, harness: String) -> harness::ExternalHar
         let custom_acp = read_custom_acp_list(&app);
         return acp::load_acp_catalog(&norm, &custom_acp);
     }
+    let active_dsh_url = app
+        .try_state::<AppShared>()
+        .and_then(|s| s.dsh_conn.lock().ok().and_then(|c| c.launch_url.clone()));
     match harness::HarnessKind::parse(&norm) {
         harness::HarnessKind::Antigravity => harness::load_antigravity_catalog(),
         harness::HarnessKind::Codex => harness::load_codex_catalog(),
         harness::HarnessKind::ClaudeCode => harness::load_claude_code_catalog(),
-        harness::HarnessKind::Dsh => harness::ExternalHarnessCatalog {
-            harness: "dsh".to_string(),
-            available: true,
-            exe_path: None,
-            groups: Vec::new(),
-            error: None,
-        },
+        harness::HarnessKind::Dsh => harness::merge_custom_workspaces(
+            "dsh",
+            harness::load_dsh_catalog(active_dsh_url.as_deref()),
+        ),
     }
 }
 
@@ -1287,6 +1287,9 @@ fn harness_list_options(app: AppHandle, harness: String) -> harness::HarnessComp
             default_model: "universal-target".to_string(),
             default_effort: String::new(),
             default_mode: "paste_only".to_string(),
+            model_meta: std::collections::HashMap::new(),
+            connected: true,
+            source_note: "万能投递就绪".to_string(),
         };
     }
     if acp::is_acp_harness_id(&norm) {
@@ -1294,6 +1297,12 @@ fn harness_list_options(app: AppHandle, harness: String) -> harness::HarnessComp
         return acp::probe_acp_options(&norm, &custom_acp);
     }
     let kind = harness::HarnessKind::parse(&norm);
+    if kind == harness::HarnessKind::Dsh {
+        let active_dsh_url = app
+            .try_state::<AppShared>()
+            .and_then(|s| s.dsh_conn.lock().ok().and_then(|c| c.launch_url.clone()));
+        return harness::load_dsh_composer_options(active_dsh_url.as_deref());
+    }
     harness::load_harness_composer_options(kind)
 }
 
@@ -1474,6 +1483,7 @@ fn harness_session_state(harness: String, session_id: String) -> harness::Harnes
 
 #[tauri::command]
 async fn harness_sync_prefs(
+    app: AppHandle,
     harness: String,
     session_id: Option<String>,
     model: Option<String>,
@@ -1483,30 +1493,177 @@ async fn harness_sync_prefs(
     plan_mode: Option<bool>,
 ) -> Result<harness::HarnessSessionState, String> {
     let norm = normalize_harness_route(&harness);
-    if norm != "codex" {
-        let sid = session_id.unwrap_or_default();
-        return Ok(harness::load_session_state(
-            harness::HarnessKind::parse(&norm),
-            &sid,
-        ));
-    }
     let sid_clone = session_id.clone().unwrap_or_default();
-    tauri::async_runtime::spawn_blocking(move || {
-        harness::sync_codex_prefs_via_app_server(
-            session_id.as_deref(),
-            model.as_deref(),
-            effort.as_deref(),
-            mode.as_deref(),
-            fast_speed,
-            plan_mode,
-        )?;
-        Ok(harness::load_session_state(
-            harness::HarnessKind::Codex,
+    let active_dsh_url = app
+        .try_state::<AppShared>()
+        .and_then(|s| s.dsh_conn.lock().ok().and_then(|c| c.launch_url.clone()));
+
+    tauri::async_runtime::spawn_blocking(move || match norm.as_str() {
+        "dsh" => {
+            harness::sync_dsh_prefs(
+                active_dsh_url.as_deref(),
+                session_id.as_deref(),
+                model.as_deref(),
+                effort.as_deref(),
+                mode.as_deref(),
+            )?;
+            let mut st = harness::load_dsh_session_state(active_dsh_url.as_deref(), &sid_clone);
+            if st.source_note.is_empty() {
+                st.source_note = "已实时同步至 DeepSeek Harness".to_string();
+            }
+            Ok(st)
+        }
+        "codex" => {
+            harness::sync_codex_prefs_via_app_server(
+                session_id.as_deref(),
+                model.as_deref(),
+                effort.as_deref(),
+                mode.as_deref(),
+                fast_speed,
+                plan_mode,
+            )?;
+            Ok(harness::load_session_state(
+                harness::HarnessKind::Codex,
+                &sid_clone,
+            ))
+        }
+        "claude_code" => {
+            let note = harness::sync_claude_code_prefs(
+                model.as_deref(),
+                effort.as_deref(),
+                mode.as_deref(),
+            )?;
+            let mut st = harness::load_session_state(harness::HarnessKind::ClaudeCode, &sid_clone);
+            st.source_note = note;
+            Ok(st)
+        }
+        "antigravity" => {
+            let note = harness::sync_antigravity_prefs(
+                model.as_deref(),
+                effort.as_deref(),
+                mode.as_deref(),
+            )?;
+            let mut st = harness::load_session_state(harness::HarnessKind::Antigravity, &sid_clone);
+            st.source_note = note;
+            Ok(st)
+        }
+        _ => Ok(harness::load_session_state(
+            harness::HarnessKind::parse(&norm),
             &sid_clone,
-        ))
+        )),
     })
     .await
     .map_err(|e| format!("同步任务调度失败: {e}"))?
+}
+
+#[tauri::command]
+async fn harness_register_workspace(
+    app: AppHandle,
+    harness: String,
+    path: String,
+) -> Result<harness::ExternalHarnessCatalog, String> {
+    let norm = harness::normalize_profile_key(&normalize_harness_route(&harness));
+    let cleaned = path.trim().to_string();
+    if cleaned.is_empty() {
+        return Err("工作区路径不能为空".to_string());
+    }
+    let active_dsh_url = app
+        .try_state::<AppShared>()
+        .and_then(|s| s.dsh_conn.lock().ok().and_then(|c| c.launch_url.clone()));
+
+    let app_clone = app.clone();
+    let norm_clone = norm.clone();
+    let cleaned_clone = cleaned.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if norm_clone == "dsh" {
+            let _ = harness::create_dsh_workspace(active_dsh_url.as_deref(), &cleaned_clone);
+        }
+        let mut cfg = config::AppConfig::load_or_create();
+        let list = cfg.custom_workspaces.entry(norm_clone.clone()).or_default();
+        let needle = cleaned_clone.replace('\\', "/").to_ascii_lowercase();
+        if !list
+            .iter()
+            .any(|p| p.replace('\\', "/").to_ascii_lowercase() == needle)
+        {
+            list.push(cleaned_clone);
+            cfg.save().map_err(|e| format!("保存配置失败: {e}"))?;
+            if let Some(shared) = app_clone.try_state::<AppShared>() {
+                if let Ok(mut g) = shared.config.lock() {
+                    *g = cfg;
+                }
+            }
+        }
+        Ok(harness_load_catalog(app_clone, norm_clone))
+    })
+    .await
+    .map_err(|e| format!("注册工作区失败: {e}"))?
+}
+
+#[tauri::command]
+async fn harness_create_session(
+    app: AppHandle,
+    harness: String,
+    cwd: Option<String>,
+) -> Result<String, String> {
+    let norm = harness::normalize_profile_key(&normalize_harness_route(&harness));
+    let active_dsh_url = app
+        .try_state::<AppShared>()
+        .and_then(|s| s.dsh_conn.lock().ok().and_then(|c| c.launch_url.clone()));
+    tauri::async_runtime::spawn_blocking(move || match norm.as_str() {
+        "dsh" => harness::create_dsh_session(active_dsh_url.as_deref(), cwd.as_deref()),
+        "antigravity" => {
+            let profile = harness::profile_for("antigravity");
+            if profile.effective_mode() == "remote_http" {
+                harness::create_antigravity_remote_http_session(&profile, cwd.as_deref())
+            } else {
+                Ok("__new__".to_string())
+            }
+        }
+        _ => Ok("__new__".to_string()),
+    })
+    .await
+    .map_err(|e| format!("创建会话任务失败: {e}"))?
+}
+
+#[tauri::command]
+fn harness_get_profiles() -> std::collections::HashMap<String, config::HarnessConnectionProfile> {
+    config::AppConfig::load_or_create().harness_profiles
+}
+
+#[tauri::command]
+fn harness_save_profile(
+    app: AppHandle,
+    harness: String,
+    profile: config::HarnessConnectionProfile,
+) -> Result<std::collections::HashMap<String, config::HarnessConnectionProfile>, String> {
+    let key = harness::normalize_profile_key(&harness);
+    let mut cfg = config::AppConfig::load_or_create();
+    cfg.harness_profiles.insert(key, profile);
+    cfg.save().map_err(|e| format!("保存配置失败: {e}"))?;
+    let profiles = cfg.harness_profiles.clone();
+    if let Some(shared) = app.try_state::<AppShared>() {
+        if let Ok(mut g) = shared.config.lock() {
+            *g = cfg;
+        }
+    }
+    harness::clear_remote_probe_caches();
+    Ok(profiles)
+}
+
+#[tauri::command]
+async fn harness_detect_environments() -> harness::DetectedRuntimeEnvironments {
+    tauri::async_runtime::spawn_blocking(harness::detect_runtime_environments)
+        .await
+        .unwrap_or(harness::DetectedRuntimeEnvironments {
+            docker_available: false,
+            docker_containers: Vec::new(),
+            wsl_available: false,
+            wsl_distros: Vec::new(),
+            ssh_available: false,
+            ssh_hosts: Vec::new(),
+            detected_env_vars: std::collections::HashMap::new(),
+            resolved_dirs: std::collections::HashMap::new(),
+        })
 }
 
 #[tauri::command]
@@ -1760,13 +1917,14 @@ fn universal_get_target(app: AppHandle) -> universal::TargetWindowInfo {
 
 #[tauri::command]
 fn harness_cancel_turn(app: AppHandle, turn_id: String) -> bool {
+    let dsh_cancelled = harness::cancel_dsh_turn(&turn_id);
     let Some(shared) = app.try_state::<AppShared>() else {
-        return false;
+        return dsh_cancelled;
     };
     let resp = shared
         .broker
         .call(crate::broker::BrokerRequest::CancelHarnessTurn { turn_id });
-    resp.ok
+    dsh_cancelled || resp.ok
 }
 
 #[tauri::command]
@@ -3762,6 +3920,11 @@ pub fn run() {
             harness_session_stats,
             harness_session_state,
             harness_sync_prefs,
+            harness_register_workspace,
+            harness_create_session,
+            harness_get_profiles,
+            harness_save_profile,
+            harness_detect_environments,
             harness_upsert_custom_acp,
             harness_remove_custom_acp,
             universal_get_target,

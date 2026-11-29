@@ -136,6 +136,48 @@ fn default_orchestrator_topmost() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HarnessConnectionProfile {
+    /// "auto" | "local" | "docker" | "wsl" | "ssh" | "remote_http"
+    pub mode: String,
+    /// Optional custom config/home directory override (e.g. portable folder, mapped Docker volume, WSL UNC path, or remote path)
+    pub config_dir: Option<String>,
+    /// Optional custom executable path (local path or command inside Docker/WSL/SSH)
+    pub binary_path: Option<String>,
+    /// Running Docker container name or ID when mode == "docker"
+    pub docker_container: Option<String>,
+    /// Working directory inside Docker container, WSL, or SSH host
+    pub container_workdir: Option<String>,
+    /// Host path prefix mapped to `container_workdir` (e.g. `D:\Projects` -> `/workspace`)
+    pub host_mount_prefix: Option<String>,
+    /// WSL distro name when mode == "wsl" (empty = default distro)
+    pub wsl_distro: Option<String>,
+    /// SSH destination when mode == "ssh" (e.g. `~/.ssh/config` Host alias `us-claude` or `root@1.2.3.4`)
+    pub ssh_host: Option<String>,
+    /// Optional SSH port override (when not already defined in `~/.ssh/config`)
+    pub ssh_port: Option<u16>,
+    /// Optional SSH private key path (`-i <path>`)
+    pub ssh_key_path: Option<String>,
+    /// Custom HTTP/RPC endpoint URL when mode == "remote_http" (e.g. DSH or Antigravity ConversationService)
+    pub endpoint_url: Option<String>,
+    /// Optional auth/CSRF token for HTTP/remote endpoints
+    pub auth_token: Option<String>,
+}
+
+impl HarnessConnectionProfile {
+    pub fn effective_mode(&self) -> &str {
+        match self.mode.trim().to_ascii_lowercase().as_str() {
+            "local" => "local",
+            "docker" => "docker",
+            "wsl" => "wsl",
+            "ssh" => "ssh",
+            "remote_http" | "http" | "remote" => "remote_http",
+            _ => "auto",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomAcpHarness {
@@ -337,6 +379,12 @@ pub struct AppConfig {
     /// hooks will NOT resurrect ATP until the user manually launches ATP again.
     #[serde(default)]
     pub explicit_user_quit: bool,
+    /// User-added workspace directories per harness (`dsh` / `codex` / `claude_code` / `antigravity`).
+    #[serde(default)]
+    pub custom_workspaces: HashMap<String, Vec<String>>,
+    /// Per-harness universal connection/environment profiles (`auto` / `local` / `docker` / `wsl` / `remote_http`).
+    #[serde(default)]
+    pub harness_profiles: HashMap<String, HarnessConnectionProfile>,
 }
 
 fn default_side_width() -> i32 {
@@ -376,6 +424,8 @@ impl Default for AppConfig {
             orchestrator_topmost: true,
             custom_native_hosts: Vec::new(),
             explicit_user_quit: false,
+            custom_workspaces: HashMap::new(),
+            harness_profiles: HashMap::new(),
         }
     }
 }
