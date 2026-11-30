@@ -327,20 +327,27 @@ pub fn discover_or_start_dsh(
         };
     }
 
-    // Spawn `dsh.cmd web --no-open` at medium integrity via broker
+    // Spawn `dsh.cmd web --no-open` at medium integrity via broker.
+    //
+    // Its printed entry URL (`dsh web: http://127.0.0.1:<port>/?token=<launch-token>`) is the only
+    // place a launch token ever exists outside the host process, and the token is minted fresh per
+    // process. Redirecting the child's output into `<dsh_home>/web.stdout.log` is therefore what keeps
+    // every later reconnect of this bar able to obtain the current token instead of a stale one.
     if let Some(dsh_cmd) = resolve_dsh_cmd_path() {
+        let entry_log = dsh_home.join("web.stdout.log");
+        let spawned_at = std::time::SystemTime::now();
+        let command = format!(
+            "call \"{}\" web --no-open >> \"{}\" 2>&1",
+            dsh_cmd.display(),
+            entry_log.display()
+        );
         log::info!(
-            "No live DSH found; spawning {:?} web --no-open via medium broker",
-            dsh_cmd
+            "No live DSH found; spawning dsh web via medium broker (entry log: {:?})",
+            entry_log
         );
         let resp = broker.call(BrokerRequest::Spawn {
             exe: "cmd.exe".to_string(),
-            args: vec![
-                "/C".to_string(),
-                dsh_cmd.to_string_lossy().to_string(),
-                "web".to_string(),
-                "--no-open".to_string(),
-            ],
+            args: vec!["/C".to_string(), command],
             cwd: dirs::home_dir().map(|p| p.to_string_lossy().to_string()),
             hidden: true,
         });
@@ -356,6 +363,22 @@ pub fn discover_or_start_dsh(
                     port: inst.port,
                     launch_url: inst.launch_url,
                 };
+            }
+            // The instance record may never appear (wrapper exited, port kept open by the child), so
+            // also accept the entry URL this very spawn just printed — but only once the log proves it
+            // advanced, so an older token cannot be mistaken for the new one.
+            let log_is_fresh = fs::metadata(&entry_log)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(|modified| modified >= spawned_at)
+                .unwrap_or(false);
+            if log_is_fresh {
+                if let Some((port, url)) = read_fallback_url(config, &dsh_home) {
+                    return DiscoveryOutcome::Connected {
+                        port,
+                        launch_url: url,
+                    };
+                }
             }
         }
 

@@ -413,13 +413,21 @@ export function resolveSelectionLabels(
       label: h.connected === false ? "未连接" : "暂无工作区",
       sessions: [],
     };
+  // A "new conversation" slot must never resolve to an existing session. Falling back to
+  // `sessions[0]` made the sidebar highlight the most recent conversation while the send path still
+  // carried `__new__`, so a message went to a brand-new session that looked already selected.
   const sess =
-    ws.sessions.find((s) => s.id === sel.session) ??
-    ws.sessions[0] ?? {
-      id: sel.session || "__new__",
-      label: sel.session === "__new__" || !sel.session ? "新对话" : "未命名对话",
-      time: "",
-    };
+    sel.session && sel.session !== "__new__"
+      ? ws.sessions.find((s) => s.id === sel.session) ?? {
+          id: sel.session,
+          label: "未命名对话",
+          time: "",
+        }
+      : {
+          id: "__new__",
+          label: "新对话",
+          time: "",
+        };
   const model: ModelDef = h.models.find((m) => m.id === sel.model) ??
     h.models[0] ?? {
       id: "",

@@ -253,6 +253,10 @@ export function DesktopBarApp() {
   const lastHitSignatureRef = useRef<string>("__init__");
   const pickSeqRef = useRef<number>(1);
   const leaveFallbackTimerRef = useRef<number | undefined>(undefined);
+  // The bar boots before any catalog exists, so its session slot starts as `__new__`. Without this
+  // marker it would stay there forever while the panel highlighted the newest conversation, and the
+  // first send would land in a session the user never picked.
+  const sessionChosenRef = useRef<boolean>(false);
 
   expandedRef.current = expanded;
   lockedOpenRef.current = lockedOpen;
@@ -392,6 +396,13 @@ export function DesktopBarApp() {
           live.def.workspaces[0];
         const sess =
           ws?.sessions.find((s) => s.id === prev.session) ?? ws?.sessions[0];
+        // No explicit choice yet and the catalog now knows real conversations: adopt the newest one,
+        // which is what the sidebar was already showing.
+        const adoptNewest =
+          !sessionChosenRef.current &&
+          (!prev.session || prev.session === "__new__") &&
+          Boolean(sess?.id);
+        if (adoptNewest) sessionChosenRef.current = true;
         const model =
           live.def.models.find((m) => m.id === prev.model) ??
           (live.defaultModel
@@ -412,8 +423,11 @@ export function DesktopBarApp() {
         return {
           harness: hid,
           workspace: ws?.id ?? "",
-          session:
-            prev.session === "__new__" ? "__new__" : (sess?.id ?? "__new__"),
+          session: adoptNewest
+            ? sess!.id
+            : prev.session === "__new__"
+              ? "__new__"
+              : (sess?.id ?? "__new__"),
           model: model?.id ?? "",
           effort: effort?.id ?? "",
           permission: perm?.id ?? "",
@@ -1003,6 +1017,9 @@ export function DesktopBarApp() {
   const handleSelectionChange = useCallback(
     (next: CommandSelection) => {
       const prev = selectionRef.current;
+      // Any session the user picks or creates is an explicit choice; auto-adoption must not
+      // overwrite it on the next catalog refresh.
+      if (next.session !== prev.session) sessionChosenRef.current = true;
       setSelection(next);
       if (!tauriMode) return;
       if (

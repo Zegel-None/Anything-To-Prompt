@@ -19,7 +19,6 @@ use super::{
 #[derive(Debug, Clone)]
 struct CachedDshAuth {
     origin: String,
-    token: String,
     cookie_header: String,
 }
 
@@ -59,6 +58,117 @@ pub fn clear_dsh_auth_cache() {
         .lock()
     {
         *guard = None;
+    }
+}
+
+/// File-backed DSH cookie cache.
+///
+/// The `?token=` a `dsh web` process prints is minted per process (`randomBytes` inside
+/// `host-authentication-token`), so it dies on every restart and cannot be recovered from a process
+/// that is already running. The browser-session cookie it exchanges for is different: it is signed
+/// with the harness's durable secret (`$DSH_HOME/.credentials.yaml`) and is authority-scoped, so it
+/// keeps working for its full 30-day lifetime across any number of host restarts. Persisting it once
+/// is therefore what lets the bar reconnect every time it is opened, with no token at all.
+const DSH_COOKIE_CACHE_FILE: &str = "dsh-auth-cache.json";
+const DSH_COOKIE_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
+/// Once a cached cookie is this old, a freshly discovered launch token re-mints it instead of being
+/// ignored, so the 30-day authority-scoped window keeps sliding forward while tokens are visible.
+const DSH_COOKIE_REFRESH_AFTER_SECS: u64 = 20 * 24 * 60 * 60;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedDshCookie {
+    cookie_header: String,
+    saved_at: u64,
+    #[serde(default)]
+    launch_url: String,
+}
+
+fn dsh_cookie_cache_path() -> Option<std::path::PathBuf> {
+    let dir = AppConfig::local_data_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    Some(dir.join(DSH_COOKIE_CACHE_FILE))
+}
+
+fn load_persisted_dsh_cookies() -> HashMap<String, PersistedDshCookie> {
+    let Some(path) = dsh_cookie_cache_path() else {
+        return HashMap::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<HashMap<String, PersistedDshCookie>>(raw.trim_start_matches('\u{feff}'))
+        .unwrap_or_default()
+}
+
+fn write_persisted_dsh_cookies(all: &HashMap<String, PersistedDshCookie>) {
+    let Some(path) = dsh_cookie_cache_path() else {
+        return;
+    };
+    let Ok(json) = serde_json::to_string_pretty(all) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn persist_dsh_cookie(origin: &str, cookie_header: &str, launch_url: &str) {
+    let cookie_header = cookie_header.trim();
+    if cookie_header.is_empty() {
+        return;
+    }
+    let mut all = load_persisted_dsh_cookies();
+    all.insert(
+        origin.to_string(),
+        PersistedDshCookie {
+            cookie_header: cookie_header.to_string(),
+            saved_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            launch_url: launch_url.to_string(),
+        },
+    );
+    write_persisted_dsh_cookies(&all);
+}
+
+fn persisted_dsh_cookie(origin: &str) -> Option<(String, u64)> {
+    let entry = load_persisted_dsh_cookies().get(origin).cloned()?;
+    let age = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        .saturating_sub(entry.saved_at);
+    if age > DSH_COOKIE_MAX_AGE_SECS {
+        return None;
+    }
+    let cookie = entry.cookie_header.trim();
+    if cookie.is_empty() {
+        None
+    } else {
+        Some((cookie.to_string(), age))
+    }
+}
+
+/// Forgets the in-memory cookie for one origin, keeping the persisted one.
+///
+/// A rejected cookie is not proof that it is dead: the host answers 401 for a window during startup,
+/// before its auth plugin is ready, and during an in-flight restart. Deleting the 30-day durable
+/// credential on the first 401 therefore trades a transient failure for a permanent one — the bar
+/// then has no credential left and cannot reconnect even after the host recovers. The cached cookie
+/// is only ever replaced by a freshly minted one, never dropped on a single rejection.
+fn forget_in_memory_cookie(origin: &str) {
+    if let Ok(mut guard) = DSH_AUTH_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        if guard
+            .as_ref()
+            .map(|cached| cached.origin == origin)
+            .unwrap_or(false)
+        {
+            *guard = None;
+        }
     }
 }
 
@@ -117,6 +227,20 @@ pub fn collect_live_dsh_launch_candidates(preferred_url: Option<&str>) -> Vec<(u
         if let Some((_, ref verified_url)) = *guard {
             push_if_reachable(verified_url, 180);
         }
+    }
+
+    // 0b. Origins we already hold a durable browser-session cookie for. These need no `?token=` at
+    // all, so they keep working when `dsh web` was restarted by someone else (an upgrade script, a
+    // terminal, another tool) and every token in the discovery files went stale.
+    for origin in load_persisted_dsh_cookies().keys() {
+        let Ok(parsed) = Url::parse(origin) else {
+            continue;
+        };
+        if parsed.host_str().is_none() {
+            continue;
+        }
+        let bare = format!("{}/", origin.trim_end_matches('/'));
+        push_if_reachable(&bare, 180);
     }
 
     // 1. Explicit remote/custom endpoint from user's DSH connection profile
@@ -289,25 +413,62 @@ fn exchange_token_for_cookie(origin: &str, token: &str) -> Result<String, String
     })
 }
 
-fn get_or_refresh_cookie(origin: &str, token: &str, force_refresh: bool) -> Result<String, String> {
-    let lock = DSH_AUTH_CACHE.get_or_init(|| Mutex::new(None));
-    if !force_refresh {
-        if let Ok(guard) = lock.lock() {
-            if let Some(ref cached) = *guard {
-                if cached.origin == origin && cached.token == token {
-                    return Ok(cached.cookie_header.clone());
-                }
-            }
-        }
-    }
-    let cookie = exchange_token_for_cookie(origin, token)?;
-    if let Ok(mut guard) = lock.lock() {
+fn cache_cookie_in_memory(origin: &str, cookie: &str) {
+    if let Ok(mut guard) = DSH_AUTH_CACHE.get_or_init(|| Mutex::new(None)).lock() {
         *guard = Some(CachedDshAuth {
             origin: origin.to_string(),
-            token: token.to_string(),
-            cookie_header: cookie.clone(),
+            cookie_header: cookie.to_string(),
         });
     }
+}
+
+fn cached_cookie_in_memory(origin: &str) -> Option<String> {
+    let guard = DSH_AUTH_CACHE.get_or_init(|| Mutex::new(None)).lock().ok()?;
+    guard
+        .as_ref()
+        .filter(|cached| cached.origin == origin)
+        .map(|cached| cached.cookie_header.clone())
+}
+
+/// Resolves the `Cookie` header to present to `origin`.
+///
+/// The cache is consulted first on purpose: a browser-session cookie outlives the per-process launch
+/// token that minted it, so a bar reopened hours later still reconnects to a host it never watched
+/// start. Exchanging a token is the second resort (no cached cookie yet, or a forced refresh after the
+/// host rejected the cached one), and its result is persisted for the next launch.
+fn resolve_cookie(
+    origin: &str,
+    token: &str,
+    prefer_cache: bool,
+    launch_url: &str,
+) -> Result<String, String> {
+    if prefer_cache {
+        if let Some(cookie) = cached_cookie_in_memory(origin) {
+            return Ok(cookie);
+        }
+        if let Some((cookie, age)) = persisted_dsh_cookie(origin) {
+            let token_available = !token.trim().is_empty();
+            if age < DSH_COOKIE_REFRESH_AFTER_SECS || !token_available {
+                cache_cookie_in_memory(origin, &cookie);
+                return Ok(cookie);
+            }
+            // Near the end of its life: mint a fresh cookie from the token now that one is visible,
+            // and keep the still-valid cached one as the fallback if the exchange fails.
+            if let Ok(fresh) = exchange_token_for_cookie(origin, token) {
+                persist_dsh_cookie(origin, &fresh, launch_url);
+                cache_cookie_in_memory(origin, &fresh);
+                return Ok(fresh);
+            }
+            cache_cookie_in_memory(origin, &cookie);
+            return Ok(cookie);
+        }
+    }
+    if token.trim().is_empty() {
+        return Err("DSH 鉴权失败: 未持有可用令牌".to_string());
+    }
+    let cookie = exchange_token_for_cookie(origin, token)?;
+    persist_dsh_cookie(origin, &cookie, launch_url);
+    cache_cookie_in_memory(origin, &cookie);
     Ok(cookie)
 }
 
@@ -322,7 +483,15 @@ fn call_dsh_rpc_with_timeout(
     let agent = ureq::AgentBuilder::new().timeout(timeout).build();
 
     for attempt in 0..2 {
-        let cookie = get_or_refresh_cookie(&origin, &token, attempt > 0)?;
+        let cookie = match resolve_cookie(&origin, &token, attempt == 0, launch_url) {
+            Ok(cookie) => cookie,
+            Err(err) if attempt == 0 => {
+                // No usable credential on the cached path: fall through to the token exchange.
+                let _ = err;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         let rpc_id = next_rpc_id();
         let body = serde_json::json!({
             "type": "client-request",
@@ -342,7 +511,10 @@ fn call_dsh_rpc_with_timeout(
         let resp = match req.send_json(body) {
             Ok(r) => r,
             Err(ureq::Error::Status(code, r)) => {
-                if (code == 401 || code == 403) && attempt == 0 && !token.is_empty() {
+                if (code == 401 || code == 403) && attempt == 0 {
+                    // Rejected on the cached path: retry once through a fresh token exchange. The
+                    // durable cookie stays on disk — see `forget_in_memory_cookie`.
+                    forget_in_memory_cookie(&origin);
                     continue;
                 }
                 let text = r.into_string().unwrap_or_default();
@@ -383,6 +555,7 @@ fn is_dsh_auth_error(err: &str) -> bool {
         || err.contains("HTTP 403")
         || err.contains("鉴权被拒")
         || err.contains("鉴权失败")
+        || err.contains("未持有可用令牌")
         || err.contains("缺少 Set-Cookie")
 }
 
@@ -443,7 +616,7 @@ fn call_dsh_rpc_smart(
             *guard = None;
         }
         return Err(
-            "DSH 登录令牌已失效 (HTTP 401)：请重启一次 dsh web 自动同步新令牌，或在「连接/环境」粘贴带 ?token= 的完整链接"
+            "DSH 登录令牌已失效 (HTTP 401)：已用本地保存的会话凭据自动重试仍被拒绝。请重启一次 dsh web（新的入口链接会写入 ~/.dsh/web.stdout.log），或在「连接/环境」粘贴带 ?token= 的完整链接"
                 .to_string(),
         );
     }
@@ -566,20 +739,35 @@ pub fn load_dsh_catalog(preferred_url: Option<&str>) -> ExternalHarnessCatalog {
         "session/list",
         serde_json::json!({ "_request": {} }),
     ) {
-        Ok((port, _url, val)) => ExternalHarnessCatalog {
-            harness: "dsh".to_string(),
-            available: true,
-            exe_path: Some(format!("http://127.0.0.1:{port}")),
-            groups: parse_dsh_catalog_from_session_list(&val),
-            error: None,
-        },
-        Err(err) => ExternalHarnessCatalog {
-            harness: "dsh".to_string(),
-            available: false,
-            exe_path: fallback_port.map(|p| format!("http://127.0.0.1:{p}")),
-            groups: Vec::new(),
-            error: Some(err),
-        },
+        Ok((port, url, val)) => {
+            let groups = parse_dsh_catalog_from_session_list(&val);
+            // Logged without the token: this is the line that tells a future reader whether the bar
+            // actually reached the host, which the port-only health thread cannot.
+            log::info!(
+                "DSH catalog loaded: {} workspace(s) from port {port} via {}",
+                groups.len(),
+                parse_origin_and_token(&url)
+                    .map(|(origin, _)| origin)
+                    .unwrap_or_default()
+            );
+            ExternalHarnessCatalog {
+                harness: "dsh".to_string(),
+                available: true,
+                exe_path: Some(format!("http://127.0.0.1:{port}")),
+                groups,
+                error: None,
+            }
+        }
+        Err(err) => {
+            log::warn!("DSH catalog unavailable: {err}");
+            ExternalHarnessCatalog {
+                harness: "dsh".to_string(),
+                available: false,
+                exe_path: fallback_port.map(|p| format!("http://127.0.0.1:{p}")),
+                groups: Vec::new(),
+                error: Some(err),
+            }
+        }
     }
 }
 
@@ -1160,12 +1348,46 @@ pub fn create_dsh_workspace(preferred_url: Option<&str>, path: &str) -> Result<S
     Ok(ws_id)
 }
 
+/// Registers `path` as a Workspace and returns its id.
+///
+/// `workspace/create` is idempotent: an existing Workspace over the same directory is returned with
+/// `created: false`, so calling it before every session creation costs one round trip and no state.
+fn ensure_dsh_workspace(preferred_url: Option<&str>, path: &str) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("工作区路径不能为空".to_string());
+    }
+    let (_port, _url, val) = call_dsh_rpc_smart(
+        preferred_url,
+        "workspace/create",
+        serde_json::json!({ "request": { "path": trimmed } }),
+    )?;
+    val.pointer("/workspace/workspaceId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .ok_or_else(|| "DSH workspace/create 未返回 workspaceId".to_string())
+}
+
+/// Creates a Session that belongs to the Workspace covering `cwd`.
+///
+/// `session/create` accepts either `cwd` or `workspaceId`, and they are NOT equivalent: a Session
+/// created with `cwd` owns that directory but joins no Workspace, so the harness sidebar files it
+/// under "未分组" instead of the project folder. Naming the Workspace is what makes a session created
+/// from the bar appear next to the ones the GUI created itself.
 pub fn create_dsh_session(
     preferred_url: Option<&str>,
     cwd: Option<&str>,
 ) -> Result<String, String> {
     let req = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(dir) => serde_json::json!({ "cwd": dir }),
+        Some(dir) => match ensure_dsh_workspace(preferred_url, dir) {
+            Ok(workspace_id) => serde_json::json!({ "workspaceId": workspace_id }),
+            // A Workspace cannot be resolved (missing directory, older host): fall back to the
+            // directory so the session is still created, just ungrouped.
+            Err(err) => {
+                log::warn!("DSH workspace resolve failed for {dir}: {err}; creating by cwd");
+                serde_json::json!({ "cwd": dir })
+            }
+        },
         None => serde_json::json!({}),
     };
     let (_port, _url, val) = call_dsh_rpc_smart(
@@ -1207,13 +1429,24 @@ pub fn cancel_dsh_turn(turn_id: &str) -> bool {
     true
 }
 
+/// Where a DSH turn is addressed.
+///
+/// These two fields are both `Option<String>` and mean very different things — one selects an
+/// existing conversation, the other names the directory a new conversation should be created in —
+/// so they travel as a named struct. Positional arguments of the same type previously let a caller
+/// swap them, which addressed prompts to a path and left the real session untouched.
+#[derive(Debug, Clone, Default)]
+pub struct DshTurnTarget {
+    pub session_id: Option<String>,
+    pub cwd: Option<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn start_dsh_turn(
     app: AppHandle,
     preferred_url: Option<String>,
     turn_id: String,
-    session_id: Option<String>,
-    cwd: Option<String>,
+    target: DshTurnTarget,
     model: Option<String>,
     effort: Option<String>,
     mode: Option<String>,
@@ -1230,7 +1463,7 @@ pub fn start_dsh_turn(
 
     let cancelled = Arc::new(AtomicBool::new(false));
     let active = Arc::new(ActiveDshTurn {
-        session_id: Mutex::new(session_id.clone().unwrap_or_default()),
+        session_id: Mutex::new(target.session_id.clone().unwrap_or_default()),
         origin,
         launch_url: launch_url.clone(),
         cancelled: cancelled.clone(),
@@ -1242,14 +1475,15 @@ pub fn start_dsh_turn(
     std::thread::spawn(move || {
         let res = (|| -> Result<(), String> {
             // 1. Resolve or create session
-            let sid = match session_id
+            let sid = match target
+                .session_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && *s != "__new__")
             {
                 Some(existing) => existing.to_string(),
                 None => {
-                    let created = create_dsh_session(Some(&launch_url), cwd.as_deref())?;
+                    let created = create_dsh_session(Some(&launch_url), target.cwd.as_deref())?;
                     push_harness_event_to_bar(
                         &app,
                         &HarnessStreamEvent {
@@ -1465,6 +1699,9 @@ pub fn start_dsh_turn(
         })();
 
         if let Err(err) = res {
+            // The bar only renders this in the UI; recording it here is what makes a failed send
+            // diagnosable after the fact, since the host never logs a prompt it did not accept.
+            log::warn!("DSH turn {turn_id} failed: {err}");
             push_harness_event_to_bar(
                 &app,
                 &HarnessStreamEvent {

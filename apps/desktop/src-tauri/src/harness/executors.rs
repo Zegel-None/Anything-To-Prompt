@@ -2325,8 +2325,10 @@ pub fn start_external_harness_turn(
             app,
             None,
             turn_id,
-            req_in.cwd,
-            req_in.session_id,
+            dsh_api::DshTurnTarget {
+                session_id: req_in.session_id,
+                cwd: req_in.cwd,
+            },
             req_in.model,
             req_in.effort,
             perm.map(|s| s.to_string()),
@@ -2548,4 +2550,3 @@ pub fn start_acp_harness_turn(
 
     Ok(())
 }
-
