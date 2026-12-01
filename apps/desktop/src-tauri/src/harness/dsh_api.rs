@@ -776,6 +776,7 @@ pub(crate) fn parse_dsh_catalog_from_session_list_with_workspaces(
     let mut skipped_subagent = 0usize;
     let mut skipped_archived = 0usize;
     let mut skipped_deleted_ws = 0usize;
+    let mut skipped_unavailable = 0usize;
 
     for (idx, item) in items.iter().enumerate() {
         if idx < 2 {
@@ -806,11 +807,19 @@ pub(crate) fn parse_dsh_catalog_from_session_list_with_workspaces(
             skipped_subagent += 1;
             continue;
         }
-        // Filter archived / deleted / hidden sessions (#8)
-        if is_dsh_item_archived_or_deleted(item) {
-            skipped_archived += 1;
-            continue;
-        }
+          // Filter archived / deleted / hidden sessions (#8)
+          if is_dsh_item_archived_or_deleted(item) {
+              skipped_archived += 1;
+              continue;
+          }
+          // `agentAvailable` is the field DSH actually uses to tell live sessions from the rest:
+          // it is false once the workspace is deleted, the conversation is archived, or the session
+          // needs migration. The fields checked above (`archived`/`deleted`/`projections.*`) do not
+          // exist in the live payload at all, which is why the history kept showing.
+          if item.get("agentAvailable").and_then(|v| v.as_bool()) == Some(false) {
+              skipped_unavailable += 1;
+              continue;
+          }
         let sid = item
             .get("sessionId")
             .and_then(|v| v.as_str())
@@ -888,10 +897,11 @@ pub(crate) fn parse_dsh_catalog_from_session_list_with_workspaces(
     }
 
     log::info!(
-        "[DSH-CATALOG-DIAG] raw_items={} skipped_subagent={} skipped_archived={} skipped_deleted_ws={} active_ws_list={} final_groups={}",
+        "[DSH-CATALOG-DIAG] raw_items={} skipped_subagent={} skipped_archived={} skipped_unavailable={} skipped_deleted_ws={} active_ws_list={} final_groups={}",
         items.len(),
         skipped_subagent,
         skipped_archived,
+        skipped_unavailable,
         skipped_deleted_ws,
         active_workspaces.map(|w| w.len()).unwrap_or(0),
         groups_map.len()
