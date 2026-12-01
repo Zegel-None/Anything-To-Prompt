@@ -95,6 +95,200 @@ export function getBrandTokens(
 ): BrandSchemeTokens {
   const isLight = polarity === "light";
 
+  /* ===== SCHEME D: DEVELOPER TERMINAL (stylekit.top/zh/styles/developer-terminal) =====
+   * Phosphor Green #4AF626, Terminal Black #0A0E12, Cyan #8BE9FD, Magenta #FF79C6, Amber #FFB86C.
+   * Strictly flat 1px borders, zero gradients, zero blurred drop shadows. */
+  if (scheme === "terminal") {
+    const phosphor = isLight ? "#15803D" : "#4AF626";
+    const cyan = isLight ? "#0284C7" : "#8BE9FD";
+    const harnessAccent = isLight
+      ? BRAND_META[harness].accentLight
+      : BRAND_META[harness].accentDark;
+    return {
+      accentColor: phosphor,
+      topStripStyle: { backgroundColor: phosphor },
+      shellStyle: {},
+      shellFocusedStyle: isLight
+        ? {
+            borderColor: "#15803D",
+            boxShadow: "0 0 0 1px #15803D",
+          }
+        : {
+            borderColor: "#4AF626",
+            boxShadow: "0 0 0 1px rgba(74, 246, 38, 0.72)",
+          },
+      logoIdleStyle: isLight
+        ? {
+            backgroundColor: "#FFFFFF",
+            borderColor: "rgba(21, 128, 61, 0.35)",
+            color: "#15803D",
+          }
+        : {
+            backgroundColor: "#0D141B",
+            borderColor: "rgba(74, 246, 38, 0.38)",
+            color: "#4AF626",
+          },
+      logoOpenStyle: isLight
+        ? {
+            backgroundColor: "#DCFCE7",
+            borderColor: "#15803D",
+            color: "#14532D",
+          }
+        : {
+            backgroundColor: "rgba(74, 246, 38, 0.16)",
+            borderColor: "#4AF626",
+            color: "#4AF626",
+          },
+      sendBtnStyle: isLight
+        ? {
+            backgroundColor: "#15803D",
+            color: "#FFFFFF",
+            border: "1px solid #14532D",
+          }
+        : {
+            backgroundColor: "#4AF626",
+            color: "#0A0E12",
+            border: "1px solid #4AF626",
+          },
+      panelActiveRowStyle: isLight
+        ? {
+            backgroundColor: "#DCFCE7",
+            color: "#14532D",
+            boxShadow: "inset 2px 0 0 #15803D",
+          }
+        : {
+            backgroundColor: "rgba(74, 246, 38, 0.14)",
+            color: "#4AF626",
+            boxShadow: "inset 2px 0 0 #4AF626",
+          },
+      panelActiveChipStyle: isLight
+        ? {
+            backgroundColor: "#DCFCE7",
+            borderColor: "#15803D",
+            color: "#14532D",
+          }
+        : {
+            backgroundColor: "rgba(74, 246, 38, 0.16)",
+            borderColor: "#4AF626",
+            color: "#4AF626",
+          },
+      softBadgeStyle: isLight
+        ? {
+            backgroundColor: "#E0F2FE",
+            color: cyan,
+            border: "1px solid rgba(2, 132, 199, 0.30)",
+          }
+        : {
+            backgroundColor: "rgba(139, 233, 253, 0.12)",
+            color: cyan,
+            border: "1px solid rgba(139, 233, 253, 0.32)",
+          },
+      userBubbleStyle: isLight
+        ? {
+            backgroundColor: "#FFFFFF",
+            borderColor: "rgba(21, 128, 61, 0.36)",
+            color: "#0F172A",
+          }
+        : {
+            backgroundColor: "#0F161E",
+            borderColor: "rgba(74, 246, 38, 0.36)",
+            color: "#E6EDF3",
+          },
+      linearRailStyle: {
+        borderLeftWidth: 2,
+        borderLeftColor: harnessAccent,
+      },
+      pinnedStyle: isLight
+        ? {
+            backgroundColor: "#DCFCE7",
+            color: "#15803D",
+            border: "1px solid rgba(21, 128, 61, 0.45)",
+          }
+        : {
+            backgroundColor: "rgba(74, 246, 38, 0.16)",
+            color: "#4AF626",
+            border: "1px solid rgba(74, 246, 38, 0.48)",
+          },
+    };
+  }
+
+  /* ===== SCHEME E: NEUMORPHISM (stylekit.top/zh/styles/neumorphism) =====
+   * Unified matte surface (#E0E5EC light / #232730 dark), zero hard borders,
+   * dual-shadow extruded convex vs concave inset physics, #6D5DFC Blurple accent. */
+  if (scheme === "neumorphism") {
+    const accent = isLight ? "#6D5DFC" : "#8B7FFF";
+    const extrudedSm = isLight
+      ? "4px 4px 8px #b8bcc2, -4px -4px 8px #ffffff"
+      : "4px 4px 8px #151820, -4px -4px 8px #313644";
+    const insetSm = isLight
+      ? "inset 3px 3px 6px #b8bcc2, inset -3px -3px 6px #ffffff"
+      : "inset 3px 3px 6px #151820, inset -3px -3px 6px #313644";
+    const surfaceBg = isLight ? "#E0E5EC" : "#232730";
+    return {
+      accentColor: accent,
+      topStripStyle: { background: "transparent" },
+      shellStyle: {},
+      shellFocusedStyle: isLight
+        ? {
+            boxShadow:
+              "11px 11px 22px #b0b5bc, -11px -11px 22px #ffffff, 0 0 0 2px rgba(109, 93, 252, 0.24)",
+          }
+        : {
+            boxShadow:
+              "11px 11px 22px #12151c, -11px -11px 22px #343a49, 0 0 0 2px rgba(139, 127, 255, 0.28)",
+          },
+      logoIdleStyle: {
+        backgroundColor: surfaceBg,
+        borderColor: "transparent",
+        boxShadow: extrudedSm,
+        color: isLight ? "#2D3748" : "#E2E8F0",
+      },
+      logoOpenStyle: {
+        backgroundColor: surfaceBg,
+        borderColor: "transparent",
+        boxShadow: insetSm,
+        color: accent,
+      },
+      sendBtnStyle: {
+        backgroundColor: accent,
+        color: "#FFFFFF",
+        boxShadow: isLight
+          ? "4px 4px 10px rgba(109, 93, 252, 0.36), -3px -3px 8px #ffffff"
+          : "4px 4px 10px rgba(0, 0, 0, 0.55), -2px -2px 6px rgba(139, 127, 255, 0.22)",
+      },
+      panelActiveRowStyle: {
+        backgroundColor: surfaceBg,
+        color: accent,
+        boxShadow: insetSm,
+      },
+      panelActiveChipStyle: {
+        backgroundColor: surfaceBg,
+        borderColor: "transparent",
+        color: accent,
+        boxShadow: insetSm,
+      },
+      softBadgeStyle: {
+        backgroundColor: surfaceBg,
+        color: accent,
+        boxShadow: insetSm,
+      },
+      userBubbleStyle: {
+        backgroundColor: surfaceBg,
+        color: isLight ? "#2D3748" : "#E2E8F0",
+        boxShadow: extrudedSm,
+      },
+      linearRailStyle: {
+        borderLeftWidth: 2,
+        borderLeftColor: accent,
+      },
+      pinnedStyle: {
+        backgroundColor: surfaceBg,
+        color: accent,
+        boxShadow: insetSm,
+      },
+    };
+  }
+
   if (harness === "antigravity") {
     const accent = isLight ? "#1A73E8" : "#669DF6";
     return {

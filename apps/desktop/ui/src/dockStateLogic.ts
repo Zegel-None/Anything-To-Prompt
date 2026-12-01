@@ -333,9 +333,9 @@ export function collectActiveHitRectsFromSpecs(
     if (s.kind === "window") {
       const padded: HitRectDip = {
         x: Math.max(0, Math.floor(s.left - 16)),
-        y: Math.max(0, Math.floor(s.top - 36)),
+        y: Math.max(0, Math.floor(s.top - 44)),
         w: Math.ceil(s.width + 32),
-        h: Math.ceil(s.height + 48),
+        h: Math.ceil(s.height + 56),
       };
       rects.push(
         bridgeWindowRectToDockedEdge(padded, options?.dockEdge, sw, sh),

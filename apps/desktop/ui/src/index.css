@@ -51,6 +51,23 @@
     letter-spacing: -0.008em;
   }
 
+  /* Scheme D (terminal / Developer Terminal): strictly monospace typography everywhere */
+  [data-scheme="terminal"] {
+    --atp-font-sans: "JetBrains Mono", ui-monospace, monospace;
+    --atp-font-mono: "JetBrains Mono", ui-monospace, monospace;
+    font-family: var(--atp-font-mono);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.01em;
+  }
+
+  /* Scheme E (neumorphism / Neumorphism): soft geometric sans for tactile embossed clarity */
+  [data-scheme="neumorphism"] {
+    --atp-font-sans: "Plus Jakarta Sans", "Noto Sans SC", "Source Han Sans SC", sans-serif;
+    --atp-font-mono: "JetBrains Mono", ui-monospace, monospace;
+    font-family: var(--atp-font-sans);
+    letter-spacing: -0.002em;
+  }
+
   html,
   body,
   #root {
@@ -132,20 +149,23 @@
   isolation: isolate;
   background-color: var(--lg-light-tint);
   background-image: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.12) 0%,
-    var(--lg-light-brand) 55%,
-    rgba(255, 255, 255, 0.04) 100%
+    145deg,
+    rgba(255, 255, 255, 0.28) 0%,
+    rgba(255, 255, 255, 0.08) 28%,
+    var(--lg-light-brand) 60%,
+    rgba(255, 255, 255, 0.18) 100%
   );
   backdrop-filter: blur(6px) contrast(1.2) brightness(1.05) saturate(1.1);
   -webkit-backdrop-filter: blur(6px) contrast(1.2) brightness(1.05) saturate(1.1);
-  border: 1px solid rgba(255, 255, 255, 0.56);
+  border: 1px solid rgba(255, 255, 255, 0.68);
   box-shadow:
-    0 6px 18px rgba(15, 23, 42, 0.18),
-    0 4px 8px rgba(0, 0, 0, 0.16),
-    0 -10px 25px inset rgba(0, 0, 0, 0.13),
-    inset 0 1px 0 rgba(255, 255, 255, 0.78);
-  text-shadow: 0 1px 6px rgba(255, 255, 255, 0.62);
+    0 10px 28px rgba(15, 23, 42, 0.20),
+    0 4px 10px rgba(0, 0, 0, 0.14),
+    0 -10px 25px inset rgba(0, 0, 0, 0.14),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.92),
+    inset 1.5px 0 0 rgba(255, 255, 255, 0.44),
+    inset -1px 0 0 rgba(255, 255, 255, 0.34);
+  text-shadow: 0 1px 6px rgba(255, 255, 255, 0.68);
 }
 
 .liquid-glass-dark {
@@ -153,34 +173,80 @@
   isolation: isolate;
   background-color: var(--lg-dark-tint);
   background-image: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.08) 0%,
-    var(--lg-dark-brand) 52%,
-    rgba(0, 0, 0, 0.12) 100%
+    145deg,
+    rgba(255, 255, 255, 0.16) 0%,
+    rgba(255, 255, 255, 0.04) 30%,
+    var(--lg-dark-brand) 60%,
+    rgba(255, 255, 255, 0.09) 100%
   );
   backdrop-filter: blur(6px) contrast(1.2) brightness(1.05) saturate(1.1);
   -webkit-backdrop-filter: blur(6px) contrast(1.2) brightness(1.05) saturate(1.1);
-  border: 1px solid rgba(255, 255, 255, 0.26);
+  border: 1px solid rgba(255, 255, 255, 0.32);
   box-shadow:
-    0 10px 28px rgba(0, 0, 0, 0.44),
-    0 4px 8px rgba(0, 0, 0, 0.28),
-    0 -10px 25px inset rgba(0, 0, 0, 0.22),
-    inset 0 1px 0 rgba(255, 255, 255, 0.36);
-  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.65);
+    0 12px 32px rgba(0, 0, 0, 0.48),
+    0 4px 10px rgba(0, 0, 0, 0.30),
+    0 -10px 25px inset rgba(0, 0, 0, 0.26),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.48),
+    inset 1px 0 0 rgba(255, 255, 255, 0.22),
+    inset -1px 0 0 rgba(255, 255, 255, 0.16);
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.68);
+}
+
+/* Specular curved Fresnel meniscus rim overlay for thick optical liquid glass */
+.liquid-glass-light::before,
+.liquid-glass-dark::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: 0;
+  padding: 1.5px;
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+}
+
+.liquid-glass-light::before {
+  background: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.95) 0%,
+    rgba(255, 255, 255, 0.22) 32%,
+    rgba(255, 255, 255, 0.08) 58%,
+    rgba(255, 255, 255, 0.72) 100%
+  );
+}
+
+.liquid-glass-dark::before {
+  background: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.62) 0%,
+    rgba(255, 255, 255, 0.14) 34%,
+    rgba(255, 255, 255, 0.05) 60%,
+    rgba(255, 255, 255, 0.42) 100%
+  );
 }
 
 .liquid-glass-pill-light {
   position: relative;
   isolation: isolate;
   overflow: hidden;
-  background-color: rgba(255, 255, 255, 0.12);
+  background-color: rgba(255, 255, 255, 0.16);
+  background-image: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.34) 0%,
+    rgba(255, 255, 255, 0.06) 55%,
+    rgba(255, 255, 255, 0.18) 100%
+  );
   backdrop-filter: blur(6px) contrast(1.2) brightness(1.05) saturate(1.1);
   -webkit-backdrop-filter: blur(6px) contrast(1.2) brightness(1.05) saturate(1.1);
-  border: 1px solid rgba(255, 255, 255, 0.60);
+  border: 1px solid rgba(255, 255, 255, 0.68);
   box-shadow:
     0 4px 8px rgba(0, 0, 0, 0.14),
-    0 -8px 18px inset rgba(0, 0, 0, 0.11),
-    inset 0 1px 0 rgba(255, 255, 255, 0.80);
+    0 -8px 18px inset rgba(0, 0, 0, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.88);
   transition: box-shadow 0.2s ease, background-color 0.2s ease;
 }
 
@@ -188,14 +254,20 @@
   position: relative;
   isolation: isolate;
   overflow: hidden;
-  background-color: rgba(18, 24, 38, 0.30);
+  background-color: rgba(18, 24, 38, 0.34);
+  background-image: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.16) 0%,
+    rgba(255, 255, 255, 0.02) 55%,
+    rgba(255, 255, 255, 0.10) 100%
+  );
   backdrop-filter: blur(6px) contrast(1.2) brightness(1.05) saturate(1.1);
   -webkit-backdrop-filter: blur(6px) contrast(1.2) brightness(1.05) saturate(1.1);
-  border: 1px solid rgba(255, 255, 255, 0.26);
+  border: 1px solid rgba(255, 255, 255, 0.30);
   box-shadow:
     0 4px 10px rgba(0, 0, 0, 0.28),
-    0 -8px 20px inset rgba(0, 0, 0, 0.18),
-    inset 0 1px 0 rgba(255, 255, 255, 0.34);
+    0 -8px 20px inset rgba(0, 0, 0, 0.20),
+    inset 0 1px 0 rgba(255, 255, 255, 0.42);
   transition: box-shadow 0.2s ease, background-color 0.2s ease;
 }
 
@@ -203,41 +275,78 @@
 .liquid-panel-light {
   position: relative;
   isolation: isolate;
-  background-color: rgba(255, 255, 255, 0.42);
+  background-color: rgba(255, 255, 255, 0.46);
   background-image: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.26) 0%,
-    var(--lg-light-brand) 60%,
-    rgba(255, 255, 255, 0.14) 100%
+    160deg,
+    rgba(255, 255, 255, 0.38) 0%,
+    var(--lg-light-brand) 58%,
+    rgba(255, 255, 255, 0.20) 100%
   );
   backdrop-filter: blur(6px) contrast(1.2) brightness(1.05) saturate(1.1);
   -webkit-backdrop-filter: blur(6px) contrast(1.2) brightness(1.05) saturate(1.1);
-  border: 1px solid rgba(255, 255, 255, 0.68);
+  border: 1px solid rgba(255, 255, 255, 0.72);
   box-shadow:
     0 18px 44px -10px rgba(15, 23, 42, 0.24),
     0 4px 14px rgba(0, 0, 0, 0.12),
     0 -10px 24px inset rgba(0, 0, 0, 0.10),
-    inset 0 1px 0 rgba(255, 255, 255, 0.86);
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.90);
 }
 
 .liquid-panel-dark {
   position: relative;
   isolation: isolate;
-  background-color: rgba(15, 20, 32, 0.56);
+  background-color: rgba(15, 20, 32, 0.60);
   background-image: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.07) 0%,
+    160deg,
+    rgba(255, 255, 255, 0.11) 0%,
     var(--lg-dark-brand) 58%,
-    rgba(0, 0, 0, 0.14) 100%
+    rgba(0, 0, 0, 0.16) 100%
   );
   backdrop-filter: blur(6px) contrast(1.2) brightness(1.05) saturate(1.1);
   -webkit-backdrop-filter: blur(6px) contrast(1.2) brightness(1.05) saturate(1.1);
-  border: 1px solid rgba(255, 255, 255, 0.22);
+  border: 1px solid rgba(255, 255, 255, 0.26);
   box-shadow:
     0 22px 52px -12px rgba(0, 0, 0, 0.68),
     0 4px 16px rgba(0, 0, 0, 0.34),
-    0 -10px 26px inset rgba(0, 0, 0, 0.22),
-    inset 0 1px 0 rgba(255, 255, 255, 0.32);
+    0 -10px 26px inset rgba(0, 0, 0, 0.24),
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.38);
+}
+
+/* Windows 11 transparent WebView2 stage optical enhancement:
+ * Over a transparent HWND (alpha=0 DOM background), Chromium backdrop-filter only samples
+ * intra-WebView DOM layers (e.g. popup over bar) and cannot read external OS windows.
+ * These optical surface layers ensure the bar still renders as sculpted luminous liquid glass
+ * with legible contrast on any light/dark Windows desktop while keeping SVG feDisplacementMap active. */
+html[data-atp-desktop="1"] .liquid-glass-light {
+  background-color: rgba(244, 248, 255, 0.56);
+  background-image:
+    radial-gradient(120% 85% at 18% 0%, rgba(255, 255, 255, 0.58) 0%, transparent 56%),
+    linear-gradient(
+      148deg,
+      rgba(255, 255, 255, 0.42) 0%,
+      var(--lg-light-brand) 52%,
+      rgba(226, 236, 252, 0.34) 100%
+    );
+}
+
+html[data-atp-desktop="1"] .liquid-glass-dark {
+  background-color: rgba(15, 20, 34, 0.64);
+  background-image:
+    radial-gradient(120% 85% at 18% 0%, rgba(255, 255, 255, 0.20) 0%, transparent 56%),
+    linear-gradient(
+      148deg,
+      rgba(255, 255, 255, 0.14) 0%,
+      var(--lg-dark-brand) 54%,
+      rgba(8, 12, 22, 0.48) 100%
+    );
+}
+
+html[data-atp-desktop="1"] .liquid-panel-light {
+  background-color: rgba(248, 251, 255, 0.78);
+}
+
+html[data-atp-desktop="1"] .liquid-panel-dark {
+  background-color: rgba(13, 18, 30, 0.80);
 }
 
 /* Mutual cross-glass illumination layer (docs-算法与参数.md §3) */
@@ -367,6 +476,164 @@
 
 [data-liquid-low-spec="1"] .liquid-lit-glow {
   display: none;
+}
+
+/* ===== SCHEME D: DEVELOPER TERMINAL (stylekit.top/zh/styles/developer-terminal) =====
+ * Strict terminal rules: monospace-only (JetBrains Mono), zero glassmorphism, zero gradients,
+ * zero heavy blurred shadows, razor-sharp 1px borders, phosphor green #4AF626 / cyan #8BE9FD /
+ * magenta #FF79C6 / amber #FFB86C / comment grey #6272A4 on #0A0E12 terminal black.
+ */
+.terminal-shell-dark {
+  background-color: #0a0e12;
+  border: 1px solid rgba(74, 246, 38, 0.42);
+  box-shadow: 0 0 0 1px rgba(10, 14, 18, 0.9), 0 8px 20px rgba(0, 0, 0, 0.72);
+  color: #e6edf3;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+}
+
+.terminal-shell-light {
+  background-color: #f4f7f2;
+  border: 1px solid rgba(21, 128, 61, 0.42);
+  box-shadow: 0 0 0 1px rgba(244, 247, 242, 0.9), 0 6px 16px rgba(15, 23, 42, 0.10);
+  color: #0f172a;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+}
+
+.terminal-panel-dark {
+  background-color: #0d1218;
+  border: 1px solid rgba(74, 246, 38, 0.38);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.80);
+  color: #e6edf3;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+}
+
+.terminal-panel-light {
+  background-color: #f7faf5;
+  border: 1px solid rgba(21, 128, 61, 0.36);
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.12);
+  color: #0f172a;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+}
+
+.terminal-pill-dark {
+  background-color: #101720;
+  border: 1px solid rgba(139, 233, 253, 0.32);
+  color: #8be9fd;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+}
+
+.terminal-pill-light {
+  background-color: #ffffff;
+  border: 1px solid rgba(2, 132, 199, 0.34);
+  color: #0369a1;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@keyframes terminalCursorBlink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+
+.terminal-cursor-blink {
+  animation: terminalCursorBlink 1.05s steps(1, end) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .terminal-cursor-blink {
+    animation: none;
+  }
+}
+
+/* ===== SCHEME E: NEUMORPHISM (stylekit.top/zh/styles/neumorphism) =====
+ * Unified same-color clay/matte surface (#E0E5EC light / #232730 dark), zero hard borders,
+ * dual-shadow extruded convex vs concave inset elevation physics, #6D5DFC Blurple primary accent.
+ */
+.neumorph-shell-light {
+  background-color: #e0e5ec;
+  border: none;
+  box-shadow:
+    9px 9px 18px #b8bcc2,
+    -9px -9px 18px #ffffff,
+    0 14px 32px -10px rgba(118, 131, 152, 0.28);
+  color: #2d3748;
+}
+
+.neumorph-shell-dark {
+  background-color: #232730;
+  border: none;
+  box-shadow:
+    9px 9px 18px #151820,
+    -9px -9px 18px #313644,
+    0 16px 36px -10px rgba(0, 0, 0, 0.56);
+  color: #e2e8f0;
+}
+
+.neumorph-panel-light {
+  background-color: #e0e5ec;
+  border: none;
+  box-shadow:
+    12px 12px 24px #b8bcc2,
+    -12px -12px 24px #ffffff,
+    0 20px 44px -14px rgba(100, 116, 139, 0.30);
+  color: #2d3748;
+}
+
+.neumorph-panel-dark {
+  background-color: #232730;
+  border: none;
+  box-shadow:
+    12px 12px 24px #14171f,
+    -12px -12px 24px #323746,
+    0 24px 50px -12px rgba(0, 0, 0, 0.68);
+  color: #e2e8f0;
+}
+
+.neumorph-inset-light {
+  background-color: #e0e5ec;
+  border: none;
+  box-shadow:
+    inset 4px 4px 8px #b8bcc2,
+    inset -4px -4px 8px #ffffff;
+}
+
+.neumorph-inset-dark {
+  background-color: #232730;
+  border: none;
+  box-shadow:
+    inset 4px 4px 8px #151820,
+    inset -4px -4px 8px #313644;
+}
+
+.neumorph-pill-light {
+  background-color: #e0e5ec;
+  border: none;
+  box-shadow:
+    4px 4px 8px #b8bcc2,
+    -4px -4px 8px #ffffff;
+  color: #2d3748;
+  transition: box-shadow 160ms ease, transform 140ms ease;
+}
+
+.neumorph-pill-light:active {
+  box-shadow:
+    inset 3px 3px 6px #b8bcc2,
+    inset -3px -3px 6px #ffffff;
+}
+
+.neumorph-pill-dark {
+  background-color: #232730;
+  border: none;
+  box-shadow:
+    4px 4px 8px #151820,
+    -4px -4px 8px #313644;
+  color: #e2e8f0;
+  transition: box-shadow 160ms ease, transform 140ms ease;
+}
+
+.neumorph-pill-dark:active {
+  box-shadow:
+    inset 3px 3px 6px #151820,
+    inset -3px -3px 6px #313644;
 }
 
 .atp-scroll-dark {

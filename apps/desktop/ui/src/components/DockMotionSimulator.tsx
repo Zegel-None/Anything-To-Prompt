@@ -117,7 +117,7 @@ export const DockMotionSimulator: FC<DockMotionSimulatorProps> = ({
 }) => {
   const [orientation, setOrientation] = useState<BarOrientation>("horizontal");
   const [edge, setEdge] = useState<DockEdge>("bottom");
-  const [expanded, setExpanded] = useState<boolean>(false);
+  const [expanded, setExpanded] = useState<boolean>(true);
   const [interactionLocked, setInteractionLocked] = useState<boolean>(false);
   const [lastTrigger, setLastTrigger] = useState<TriggerReason>("manual");
 
@@ -505,12 +505,21 @@ export const DockMotionSimulator: FC<DockMotionSimulatorProps> = ({
         }}
         className="relative h-[670px] w-full overflow-hidden rounded-3xl border border-white/15 shadow-[0_30px_80px_-20px_rgba(0,0,0,0.85)] select-none"
         style={{
-          background: isLight
-            ? "radial-gradient(circle at 14% 20%, #38BDF8 0%, transparent 45%), radial-gradient(circle at 86% 18%, #F472B6 0%, transparent 44%), radial-gradient(circle at 50% 85%, #34D399 0%, transparent 48%), radial-gradient(circle at 55% 44%, #818CF8 0%, transparent 55%), #DCE8FA"
-            : "radial-gradient(circle at 14% 22%, #0EA5E9 0%, transparent 44%), radial-gradient(circle at 85% 20%, #8B5CF6 0%, transparent 44%), radial-gradient(circle at 48% 88%, #14B8A6 0%, transparent 46%), radial-gradient(circle at 58% 45%, #2563EB 0%, transparent 50%), #070B16",
+          background:
+            scheme === "neumorphism"
+              ? isLight
+                ? "#E0E5EC"
+                : "#232730"
+              : scheme === "terminal"
+                ? isLight
+                  ? "radial-gradient(circle at 20% 20%, rgba(21,128,61,0.10), transparent 48%), #E8EFE4"
+                  : "radial-gradient(circle at 20% 20%, rgba(74,246,38,0.10), transparent 45%), radial-gradient(circle at 82% 80%, rgba(139,233,253,0.08), transparent 45%), #06090D"
+                : isLight
+                  ? "radial-gradient(circle at 14% 20%, #38BDF8 0%, transparent 45%), radial-gradient(circle at 86% 18%, #F472B6 0%, transparent 44%), radial-gradient(circle at 50% 85%, #34D399 0%, transparent 48%), radial-gradient(circle at 55% 44%, #818CF8 0%, transparent 55%), #DCE8FA"
+                  : "radial-gradient(circle at 14% 22%, #0EA5E9 0%, transparent 44%), radial-gradient(circle at 85% 20%, #8B5CF6 0%, transparent 44%), radial-gradient(circle at 48% 88%, #14B8A6 0%, transparent 46%), radial-gradient(circle at 58% 45%, #2563EB 0%, transparent 50%), #070B16",
         }}
       >
-        {/* Mock Background IDE / Document Window (also serves as frosting test & blur target) */}
+        {/* Mock Background IDE / Document Window (extends down behind bottom-docked bar so Liquid Glass refraction visibly bends color & code) */}
         <div
           onMouseDown={() => {
             if (edge === "floating" && expanded && !pinned) {
@@ -518,10 +527,18 @@ export const DockMotionSimulator: FC<DockMotionSimulatorProps> = ({
               setLastTrigger("blur-dismiss");
             }
           }}
-          className={`absolute top-12 right-14 bottom-[66px] left-14 overflow-hidden rounded-2xl border backdrop-blur-sm ${
-            isLight
-              ? "border-white/60 bg-white/58 text-[#0F172A]/80 shadow-[0_18px_48px_rgba(15,23,42,0.14)]"
-              : "border-white/14 bg-[#0D111C]/72 text-white/75 shadow-[0_24px_60px_rgba(0,0,0,0.55)]"
+          className={`absolute top-10 right-12 bottom-[44px] left-12 overflow-hidden rounded-2xl transition-colors ${
+            scheme === "neumorphism"
+              ? isLight
+                ? "neumorph-inset-light text-[#2D3748]/80"
+                : "neumorph-inset-dark text-[#CBD5E1]/75"
+              : scheme === "terminal"
+                ? isLight
+                  ? "border border-[#15803D]/25 bg-[#F4F7F2]/92 text-[#0F172A]/85"
+                  : "border border-[#4AF626]/25 bg-[#0A0E12]/90 text-[#E6EDF3]/80"
+                : isLight
+                  ? "border border-white/60 bg-white/58 text-[#0F172A]/80 shadow-[0_18px_48px_rgba(15,23,42,0.14)] backdrop-blur-sm"
+                  : "border border-white/14 bg-[#0D111C]/72 text-white/75 shadow-[0_24px_60px_rgba(0,0,0,0.55)] backdrop-blur-sm"
           }`}
         >
           <div
@@ -558,32 +575,34 @@ export const DockMotionSimulator: FC<DockMotionSimulatorProps> = ({
               <div>src/components/DockMotionShell.tsx</div>
               <div>src/brandThemes.ts</div>
               <div>src/components/FourSchemes.tsx</div>
+              <div>src/liquidGlassEngine.ts</div>
             </div>
 
-            <div className="col-span-9 space-y-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="rounded-md bg-blue-600/75 px-2 py-0.5 text-[11px] font-medium text-white">
-                  {DOCK_EDGE_META[edge].label}
-                </span>
-                <span className="rounded-md bg-violet-600/70 px-2 py-0.5 text-[11px] font-medium text-white">
-                  展开 {motion.expandDurationMs}ms / 收起 {motion.retractDurationMs}ms
-                </span>
-                <span className="rounded-md bg-emerald-600/70 px-2 py-0.5 text-[11px] font-medium text-white">
-                  悬停 {motion.hoverExpandDelayMs}ms · 移出缓冲 {motion.leaveRetractDelayMs}ms
-                </span>
-              </div>
+            <div className="col-span-9 flex flex-col justify-between gap-3 pb-2">
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded-md bg-blue-600/75 px-2 py-0.5 text-[11px] font-medium text-white">
+                    {DOCK_EDGE_META[edge].label}
+                  </span>
+                  <span className="rounded-md bg-violet-600/70 px-2 py-0.5 text-[11px] font-medium text-white">
+                    展开 {motion.expandDurationMs}ms / 收起 {motion.retractDurationMs}ms
+                  </span>
+                  <span className="rounded-md bg-emerald-600/70 px-2 py-0.5 text-[11px] font-medium text-white">
+                    悬停 {motion.hoverExpandDelayMs}ms · 移出缓冲 {motion.leaveRetractDelayMs}ms
+                  </span>
+                </div>
 
-              <p className="max-w-2xl">
-                {DOCK_EDGE_META[edge].hint}。支持左右拖拉边缘自由调宽（当前{" "}
-                <strong className="font-mono-tech">{currentWidthPx}px</strong>
-                ）、悬停窗体顶部隐藏把手自由拖动停靠/悬浮坐标，点「模拟新消息」可直测未读提示与横版详细 Markdown 抽屉。
-              </p>
+                <p className="max-w-2xl">
+                  {DOCK_EDGE_META[edge].hint}。支持左右拖拉边缘自由调宽（当前{" "}
+                  <strong className="font-mono-tech">{currentWidthPx}px</strong>
+                  ）、悬停窗体顶部隐藏把手自由拖动停靠/悬浮坐标，点「模拟新消息」可直测未读提示与横版详细 Markdown 抽屉。
+                </p>
 
-              <pre
-                className={`font-mono-tech overflow-x-auto rounded-xl p-3.5 text-[11.5px] leading-6 ${
-                  isLight ? "bg-slate-900/[0.07]" : "bg-black/35 text-sky-200/90"
-                }`}
-              >{`// 正式落地动效与停靠参数（直接复用 src/motionConfig.ts）
+                <pre
+                  className={`font-mono-tech overflow-x-auto rounded-xl p-3.5 text-[11.5px] leading-6 ${
+                    isLight ? "bg-slate-900/[0.07]" : "bg-black/35 text-sky-200/90"
+                  }`}
+                >{`// 正式落地动效与停靠参数（直接复用 src/motionConfig.ts）
 export const DOCK_MOTION = {
   edge: "${edge}", orientation: "${orientation}", widthPx: ${currentWidthPx},
   anchorOffset: { x: ${anchorOffset.x}, y: ${anchorOffset.y} }, // 自由停靠/悬浮坐标，可一键回正中
@@ -594,13 +613,24 @@ export const DOCK_MOTION = {
   summonFloat: "${motion.summonDurationMs}ms ${motion.summonEasing} (scale ${motion.summonScaleFrom} -> 1)",
   hoverDelayMs: ${motion.hoverExpandDelayMs}, leaveRetractDelayMs: ${motion.leaveRetractDelayMs},
 };`}</pre>
+              </div>
+
+              {/* Clean high-contrast optical refraction color bands positioned behind the bottom-docked bar */}
+              {scheme !== "neumorphism" && (
+                <div className="grid grid-cols-4 gap-2.5 pt-2">
+                  <div className="h-16 rounded-xl bg-gradient-to-br from-sky-500/80 to-indigo-600/85" />
+                  <div className="h-16 rounded-xl bg-gradient-to-br from-fuchsia-500/80 to-rose-500/85" />
+                  <div className="h-16 rounded-xl bg-gradient-to-br from-amber-400/85 to-orange-500/85" />
+                  <div className="h-16 rounded-xl bg-gradient-to-br from-emerald-400/85 to-teal-600/85" />
+                </div>
+              )}
             </div>
           </div>
         </div>
 
-        {/* Live Telemetry Pill inside Desktop (bottom-left above taskbar) */}
+        {/* Live Telemetry Pill inside Desktop (top-right above IDE window — zero overlap with bottom bar) */}
         <div
-          className={`pointer-events-none absolute bottom-[56px] left-4 z-20 flex max-w-[calc(100%-32px)] flex-wrap items-center gap-2 rounded-full border px-3 py-1 text-[11px] backdrop-blur-md ${
+          className={`pointer-events-none absolute top-2 right-4 z-20 flex max-w-[calc(100%-32px)] flex-wrap items-center gap-2 rounded-full border px-3 py-1 text-[11px] backdrop-blur-md ${
             isLight
               ? "border-black/10 bg-white/82 text-[#0F172A] shadow-sm"
               : "border-white/14 bg-[#0E121B]/82 text-[#E2E8F0] shadow-md"

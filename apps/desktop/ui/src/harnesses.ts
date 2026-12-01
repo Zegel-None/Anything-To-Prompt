@@ -1,5 +1,17 @@
 export type HarnessId = "dsh" | "codex" | "claude" | "antigravity";
 
+export type PickCapsuleCategory =
+  | "text"
+  | "button"
+  | "background"
+  | "table"
+  | "image"
+  | "icon"
+  | "window"
+  | "log"
+  | "code"
+  | "region";
+
 export interface PickAttachment {
   id: string;
   title: string;
@@ -7,6 +19,10 @@ export interface PickAttachment {
   kind: "button" | "region" | "table";
   resolution: string;
   accentColor: string;
+  category?: PickCapsuleCategory | string;
+  categoryLabel?: string;
+  seq?: number;
+  summary?: string;
   imagePaths?: string[];
   promptText?: string;
 }

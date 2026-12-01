@@ -141,7 +141,9 @@ function loadPersistedPrefs(): PersistedPrefs {
     const scheme: SchemeId =
       parsed.scheme === "daylight" ||
       parsed.scheme === "liquid" ||
-      parsed.scheme === "linear"
+      parsed.scheme === "linear" ||
+      parsed.scheme === "terminal" ||
+      parsed.scheme === "neumorphism"
         ? parsed.scheme
         : DEFAULT_PREFS.scheme;
     const themePreference: ThemePreference =

@@ -1,6 +1,11 @@
 import type { ChatTurn, PickAttachment } from "./harnesses";
 
-export type SchemeId = "daylight" | "liquid" | "linear";
+export type SchemeId =
+  | "daylight"
+  | "liquid"
+  | "linear"
+  | "terminal"
+  | "neumorphism";
 export type ThemePolarity = "light" | "dark";
 export type ThemePreference = "light" | "dark" | "system";
 export type DockSide = "left" | "right";
@@ -87,6 +92,18 @@ export const SCHEMES: SchemeMeta[] = [
     code: "方案 C",
     name: "精密仪表",
     tagline: "Linear 工业工程风，2px 品牌顶线 + 1px 锐利网格与键帽流",
+  },
+  {
+    id: "terminal",
+    code: "方案 D",
+    name: "终端风",
+    tagline: "Developer Terminal：全等宽字体 + 荧光绿 #4AF626 / 青 / 洋红 1px 锐利终端",
+  },
+  {
+    id: "neumorphism",
+    code: "方案 E",
+    name: "新拟物派",
+    tagline: "Neumorphism：同色表面无边框 + 柔和双阴影浮雕凸起与内凹按压手感",
   },
 ];
 

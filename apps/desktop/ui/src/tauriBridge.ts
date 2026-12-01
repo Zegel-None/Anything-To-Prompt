@@ -82,6 +82,9 @@ export interface HarnessStreamEventPayload {
 export interface PickCapturedPayload {
   id?: string;
   title: string;
+  summary?: string;
+  category?: string;
+  categoryLabel?: string;
   appName?: string;
   kind?: "button" | "region" | "table";
   resolution?: string;

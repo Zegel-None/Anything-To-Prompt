@@ -233,47 +233,95 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
       ? isLight
         ? "liquid-panel-light rounded-[20px] text-[#0F172A]"
         : "liquid-panel-dark rounded-[20px] text-[#F1F5F9]"
-      : scheme === "linear"
+      : scheme === "terminal"
         ? isLight
-          ? "rounded-xl border border-[#CDD3DE] bg-[#FAFBFD] text-[#111827] shadow-[0_20px_48px_-12px_rgba(15,23,42,0.18)]"
-          : "rounded-xl border border-[#2A2F3B] bg-[#0D0F14] text-[#F3F4F6] shadow-[0_24px_60px_rgba(0,0,0,0.85)]"
-        : isLight
-          ? "rounded-[20px] border border-[#DDE4F0] bg-white text-[#1F1F1F] shadow-[0_22px_54px_-14px_rgba(15,23,42,0.18)]"
-          : "rounded-[20px] border border-white/10 bg-[#1D2027] text-[#EEF1F6] shadow-[0_26px_64px_-12px_rgba(0,0,0,0.78)]";
+          ? "terminal-panel-light rounded-[4px]"
+          : "terminal-panel-dark rounded-[4px]"
+        : scheme === "neumorphism"
+          ? isLight
+            ? "neumorph-panel-light rounded-[22px]"
+            : "neumorph-panel-dark rounded-[22px]"
+          : scheme === "linear"
+            ? isLight
+              ? "rounded-xl border border-[#CDD3DE] bg-[#FAFBFD] text-[#111827] shadow-[0_20px_48px_-12px_rgba(15,23,42,0.18)]"
+              : "rounded-xl border border-[#2A2F3B] bg-[#0D0F14] text-[#F3F4F6] shadow-[0_24px_60px_rgba(0,0,0,0.85)]"
+            : isLight
+              ? "rounded-[20px] border border-[#DDE4F0] bg-white text-[#1F1F1F] shadow-[0_22px_54px_-14px_rgba(15,23,42,0.18)]"
+              : "rounded-[20px] border border-white/10 bg-[#1D2027] text-[#EEF1F6] shadow-[0_26px_64px_-12px_rgba(0,0,0,0.78)]";
 
   const dividerCls =
     scheme === "liquid"
       ? isLight
-        ? "border-black/[0.08]"
-        : "border-white/14"
-      : scheme === "linear"
+        ? "border-black/[0.08] divide-black/[0.08]"
+        : "border-white/14 divide-white/14"
+      : scheme === "terminal"
         ? isLight
-          ? "border-[#E2E6EE]"
-          : "border-[#1D212B]"
-        : isLight
-          ? "border-black/[0.07]"
-          : "border-white/[0.07]";
+          ? "border-[#15803D]/22 divide-[#15803D]/22"
+          : "border-[#4AF626]/24 divide-[#4AF626]/24"
+        : scheme === "neumorphism"
+          ? isLight
+            ? "border-[#C5CCD6]/55 divide-[#C5CCD6]/45"
+            : "border-white/[0.06] divide-white/[0.05]"
+          : scheme === "linear"
+            ? isLight
+              ? "border-[#E2E6EE] divide-[#E2E6EE]"
+              : "border-[#1D212B] divide-[#1D212B]"
+            : isLight
+              ? "border-black/[0.07] divide-black/[0.07]"
+              : "border-white/[0.07] divide-white/[0.07]";
 
-  const colHeaderCls = isLight
-    ? "text-[11px] font-semibold text-[#556070]"
-    : "text-[11px] font-semibold text-[#8E97A8]";
+  const colHeaderCls =
+    scheme === "terminal"
+      ? isLight
+        ? "text-[11px] font-semibold text-[#15803D] uppercase tracking-wider"
+        : "text-[11px] font-semibold text-[#8BE9FD] uppercase tracking-wider"
+      : isLight
+        ? "text-[11px] font-semibold text-[#556070]"
+        : "text-[11px] font-semibold text-[#8E97A8]";
 
   const itemBase =
-    scheme === "linear"
-      ? "rounded-md px-2 py-1.5 text-left transition-colors"
-      : "rounded-xl px-2 py-1.5 text-left transition-colors";
+    scheme === "terminal"
+      ? "rounded-[3px] px-2 py-1.5 text-left transition-colors"
+      : scheme === "linear"
+        ? "rounded-md px-2 py-1.5 text-left transition-colors"
+        : "rounded-xl px-2 py-1.5 text-left transition-colors";
 
   const activeItemCls = "font-medium";
 
-  const idleItemCls = isLight
-    ? "text-[#334155] hover:bg-black/[0.05]"
-    : "text-[#B8C0CF] hover:bg-white/[0.07] hover:text-white";
+  const idleItemCls =
+    scheme === "terminal"
+      ? isLight
+        ? "text-[#1E293B] hover:bg-[#15803D]/10"
+        : "text-[#C9D1D9] hover:bg-[#4AF626]/10 hover:text-[#4AF626]"
+      : scheme === "neumorphism"
+        ? isLight
+          ? "text-[#3B4758] hover:bg-black/[0.04]"
+          : "text-[#C7D0DF] hover:bg-white/[0.05] hover:text-white"
+        : isLight
+          ? "text-[#334155] hover:bg-black/[0.05]"
+          : "text-[#B8C0CF] hover:bg-white/[0.07] hover:text-white";
 
-  const subTextCls = isLight ? "text-[#64748B]" : "text-[#838D9F]";
+  const subTextCls =
+    scheme === "terminal"
+      ? isLight
+        ? "text-[#64748B]"
+        : "text-[#6272A4]"
+      : isLight
+        ? "text-[#64748B]"
+        : "text-[#838D9F]";
 
-  const actionBtnCls = isLight
-    ? "border-black/[0.08] bg-black/[0.025] text-[#334155] hover:bg-black/[0.06]"
-    : "border-white/[0.10] bg-white/[0.04] text-[#CBD5E1] hover:bg-white/[0.09] hover:text-white";
+  const actionBtnCls =
+    scheme === "terminal"
+      ? isLight
+        ? "border-[#15803D]/30 bg-white text-[#15803D] hover:bg-[#DCFCE7]"
+        : "border-[#4AF626]/30 bg-[#0A0E12] text-[#4AF626] hover:bg-[#4AF626]/14"
+      : scheme === "neumorphism"
+        ? isLight
+          ? "neumorph-pill-light border-transparent text-[#3B4758]"
+          : "neumorph-pill-dark border-transparent text-[#CBD5E1]"
+        : isLight
+          ? "border-black/[0.08] bg-black/[0.025] text-[#334155] hover:bg-black/[0.06]"
+          : "border-white/[0.10] bg-white/[0.04] text-[#CBD5E1] hover:bg-white/[0.09] hover:text-white";
 
   const renderModelRow = (m: ModelDef) => {
     const active = m.id === model.id;
@@ -692,7 +740,11 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                         ? "温润瓷感表面"
                         : s.id === "liquid"
                           ? "光学液态玻璃折射"
-                          : "Linear 锐利工程"}
+                          : s.id === "linear"
+                            ? "Linear 锐利工程"
+                            : s.id === "terminal"
+                              ? "荧光绿等宽终端"
+                              : "同色双阴影浮雕"}
                     </span>
                   </button>
                 );
@@ -897,7 +949,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
       model: 176,
       effort: 196,
       permission: 158,
-      skin: onDockEdgeChange ? 290 : 230,
+      skin: onDockEdgeChange ? 356 : 300,
     };
     const estH = hoveredSection ? estHeightMap[hoveredSection] : 180;
     const rawAlignedTop = Math.max(0, hoveredRowTop - 8);

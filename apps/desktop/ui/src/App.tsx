@@ -56,24 +56,41 @@ type StageMode =
 const RichDesktopBackdrop: React.FC<{
   polarity: ThemePolarity;
   vividGlassTest?: boolean;
+  scheme?: SchemeId;
   children: React.ReactNode;
   className?: string;
   contentClassName?: string;
 }> = ({
   polarity,
   vividGlassTest = false,
+  scheme,
   children,
   className = "",
   contentClassName = "",
 }) => {
+  if (scheme === "neumorphism") {
+    const bg = polarity === "light" ? "#E0E5EC" : "#232730";
+    return (
+      <div
+        className={`relative overflow-visible rounded-3xl ${className}`}
+        style={{ background: bg }}
+      >
+        <div className={`relative z-10 w-full ${contentClassName}`}>{children}</div>
+      </div>
+    );
+  }
+
   if (polarity === "light") {
     return (
       <div
         className={`relative overflow-visible rounded-3xl border border-black/10 ${className}`}
         style={{
-          background: vividGlassTest
-            ? "radial-gradient(circle at 12% 20%, #38BDF8 0%, transparent 45%), radial-gradient(circle at 88% 18%, #F472B6 0%, transparent 44%), radial-gradient(circle at 50% 92%, #34D399 0%, transparent 48%), radial-gradient(circle at 55% 45%, #818CF8 0%, transparent 55%), #DCE8FA"
-            : "radial-gradient(circle at 20% 15%, rgba(255,255,255,0.95), transparent 55%), radial-gradient(circle at 82% 85%, rgba(191,219,254,0.45), transparent 55%), #ECEFF4",
+          background:
+            scheme === "terminal"
+              ? "#E7EFE3"
+              : vividGlassTest
+                ? "radial-gradient(circle at 12% 20%, #38BDF8 0%, transparent 45%), radial-gradient(circle at 88% 18%, #F472B6 0%, transparent 44%), radial-gradient(circle at 50% 92%, #34D399 0%, transparent 48%), radial-gradient(circle at 55% 45%, #818CF8 0%, transparent 55%), #DCE8FA"
+                : "radial-gradient(circle at 20% 15%, rgba(255,255,255,0.95), transparent 55%), radial-gradient(circle at 82% 85%, rgba(191,219,254,0.45), transparent 55%), #ECEFF4",
         }}
       >
         {/* Real text & UI behind the floating window to test frosted legibility */}
@@ -144,9 +161,12 @@ const RichDesktopBackdrop: React.FC<{
     <div
       className={`relative overflow-visible rounded-3xl border border-white/10 ${className}`}
       style={{
-        background: vividGlassTest
-          ? "radial-gradient(circle at 12% 24%, #0EA5E9 0%, transparent 45%), radial-gradient(circle at 86% 20%, #A855F7 0%, transparent 44%), radial-gradient(circle at 48% 92%, #14B8A6 0%, transparent 48%), radial-gradient(circle at 58% 46%, #2563EB 0%, transparent 52%), #070B16"
-          : "radial-gradient(circle at 22% 18%, rgba(56,189,248,0.10), transparent 46%), #12151C",
+        background:
+          scheme === "terminal"
+            ? "#06090D"
+            : vividGlassTest
+              ? "radial-gradient(circle at 12% 24%, #0EA5E9 0%, transparent 45%), radial-gradient(circle at 86% 20%, #A855F7 0%, transparent 44%), radial-gradient(circle at 48% 92%, #14B8A6 0%, transparent 48%), radial-gradient(circle at 58% 46%, #2563EB 0%, transparent 52%), #070B16"
+              : "radial-gradient(circle at 22% 18%, rgba(56,189,248,0.10), transparent 46%), #12151C",
       }}
     >
       <div
@@ -373,10 +393,10 @@ export function App() {
         <header className="sticky top-0 z-40 border-b border-white/[0.08] bg-[#0D0F14]/94 backdrop-blur-md">
           <div className="mx-auto flex h-14 max-w-[1520px] items-center justify-between gap-3 px-5">
             <div className="flex items-center gap-2.5">
-              <span className="text-sm font-semibold text-white">
-                悬浮窗三强（A / B / C）× 4 家品牌配色
+              <span className="text-sm font-semibold whitespace-nowrap text-white">
+                悬浮窗五强（A / B / C / D / E）× 4 家品牌配色
               </span>
-              <span className="hidden text-xs text-[#7E8796] xl:inline">
+              <span className="hidden text-xs whitespace-nowrap text-[#7E8796] 2xl:inline">
                 切换 Harness 整条自动切换官网品牌色系
               </span>
             </div>
@@ -428,7 +448,7 @@ export function App() {
                 }`}
               >
                 <Rows2 className="size-3.5" />
-                <span>三套横版</span>
+                <span>五套横版</span>
               </button>
               <button
                 type="button"
@@ -440,7 +460,7 @@ export function App() {
                 }`}
               >
                 <LayoutGrid className="size-3.5" />
-                <span>三套竖版</span>
+                <span>五套竖版</span>
               </button>
             </nav>
 
@@ -570,8 +590,8 @@ export function App() {
           {/* MODE 1: Single Scheme — Light vs Dark Detailed */}
           {stageMode === "single-pair" && (
             <div className="flex flex-col gap-8">
-              {/* 3-Scheme Selector */}
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              {/* 5-Scheme Selector */}
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-5">
                 {SCHEMES.map((s) => {
                   const active = s.id === activeScheme;
                   return (
@@ -624,9 +644,10 @@ export function App() {
                       <RichDesktopBackdrop
                         polarity={pol}
                         vividGlassTest={activeScheme === "liquid"}
+                        scheme={activeScheme}
                         className={`flex flex-col items-center px-6 pt-8 transition-all ${
                           panelDefaultOpen
-                            ? "min-h-[395px] justify-start pb-8"
+                            ? "min-h-[505px] justify-start pb-8"
                             : "min-h-[220px] justify-center pb-8"
                         }`}
                       >
@@ -722,6 +743,7 @@ export function App() {
                       <RichDesktopBackdrop
                         polarity={pol}
                         vividGlassTest={activeScheme === "liquid"}
+                        scheme={activeScheme}
                         className="p-5"
                         contentClassName={`flex ${
                           dockSide === "right" ? "justify-end" : "justify-start"
@@ -896,6 +918,7 @@ export function App() {
                         <RichDesktopBackdrop
                           polarity={effectivePolarity}
                           vividGlassTest={activeScheme === "liquid"}
+                          scheme={activeScheme}
                           className="flex min-h-[220px] items-center justify-center px-5 py-8"
                         >
                           <div className="mx-auto w-full max-w-[600px]">
@@ -934,6 +957,7 @@ export function App() {
                         <RichDesktopBackdrop
                           polarity={effectivePolarity}
                           vividGlassTest={activeScheme === "liquid"}
+                          scheme={activeScheme}
                           className="p-4"
                           contentClassName="flex justify-center"
                         >
@@ -1006,6 +1030,7 @@ export function App() {
                         key={pol}
                         polarity={pol}
                         vividGlassTest={s.id === "liquid"}
+                        scheme={s.id}
                         className="flex min-h-[210px] items-center justify-center px-5 py-8"
                       >
                         <div className="mx-auto w-full max-w-[600px]">
@@ -1048,7 +1073,7 @@ export function App() {
             <div className="flex flex-col gap-5">
               <div className="flex flex-wrap items-center justify-between gap-3 px-1">
                 <span className="text-sm font-semibold text-white">
-                  A / B / C 竖版侧边栏同屏对比（点左侧 Logo 弹出 7 项表头，悬停再弹单项列表）
+                  A / B / C / D / E 竖版侧边栏同屏对比（点左侧 Logo 弹出 7 项表头，悬停再弹单项列表）
                 </span>
                 <div className="flex items-center gap-2">
                   <div className="flex items-center rounded-xl border border-white/[0.09] bg-[#151820] p-1 text-xs">
@@ -1141,6 +1166,7 @@ export function App() {
                     <RichDesktopBackdrop
                       polarity={effectivePolarity}
                       vividGlassTest={s.id === "liquid"}
+                      scheme={s.id}
                       className="p-3.5"
                     >
                       <SchemeVerticalDock

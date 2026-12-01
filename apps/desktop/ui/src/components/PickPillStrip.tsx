@@ -49,29 +49,50 @@ export const PickPillStrip: FC<{
   const visibleItems =
     expanded || overflowCount === 0 ? items : items.slice(0, maxVisible);
 
-  const radiusCls = scheme === "linear" ? "rounded-md" : "rounded-full";
+  const radiusCls =
+    scheme === "terminal"
+      ? "rounded-[3px]"
+      : scheme === "linear"
+        ? "rounded-md"
+        : "rounded-full";
 
   const pillCls =
     scheme === "liquid"
       ? isLight
         ? "liquid-glass-pill-light text-[#0F172A]"
         : "liquid-glass-pill-dark text-[#F1F5F9]"
-      : scheme === "linear"
+      : scheme === "terminal"
         ? isLight
-          ? "border-[#D2D7E0] bg-white text-[#111827] hover:border-[#9CA3AF]"
-          : "border-[#2B303B] bg-[#14171E] text-[#E5E7EB] hover:border-[#464E60]"
-        : isLight
-          ? "border-black/[0.09] bg-white/90 text-[#1F2430] hover:border-black/20"
-          : "border-white/[0.11] bg-white/[0.07] text-[#E6EBF5] hover:border-white/22";
+          ? "terminal-pill-light hover:border-[#15803D]"
+          : "terminal-pill-dark hover:border-[#4AF626]"
+        : scheme === "neumorphism"
+          ? isLight
+            ? "neumorph-pill-light border-transparent text-[#2D3748]"
+            : "neumorph-pill-dark border-transparent text-[#E2E8F0]"
+          : scheme === "linear"
+            ? isLight
+              ? "border-[#D2D7E0] bg-white text-[#111827] hover:border-[#9CA3AF]"
+              : "border-[#2B303B] bg-[#14171E] text-[#E5E7EB] hover:border-[#464E60]"
+            : isLight
+              ? "border-black/[0.09] bg-white/90 text-[#1F2430] hover:border-black/20"
+              : "border-white/[0.11] bg-white/[0.07] text-[#E6EBF5] hover:border-white/22";
 
   const metaBtnCls =
     scheme === "liquid"
       ? isLight
         ? "liquid-glass-pill-light text-[#1E293B]"
         : "liquid-glass-pill-dark text-[#D8E2F2]"
-      : isLight
-        ? "border-black/[0.08] bg-black/[0.04] text-[#475569] hover:bg-black/[0.08] hover:text-[#0F172A]"
-        : "border-white/[0.10] bg-white/[0.06] text-[#9BA4B5] hover:bg-white/[0.12] hover:text-white";
+      : scheme === "terminal"
+        ? isLight
+          ? "border-[#15803D]/35 bg-white text-[#15803D] hover:border-[#15803D]"
+          : "border-[#4AF626]/35 bg-[#0D141B] text-[#4AF626] hover:border-[#4AF626]"
+        : scheme === "neumorphism"
+          ? isLight
+            ? "neumorph-pill-light border-transparent text-[#4A5568]"
+            : "neumorph-pill-dark border-transparent text-[#CBD5E1]"
+          : isLight
+            ? "border-black/[0.08] bg-black/[0.04] text-[#475569] hover:bg-black/[0.08] hover:text-[#0F172A]"
+            : "border-white/[0.10] bg-white/[0.06] text-[#9BA4B5] hover:bg-white/[0.12] hover:text-white";
 
   return (
     <>

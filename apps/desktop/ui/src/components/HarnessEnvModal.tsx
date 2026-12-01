@@ -182,13 +182,21 @@ export const HarnessEnvModal: FC<HarnessEnvModalProps> = ({
       ? isLight
         ? "liquid-panel-light rounded-[20px] border border-black/[0.10] bg-white/95 text-[#0F172A] shadow-[0_24px_64px_-12px_rgba(15,23,42,0.28)]"
         : "liquid-panel-dark rounded-[20px] border border-white/[0.14] bg-[#161923]/95 text-[#F1F5F9] shadow-[0_28px_72px_-10px_rgba(0,0,0,0.85)]"
-      : scheme === "linear"
+      : scheme === "terminal"
         ? isLight
-          ? "rounded-xl border border-[#CDD3DE] bg-[#FAFBFD] text-[#0F172A] shadow-[0_24px_56px_-12px_rgba(15,23,42,0.24)]"
-          : "rounded-xl border border-[#2A2F3B] bg-[#0D0F14] text-[#F3F4F6] shadow-[0_28px_68px_rgba(0,0,0,0.90)]"
-        : isLight
-          ? "rounded-[20px] border border-[#DDE4F0] bg-white text-[#0F172A] shadow-[0_24px_60px_-14px_rgba(15,23,42,0.24)]"
-          : "rounded-[20px] border border-white/[0.12] bg-[#1A1D24] text-[#F1F5F9] shadow-[0_28px_72px_-12px_rgba(0,0,0,0.85)]";
+          ? "terminal-panel-light rounded-[4px]"
+          : "terminal-panel-dark rounded-[4px]"
+        : scheme === "neumorphism"
+          ? isLight
+            ? "neumorph-panel-light rounded-[22px]"
+            : "neumorph-panel-dark rounded-[22px]"
+          : scheme === "linear"
+            ? isLight
+              ? "rounded-xl border border-[#CDD3DE] bg-[#FAFBFD] text-[#0F172A] shadow-[0_24px_56px_-12px_rgba(15,23,42,0.24)]"
+              : "rounded-xl border border-[#2A2F3B] bg-[#0D0F14] text-[#F3F4F6] shadow-[0_28px_68px_rgba(0,0,0,0.90)]"
+            : isLight
+              ? "rounded-[20px] border border-[#DDE4F0] bg-white text-[#0F172A] shadow-[0_24px_60px_-14px_rgba(15,23,42,0.24)]"
+              : "rounded-[20px] border border-white/[0.12] bg-[#1A1D24] text-[#F1F5F9] shadow-[0_28px_72px_-12px_rgba(0,0,0,0.85)]";
 
   const titleCls = isLight ? "text-[#0F172A]" : "text-[#F8FAFC]";
 

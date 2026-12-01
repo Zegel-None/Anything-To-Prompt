@@ -6,6 +6,41 @@
 
 ---
 
+## v0.12.9++ — 修复 `bar-ui.html` 未刷新、液态玻璃预览与透明桌面窗光学表现，并新增 2 套皮肤（终端风 / 新拟物派）
+
+### 症状
+
+1. 连续多轮前端修改后，Rust 侧 `include_str!("bar-ui.html")` 打包进 exe 的仍是旧版单文件产物（内含旧 `#atp-liquid-lens` 滤镜，缺失新版 `atp-lg-*` 与 `liquid-vl-wrap`），导致本地 Windows 实测看不到新版液态玻璃。
+2. AI Studio 右侧预览默认停留在「停靠动效实测（`dock-motion`）」且悬浮条初始处于底部收起态，展开后底层 IDE 窗卡截断在 `bottom-[66px]` 之上，悬浮条背后仅剩浅色平滑渐变带，肉眼几乎看不出 SVG `feDisplacementMap` 折射。
+3. Windows 11 Tauri 全屏透明舞台窗口（`transparent(true)` + `background: transparent`）下，Chromium/WebView2 的 CSS `backdrop-filter: url(#atp-lg-...)` 只能采样同 WebView 内的 DOM 图层，无法穿透读取外部 Windows 桌面窗口像素。
+4. 用户新增需求：参考 StyleKit 的 Developer Terminal 与 Neumorphism 两套规范新增皮肤方案 D 与方案 E。
+
+### 根因
+
+1. `compile_applet` 未将 `npm run build` 生成的 `apps/desktop/src/bar-ui.html` 落盘刷新（此前验证 `grep` 结果中 `atp-lg-` 为 0、`atp-liquid-lens` 仍为 1）；必须显式在工作区根目录执行 `npm run build` 并校验产物内的新增标识符。
+2. `DockMotionSimulator.tsx` 默认 `useState(false)` 折叠悬浮条，且仿真 IDE 窗口底边距过大未覆盖悬浮条下方。
+3. WebView2 透明窗口的 `backdrop-filter` 物理边界限制，在缺少高对比内部光学菲涅耳折光边缘层时，桌面实测会显得过素。
+
+### 改动位置
+
+- `apps/desktop/ui/src/index.css`
+  - 为 `.liquid-glass-light` / `.liquid-glass-dark` 增加 `::before` 菲涅耳折光边缘高光与 `html[data-atp-desktop="1"]` 透明舞台光学增强层（同时完整保留 `backdrop-filter: url(#atp-lg-...) blur(6px) ...`）。
+  - 新增方案 D（`.terminal-shell-*`、`.terminal-panel-*`、`.terminal-pill-*`、`[data-scheme="terminal"]` 全局纯等宽 `JetBrains Mono`）与方案 E（`.neumorph-shell-*`、`.neumorph-panel-*`、`.neumorph-inset-*`、`.neumorph-pill-*`、`[data-scheme="neumorphism"]` 无边框双阴影凹凸体系）。
+- `apps/desktop/ui/src/commandMatrix.ts`、`apps/desktop/ui/src/brandThemes.ts`、`apps/desktop/ui/src/brandThemes.test.ts`
+  - 扩展 `SchemeId` 与 `SCHEMES` 至 5 套皮肤（`daylight` / `liquid` / `linear` / `terminal` / `neumorphism`）；在 `getBrandTokens` 新增 `terminal`（`#4AF626` / `#15803D` 荧光绿，零渐变零毛玻璃）与 `neumorphism`（`#E0E5EC` / `#232730` 同色底面 + `#6D5DFC` / `#8B7FFF` Blurple，双阴影无硬边框），并补充 40 组皮肤×品牌×明暗单测。
+- `apps/desktop/ui/src/components/FourSchemes.tsx`、`SixColumnPanel.tsx`、`PickPillStrip.tsx`、`HarnessEnvModal.tsx`、`DesktopBarApp.tsx`
+  - 全面适配 5 套皮肤的横版条、竖版侧边栏、7 列设置面板（换肤列与估算高度）、拾取胶囊、环境弹窗与桌面持久化白名单（`loadPersistedPrefs` 允许持久化 `terminal` 与 `neumorphism`）。
+- `apps/desktop/ui/src/components/DockMotionSimulator.tsx`、`apps/desktop/ui/src/App.tsx`
+  - 预览默认展开悬浮条，底层仿真 IDE 延伸至悬浮条背后并放置高对比折射色带条，打开右侧预览即可直观看见液态玻璃折射；同步更新工作台标题与 5 套皮肤视图，并为新拟物派提供同色 `#E0E5EC` / `#232730` 舞台背景。
+- `apps/desktop/src/bar-ui.html`、`docs/FONT_LICENSES.md`、`package.json`
+  - 显式执行 `npm run build` 重新生成单文件前端产物并校验包含 `atp-lg-`、`liquid-vl-wrap`、`terminal-shell-dark`、`neumorph-shell-light` 且旧 `atp-liquid-lens` 计数为 0。
+
+### 回滚方法
+
+还原上述前端文件、`docs/FONT_LICENSES.md`、`package.json` 及 `apps/desktop/src/bar-ui.html`（删除 `apps/desktop/ui/src/brandThemes.test.ts`），并在根目录执行 `npm run build` 重新覆盖 `apps/desktop/src/bar-ui.html`。
+
+---
+
 ## v0.12.9+ — 方案 B 液态玻璃完全按 `xiaofangstudio/liquid-glass-web` 算法与交互重构
 
 ### 症状
