@@ -35,7 +35,7 @@
 
 ## 1. 置顶 + 顶部停靠时，折叠把手只露一半、点不到
 
-![顶部把手](assets/01-top-dock-handle-not-clickable.png)
+![顶部把手](bug-reports/v0.12.8/assets/01-top-dock-handle-not-clickable.png)
 
 **现象**：窗口置顶并停靠在屏幕顶部时，折叠态的把手只有一半可见，鼠标点不到。
 
@@ -86,7 +86,7 @@ if vertical_mode && cur.x >= wr - EDGE_SNAP_THRESHOLD_PX && d_right < best.1 { .
 
 ## 4. 胶囊编号 1、2 之后又从 1、2 开始
 
-![编号重复](assets/02-capsule-numbering-restart.png)
+![编号重复](bug-reports/v0.12.8/assets/02-capsule-numbering-restart.png)
 
 **现象**：连续拾取多个元素，输入框里的胶囊徽标显示 `① ②` 之后又出现 `① ②`。
 
@@ -109,7 +109,7 @@ let next = self.composer_count + self.in_flight + 1;
 
 ## 5. 选择模式按钮：功能已删、UI 按钮仍在
 
-![工具条按钮](assets/03-composer-toolbar-button.png)
+![工具条按钮](bug-reports/v0.12.8/assets/03-composer-toolbar-button.png)
 
 **现象**：选择模式的后端功能已经移除，但输入区工具条上的那个圆形图标按钮还在，点了没反应。
 
@@ -248,7 +248,7 @@ if window::is_full_stage_bar_active() {
 
 ## 14. 竖版多级菜单之间的缝隙会收起子菜单
 
-![设置菜单](assets/04-settings-menu-and-orientation.png)
+![设置菜单](bug-reports/v0.12.8/assets/04-settings-menu-and-orientation.png)
 
 **现象**：竖版设置界面里，多级菜单弹出时上级菜单与下级菜单之间有间隙；鼠标从上级移向下级、经过这段缝隙时，下级菜单被收起。
 
@@ -302,3 +302,4 @@ if window::is_full_stage_bar_active() {
 | `assets/02-capsule-numbering-restart.png` | 第 4、5 条 |
 | `assets/03-composer-toolbar-button.png` | 第 5 条 |
 | `assets/04-settings-menu-and-orientation.png` | 第 11、12、13a、15 条 |
+
