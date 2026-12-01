@@ -4,8 +4,9 @@
   "private": true,
   "description": "面向 Windows 11 的桌面万物直通 AI Prompt 悬浮条与四家官方品牌停靠动效工作台",
   "scripts": {
-    "dev": "npm --prefix apps/desktop/ui run dev -- --host 0.0.0.0 --port 3000",
-    "build": "npm --prefix apps/desktop/ui run build:single && cp apps/desktop/ui/dist/index.html apps/desktop/src/bar-ui.html && rm -rf apps/desktop/ui/dist",
+    "postinstall": "[ -x apps/desktop/ui/node_modules/.bin/vite ] || npm --prefix apps/desktop/ui install --no-audit --no-fund",
+    "dev": "([ -x apps/desktop/ui/node_modules/.bin/vite ] || npm --prefix apps/desktop/ui install --no-audit --no-fund) && npm --prefix apps/desktop/ui run dev -- --host 0.0.0.0 --port 3000",
+    "build": "([ -x apps/desktop/ui/node_modules/.bin/vite ] || npm --prefix apps/desktop/ui install --no-audit --no-fund) && npm --prefix apps/desktop/ui run build:single && cp apps/desktop/ui/dist/index.html apps/desktop/src/bar-ui.html && rm -rf apps/desktop/ui/dist",
     "lint": "./apps/desktop/ui/node_modules/.bin/tsc -p apps/desktop/ui/tsconfig.json --noEmit",
     "test": "npx --yes tsx --test apps/desktop/ui/src/dockStateLogic.test.ts"
   }

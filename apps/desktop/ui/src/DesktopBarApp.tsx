@@ -59,18 +59,20 @@ import {
   type HarnessAvailabilityDto,
   type HarnessConnectionProfileDto,
   type HarnessStreamEventPayload,
-  type HitRectDip,
   type MonitorMetricsDip,
   type PickCapturedPayload,
 } from "./tauriBridge";
 import {
+  HIT_RECT_SYNC_DELAYS_MS,
   clampAnchorOffsetToViewport,
+  collectActiveHitRectsFromSpecs,
   enforceEdgeRule,
   normalizeTaskbarInsets,
   resolveExternalDockEdge,
   resolveNextLockedOpenOnExpand,
   resolveOrientationSwitch,
   shouldPushHitRects,
+  type RawHitElementSpec,
   type TaskbarInsetsDip,
 } from "./dockStateLogic";
 
@@ -267,6 +269,7 @@ export function DesktopBarApp() {
   const selectionRef = useRef<CommandSelection>(selection);
   const liveCatalogRef = useRef(liveCatalog);
   const lastLifecycleSeqRef = useRef<number>(0);
+  const visSyncSeqRef = useRef<number>(0);
   const syncTimerRef = useRef<number | undefined>(undefined);
   const lastHitSignatureRef = useRef<string>("__init__");
   const pickSeqRef = useRef<number>(1);
@@ -344,16 +347,51 @@ export function DesktopBarApp() {
     selection.harness,
   ]);
 
-  // Sync bar visibility AND pinned state back to Rust so Ctrl hook & Z-order topmost guard stay 100% in sync.
-  // Also blur any focused input when collapsing so stale DOM focus never blocks subsequent pure hover-peek retract.
+  // Report live interactive hit rects to Rust 60Hz click-through controller.
+  // Strictly gated on `expandedRef.current` so collapsing immediately drops `"window"` / `"popup"`
+  // rects (`WS_EX_TRANSPARENT=True` across desktop) while preserving any docked `"edge"` handle.
+  const reportHitRectsNow = useCallback(() => {
+    if (!tauriMode) return;
+    const nodes = document.querySelectorAll<HTMLElement>("[data-atp-hit]");
+    const specs: RawHitElementSpec[] = [];
+    nodes.forEach((el) => {
+      const cs = window.getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      specs.push({
+        kind: el.dataset.atpHit,
+        display: cs.display,
+        visibility: cs.visibility,
+        pointerEvents: cs.pointerEvents,
+        left: r.left,
+        top: r.top,
+        width: r.width,
+        height: r.height,
+      });
+    });
+
+    const rects = collectActiveHitRectsFromSpecs(specs, expandedRef.current);
+    const decision = shouldPushHitRects(rects, lastHitSignatureRef.current);
+    if (decision.push) {
+      lastHitSignatureRef.current = decision.nextSignature;
+      void setBarHitRects(rects);
+    }
+  }, [tauriMode]);
+
+  // Sync bar visibility AND pinned state back to Rust with a monotonic sequence number so Ctrl hook,
+  // OutsideClick guard & Z-order topmost guard stay 100% in sync (never clobbered by slow earlier IPC).
+  // Also blur any focused input when collapsing so stale DOM focus never blocks subsequent hover-peek retract.
   useEffect(() => {
+    expandedRef.current = expanded;
+    pinnedRef.current = pinned;
     if (!expanded && typeof document !== "undefined") {
       const ae = document.activeElement as HTMLElement | null;
       if (ae && typeof ae.blur === "function") ae.blur();
     }
     if (!tauriMode) return;
-    void setBarVisibilityState(expanded, pinned);
-  }, [expanded, pinned, tauriMode]);
+    visSyncSeqRef.current += 1;
+    void setBarVisibilityState(expanded, pinned, visSyncSeqRef.current);
+    reportHitRectsNow();
+  }, [expanded, pinned, reportHitRectsNow, tauriMode]);
 
   // Query real Windows monitor / taskbar metrics on mount
   useEffect(() => {
@@ -780,33 +818,7 @@ export function DesktopBarApp() {
           lastHitSignatureRef.current = "__force_resync__";
           window.requestAnimationFrame(() => {
             lastHitSignatureRef.current = "__force_resync__";
-            const nodes = document.querySelectorAll<HTMLElement>("[data-atp-hit]");
-            const rects: HitRectDip[] = [];
-            nodes.forEach((el) => {
-              const cs = window.getComputedStyle(el);
-              if (cs.display === "none" || cs.visibility === "hidden" || cs.pointerEvents === "none") return;
-              const r = el.getBoundingClientRect();
-              if (r.width < 2 || r.height < 2) return;
-              if (el.dataset.atpHit === "window") {
-                rects.push({
-                  x: Math.max(0, Math.floor(r.left - 12)),
-                  y: Math.max(0, Math.floor(r.top - 28)),
-                  w: Math.ceil(r.width + 24),
-                  h: Math.ceil(r.height + 36),
-                });
-              } else {
-                rects.push({
-                  x: Math.max(0, Math.floor(r.left - 4)),
-                  y: Math.max(0, Math.floor(r.top - 4)),
-                  w: Math.ceil(r.width + 8),
-                  h: Math.ceil(r.height + 8),
-                });
-              }
-            });
-            lastHitSignatureRef.current = rects
-              .map((rc) => `${rc.x},${rc.y},${rc.w},${rc.h}`)
-              .join("|");
-            void setBarHitRects(rects);
+            reportHitRectsNow();
           });
           break;
         }
@@ -863,47 +875,7 @@ export function DesktopBarApp() {
       }
       unsubs.forEach((u) => u());
     };
-  }, [focusComposerSoon, tauriMode]);
-
-  // Report live interactive hit rects to Rust 60Hz click-through controller
-  const reportHitRectsNow = useCallback(() => {
-    if (!tauriMode) return;
-    const nodes = document.querySelectorAll<HTMLElement>("[data-atp-hit]");
-    const rects: HitRectDip[] = [];
-
-    nodes.forEach((el) => {
-      const kind = el.dataset.atpHit;
-      const cs = window.getComputedStyle(el);
-      if (cs.display === "none" || cs.visibility === "hidden") return;
-      if (cs.pointerEvents === "none") return;
-
-      const r = el.getBoundingClientRect();
-      if (r.width < 2 || r.height < 2) return;
-
-      if (kind === "window") {
-        // Generous top padding covers hidden -top-6 drag handle & side padding covers resize handles
-        rects.push({
-          x: Math.max(0, Math.floor(r.left - 12)),
-          y: Math.max(0, Math.floor(r.top - 28)),
-          w: Math.ceil(r.width + 24),
-          h: Math.ceil(r.height + 36),
-        });
-      } else {
-        rects.push({
-          x: Math.max(0, Math.floor(r.left - 4)),
-          y: Math.max(0, Math.floor(r.top - 4)),
-          w: Math.ceil(r.width + 8),
-          h: Math.ceil(r.height + 8),
-        });
-      }
-    });
-
-    const decision = shouldPushHitRects(rects, lastHitSignatureRef.current);
-    if (decision.push) {
-      lastHitSignatureRef.current = decision.nextSignature;
-      void setBarHitRects(rects);
-    }
-  }, [tauriMode]);
+  }, [focusComposerSoon, reportHitRectsNow, tauriMode]);
 
   useEffect(() => {
     if (!tauriMode) return;
@@ -917,9 +889,9 @@ export function DesktopBarApp() {
     };
 
     schedule();
-    const t1 = window.setTimeout(schedule, 80);
-    const t2 = window.setTimeout(schedule, 260);
-    const t3 = window.setTimeout(schedule, 420);
+    const timers = HIT_RECT_SYNC_DELAYS_MS.map((ms) =>
+      window.setTimeout(schedule, ms),
+    );
 
     const mo = new MutationObserver(schedule);
     mo.observe(document.body, {
@@ -938,9 +910,7 @@ export function DesktopBarApp() {
     window.addEventListener("transitionend", schedule, true);
     return () => {
       if (rafId !== null) window.cancelAnimationFrame(rafId);
-      window.clearTimeout(t1);
-      window.clearTimeout(t2);
-      window.clearTimeout(t3);
+      timers.forEach((tid) => window.clearTimeout(tid));
       mo.disconnect();
       ro.disconnect();
       window.removeEventListener("resize", schedule);

@@ -31,9 +31,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DPICHANGED, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
     WM_NCPAINT, WM_STYLECHANGING, WM_SYSCOMMAND,
     WM_WINDOWPOSCHANGING, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME,
-    WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_STATICEDGE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME,
+    WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_STATICEDGE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 
 pub const BOTTOM_MARGIN_DIP: i32 = 12;
@@ -161,15 +161,49 @@ pub fn is_full_stage_bar_active() -> bool {
     FULL_STAGE_BAR_ACTIVE.load(Ordering::Acquire)
 }
 
+pub fn compute_stage_ex_style_for_ignore(ex_style: u32, ignore: bool) -> u32 {
+    if ignore {
+        ex_style | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0
+    } else {
+        ex_style & !WS_EX_TRANSPARENT.0
+    }
+}
+
+/// Synchronously toggles `WS_EX_TRANSPARENT` on the top-level stage HWND without invoking
+/// `bar_win.set_ignore_cursor_events(...)` (whose async `tao::WindowFlags::apply_diff` rewrote
+/// `GWL_STYLE` from stale flags and stripped `WS_VISIBLE` ~100ms after `DoubleTapOpen`).
 pub fn set_stage_ignore_cursor(bar_win: &WebviewWindow, ignore: bool) {
     STAGE_IGNORING_CURSOR.store(ignore, Ordering::Release);
-    let _ = bar_win.set_ignore_cursor_events(ignore);
+    if let Some(hwnd) = hwnd_of(bar_win) {
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let next_ex = compute_stage_ex_style_for_ignore(ex, ignore);
+            if next_ex != ex {
+                let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex as usize as isize);
+            }
+            if is_full_stage_bar_active() && !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+    } else {
+        let _ = bar_win.set_ignore_cursor_events(ignore);
+    }
 }
 
 pub fn set_stage_hit_rects(rects: Vec<HitRectDip>) {
     if let Ok(mut guard) = STAGE_HIT_RECTS.lock() {
         *guard = rects;
     }
+}
+
+/// Returns whether the frontend has established at least one interactive hit rect on the stage.
+/// When `STAGE_HIT_RECTS` is empty (e.g. immediately after startup or `invalidate_stage_hit_rects`),
+/// `WH_MOUSE_LL` avoids misclassifying clicks on the bar/handle as `OutsideClick`.
+pub fn has_stage_hit_rects() -> bool {
+    STAGE_HIT_RECTS
+        .try_lock()
+        .map(|g| !g.is_empty())
+        .unwrap_or(true)
 }
 
 /// Drops the frontend-pushed hit rects so the window is click-through until the UI re-measures.
@@ -1257,6 +1291,18 @@ fn clean_bar_style(style: u32) -> u32 {
     (style & !BAR_STYLE_STRIP_MASK) | WS_POPUP.0 | WS_CLIPCHILDREN.0 | WS_CLIPSIBLINGS.0
 }
 
+pub fn clean_full_stage_style_preserving_visible(
+    style_old: u32,
+    style_new: u32,
+    full_stage_active: bool,
+) -> u32 {
+    let mut cleaned = clean_bar_style(style_new);
+    if full_stage_active && (style_old & WS_VISIBLE.0) != 0 {
+        cleaned |= WS_VISIBLE.0;
+    }
+    cleaned
+}
+
 fn clean_bar_ex_style(ex_style: u32, no_activate: bool) -> u32 {
     let base = (ex_style & !BAR_EXSTYLE_STRIP_MASK) | WS_EX_TOOLWINDOW.0;
     if no_activate {
@@ -1302,7 +1348,11 @@ unsafe extern "system" fn bar_borderless_subclass_proc(
                 let kind = wparam.0 as i32;
                 let st = &mut *(lparam.0 as *mut STYLESTRUCT);
                 if kind == GWL_STYLE.0 {
-                    st.styleNew = clean_bar_style(st.styleNew);
+                    st.styleNew = clean_full_stage_style_preserving_visible(
+                        st.styleOld,
+                        st.styleNew,
+                        is_full_stage_bar_active(),
+                    );
                 } else if kind == GWL_EXSTYLE.0 {
                     let keep_noact = (st.styleNew & WS_EX_NOACTIVATE.0) != 0;
                     st.styleNew = clean_bar_ex_style(st.styleNew, keep_noact);
@@ -1422,7 +1472,6 @@ pub fn init_control_strip_window(bar_win: &WebviewWindow, exclude_from_capture: 
 pub fn init_full_stage_bar_window(bar_win: &WebviewWindow, exclude_from_capture: bool) {
     FULL_STAGE_BAR_ACTIVE.store(true, Ordering::Release);
     let _ = STAGE_APP_HANDLE.set(bar_win.app_handle().clone());
-    set_stage_ignore_cursor(bar_win, true);
 
     let Some(hwnd) = hwnd_of(bar_win) else {
         return;
@@ -1448,8 +1497,16 @@ pub fn init_full_stage_bar_window(bar_win: &WebviewWindow, exclude_from_capture:
             SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
         apply_capture_affinity(hwnd, exclude_from_capture);
+    }
+    // Sync Tauri/tao `WindowFlags::VISIBLE` + WebView2 controller visibility ONCE so tao never
+    // strips `WS_VISIBLE` behind our back, then immediately lock click-through (`WS_EX_TRANSPARENT`).
+    let _ = bar_win.show();
+    unsafe {
+        let _ = enforce_borderless_popup_style(hwnd, true);
+        let _ = SetWindowRgn(hwnd, None, false);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
+    set_stage_ignore_cursor(bar_win, true);
     log_window_diagnostics(bar_win, "init_full_stage_bar");
 
     // A boot can report an interim display mode before the driver settles (that is how the stage
@@ -1724,27 +1781,32 @@ pub fn raise_bar_topmost_noactivate(bar_win: &WebviewWindow) {
 }
 
 pub fn focus_bar_window_foreground(bar_win: &WebviewWindow) {
-    set_stage_ignore_cursor(bar_win, false);
     let Some(hwnd) = hwnd_of(bar_win) else {
         return;
     };
+    // Only disable `WS_EX_TRANSPARENT` if the cursor is actually inside an interactive bar hit rect!
+    // Keyboard foreground focus (`SetForegroundWindow` + clearing `WS_EX_NOACTIVATE`) works cleanly
+    // while keeping empty desktop space 100% click-through (zero full-screen mouse-steal on summon).
+    let cursor_inside = unsafe {
+        let mut pt = POINT::default();
+        GetCursorPos(&mut pt).is_ok() && is_point_in_stage_hit_rects(hwnd, pt)
+    };
+    set_stage_ignore_cursor(bar_win, !cursor_inside);
     unsafe {
+        let changed = enforce_borderless_popup_style(hwnd, false);
+        let mut flags = SWP_NOMOVE | SWP_NOSIZE;
+        if changed {
+            flags |= SWP_FRAMECHANGED;
+        }
         let insert_after = bar_z_insert_after();
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetWindowPos(
-            hwnd,
-            Some(insert_after),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE,
-        );
+        let _ = SetWindowPos(hwnd, Some(insert_after), 0, 0, 0, 0, flags);
     }
     focus_hwnd_without_sendinput(hwnd);
+    let _ = bar_win.set_focus();
 }
 
-/// 60Hz lightweight cursor poller toggling DirectComposition-safe `set_ignore_cursor_events`
+/// 60Hz lightweight cursor poller toggling DirectComposition-safe `WS_EX_TRANSPARENT`
 /// so desktop apps remain 100% clickable outside active bar/menu/edge-hotzone rects while
 /// dragging/resizing never drops pointer capture mid-drag.
 pub fn start_stage_hit_poller(app: AppHandle) {
@@ -1767,9 +1829,15 @@ pub fn start_stage_hit_poller(app: AppHandle) {
                 let mut pt = POINT::default();
                 if unsafe { GetCursorPos(&mut pt).is_err() } {
                     continue;
-                }
+                };
                 let lbtn_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16) & 0x8000 != 0 };
-                let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+                let mut visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+                if !visible && is_full_stage_bar_active() {
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        visible = IsWindowVisible(hwnd).as_bool();
+                    }
+                }
                 let inside = visible && is_point_in_stage_hit_rects(hwnd, pt);
                 let currently_ignoring = STAGE_IGNORING_CURSOR.load(Ordering::Acquire);
                 // Keep pointer capture alive ONLY while dragging/resizing an interactive bar element (`was_inside && lbtn_down`)!
@@ -3093,5 +3161,26 @@ mod tests {
             compute_taskbar_insets_dip(TaskbarGeometry::absent(), 1.25),
             (0, 0, 0, 0)
         );
+    }
+
+    #[test]
+    fn stage_ex_style_and_visible_guard_never_clobber_full_stage_visibility() {
+        let base_ex = WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
+        let ignored = compute_stage_ex_style_for_ignore(base_ex, true);
+        assert_ne!(ignored & WS_EX_TRANSPARENT.0, 0);
+        assert_ne!(ignored & WS_EX_LAYERED.0, 0);
+
+        let interactive = compute_stage_ex_style_for_ignore(ignored, false);
+        assert_eq!(interactive & WS_EX_TRANSPARENT.0, 0);
+        assert_ne!(interactive & WS_EX_LAYERED.0, 0);
+        assert_ne!(interactive & WS_EX_TOOLWINDOW.0, 0);
+
+        // Regression guard for v0.12.6 108ms blink: if tao tries to write GWL_STYLE without WS_VISIBLE
+        // while full-stage HWND was already visible, subclass preserves WS_VISIBLE.
+        let old_style = WS_POPUP.0 | WS_VISIBLE.0;
+        let tao_attempt = WS_CAPTION.0 | WS_SYSMENU.0; // missing WS_VISIBLE
+        let preserved = clean_full_stage_style_preserving_visible(old_style, tao_attempt, true);
+        assert_ne!(preserved & WS_VISIBLE.0, 0);
+        assert_eq!(preserved & WS_CAPTION.0, 0);
     }
 }

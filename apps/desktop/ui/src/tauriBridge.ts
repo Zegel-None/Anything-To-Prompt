@@ -668,8 +668,13 @@ export async function focusBarWindow(): Promise<void> {
 export async function setBarVisibilityState(
   visible: boolean,
   pinned: boolean,
+  seq?: number,
 ): Promise<void> {
-  await invokeTauri("bar_set_visibility_state", { visible, pinned });
+  await invokeTauri("bar_set_visibility_state", {
+    visible,
+    pinned,
+    seq: typeof seq === "number" ? seq : null,
+  });
 }
 
 export async function getMonitorMetrics(): Promise<MonitorMetricsDip | null> {

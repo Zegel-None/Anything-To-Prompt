@@ -1109,20 +1109,40 @@ fn bar_get_monitor_metrics(app: AppHandle) -> window::MonitorMetricsDip {
 }
 
 #[tauri::command]
-fn bar_set_visibility_state(app: AppHandle, visible: bool, pinned: Option<bool>) {
+fn bar_set_visibility_state(
+    app: AppHandle,
+    visible: bool,
+    pinned: Option<bool>,
+    seq: Option<u64>,
+) {
     if let Some(shared) = app.try_state::<AppShared>() {
+        if !shared.hook_shared.accept_frontend_vis_seq(seq) {
+            log::debug!(
+                "[VIS] ignoring stale bar_set_visibility_state visible={} seq={:?}",
+                visible,
+                seq
+            );
+            return;
+        }
         let prev_vis = shared.hook_shared.is_bar_summoned();
         let prev_pin = shared.hook_shared.is_bar_pinned();
-        shared.hook_shared.set_visibility_tier(if visible { 2 } else { 0 });
+        if visible && !prev_vis {
+            shared.hook_shared.mark_bar_opened();
+        } else {
+            shared
+                .hook_shared
+                .set_visibility_tier(if visible { 2 } else { 0 });
+        }
         if let Some(p) = pinned {
             shared.hook_shared.set_bar_pinned(p);
         }
         let now_pin = shared.hook_shared.is_bar_pinned();
         if prev_vis != visible || prev_pin != now_pin {
             log::info!(
-                "[VIS] bar_set_visibility_state visible={} pinned={}",
+                "[VIS] bar_set_visibility_state visible={} pinned={} seq={:?}",
                 visible,
-                now_pin
+                now_pin,
+                seq
             );
         }
         if let Ok(mut sm) = shared.state_machine.lock() {
@@ -2773,6 +2793,12 @@ pub fn dispatch_state_event(app: &AppHandle, event: StateEvent) {
                 return;
             }
             StateEvent::OutsideClickHide => {
+                if shared.hook_shared.is_within_open_guard(350) {
+                    log::info!(
+                        "[VIS] OutsideClickHide within 350ms post-open guard -> ignoring"
+                    );
+                    return;
+                }
                 if shared.hook_shared.is_bar_pinned() {
                     log::info!(
                         "[VIS] OutsideClick while pinned=true -> keeping Bar open & re-asserting HWND_TOPMOST"
@@ -2810,7 +2836,7 @@ pub fn dispatch_state_event(app: &AppHandle, event: StateEvent) {
             StateEvent::DoubleCtrlOpen
             | StateEvent::SummonFromLip
             | StateEvent::DockEdgeClickExpand => {
-                shared.hook_shared.set_visibility_tier(2);
+                shared.hook_shared.mark_bar_opened();
                 if let Ok(mut sm) = shared.state_machine.lock() {
                     sm.visibility = VisibilityState::Summon;
                 }
@@ -2823,9 +2849,11 @@ pub fn dispatch_state_event(app: &AppHandle, event: StateEvent) {
             }
             StateEvent::TrayToggle => {
                 let will_show = !shared.hook_shared.is_bar_summoned();
-                shared
-                    .hook_shared
-                    .set_visibility_tier(if will_show { 2 } else { 0 });
+                if will_show {
+                    shared.hook_shared.mark_bar_opened();
+                } else {
+                    shared.hook_shared.set_visibility_tier(0);
+                }
                 if let Ok(mut sm) = shared.state_machine.lock() {
                     sm.visibility = if will_show {
                         VisibilityState::Summon
@@ -2843,6 +2871,12 @@ pub fn dispatch_state_event(app: &AppHandle, event: StateEvent) {
                 return;
             }
             StateEvent::SingleCtrlClose | StateEvent::StepDown => {
+                if shared.hook_shared.is_within_open_guard(350) {
+                    log::info!(
+                        "[VIS] SingleCtrlClose/StepDown within 350ms post-open guard -> ignoring"
+                    );
+                    return;
+                }
                 if let Ok(sm) = shared.state_machine.lock() {
                     if sm.pen_active {
                         return;
@@ -2872,7 +2906,7 @@ pub fn dispatch_state_event(app: &AppHandle, event: StateEvent) {
                             );
                         }
                         DevTargetState::Lip | DevTargetState::Summon | DevTargetState::Expanded => {
-                            shared.hook_shared.set_visibility_tier(2);
+                            shared.hook_shared.mark_bar_opened();
                             window::focus_bar_window_foreground(&bar_win);
                             window::push_bar_lifecycle(
                                 &bar_win,
@@ -4131,7 +4165,9 @@ pub fn run() {
             if let Some(h) = hwnd_of(&bar_win) {
                 hook_shared.set_bar_hwnd(h);
             }
-            hook_shared.set_visibility_tier(2);
+            // Start un-summoned until React mounts and reports `bar_set_visibility_state(true, ...)`
+            // + initial `bar_set_hit_rects` so desktop clicks during WebView2 boot never misfire OutsideClick.
+            hook_shared.set_visibility_tier(0);
 
             let overlay_win = WebviewWindowBuilder::new(
                 app,

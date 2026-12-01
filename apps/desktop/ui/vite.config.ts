@@ -9,6 +9,11 @@ export default defineConfig({
     tailwindcss(),
     ...(process.env.SINGLE_FILE === "1" ? [viteSingleFile()] : []),
   ],
+  server: {
+    host: "0.0.0.0",
+    port: 3000,
+    hmr: process.env.DISABLE_HMR !== "true",
+  },
   build: {
     outDir: "dist",
     assetsInlineLimit: 100000000,

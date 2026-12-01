@@ -85,11 +85,14 @@ pub struct DoubleCtrlDetector {
     pub max_first_tap_ms: u64,
     pub double_tap_ms: u64,
     pub hold_ms: u64,
+    pub post_open_close_guard_ms: u64,
     phase: CtrlPhase,
     /// Map of non-Ctrl virtual-key -> timestamp when pressed (ms).
     held_non_ctrl_keys: HashMap<u32, u64>,
     /// Most recent timestamp (ms) of any non-Ctrl key down or up event.
     last_non_ctrl_event_ms: Option<u64>,
+    /// Timestamp (ms) of the most recent `DoubleTapOpen`, suppressing bounce/3rd-tap `SingleTapClose`.
+    last_double_open_ms: Option<u64>,
 }
 
 impl DoubleCtrlDetector {
@@ -98,9 +101,11 @@ impl DoubleCtrlDetector {
             max_first_tap_ms: 300,
             double_tap_ms: double_tap_ms.clamp(150, 1000),
             hold_ms: hold_ms.clamp(150, 600),
+            post_open_close_guard_ms: 350,
             phase: CtrlPhase::Idle,
             held_non_ctrl_keys: HashMap::new(),
             last_non_ctrl_event_ms: None,
+            last_double_open_ms: None,
         }
     }
 
@@ -221,7 +226,11 @@ impl DoubleCtrlDetector {
                             self.phase = CtrlPhase::WaitingSecond {
                                 first_up_at: now_ms,
                             };
-                            if can_single_tap_close {
+                            let within_open_guard = self
+                                .last_double_open_ms
+                                .map(|t| now_ms.saturating_sub(t) < self.post_open_close_guard_ms)
+                                .unwrap_or(false);
+                            if can_single_tap_close && !within_open_guard {
                                 Some(CtrlEvent::SingleTapClose)
                             } else {
                                 None
@@ -246,6 +255,7 @@ impl DoubleCtrlDetector {
                         && now_ms.saturating_sub(down_at) < 500
                     {
                         // Clean double-tap Ctrl ALWAYS wakes & brings Bar to foreground!
+                        self.last_double_open_ms = Some(now_ms);
                         Some(CtrlEvent::DoubleTapOpen)
                     } else {
                         None
@@ -623,6 +633,11 @@ pub enum HookEvent {
     ScanAbort,
 }
 
+fn monotonic_now_ms() -> u64 {
+    static MONO_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    MONO_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
 pub struct HookSharedConfig {
     pub bar_visible: AtomicBool,
     pub bar_pinned: AtomicBool,
@@ -632,6 +647,8 @@ pub struct HookSharedConfig {
     pub ctrl_hold_ms: AtomicU64,
     pub bar_hwnd_raw: AtomicU64,
     pub hosted_hwnd_raw: AtomicU64,
+    last_open_mono_ms: AtomicU64,
+    frontend_vis_seq: AtomicU64,
     pen_overlay_active: AtomicBool,
     last_cursor_x: AtomicI32,
     last_cursor_y: AtomicI32,
@@ -648,6 +665,8 @@ impl HookSharedConfig {
             ctrl_hold_ms: AtomicU64::new(ctrl_hold_ms),
             bar_hwnd_raw: AtomicU64::new(0),
             hosted_hwnd_raw: AtomicU64::new(0),
+            last_open_mono_ms: AtomicU64::new(0),
+            frontend_vis_seq: AtomicU64::new(0),
             pen_overlay_active: AtomicBool::new(false),
             last_cursor_x: AtomicI32::new(0),
             last_cursor_y: AtomicI32::new(0),
@@ -673,6 +692,59 @@ impl HookSharedConfig {
         }
     }
 
+    /// Marks the bar as freshly opened/summoned and starts the millisecond race guard window.
+    pub fn mark_bar_opened(&self) {
+        self.last_open_mono_ms
+            .store(monotonic_now_ms().max(1), Ordering::Release);
+        self.set_visibility_tier(2);
+    }
+
+    pub fn is_within_open_guard(&self, guard_ms: u64) -> bool {
+        let opened = self.last_open_mono_ms.load(Ordering::Acquire);
+        opened != 0 && monotonic_now_ms().saturating_sub(opened) < guard_ms
+    }
+
+    /// Rejects stale out-of-order async IPC `bar_set_visibility_state` updates from the frontend.
+    pub fn accept_frontend_vis_seq(&self, seq: Option<u64>) -> bool {
+        let Some(s) = seq.filter(|&v| v > 0) else {
+            return true;
+        };
+        let mut prev = self.frontend_vis_seq.load(Ordering::Acquire);
+        loop {
+            if s < prev {
+                return false;
+            }
+            match self.frontend_vis_seq.compare_exchange_weak(
+                prev,
+                s,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    fn verify_hwnd_actually_visible(&self) -> bool {
+        let raw = self.bar_hwnd_raw.load(Ordering::Relaxed);
+        if raw == 0 {
+            return true;
+        }
+        let hwnd = HWND(raw as usize as *mut std::ffi::c_void);
+        let os_vis =
+            unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool() };
+        if !os_vis {
+            // Self-heal stale cached visibility if the OS window itself is hidden.
+            self.set_visibility_tier(0);
+        }
+        os_vis
+    }
+
+    pub fn is_bar_visible_effective(&self) -> bool {
+        self.bar_visible.load(Ordering::Acquire) && self.verify_hwnd_actually_visible()
+    }
+
     pub fn set_bar_pinned(&self, pinned: bool) {
         self.bar_pinned.store(pinned, Ordering::Release);
     }
@@ -682,7 +754,7 @@ impl HookSharedConfig {
     }
 
     pub fn is_bar_summoned(&self) -> bool {
-        self.vis_tier.load(Ordering::Acquire) == 2
+        self.vis_tier.load(Ordering::Acquire) == 2 && self.verify_hwnd_actually_visible()
     }
 }
 
@@ -788,6 +860,19 @@ fn is_pt_inside_bar_or_hosted(pt: POINT, bar_raw: u64, hosted_raw: u64) -> bool 
         is_pt_inside_hwnd_rect(pt, bar_raw)
     };
     on_bar || is_pt_inside_hwnd_rect(pt, hosted_raw)
+}
+
+fn should_emit_outside_click(shared: &HookSharedConfig, bar_vis: bool, on_bar: bool) -> bool {
+    if !bar_vis || on_bar {
+        return false;
+    }
+    if shared.is_within_open_guard(350) {
+        return false;
+    }
+    if crate::window::is_full_stage_bar_active() && !crate::window::has_stage_hit_rects() {
+        return false;
+    }
+    true
 }
 
 /// Passive read-only Raw Input keyboard window procedure (`RIDEV_INPUTSINK`).
@@ -926,7 +1011,7 @@ unsafe extern "system" fn low_level_mouse_proc(
 
                 match msg {
                     WM_LBUTTONDOWN => {
-                        let bar_vis = bridge.shared.bar_visible.load(Ordering::Acquire);
+                        let bar_vis = bridge.shared.is_bar_visible_effective();
                         let on_bar = bar_vis
                             && is_pt_inside_bar_or_hosted(
                                 ms.pt,
@@ -963,7 +1048,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                                 .swallowing_button
                                 .store(SWALLOW_NONE, Ordering::Release);
                             bridge.first_ctrl_tainted.store(true, Ordering::Release);
-                            if bar_vis && !on_bar {
+                            if should_emit_outside_click(&bridge.shared, bar_vis, on_bar) {
                                 let _ = bridge.raw_tx.send(RawSignal::OutsideClick { x, y });
                             }
                         }
@@ -980,7 +1065,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                         }
                     }
                     WM_RBUTTONDOWN => {
-                        let bar_vis = bridge.shared.bar_visible.load(Ordering::Acquire);
+                        let bar_vis = bridge.shared.is_bar_visible_effective();
                         let on_bar = bar_vis
                             && is_pt_inside_bar_or_hosted(
                                 ms.pt,
@@ -1022,7 +1107,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                             .swallowing_button
                             .store(SWALLOW_NONE, Ordering::Release);
                         bridge.first_ctrl_tainted.store(true, Ordering::Release);
-                        if bar_vis && !on_bar {
+                        if should_emit_outside_click(&bridge.shared, bar_vis, on_bar) {
                             let _ = bridge.raw_tx.send(RawSignal::OutsideClick { x, y });
                         }
                     }
@@ -1047,7 +1132,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                             }
                             return LRESULT(1);
                         }
-                        let bar_vis = bridge.shared.bar_visible.load(Ordering::Acquire);
+                        let bar_vis = bridge.shared.is_bar_visible_effective();
                         let on_bar = bar_vis
                             && is_pt_inside_bar_or_hosted(
                                 ms.pt,
@@ -1055,7 +1140,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                                 bridge.shared.hosted_hwnd_raw.load(Ordering::Relaxed),
                             );
                         bridge.first_ctrl_tainted.store(true, Ordering::Release);
-                        if bar_vis && !on_bar && !pen_on {
+                        if !pen_on && should_emit_outside_click(&bridge.shared, bar_vis, on_bar) {
                             let _ = bridge.raw_tx.send(RawSignal::OutsideClick { x, y });
                         }
                     }
@@ -1681,7 +1766,8 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                 }
                 let bar_summoned = shared.is_bar_summoned();
                 let bar_pinned = shared.is_bar_pinned();
-                let can_single_tap_close = bar_summoned && !bar_pinned;
+                let can_single_tap_close =
+                    bar_summoned && !bar_pinned && !shared.is_within_open_guard(350);
                 let os_ctrl = HOOK_BRIDGE
                     .get()
                     .map(|b| b.is_ctrl_down_effective())
@@ -2155,5 +2241,30 @@ mod tests {
         // If hardware keyboard Raw Input reports physical Ctrl released during proxy: immediately false!
         assert!(!resolve_effective_ctrl_down(false, true, true));
         assert!(!resolve_effective_ctrl_down(true, true, true));
+    }
+
+    #[test]
+    fn double_tap_open_suppresses_immediate_bounce_single_tap_close_but_allows_later_close() {
+        let mut d = DoubleCtrlDetector::new(400, 220);
+
+        // Double-tap Ctrl opens the bar at t = 1180ms
+        assert_eq!(d.on_key_down(VK_LCONTROL_U32, 1000, false), None);
+        assert_eq!(d.on_key_up(VK_LCONTROL_U32, 1050, false), None);
+        assert_eq!(d.on_key_down(VK_LCONTROL_U32, 1130, false), None);
+        assert_eq!(
+            d.on_key_up(VK_LCONTROL_U32, 1180, false),
+            Some(CtrlEvent::DoubleTapOpen)
+        );
+
+        // Mechanical switch bounce / 3rd tap 120ms later (< 350ms guard) MUST NOT close the bar!
+        assert_eq!(d.on_key_down(VK_LCONTROL_U32, 1260, false), None);
+        assert_eq!(d.on_key_up(VK_LCONTROL_U32, 1300, true), None);
+
+        // Deliberate single tap after guard expires (> 350ms, and outside double_tap_ms) cleanly closes!
+        assert_eq!(d.on_key_down(VK_LCONTROL_U32, 1800, false), None);
+        assert_eq!(
+            d.on_key_up(VK_LCONTROL_U32, 1860, true),
+            Some(CtrlEvent::SingleTapClose)
+        );
     }
 }

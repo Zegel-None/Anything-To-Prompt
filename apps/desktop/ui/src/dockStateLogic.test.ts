@@ -2,11 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   clampAnchorOffsetToViewport,
+  collectActiveHitRectsFromSpecs,
   enforceEdgeRule,
   normalizeTaskbarInsets,
   resolveExternalDockEdge,
   resolveNextLockedOpenOnExpand,
   resolveOrientationSwitch,
+  shouldAcceptVisibilitySeq,
   shouldPushHitRects,
 } from "./dockStateLogic";
 
@@ -111,4 +113,62 @@ test("clampAnchorOffsetToViewport keeps off-center bar inside smaller high-DPI d
   );
   // maxOffsetX = floor((1280 - 640) / 2 - 12) = 308
   assert.deepEqual(clamped, { x: 308, y: 0 });
+});
+
+test("collectActiveHitRectsFromSpecs drops window/popup rects immediately on collapse and keeps docked edge handle", () => {
+  const sample = [
+    {
+      kind: "edge",
+      display: "flex",
+      visibility: "visible",
+      pointerEvents: "auto",
+      left: 854,
+      top: 1008,
+      width: 212,
+      height: 24,
+    },
+    {
+      kind: "window",
+      display: "block",
+      visibility: "visible",
+      pointerEvents: "auto",
+      left: 580,
+      top: 920,
+      width: 760,
+      height: 92,
+    },
+    {
+      kind: "popup",
+      display: "block",
+      visibility: "visible",
+      pointerEvents: "auto",
+      left: 600,
+      top: 620,
+      width: 480,
+      height: 280,
+    },
+  ];
+
+  // When collapsed (`expanded = false`), ONLY the docked edge handle remains interactive -> desktop is 100% transparent!
+  const collapsedRects = collectActiveHitRectsFromSpecs(sample, false);
+  assert.equal(collapsedRects.length, 1);
+  assert.deepEqual(collapsedRects[0], { x: 850, y: 1004, w: 220, h: 32 });
+
+  // When expanded (`expanded = true`), window + popup rects are active and edge handle is excluded!
+  const expandedRects = collectActiveHitRectsFromSpecs(sample, true);
+  assert.equal(expandedRects.length, 2);
+  assert.deepEqual(expandedRects[0], { x: 568, y: 892, w: 784, h: 128 });
+  assert.deepEqual(expandedRects[1], { x: 596, y: 616, w: 488, h: 288 });
+});
+
+test("shouldAcceptVisibilitySeq rejects out-of-order stale visibility IPC updates", () => {
+  const s1 = shouldAcceptVisibilitySeq(1, 0);
+  assert.deepEqual(s1, { accept: true, nextSeq: 1 });
+
+  const s2 = shouldAcceptVisibilitySeq(2, s1.nextSeq);
+  assert.deepEqual(s2, { accept: true, nextSeq: 2 });
+
+  // Stale seq=1 arriving after seq=2 MUST be rejected!
+  const stale = shouldAcceptVisibilitySeq(1, s2.nextSeq);
+  assert.deepEqual(stale, { accept: false, nextSeq: 2 });
 });

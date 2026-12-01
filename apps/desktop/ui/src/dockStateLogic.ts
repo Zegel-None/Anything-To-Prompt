@@ -174,6 +174,81 @@ export function resolveNextLockedOpenOnExpand(
   return false;
 }
 
+export const HIT_RECT_SYNC_DELAYS_MS = [36, 96, 175, 270, 390] as const;
+
+export interface RawHitElementSpec {
+  kind?: string;
+  display: string;
+  visibility: string;
+  pointerEvents: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Converts live `[data-atp-hit]` element measurements into DIP hit rects while strictly gating
+ * on `expanded`:
+ * - When `expanded === false`, ONLY `kind === "edge"` (docked handle) is eligible; `"window"` and
+ *   `"popup"` rects are immediately dropped even if a CSS retract transition is still running,
+ *   guaranteeing `WS_EX_TRANSPARENT=True` across the desktop with zero lag.
+ * - When `expanded === true`, `"edge"` is excluded and `"window"` / `"popup"` rects are padded.
+ */
+export function collectActiveHitRectsFromSpecs(
+  specs: RawHitElementSpec[],
+  expanded: boolean,
+): HitRectDip[] {
+  const rects: HitRectDip[] = [];
+  for (const s of specs) {
+    if (s.display === "none" || s.visibility === "hidden" || s.pointerEvents === "none") {
+      continue;
+    }
+    if (s.width < 2 || s.height < 2) {
+      continue;
+    }
+    if (!expanded && s.kind !== "edge") {
+      continue;
+    }
+    if (expanded && s.kind === "edge") {
+      continue;
+    }
+    if (s.kind === "window") {
+      rects.push({
+        x: Math.max(0, Math.floor(s.left - 12)),
+        y: Math.max(0, Math.floor(s.top - 28)),
+        w: Math.ceil(s.width + 24),
+        h: Math.ceil(s.height + 36),
+      });
+    } else {
+      rects.push({
+        x: Math.max(0, Math.floor(s.left - 4)),
+        y: Math.max(0, Math.floor(s.top - 4)),
+        w: Math.ceil(s.width + 8),
+        h: Math.ceil(s.height + 8),
+      });
+    }
+  }
+  return rects;
+}
+
+/**
+ * Monotonic sequence guard preventing an older slow IPC `bar_set_visibility_state(true)` from
+ * overwriting a newer fast `bar_set_visibility_state(false)`.
+ */
+export function shouldAcceptVisibilitySeq(
+  incomingSeq: number | undefined | null,
+  lastAcceptedSeq: number,
+): { accept: boolean; nextSeq: number } {
+  if (typeof incomingSeq !== "number" || incomingSeq <= 0) {
+    return { accept: true, nextSeq: lastAcceptedSeq };
+  }
+  if (incomingSeq < lastAcceptedSeq) {
+    return { accept: false, nextSeq: lastAcceptedSeq };
+  }
+  return { accept: true, nextSeq: incomingSeq };
+}
+
 export function computeHitRectSignature(rects: HitRectDip[]): string {
   return rects.map((r) => `${r.x},${r.y},${r.w},${r.h}`).join("|");
 }
