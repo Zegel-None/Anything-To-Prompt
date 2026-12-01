@@ -1107,9 +1107,18 @@ fn bar_set_visibility_state(app: AppHandle, visible: bool, pinned: Option<bool>)
                 VisibilityState::Hidden
             };
         }
-        if visible && now_pin {
+        // Every summon re-reads the live display layout before the bar shows: it must land on the
+        // monitor the cursor is on, and against the taskbar that is really there right now — the
+        // geometry captured at startup stops describing the desktop once the mode changes (docking,
+        // or a remote-desktop session resizing the screen).
+        if visible {
             if let Some(bar_win) = app.get_webview_window("bar") {
-                window::raise_bar_topmost_noactivate(&bar_win);
+                if window::refresh_display_geometry(&bar_win) {
+                    log::info!("[VIS] stage geometry re-synced for summon");
+                }
+                if now_pin {
+                    window::raise_bar_topmost_noactivate(&bar_win);
+                }
             }
         }
     }

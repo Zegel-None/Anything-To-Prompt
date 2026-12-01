@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager, WebviewWindow};
-use windows::core::PWSTR;
+use windows::core::{BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
@@ -21,14 +21,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+    EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    IsWindowVisible,
     SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SC_KEYMENU, STYLESTRUCT,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
     SW_SHOW,
     SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS, WINDOW_DISPLAY_AFFINITY,
-    WM_ERASEBKGND, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCPAINT, WM_STYLECHANGING,
-    WM_SYSCOMMAND,
+    WM_DPICHANGED, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
+    WM_NCPAINT, WM_STYLECHANGING, WM_SYSCOMMAND,
     WM_WINDOWPOSCHANGING, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME,
     WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_STATICEDGE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
@@ -201,6 +202,154 @@ pub fn dpi_scale_for_hwnd(hwnd: HWND) -> f64 {
         } else {
             (dpi as f64) / 96.0
         }
+    }
+}
+
+/// Which side of a monitor the real taskbar occupies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskbarEdge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+    /// No taskbar overlaps this monitor (common on secondary displays).
+    Absent,
+}
+
+/// Geometry read from the live `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` window.
+///
+/// The bar anchors to this instead of deriving a taskbar height from `rcMonitor - rcWork`. Those two
+/// are only consistent while the display mode is stable: a resolution change (docking, or a remote
+/// desktop session resizing the desktop) makes any cached difference describe a screen that no
+/// longer exists, and the bar then floats where the taskbar used to be — mid-screen. A taskbar rect
+/// is read fresh and describes the seam directly, so it stays correct across resolution changes.
+#[derive(Debug, Clone, Copy)]
+pub struct TaskbarGeometry {
+    pub edge: TaskbarEdge,
+    /// Physical rect `(left, top, right, bottom)`; all zero when `edge` is `Absent`.
+    pub rect: (i32, i32, i32, i32),
+    /// Physical thickness along the edge's perpendicular axis; 0 when absent.
+    pub thickness: i32,
+}
+
+impl TaskbarGeometry {
+    pub const fn absent() -> Self {
+        Self {
+            edge: TaskbarEdge::Absent,
+            rect: (0, 0, 0, 0),
+            thickness: 0,
+        }
+    }
+}
+
+unsafe extern "system" fn collect_taskbar_hwnds(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let out = &mut *(lparam.0 as *mut Vec<HWND>);
+    let mut buf = [0u16; 96];
+    let n = GetClassNameW(hwnd, &mut buf);
+    if n > 0 {
+        let class = String::from_utf16_lossy(&buf[..n as usize]);
+        if class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd" {
+            out.push(hwnd);
+        }
+    }
+    BOOL(1)
+}
+
+/// Reads the taskbar that overlaps `monitor` (physical `(left, top, right, bottom)`).
+///
+/// Picks the taskbar with the largest overlap with the monitor, so a taskbar spanning several
+/// displays is attributed to the one it actually covers most.
+pub fn query_taskbar_geometry(monitor: (i32, i32, i32, i32)) -> TaskbarGeometry {
+    let (ml, mt, mr, mb) = monitor;
+    if mr <= ml || mb <= mt {
+        return TaskbarGeometry::absent();
+    }
+
+    let mut hwnds: Vec<HWND> = Vec::new();
+    let collected = unsafe {
+        EnumWindows(
+            Some(collect_taskbar_hwnds),
+            LPARAM(&mut hwnds as *mut Vec<HWND> as isize),
+        )
+    };
+    if collected.is_err() || hwnds.is_empty() {
+        return TaskbarGeometry::absent();
+    }
+
+    let mut best: Option<((i32, i32, i32, i32), i64)> = None;
+    for hwnd in hwnds {
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                continue;
+            }
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_err() {
+                continue;
+            }
+            let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+            if w <= 0 || h <= 0 {
+                continue;
+            }
+            let overlap_w = (rc.right.min(mr) - rc.left.max(ml)).max(0);
+            let overlap_h = (rc.bottom.min(mb) - rc.top.max(mt)).max(0);
+            let overlap = overlap_w as i64 * overlap_h as i64;
+            if overlap <= 0 {
+                continue;
+            }
+            if best.map(|(_, o)| overlap > o).unwrap_or(true) {
+                best = Some(((rc.left, rc.top, rc.right, rc.bottom), overlap));
+            }
+        }
+    }
+
+    let Some((rect, _)) = best else {
+        return TaskbarGeometry::absent();
+    };
+    let (l, t, r, b) = rect;
+    let (thickness_v, thickness_h) = (b - t, r - l);
+
+    // A taskbar hugging an edge is long on one axis and thin on the other; the thin one is the
+    // thickness that has to be excluded from the usable area.
+    let (edge, thickness) = if b >= mb - 2 && thickness_v <= thickness_h {
+        (TaskbarEdge::Bottom, thickness_v)
+    } else if t <= mt + 2 && thickness_v <= thickness_h {
+        (TaskbarEdge::Top, thickness_v)
+    } else if l <= ml + 2 {
+        (TaskbarEdge::Left, thickness_h)
+    } else if r >= mr - 2 {
+        (TaskbarEdge::Right, thickness_h)
+    } else if thickness_v <= thickness_h {
+        (TaskbarEdge::Bottom, thickness_v)
+    } else {
+        (TaskbarEdge::Right, thickness_h)
+    };
+
+    TaskbarGeometry {
+        edge,
+        rect,
+        thickness: thickness.max(0),
+    }
+}
+
+/// Usable area of `monitor` once the real taskbar is removed from the side it occupies.
+///
+/// This is deliberately derived from the taskbar rect rather than `MONITORINFO::rcWork`: `rcWork` is
+/// queried once and cached in `ACTIVE_DOCK`, so after a resolution change it describes the previous
+/// desktop and places the bar against a seam that has moved.
+pub fn work_bounds_from_taskbar(
+    monitor: (i32, i32, i32, i32),
+    taskbar: TaskbarGeometry,
+) -> (i32, i32, i32, i32) {
+    let (ml, mt, mr, mb) = monitor;
+    let (tl, tt, tr, tb) = taskbar.rect;
+    match taskbar.edge {
+        // The usable area stops at the taskbar's inner edge: the bar sits against the taskbar's
+        // near side, not the monitor's outer border.
+        TaskbarEdge::Bottom => (ml, mt, mr, tt.clamp(mt, mb)),
+        TaskbarEdge::Top => (ml, tb.clamp(mt, mb), mr, mb),
+        TaskbarEdge::Left => (tr.clamp(ml, mr), mt, mr, mb),
+        TaskbarEdge::Right => (ml, mt, tl.clamp(ml, mr), mb),
+        TaskbarEdge::Absent => (ml, mt, mr, mb),
     }
 }
 
@@ -658,7 +807,18 @@ fn query_monitor_work_bounds_at(pt: POINT) -> (i32, i32, i32, i32) {
             ..Default::default()
         };
         if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom)
+            // Derive the usable area from the live taskbar rect rather than trusting `rcWork`.
+            // `rcWork` is a snapshot the shell refreshes on its own schedule, so immediately after a
+            // resolution change (docking, or a remote-desktop session resizing the desktop) it can
+            // still describe the previous desktop and leave the bar floating where the taskbar used
+            // to be. The taskbar window rect is read here and now.
+            let monitor = (
+                mi.rcMonitor.left,
+                mi.rcMonitor.top,
+                mi.rcMonitor.right,
+                mi.rcMonitor.bottom,
+            );
+            work_bounds_from_taskbar(monitor, query_taskbar_geometry(monitor))
         } else {
             (0, 0, 1920, 1032)
         }
@@ -1035,6 +1195,18 @@ unsafe extern "system" fn bar_borderless_subclass_proc(
             }
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
+        // The desktop mode changed under us: a monitor was added/removed/rearranged, or the
+        // resolution or scale changed (docking, a remote-desktop session). Re-assert the stage from
+        // the live layout instead of keeping the geometry captured at startup.
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            let raw = hwnd.0 as isize;
+            std::thread::spawn(move || {
+                // The message handler must return quickly; the re-sync talks to the window manager.
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                sync_stage_geometry_hwnd(HWND(raw as *mut std::ffi::c_void));
+            });
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
         WM_NCDESTROY => {
             let _ = RemoveWindowSubclass(hwnd, Some(bar_borderless_subclass_proc), uid_subclass);
             DefSubclassProc(hwnd, msg, wparam, lparam)
@@ -1139,11 +1311,13 @@ pub fn init_full_stage_bar_window(bar_win: &WebviewWindow, exclude_from_capture:
     let Some(hwnd) = hwnd_of(bar_win) else {
         return;
     };
-    let mon = query_cursor_monitor_geometry(Some(hwnd));
-    let phys_w = (mon.monitor_right - mon.monitor_left).max(640) as u32;
-    let phys_h = (mon.monitor_bottom - mon.monitor_top).max(480) as u32;
-    let _ = bar_win.set_position(tauri::PhysicalPosition::new(mon.monitor_left, mon.monitor_top));
-    let _ = bar_win.set_size(tauri::PhysicalSize::new(phys_w, phys_h));
+    // Sizing goes through the same live path that every summon uses, so startup cannot leave the
+    // stage at the builder's default size while the real desktop is a different one.
+    sync_stage_geometry_hwnd(hwnd);
+    let mut stage_rc = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &mut stage_rc) };
+    let phys_w = (stage_rc.right - stage_rc.left).max(640);
+    let phys_h = (stage_rc.bottom - stage_rc.top).max(480);
     unsafe {
         let _ = SetWindowSubclass(hwnd, Some(bar_borderless_subclass_proc), BAR_SUBCLASS_ID, 0);
         let _ = enforce_borderless_popup_style(hwnd, true);
@@ -1151,8 +1325,8 @@ pub fn init_full_stage_bar_window(bar_win: &WebviewWindow, exclude_from_capture:
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
-            mon.monitor_left,
-            mon.monitor_top,
+            stage_rc.left,
+            stage_rc.top,
             phys_w as i32,
             phys_h as i32,
             SWP_NOACTIVATE | SWP_FRAMECHANGED,
@@ -1161,6 +1335,88 @@ pub fn init_full_stage_bar_window(bar_win: &WebviewWindow, exclude_from_capture:
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
     log_window_diagnostics(bar_win, "init_full_stage_bar");
+
+    // A boot can report an interim display mode before the driver settles (that is how the stage
+    // once came up 1600x900 on a 2560x1440 panel). Re-assert after the desktop has settled, then
+    // leave the live path (`WM_DISPLAYCHANGE`, summon) in charge.
+    for delay_ms in [1500u64, 5000u64] {
+        let hwnd_raw = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            sync_stage_geometry_hwnd(HWND(hwnd_raw as *mut std::ffi::c_void));
+        });
+    }
+}
+
+/// Re-reads the live display layout and re-asserts the stage over the cursor's monitor.
+///
+/// Called before every summon and on `WM_DISPLAYCHANGE` / `WM_DPICHANGED`, because both the monitor
+/// geometry captured at startup and the cached `ACTIVE_DOCK` work bounds go stale whenever the
+/// desktop mode changes under us — a reboot that briefly reports an interim mode, or a remote
+/// desktop session that resizes the screen while the app keeps running.
+pub fn sync_stage_geometry_hwnd(hwnd: HWND) -> bool {
+    let mon = query_cursor_monitor_geometry(Some(hwnd));
+    let monitor_rect = (
+        mon.monitor_left,
+        mon.monitor_top,
+        mon.monitor_right,
+        mon.monitor_bottom,
+    );
+    let taskbar = query_taskbar_geometry(monitor_rect);
+    let work = work_bounds_from_taskbar(monitor_rect, taskbar);
+
+    let phys_w = (monitor_rect.2 - monitor_rect.0).max(640);
+    let phys_h = (monitor_rect.3 - monitor_rect.1).max(480);
+
+    let mut before = RECT::default();
+    let had_rect = unsafe { GetWindowRect(hwnd, &mut before).is_ok() };
+    let changed = !had_rect
+        || before.left != monitor_rect.0
+        || before.top != monitor_rect.1
+        || (before.right - before.left) != phys_w
+        || (before.bottom - before.top) != phys_h;
+
+    if changed {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                monitor_rect.0,
+                monitor_rect.1,
+                phys_w,
+                phys_h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    if let Ok(mut guard) = ACTIVE_DOCK.lock() {
+        guard.work_bounds = work;
+    }
+
+    if changed {
+        log::info!(
+            "[STAGE] re-synced to cursor monitor {:?} taskbar={:?} thickness={} work={:?} rect=({},{} {}x{})",
+            monitor_rect,
+            taskbar.edge,
+            taskbar.thickness,
+            work,
+            monitor_rect.0,
+            monitor_rect.1,
+            phys_w,
+            phys_h
+        );
+    }
+    changed
+}
+
+/// Re-syncs the stage to the monitor under the cursor, so a summon lands on the display the user is
+/// actually working on and against the taskbar that is really there.
+pub fn refresh_display_geometry(bar_win: &WebviewWindow) -> bool {
+    let Some(hwnd) = hwnd_of(bar_win) else {
+        return false;
+    };
+    sync_stage_geometry_hwnd(hwnd)
 }
 
 pub fn query_stage_monitor_metrics(bar_win: &WebviewWindow) -> MonitorMetricsDip {
@@ -1169,7 +1425,16 @@ pub fn query_stage_monitor_metrics(bar_win: &WebviewWindow) -> MonitorMetricsDip
     let mon = query_cursor_monitor_geometry(hwnd);
     let width_dip = (((mon.monitor_right - mon.monitor_left) as f64) / scale).round() as i32;
     let height_dip = (((mon.monitor_bottom - mon.monitor_top) as f64) / scale).round() as i32;
-    let taskbar_phys = (mon.monitor_bottom - mon.anchor_bottom).max(0);
+    // Read the live taskbar thickness instead of trusting `monitor_bottom - anchor_bottom`, which
+    // only agrees with reality until the desktop mode changes.
+    let taskbar_phys = query_taskbar_geometry((
+        mon.monitor_left,
+        mon.monitor_top,
+        mon.monitor_right,
+        mon.monitor_bottom,
+    ))
+    .thickness
+    .max(0);
     let taskbar_height_dip = ((taskbar_phys as f64) / scale).round() as i32;
     MonitorMetricsDip {
         width_dip: width_dip.max(640),
@@ -1832,7 +2097,20 @@ pub fn apply_bar_layout(
             })
         } else {
             let mon = query_cursor_monitor_geometry(Some(hwnd));
-            (mon.anchor_left, mon.anchor_top, mon.anchor_right, mon.anchor_bottom)
+            work_bounds_from_taskbar(
+                (
+                    mon.monitor_left,
+                    mon.monitor_top,
+                    mon.monitor_right,
+                    mon.monitor_bottom,
+                ),
+                query_taskbar_geometry((
+                    mon.monitor_left,
+                    mon.monitor_top,
+                    mon.monitor_right,
+                    mon.monitor_bottom,
+                )),
+            )
         };
         let (stage_w, stage_h) = compute_constant_stage_phys(bounds, scale);
         let (wl, wt, wr, wb) = bounds;
@@ -2249,6 +2527,81 @@ pub fn log_window_diagnostics(bar_win: &WebviewWindow, tag: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn taskbar(edge: TaskbarEdge, rect: (i32, i32, i32, i32)) -> TaskbarGeometry {
+        let thickness = match edge {
+            TaskbarEdge::Top | TaskbarEdge::Bottom => rect.3 - rect.1,
+            TaskbarEdge::Left | TaskbarEdge::Right => rect.2 - rect.0,
+            TaskbarEdge::Absent => 0,
+        };
+        TaskbarGeometry {
+            edge,
+            rect,
+            thickness,
+        }
+    }
+
+    #[test]
+    fn work_bounds_exclude_the_real_taskbar_on_every_edge() {
+        let monitor = (0, 0, 2560, 1440);
+
+        // Bottom taskbar: usable area ends where the taskbar starts, not at monitor_bottom - a
+        // constant. Same monitor, two different taskbar heights, no resolution involved.
+        assert_eq!(
+            work_bounds_from_taskbar(
+                monitor,
+                taskbar(TaskbarEdge::Bottom, (0, 1380, 2560, 1440))
+            ),
+            (0, 0, 2560, 1380)
+        );
+        assert_eq!(
+            work_bounds_from_taskbar(
+                monitor,
+                taskbar(TaskbarEdge::Bottom, (0, 1320, 2560, 1440))
+            ),
+            (0, 0, 2560, 1320)
+        );
+
+        assert_eq!(
+            work_bounds_from_taskbar(monitor, taskbar(TaskbarEdge::Top, (0, 0, 2560, 40))),
+            (0, 40, 2560, 1440)
+        );
+        assert_eq!(
+            work_bounds_from_taskbar(monitor, taskbar(TaskbarEdge::Left, (0, 0, 60, 1440))),
+            (60, 0, 2560, 1440)
+        );
+        assert_eq!(
+            work_bounds_from_taskbar(monitor, taskbar(TaskbarEdge::Right, (2500, 0, 2560, 1440))),
+            (0, 0, 2500, 1440)
+        );
+    }
+
+    #[test]
+    fn work_bounds_ignore_taskbars_on_another_monitor() {
+        // Taskbar lives on the primary display; the secondary one keeps its full height instead of
+        // inheriting a seam that belongs to a different screen.
+        let secondary = (-1920, 355, 0, 1435);
+        assert_eq!(
+            work_bounds_from_taskbar(secondary, TaskbarGeometry::absent()),
+            secondary
+        );
+    }
+
+    #[test]
+    fn work_bounds_clamp_when_taskbar_rect_disagrees_with_monitor() {
+        // A stale or bogus rect must never invert the usable area.
+        let monitor = (0, 0, 1920, 1080);
+        let below = work_bounds_from_taskbar(
+            monitor,
+            taskbar(TaskbarEdge::Bottom, (0, 5000, 1920, 5040)),
+        );
+        assert_eq!(below, (0, 0, 1920, 1080));
+        let above = work_bounds_from_taskbar(
+            monitor,
+            taskbar(TaskbarEdge::Top, (0, -4000, 1920, -3960)),
+        );
+        assert_eq!(above, (0, 0, 1920, 1080));
+    }
 
     #[test]
     fn bottom_anchor_math_centers_horizontally_and_respects_margin() {
