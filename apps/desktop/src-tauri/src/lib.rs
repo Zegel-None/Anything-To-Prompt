@@ -1,6 +1,7 @@
 pub mod acp;
 pub mod broker;
 pub mod captures;
+pub mod codex_watch;
 pub mod config;
 pub mod cursor;
 pub mod dsh;
@@ -1625,14 +1626,32 @@ async fn harness_sync_prefs(
             Ok(st)
         }
         "codex" => {
-            harness::sync_codex_prefs_via_app_server(
+            match harness::sync_codex_prefs_via_app_server(
                 session_id.as_deref(),
                 model.as_deref(),
                 effort.as_deref(),
                 mode.as_deref(),
                 fast_speed,
                 plan_mode,
-            )?;
+            ) {
+                Ok(()) => {}
+                // The thread is held by Codex itself, so the write cannot land right now. Park the
+                // edit instead of failing: the watcher fires when the lock directory changes and
+                // flushes it then. This is the mirror of the queue fallback used for messages.
+                Err(err) if err.contains("active writer") => {
+                    stage_pending_codex_settings(
+                        session_id.as_deref(),
+                        model.as_deref(),
+                        effort.as_deref(),
+                        mode.as_deref(),
+                    );
+                    log::info!(
+                        "[CODEX-PENDING] settings staged for thread {:?}: {err}",
+                        session_id
+                    );
+                }
+                Err(err) => return Err(err),
+            }
             Ok(harness::load_session_state(
                 harness::HarnessKind::Codex,
                 &sid_clone,
@@ -3285,6 +3304,74 @@ fn is_bg_dwell_unlocked(dwell: &mut Option<BgDwellState>) -> bool {
 
 type HoverSlot = Arc<(Mutex<Option<(u64, i32, i32)>>, Condvar)>;
 
+/// Pending per-thread Codex settings that could not be written because Codex holds the thread.
+///
+/// Persisted so a restart does not lose the edit. Keyed by thread id, last edit wins.
+fn pending_codex_settings_path() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".to_string());
+    std::path::Path::new(&base)
+        .join("AnythingToPrompt")
+        .join("codex-pending-prefs.json")
+}
+
+fn read_pending_codex_settings() -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read_to_string(pending_codex_settings_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn write_pending_codex_settings(map: &serde_json::Map<String, serde_json::Value>) {
+    let path = pending_codex_settings_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(&serde_json::Value::Object(map.clone())) {
+        let _ = std::fs::write(&path, text);
+    }
+}
+
+fn stage_pending_codex_settings(
+    session_id: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    mode: Option<&str>,
+) {
+    let Some(tid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let mut map = read_pending_codex_settings();
+    map.insert(
+        tid.to_string(),
+        serde_json::json!({ "model": model, "effort": effort, "mode": mode }),
+    );
+    write_pending_codex_settings(&map);
+}
+
+/// Retries every parked settings write. Called when the writer-lock directory changes, i.e. when a
+/// thread may just have been released, and once at startup. No timer involved.
+pub fn flush_pending_codex_settings() {
+    let map = read_pending_codex_settings();
+    if map.is_empty() {
+        return;
+    }
+    let mut remaining = map.clone();
+    for (tid, entry) in map {
+        let model = entry.get("model").and_then(|v| v.as_str());
+        let effort = entry.get("effort").and_then(|v| v.as_str());
+        let mode = entry.get("mode").and_then(|v| v.as_str());
+        match harness::sync_codex_prefs_via_app_server(Some(&tid), model, effort, mode, None, None) {
+            Ok(()) => {
+                remaining.remove(&tid);
+                log::info!("[CODEX-PENDING] flushed settings for thread {tid}");
+            }
+            Err(err) => log::info!("[CODEX-PENDING] still blocked for thread {tid}: {err}"),
+        }
+    }
+    write_pending_codex_settings(&remaining);
+}
+
 fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
     let own_pid = std::process::id();
     let pen_active = Arc::new(AtomicBool::new(false));
@@ -4369,6 +4456,14 @@ pub fn run() {
             let (hook_tx, hook_rx) = mpsc::channel::<HookEvent>();
             start_input_hooks(hook_shared.clone(), hook_tx);
             start_hook_event_router(app_handle.clone(), hook_rx);
+            // Event-driven Codex bridge: no polling. Watches state_5.sqlite (+ its WAL) for
+            // settings edited inside Codex, and the writer-lock directory so parked writes flush
+            // the moment Codex releases a thread.
+            codex_watch::start_codex_state_watcher(app_handle.clone());
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                flush_pending_codex_settings();
+            });
             start_dsh_health_monitor(app_handle.clone());
             search_engine_for_setup.spawn_background_indexer();
 

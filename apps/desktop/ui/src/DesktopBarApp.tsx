@@ -658,27 +658,32 @@ export function DesktopBarApp() {
     };
   }, [selection.harness, selection.session, tauriMode, refreshSessionState]);
 
-  // Keep the per-session model/effort in step with edits made in the harness's own window: re-read
-  // when the bar expands, when the window regains focus, and on a slow tick while it stays open.
+  // No polling. The Codex bridge is event-driven: a native watcher on `~/.codex` pushes
+  // `codex-state-changed` when the settings database or the writer-lock directory really changed,
+  // and the bar re-reads exactly once. Opening the settings panel and regaining focus also re-read,
+  // because those are the moments a stale value would become visible to the user.
   useEffect(() => {
-    if (!tauriMode || !expanded) return;
+    if (!tauriMode) return;
+    const pull = (alsoCatalog: boolean) => {
+      const hid = selectionRef.current.harness;
+      const sid = selectionRef.current.session;
+      if (!sid || sid === "__new__") return;
+      refreshSessionState(hid, sid);
+      if (alsoCatalog) void refreshActiveHarness(hid);
+    };
+    const onFocus = () => pull(false);
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [tauriMode, refreshSessionState, refreshActiveHarness]);
+
+  // Opening the settings panel is the moment the user can actually see these values.
+  useEffect(() => {
+    if (!tauriMode || !panelOpen) return;
     const hid = selectionRef.current.harness;
     const sid = selectionRef.current.session;
     if (!sid || sid === "__new__") return;
-    let alive = true;
-    const tick = () => {
-      if (!alive) return;
-      refreshSessionState(hid, sid, () => alive);
-    };
-    tick();
-    const timer = window.setInterval(tick, 4000);
-    window.addEventListener("focus", tick);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-      window.removeEventListener("focus", tick);
-    };
-  }, [tauriMode, expanded, refreshSessionState]);
+    refreshSessionState(hid, sid);
+  }, [tauriMode, panelOpen, refreshSessionState]);
 
   // Listen to live streaming harness replies injected via window.__DSB_HARNESS_EVENT__
   useEffect(() => {
@@ -941,10 +946,27 @@ export function DesktopBarApp() {
           setLockedOpen(true);
           break;
         }
-        case "reset-center": {
-          setAnchorOffset({ x: 0, y: 0 });
-          break;
-        }
+          case "reset-center": {
+            setAnchorOffset({ x: 0, y: 0 });
+            break;
+          }
+          case "codex-state-changed": {
+            // Native watcher on ~/.codex fired: the settings database (or its WAL) or the
+            // writer-lock directory changed, i.e. Codex itself did something. Re-read once,
+            // instead of polling on a timer.
+            const reason =
+              (rawPayload as { reason?: string } | undefined)?.reason ?? "settings";
+            if (reason === "writer-locks") {
+              setSyncStatusText("Codex 已释放会话，正在补写暂存设置…");
+            }
+            const sid = selectionRef.current.session;
+            if (!sid || sid === "__new__") break;
+            refreshSessionState(selectionRef.current.harness, sid);
+            if (reason === "catalog") {
+              void refreshActiveHarness(selectionRef.current.harness);
+            }
+            break;
+          }
         case "stage-resynced": {
           // Rust just moved/resized the stage window (or taskbar changed) and cleared `STAGE_HIT_RECTS`.
           // Update per-edge taskbar insets, clamp offset to the new monitor, and force hit-rect push!
