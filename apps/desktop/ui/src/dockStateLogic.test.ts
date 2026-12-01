@@ -3,13 +3,17 @@ import assert from "node:assert/strict";
 import {
   clampAnchorOffsetToViewport,
   collectActiveHitRectsFromSpecs,
+  computeUnionHitRect,
+  detectFloatingSnapCandidate,
   enforceEdgeRule,
+  isPointInUnionWithMargin,
   normalizeTaskbarInsets,
   resolveExternalDockEdge,
   resolveNextLockedOpenOnExpand,
   resolveOrientationSwitch,
   shouldAcceptVisibilitySeq,
   shouldPushHitRects,
+  shouldSuppressRehoverAfterRetract,
 } from "./dockStateLogic";
 
 test("enforceEdgeRule forbids left/right in horizontal mode and allows all in vertical", () => {
@@ -115,50 +119,173 @@ test("clampAnchorOffsetToViewport keeps off-center bar inside smaller high-DPI d
   assert.deepEqual(clamped, { x: 308, y: 0 });
 });
 
-test("collectActiveHitRectsFromSpecs drops window/popup rects immediately on collapse and keeps docked edge handle", () => {
+test("collectActiveHitRectsFromSpecs drops window/drag-handle/popup on collapse and bridges side-docked expanded rects", () => {
   const sample = [
     {
       kind: "edge",
       display: "flex",
       visibility: "visible",
       pointerEvents: "auto",
-      left: 854,
-      top: 1008,
-      width: 212,
-      height: 24,
+      left: 1902,
+      top: 380,
+      width: 18,
+      height: 280,
     },
     {
       kind: "window",
       display: "block",
       visibility: "visible",
       pointerEvents: "auto",
-      left: 580,
-      top: 920,
-      width: 760,
-      height: 92,
+      left: 1528,
+      top: 120,
+      width: 380,
+      height: 760,
+    },
+    {
+      kind: "drag-handle",
+      display: "flex",
+      visibility: "visible",
+      pointerEvents: "auto",
+      left: 1528,
+      top: 96,
+      width: 380,
+      height: 28,
     },
     {
       kind: "popup",
       display: "block",
       visibility: "visible",
       pointerEvents: "auto",
-      left: 600,
-      top: 620,
-      width: 480,
+      left: 1120,
+      top: 400,
+      width: 380,
       height: 280,
     },
   ];
 
   // When collapsed (`expanded = false`), ONLY the docked edge handle remains interactive -> desktop is 100% transparent!
-  const collapsedRects = collectActiveHitRectsFromSpecs(sample, false);
+  const collapsedRects = collectActiveHitRectsFromSpecs(sample, false, {
+    dockEdge: "right",
+    stageWidth: 1920,
+    stageHeight: 1080,
+  });
   assert.equal(collapsedRects.length, 1);
-  assert.deepEqual(collapsedRects[0], { x: 850, y: 1004, w: 220, h: 32 });
+  assert.deepEqual(collapsedRects[0], { x: 1898, y: 376, w: 26, h: 288 });
 
-  // When expanded (`expanded = true`), window + popup rects are active and edge handle is excluded!
-  const expandedRects = collectActiveHitRectsFromSpecs(sample, true);
-  assert.equal(expandedRects.length, 2);
-  assert.deepEqual(expandedRects[0], { x: 568, y: 892, w: 784, h: 128 });
-  assert.deepEqual(expandedRects[1], { x: 596, y: 616, w: 488, h: 288 });
+  // When expanded (`expanded = true`), window is bridged to right edge (1920), drag-handle + edge + popup are all covered!
+  const expandedRects = collectActiveHitRectsFromSpecs(
+    sample.map((s) => (s.kind === "edge" ? { ...s, pointerEvents: "none" } : s)),
+    true,
+    { dockEdge: "right", stageWidth: 1920, stageHeight: 1080 },
+  );
+  assert.equal(expandedRects.length, 4);
+  const union = computeUnionHitRect(expandedRects);
+  assert.ok(union);
+  // Covers from popup left (1116) all the way to screen right edge (>= 1920) and above drag handle (84)
+  assert.ok(union.x <= 1116);
+  assert.ok(union.x + union.w >= 1920);
+  assert.ok(union.y <= 84);
+  assert.equal(isPointInUnionWithMargin(1700, 66, union, 24), true);
+  assert.equal(isPointInUnionWithMargin(900, 300, union, 24), false);
+});
+
+test("collectActiveHitRectsFromSpecs keeps docked edge hit rect at t=0ms while window is still off-screen sliding in", () => {
+  const t0Specs = [
+    {
+      kind: "edge",
+      display: "flex",
+      visibility: "visible",
+      pointerEvents: "none", // CSS already flipped to none at t=0ms of expanded=true
+      left: 1902,
+      top: 380,
+      width: 18,
+      height: 280,
+    },
+    {
+      kind: "window",
+      display: "block",
+      visibility: "visible",
+      pointerEvents: "auto",
+      left: 1948, // still off-screen right at t=0ms before transform finishes
+      top: 120,
+      width: 380,
+      height: 760,
+    },
+  ];
+  const rects = collectActiveHitRectsFromSpecs(t0Specs, true, {
+    dockEdge: "right",
+    stageWidth: 1920,
+    stageHeight: 1080,
+  });
+  // Must still have the right-edge hotzone so cursor on the edge never triggers 1-frame cursor-left!
+  assert.equal(rects.length, 1);
+  assert.ok(rects[0].x <= 1902 && rects[0].x + rects[0].w >= 1920);
+});
+
+test("shouldSuppressRehoverAfterRetract prevents same-second collapse/expand flapping", () => {
+  assert.equal(shouldSuppressRehoverAfterRetract(1100, 1000, 450), true);
+  assert.equal(shouldSuppressRehoverAfterRetract(1449, 1000, 450), true);
+  assert.equal(shouldSuppressRehoverAfterRetract(1450, 1000, 450), false);
+  assert.equal(shouldSuppressRehoverAfterRetract(1100, 0, 450), false);
+});
+
+test("detectFloatingSnapCandidate excludes accidental top-snap when dragging vertical sidebar via top handle", () => {
+  // Moving less than 14px never snaps
+  assert.equal(
+    detectFloatingSnapCandidate({
+      clientX: 1600,
+      clientY: 12,
+      stageW: 1920,
+      workH: 1032,
+      winLeft: 1500,
+      winRight: 1880,
+      winTop: 10,
+      winBottom: 770,
+      orientation: "vertical",
+      gapPx: 12,
+      movedDistancePx: 8,
+      startedFromDragHandle: true,
+    }),
+    null,
+  );
+
+  // Vertical sidebar grabbed by top handle: winTop near top (14px) with cursor still at y=44 must NOT snap to top!
+  assert.equal(
+    detectFloatingSnapCandidate({
+      clientX: 1400,
+      clientY: 44,
+      stageW: 1920,
+      workH: 1032,
+      winLeft: 1210,
+      winRight: 1590,
+      winTop: 14,
+      winBottom: 774,
+      orientation: "vertical",
+      gapPx: 12,
+      movedDistancePx: 80,
+      startedFromDragHandle: true,
+    }),
+    null,
+  );
+
+  // Deliberately pushing cursor into top snap band (clientY <= 24) DOES snap to top
+  assert.equal(
+    detectFloatingSnapCandidate({
+      clientX: 960,
+      clientY: 18,
+      stageW: 1920,
+      workH: 1032,
+      winLeft: 770,
+      winRight: 1150,
+      winTop: 14,
+      winBottom: 774,
+      orientation: "vertical",
+      gapPx: 12,
+      movedDistancePx: 80,
+      startedFromDragHandle: true,
+    }),
+    "top",
+  );
 });
 
 test("shouldAcceptVisibilitySeq rejects out-of-order stale visibility IPC updates", () => {

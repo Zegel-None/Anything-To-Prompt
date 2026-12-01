@@ -5,6 +5,7 @@ import {
   useState,
   type CSSProperties,
   type FC,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
@@ -20,6 +21,16 @@ import type {
   DockEdge,
   DockMotionParams,
 } from "../motionConfig";
+import {
+  DRAG_MOVED_ENOUGH_PX,
+  STAGE_UNION_LEAVE_MARGIN_PX,
+  bridgeWindowRectToDockedEdge,
+  computeUnionHitRect,
+  detectFloatingSnapCandidate,
+  isPointInUnionWithMargin,
+  shouldSuppressRehoverAfterRetract,
+} from "../dockStateLogic";
+import type { HitRectDip } from "../tauriBridge";
 
 export type TriggerReason =
   | "hover-bar"
@@ -60,8 +71,10 @@ interface DockMotionShellProps {
   motion: DockMotionParams;
   onExpand: (reason: TriggerReason) => void;
   onRetract: (reason: TriggerReason) => void;
+  onWindowEnter?: () => void;
   onLockOpen?: () => void;
   onDragStateChange?: (dragging: boolean) => void;
+  onDragDiag?: (phase: "begin" | "step" | "end", detail: string) => void;
   onWidthChange: (nextWidthPx: number, nextOffsetX?: number) => void;
   onAnchorOffsetChange: (next: AnchorOffset) => void;
   onDockEdgeChange?: (next: DockEdge, nextOffset?: AnchorOffset) => void;
@@ -94,8 +107,10 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   motion,
   onExpand,
   onRetract,
+  onWindowEnter,
   onLockOpen,
   onDragStateChange,
+  onDragDiag,
   onWidthChange,
   onAnchorOffsetChange,
   onDockEdgeChange,
@@ -113,7 +128,11 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   const windowRef = useRef<HTMLDivElement>(null);
   const hoverTimerRef = useRef<number | undefined>(undefined);
   const leaveTimerRef = useRef<number | undefined>(undefined);
+  const marginWatchCleanupRef = useRef<(() => void) | null>(null);
+  const pointerInsideWindowRef = useRef<boolean>(false);
   const prevEdgeRef = useRef<DockEdge>(edge);
+  const prevExpandedRef = useRef<boolean>(expanded);
+  const lastRetractAtRef = useRef<number>(0);
 
   const dragStartRef = useRef<{
     pointerId: number;
@@ -125,9 +144,16 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     stageH: number;
     winW: number;
     winH: number;
+    startedEdge: DockEdge;
     activeEdge: DockEdge;
+    startedFromDragHandle: boolean;
     liveOffset: AnchorOffset;
     moved: boolean;
+    movedEnough: boolean;
+    undockedInDrag: boolean;
+    lastLoggedMovedEnough: boolean;
+    lastLoggedSnap: DockEdge | null;
+    lastLoggedUndocked: boolean;
   } | null>(null);
 
   const resizeStartRef = useRef<{
@@ -138,6 +164,13 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     stageW: number;
   } | null>(null);
 
+  const stopMarginWatch = useCallback(() => {
+    if (marginWatchCleanupRef.current) {
+      marginWatchCleanupRef.current();
+      marginWatchCleanupRef.current = null;
+    }
+  }, []);
+
   const clearTimers = useCallback(() => {
     if (hoverTimerRef.current !== undefined) {
       window.clearTimeout(hoverTimerRef.current);
@@ -147,8 +180,9 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
       window.clearTimeout(leaveTimerRef.current);
       leaveTimerRef.current = undefined;
     }
+    stopMarginWatch();
     setRetractCountdown(false);
-  }, []);
+  }, [stopMarginWatch]);
 
   useEffect(() => clearTimers, [clearTimers]);
 
@@ -169,16 +203,24 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   const pinnedLiveRef = useRef(pinned);
   const busyLiveRef = useRef(busy);
   const edgeLiveRef = useRef(edge);
+  const expandedLiveRef = useRef(expanded);
   pinnedLiveRef.current = pinned;
   busyLiveRef.current = busy;
   edgeLiveRef.current = edge;
+  expandedLiveRef.current = expanded;
 
   useEffect(() => {
+    if (prevExpandedRef.current && !expanded) {
+      lastRetractAtRef.current = performance.now();
+      pointerInsideWindowRef.current = false;
+      clearTimers();
+    }
+    prevExpandedRef.current = expanded;
     if (expanded && hoverTimerRef.current !== undefined) {
       window.clearTimeout(hoverTimerRef.current);
       hoverTimerRef.current = undefined;
     }
-  }, [expanded]);
+  }, [clearTimers, expanded]);
 
   useEffect(() => {
     if (pinned || busy || edge === "floating") {
@@ -186,9 +228,10 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
         window.clearTimeout(leaveTimerRef.current);
         leaveTimerRef.current = undefined;
       }
+      stopMarginWatch();
       setRetractCountdown(false);
     }
-  }, [pinned, busy, edge]);
+  }, [pinned, busy, edge, stopMarginWatch]);
 
   // Safety cleanup so drag/resize state can NEVER get stuck if pointer releases outside WebView or window blurs
   useEffect(() => {
@@ -211,10 +254,90 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     };
   }, [isDragging, isResizing, onDragStateChange]);
 
+  const measureExpandedUnionRect = useCallback((): HitRectDip | null => {
+    const scope = windowRef.current?.parentElement ?? document;
+    const stageRect = windowRef.current?.parentElement?.getBoundingClientRect();
+    const stageW = stageRect?.width ?? window.innerWidth;
+    const stageH = stageRect?.height ?? window.innerHeight;
+    const nodes = scope.querySelectorAll<HTMLElement>(
+      '[data-atp-hit="window"], [data-atp-hit="drag-handle"], [data-atp-hit="popup"], [data-atp-hit="edge"]',
+    );
+    const rects: HitRectDip[] = [];
+    nodes.forEach((el) => {
+      const cs = window.getComputedStyle(el);
+      if (cs.display === "none" || cs.visibility === "hidden") return;
+      const r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) return;
+      const kind = el.dataset.atpHit;
+      if (kind === "window") {
+        rects.push(
+          bridgeWindowRectToDockedEdge(
+            {
+              x: Math.max(0, Math.floor(r.left - 16)),
+              y: Math.max(0, Math.floor(r.top - 36)),
+              w: Math.ceil(r.width + 32),
+              h: Math.ceil(r.height + 48),
+            },
+            edgeLiveRef.current,
+            stageW,
+            stageH,
+          ),
+        );
+      } else {
+        rects.push({
+          x: Math.max(0, Math.floor(r.left - 8)),
+          y: Math.max(0, Math.floor(r.top - 8)),
+          w: Math.ceil(r.width + 16),
+          h: Math.ceil(r.height + 16),
+        });
+      }
+    });
+    return computeUnionHitRect(rects);
+  }, []);
+
+  const scheduleLeaveRetract = useCallback(() => {
+    if (
+      edgeLiveRef.current === "floating" ||
+      !expandedLiveRef.current ||
+      pinnedLiveRef.current ||
+      busyLiveRef.current
+    ) {
+      return;
+    }
+    if (leaveTimerRef.current !== undefined) {
+      window.clearTimeout(leaveTimerRef.current);
+    }
+    const delayMs = Math.max(260, motion.leaveRetractDelayMs);
+    setRetractCountdown(true);
+    leaveTimerRef.current = window.setTimeout(() => {
+      leaveTimerRef.current = undefined;
+      setRetractCountdown(false);
+      if (
+        pointerInsideWindowRef.current ||
+        !expandedLiveRef.current ||
+        pinnedLiveRef.current ||
+        busyLiveRef.current ||
+        edgeLiveRef.current === "floating"
+      ) {
+        return;
+      }
+      onRetract("leave-retract");
+    }, delayMs);
+  }, [motion.leaveRetractDelayMs, onRetract]);
+
   const handleEdgeEnter = () => {
     setHandleHovered(true);
-    clearTimers();
     if (expanded) return;
+    // Prevent same-second retract -> re-hover flapping right after the bar collapses under cursor
+    if (
+      shouldSuppressRehoverAfterRetract(
+        performance.now(),
+        lastRetractAtRef.current,
+      )
+    ) {
+      return;
+    }
+    clearTimers();
     const isSideEdge = edge === "left" || edge === "right";
     hoverTimerRef.current = window.setTimeout(() => {
       hoverTimerRef.current = undefined;
@@ -231,28 +354,64 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   };
 
   const handleWindowEnter = () => {
+    pointerInsideWindowRef.current = true;
+    stopMarginWatch();
     if (leaveTimerRef.current !== undefined) {
       window.clearTimeout(leaveTimerRef.current);
       leaveTimerRef.current = undefined;
     }
     setRetractCountdown(false);
+    onWindowEnter?.();
   };
 
-  const handleWindowLeave = () => {
+  const handleWindowLeave = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (edge === "floating" || !expanded || pinned || busy) return;
-    setRetractCountdown(true);
-    leaveTimerRef.current = window.setTimeout(() => {
-      leaveTimerRef.current = undefined;
-      setRetractCountdown(false);
-      if (
-        pinnedLiveRef.current ||
-        busyLiveRef.current ||
-        edgeLiveRef.current === "floating"
-      ) {
-        return;
-      }
-      onRetract("leave-retract");
-    }, motion.leaveRetractDelayMs);
+    const union = measureExpandedUnionRect();
+    if (
+      isPointInUnionWithMargin(
+        e.clientX,
+        e.clientY,
+        union,
+        STAGE_UNION_LEAVE_MARGIN_PX,
+      )
+    ) {
+      // Pointer is still within the 24px outer tolerance envelope (e.g. sweeping quickly up toward
+      // the top drag handle). Watch subsequent mousemove events so returning into the bar stays
+      // seamlessly open while continuing far outside starts the >=260ms retract timer.
+      stopMarginWatch();
+      const onMove = (ev: MouseEvent) => {
+        if (
+          pointerInsideWindowRef.current ||
+          !expandedLiveRef.current ||
+          pinnedLiveRef.current ||
+          busyLiveRef.current ||
+          edgeLiveRef.current === "floating"
+        ) {
+          stopMarginWatch();
+          return;
+        }
+        const liveUnion = measureExpandedUnionRect();
+        if (
+          !isPointInUnionWithMargin(
+            ev.clientX,
+            ev.clientY,
+            liveUnion,
+            STAGE_UNION_LEAVE_MARGIN_PX,
+          )
+        ) {
+          pointerInsideWindowRef.current = false;
+          stopMarginWatch();
+          scheduleLeaveRetract();
+        }
+      };
+      window.addEventListener("mousemove", onMove, { passive: true });
+      marginWatchCleanupRef.current = () => {
+        window.removeEventListener("mousemove", onMove);
+      };
+      return;
+    }
+    pointerInsideWindowRef.current = false;
+    scheduleLeaveRetract();
   };
 
   /* ===== QQ-Style Continuous Drag-to-Reposition & Seamless Live Edge Docking ===== */
@@ -261,6 +420,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     const stageEl = windowRef.current?.parentElement;
     const stageRect = stageEl?.getBoundingClientRect();
     const winRect = windowRef.current?.getBoundingClientRect();
+    pointerInsideWindowRef.current = true;
     onLockOpen?.();
     clearTimers();
     dragStartRef.current = {
@@ -273,13 +433,24 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
       stageH: stageRect?.height ?? 670,
       winW: winRect?.width ?? widthPx,
       winH: winRect?.height ?? (orientation === "vertical" ? 540 : 88),
+      startedEdge: edge,
       activeEdge: edge,
+      startedFromDragHandle: immediate,
       liveOffset: { ...anchorOffset },
       moved: immediate,
+      movedEnough: false,
+      undockedInDrag: false,
+      lastLoggedMovedEnough: false,
+      lastLoggedSnap: null,
+      lastLoggedUndocked: false,
     };
     if (immediate) {
       setIsDragging(true);
       onDragStateChange?.(true);
+      onDragDiag?.(
+        "begin",
+        `started_edge=${edge} moved_enough=false snap_preview=none undocked_in_drag=false handle=true pt=(${Math.round(e.clientX)},${Math.round(e.clientY)})`,
+      );
       try {
         windowRef.current?.setPointerCapture(e.pointerId);
       } catch {
@@ -315,17 +486,26 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     if (!st) return;
     const dx = e.clientX - st.pointerX;
     const dy = e.clientY - st.pointerY;
+    const movedDistancePx = Math.hypot(dx, dy);
 
     if (!st.moved) {
-      if (Math.hypot(dx, dy) < 4) return;
+      if (movedDistancePx < 4) return;
       st.moved = true;
       setIsDragging(true);
       onDragStateChange?.(true);
+      onDragDiag?.(
+        "begin",
+        `started_edge=${st.startedEdge} moved_enough=false snap_preview=none undocked_in_drag=false handle=false pt=(${Math.round(e.clientX)},${Math.round(e.clientY)})`,
+      );
       try {
         windowRef.current?.setPointerCapture(st.pointerId);
       } catch {
         // ignore
       }
+    }
+
+    if (movedDistancePx >= DRAG_MOVED_ENOUGH_PX) {
+      st.movedEnough = true;
     }
 
     const { stageW, stageH, winW, winH } = st;
@@ -336,6 +516,22 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
 
     const clamp = (v: number, min: number, max: number) =>
       Math.max(min, Math.min(max, v));
+
+    const emitStepDiagIfChanged = (candidate: DockEdge | null) => {
+      if (
+        st.lastLoggedMovedEnough !== st.movedEnough ||
+        st.lastLoggedSnap !== candidate ||
+        st.lastLoggedUndocked !== st.undockedInDrag
+      ) {
+        st.lastLoggedMovedEnough = st.movedEnough;
+        st.lastLoggedSnap = candidate;
+        st.lastLoggedUndocked = st.undockedInDrag;
+        onDragDiag?.(
+          "step",
+          `started_edge=${st.startedEdge} moved_enough=${st.movedEnough} snap_preview=${candidate ?? "none"} undocked_in_drag=${st.undockedInDrag} pt=(${Math.round(e.clientX)},${Math.round(e.clientY)})`,
+        );
+      }
+    };
 
     // Seamless live QQ undock mid-drag when pulling inward off any docked edge (0px jump!)
     if (st.activeEdge !== "floating" && onDockEdgeChange) {
@@ -360,6 +556,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
           floatOriginX = stageW / 2 - gapPx - winW / 2;
         }
         st.activeEdge = "floating";
+        st.undockedInDrag = true;
         st.originX = Math.round(clamp(floatOriginX, -maxOffsetX, maxOffsetX));
         st.originY = Math.round(clamp(floatOriginY, -maxOffsetY, maxOffsetY));
         const nextOff: AnchorOffset = {
@@ -368,6 +565,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
         };
         st.liveOffset = nextOff;
         setSnapPreviewEdge(null);
+        emitStepDiagIfChanged(null);
         onDockEdgeChange("floating", nextOff);
         return;
       }
@@ -381,33 +579,29 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
       st.liveOffset = nextOff;
       onAnchorOffsetChange(nextOff);
 
+      let candidate: DockEdge | null = null;
       if (onDockEdgeChange) {
-        const snapMargin = 24;
         const winTop = workH / 2 + nextOff.y - winH / 2;
         const winBottom = workH / 2 + nextOff.y + winH / 2;
         const winLeft = stageW / 2 + nextOff.x - winW / 2;
         const winRight = stageW / 2 + nextOff.x + winW / 2;
-        let candidate: DockEdge | null = null;
-        if (e.clientY <= snapMargin || winTop <= gapPx + 6) {
-          candidate = "top";
-        } else if (
-          e.clientY >= workH - snapMargin ||
-          winBottom >= workH - gapPx - 6
-        ) {
-          candidate = "bottom";
-        } else if (
-          orientation === "vertical" &&
-          (e.clientX <= snapMargin || winLeft <= gapPx + 6)
-        ) {
-          candidate = "left";
-        } else if (
-          orientation === "vertical" &&
-          (e.clientX >= stageW - snapMargin || winRight >= stageW - gapPx - 6)
-        ) {
-          candidate = "right";
-        }
+        candidate = detectFloatingSnapCandidate({
+          clientX: e.clientX,
+          clientY: e.clientY,
+          stageW,
+          workH,
+          winLeft,
+          winRight,
+          winTop,
+          winBottom,
+          orientation,
+          gapPx,
+          movedDistancePx,
+          startedFromDragHandle: st.startedFromDragHandle,
+        });
         setSnapPreviewEdge(candidate);
       }
+      emitStepDiagIfChanged(candidate);
     } else if (st.activeEdge === "top" || st.activeEdge === "bottom") {
       const nextOff: AnchorOffset = {
         x: Math.round(clamp(st.originX + dx, -maxOffsetX, maxOffsetX)),
@@ -416,6 +610,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
       st.liveOffset = nextOff;
       onAnchorOffsetChange(nextOff);
       setSnapPreviewEdge(null);
+      emitStepDiagIfChanged(null);
     } else if (st.activeEdge === "left" || st.activeEdge === "right") {
       const nextOff: AnchorOffset = {
         x: 0,
@@ -424,6 +619,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
       st.liveOffset = nextOff;
       onAnchorOffsetChange(nextOff);
       setSnapPreviewEdge(null);
+      emitStepDiagIfChanged(null);
     }
   };
 
@@ -433,6 +629,9 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     const wasDragging = st.moved;
     const pendingSnap = snapPreviewEdge;
     const finalOffset = st.liveOffset;
+    const startedEdge = st.startedEdge;
+    const movedEnough = st.movedEnough;
+    const undockedInDrag = st.undockedInDrag;
     dragStartRef.current = null;
     if (windowRef.current?.hasPointerCapture(e.pointerId)) {
       try {
@@ -442,6 +641,10 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
       }
     }
     if (!wasDragging) return;
+    onDragDiag?.(
+      "end",
+      `started_edge=${startedEdge} moved_enough=${movedEnough} snap_preview=${pendingSnap ?? "none"} undocked_in_drag=${undockedInDrag}`,
+    );
     setIsDragging(false);
     setSnapPreviewEdge(null);
     onDragStateChange?.(false);
@@ -861,16 +1064,19 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
         style={windowMotionStyle}
         className="group/win absolute z-40"
       >
-        {/* Hidden-at-rest Top Drag Handle (fades in when hovering top rim of window — works in Floating & Docked!) */}
+        {/* Full-width Top Drag Handle hit strip (covers entire top rim so fast upward sweeps always stay inside hit area) */}
         <div
-          onMouseEnter={() => setDragHandleHovered(true)}
+          onMouseEnter={() => {
+            setDragHandleHovered(true);
+            handleWindowEnter();
+          }}
           onMouseLeave={() => setDragHandleHovered(false)}
           onPointerDown={onDragPointerDown}
           data-drag-handle="true"
-          className={`absolute -top-6 left-1/2 z-50 flex h-7 -translate-x-1/2 items-end justify-center pb-1 ${
+          data-atp-hit="drag-handle"
+          className={`absolute inset-x-0 -top-6 z-50 flex h-7 items-end justify-center pb-1 ${
             isDragging ? "cursor-grabbing" : "cursor-grab"
           }`}
-          style={{ width: "min(220px, 75%)" }}
         >
           <div
             className={`flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap backdrop-blur-md transition-all duration-150 ${

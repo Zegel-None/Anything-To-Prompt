@@ -59,6 +59,12 @@ pub const SIDE_DOCK_HEIGHT_RATIO: f64 = 0.84;
 pub const EDGE_SNAP_THRESHOLD_PX: i32 = 28;
 /// Inward pull distance (physical px) from a docked edge to release dock back to free floating.
 pub const UNDOCK_PULL_THRESHOLD_PX: i32 = 50;
+/// Outer tolerance margin (DIP) around the union bounding box of active hit rects so fast mouse
+/// sweeps toward the top drag handle never trigger premature `cursor-left` retraction.
+pub const STAGE_UNION_LEAVE_MARGIN_DIP: i32 = 24;
+/// Minimum continuous time (ms) the cursor must remain outside `union + margin` before the 60Hz
+/// poller emits `cursor-left` to the WebView (matches acceptance criterion >= 250ms).
+pub const STAGE_CURSOR_LEAVE_CONFIRM_MS: u64 = 260;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,6 +157,8 @@ pub struct MonitorMetricsDip {
 
 static FULL_STAGE_BAR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STAGE_HIT_RECTS: Mutex<Vec<HitRectDip>> = Mutex::new(Vec::new());
+static LAST_HIT_RECTS_LOG_SUMMARY: Mutex<(usize, Option<HitRectDip>)> =
+    Mutex::new((usize::MAX, None));
 static STAGE_POLLER_STARTED: AtomicBool = AtomicBool::new(false);
 /// Shared atomic click-through state across `init_full_stage_bar_window`, `focus_bar_window_foreground`,
 /// and `start_stage_hit_poller` so OS `set_ignore_cursor_events` can never desync from the 60Hz poller.
@@ -190,9 +198,146 @@ pub fn set_stage_ignore_cursor(bar_win: &WebviewWindow, ignore: bool) {
     }
 }
 
+/// Computes the union bounding box (DIP) of all non-empty hit rects.
+pub fn compute_hit_rects_union_dip(rects: &[HitRectDip]) -> Option<HitRectDip> {
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_r = i32::MIN;
+    let mut max_b = i32::MIN;
+    let mut any = false;
+    for r in rects {
+        if r.w <= 0 || r.h <= 0 {
+            continue;
+        }
+        any = true;
+        min_x = min_x.min(r.x);
+        min_y = min_y.min(r.y);
+        max_r = max_r.max(r.x.saturating_add(r.w));
+        max_b = max_b.max(r.y.saturating_add(r.h));
+    }
+    if !any || max_r <= min_x || max_b <= min_y {
+        return None;
+    }
+    Some(HitRectDip {
+        x: min_x,
+        y: min_y,
+        w: max_r - min_x,
+        h: max_b - min_y,
+    })
+}
+
+/// Returns whether a DIP point lies within `rect` expanded by `margin` DIP on all sides.
+pub fn is_dip_point_in_rect_with_margin(
+    dip_x: i32,
+    dip_y: i32,
+    rect: HitRectDip,
+    margin: i32,
+) -> bool {
+    let m = margin.max(0);
+    dip_x >= rect.x.saturating_sub(m)
+        && dip_x <= rect.x.saturating_add(rect.w).saturating_add(m)
+        && dip_y >= rect.y.saturating_sub(m)
+        && dip_y <= rect.y.saturating_add(rect.h).saturating_add(m)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageLeaveEvent {
+    None,
+    CursorLeft { outside_ms: u64 },
+    CursorEntered,
+}
+
+/// Debounced leave/re-entry tracker for the 60Hz stage cursor poller.
+/// Prevents single-frame or fast-sweep exits from retracting hover-expanded sidebars by requiring
+/// continuous time `>= confirm_ms` outside the union bounding box (+ margin).
+#[derive(Debug, Clone, Copy)]
+pub struct StagePollerLeaveTracker {
+    was_inside_union: bool,
+    outside_since_ms: Option<u64>,
+    leave_notified: bool,
+}
+
+impl StagePollerLeaveTracker {
+    pub fn new() -> Self {
+        Self {
+            was_inside_union: false,
+            outside_since_ms: None,
+            leave_notified: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.was_inside_union = false;
+        self.outside_since_ms = None;
+        self.leave_notified = false;
+    }
+
+    pub fn step(
+        &mut self,
+        inside_union_margin: bool,
+        dragging_capture: bool,
+        now_ms: u64,
+        confirm_ms: u64,
+    ) -> StageLeaveEvent {
+        if dragging_capture {
+            self.outside_since_ms = None;
+            return StageLeaveEvent::None;
+        }
+        if inside_union_margin {
+            let was_notified = self.leave_notified;
+            self.outside_since_ms = None;
+            self.leave_notified = false;
+            self.was_inside_union = true;
+            return if was_notified {
+                StageLeaveEvent::CursorEntered
+            } else {
+                StageLeaveEvent::None
+            };
+        }
+        if !self.was_inside_union {
+            return StageLeaveEvent::None;
+        }
+        let since = *self.outside_since_ms.get_or_insert(now_ms);
+        let elapsed = now_ms.saturating_sub(since);
+        if !self.leave_notified && elapsed >= confirm_ms {
+            self.leave_notified = true;
+            return StageLeaveEvent::CursorLeft { outside_ms: elapsed };
+        }
+        StageLeaveEvent::None
+    }
+}
+
 pub fn set_stage_hit_rects(rects: Vec<HitRectDip>) {
+    let count = rects.len();
+    let union = compute_hit_rects_union_dip(&rects);
     if let Ok(mut guard) = STAGE_HIT_RECTS.lock() {
         *guard = rects;
+    }
+    let summary = (count, union);
+    let changed = LAST_HIT_RECTS_LOG_SUMMARY
+        .lock()
+        .map(|mut prev| {
+            if *prev != summary {
+                *prev = summary;
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(true);
+    if changed {
+        if let Some(u) = union {
+            log::info!(
+                "[HIT] bar_set_hit_rects count={} union=({},{} {}x{})",
+                count,
+                u.x,
+                u.y,
+                u.w,
+                u.h
+            );
+        } else {
+            log::info!("[HIT] bar_set_hit_rects count={} union=none", count);
+        }
     }
 }
 
@@ -216,6 +361,9 @@ pub fn has_stage_hit_rects() -> bool {
 pub fn invalidate_stage_hit_rects() {
     if let Ok(mut guard) = STAGE_HIT_RECTS.lock() {
         guard.clear();
+    }
+    if let Ok(mut prev) = LAST_HIT_RECTS_LOG_SUMMARY.lock() {
+        *prev = (0, None);
     }
 }
 
@@ -247,25 +395,68 @@ fn notify_full_stage_resynced() {
     }
 }
 
-/// Non-blocking hit-test safe to call from `WH_MOUSE_LL` hook and 60Hz cursor poller.
-pub fn is_point_in_stage_hit_rects(hwnd: HWND, pt: POINT) -> bool {
-    let Ok(guard) = STAGE_HIT_RECTS.try_lock() else {
-        return false;
+#[derive(Debug, Clone, Copy)]
+struct StageHitSample {
+    count: usize,
+    hit_any: bool,
+    hit_union_margin: bool,
+    dip_x: i32,
+    dip_y: i32,
+    union: Option<HitRectDip>,
+}
+
+fn sample_stage_hit_rects(hwnd: HWND, pt: POINT, margin_dip: i32) -> StageHitSample {
+    let empty = StageHitSample {
+        count: 0,
+        hit_any: false,
+        hit_union_margin: false,
+        dip_x: 0,
+        dip_y: 0,
+        union: None,
     };
-    if guard.is_empty() {
-        return false;
-    }
+    let Ok(guard) = STAGE_HIT_RECTS.try_lock() else {
+        return empty;
+    };
+    let count = guard.len();
     let mut win_rect = RECT::default();
     let ok = unsafe { GetWindowRect(hwnd, &mut win_rect).is_ok() };
     if !ok {
-        return false;
+        return StageHitSample { count, ..empty };
     }
     let scale = dpi_scale_for_hwnd(hwnd).max(0.5);
     let dip_x = ((pt.x - win_rect.left) as f64 / scale).round() as i32;
     let dip_y = ((pt.y - win_rect.top) as f64 / scale).round() as i32;
-    guard.iter().any(|r| {
+    if guard.is_empty() {
+        return StageHitSample {
+            count: 0,
+            hit_any: false,
+            hit_union_margin: false,
+            dip_x,
+            dip_y,
+            union: None,
+        };
+    }
+    let hit_any = guard.iter().any(|r| {
         dip_x >= r.x && dip_x <= r.x + r.w && dip_y >= r.y && dip_y <= r.y + r.h
-    })
+    });
+    let union = compute_hit_rects_union_dip(&guard);
+    let hit_union_margin = hit_any
+        || union
+            .map(|u| is_dip_point_in_rect_with_margin(dip_x, dip_y, u, margin_dip))
+            .unwrap_or(false);
+    StageHitSample {
+        count,
+        hit_any,
+        hit_union_margin,
+        dip_x,
+        dip_y,
+        union,
+    }
+}
+
+/// Non-blocking hit-test safe to call from `WH_MOUSE_LL` hook and 60Hz cursor poller.
+pub fn is_point_in_stage_hit_rects(hwnd: HWND, pt: POINT) -> bool {
+    sample_stage_hit_rects(hwnd, pt, 0).hit_any
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -991,6 +1182,12 @@ pub fn begin_bar_drag(bar_win: &WebviewWindow) -> bool {
                 moved_enough: false,
             });
         }
+        log::info!(
+            "[DRAG] begin_bar_drag started_edge={:?} moved_enough=false snap_preview=None undocked_in_drag=false pt=({},{})",
+            started_edge,
+            pt.x,
+            pt.y
+        );
         true
     }
 }
@@ -1007,6 +1204,7 @@ pub fn step_bar_drag(bar_win: &WebviewWindow) -> DragStepResult {
     let Some(mut sess) = BAR_DRAG_SESSION.lock().ok().and_then(|g| *g) else {
         return empty;
     };
+    let prev_state = (sess.moved_enough, sess.snap_preview, sess.undocked_in_drag);
     unsafe {
         let mut cur = POINT::default();
         if GetCursorPos(&mut cur).is_err() {
@@ -1047,7 +1245,15 @@ pub fn step_bar_drag(bar_win: &WebviewWindow) -> DragStepResult {
         };
         let work_bounds = query_monitor_work_bounds_at(cur);
         let (ml, mt, mr, mb) = work_bounds;
-        let mut snap_preview = detect_snap_edge_for_cursor(cur, work_bounds, sess.moved_enough);
+        // When sliding a side-docked vertical sidebar along its side edge (not yet pulled inward
+        // to undock), exclude Top/Bottom magnetic snap so reaching for or dragging the top handle
+        // never accidentally re-docks to the top edge.
+        let allow_edge_snap = !sess.started_edge.is_side() || sess.undocked_in_drag;
+        let mut snap_preview = if allow_edge_snap {
+            detect_snap_edge_for_cursor_oriented(cur, work_bounds, sess.moved_enough, is_vert)
+        } else {
+            DockEdge::None
+        };
 
         // Allow free movement of the visible panel across the entire monitor:
         let min_x = ml - panel_off_x - panel_w + 120.min(panel_w);
@@ -1104,6 +1310,18 @@ pub fn step_bar_drag(bar_win: &WebviewWindow) -> DragStepResult {
         if let Ok(mut guard) = BAR_DRAG_SESSION.lock() {
             *guard = Some(sess);
         }
+        let next_state = (sess.moved_enough, sess.snap_preview, sess.undocked_in_drag);
+        if next_state != prev_state {
+            log::info!(
+                "[DRAG] step_bar_drag started_edge={:?} moved_enough={} snap_preview={:?} undocked_in_drag={} pt=({},{})",
+                sess.started_edge,
+                sess.moved_enough,
+                sess.snap_preview,
+                sess.undocked_in_drag,
+                cur.x,
+                cur.y
+            );
+        }
         DragStepResult {
             moved: true,
             snap_preview,
@@ -1118,11 +1336,21 @@ pub fn end_bar_drag() -> DragEndResult {
         .ok()
         .and_then(|mut g| g.take());
     let Some(s) = sess else {
+        log::info!(
+            "[DRAG] end_bar_drag started_edge=None moved_enough=false snap_preview=None undocked_in_drag=false (no active session)"
+        );
         return DragEndResult {
             snapped_edge: DockEdge::None,
             undocked: false,
         };
     };
+    log::info!(
+        "[DRAG] end_bar_drag started_edge={:?} moved_enough={} snap_preview={:?} undocked_in_drag={}",
+        s.started_edge,
+        s.moved_enough,
+        s.snap_preview,
+        s.undocked_in_drag
+    );
     DragEndResult {
         snapped_edge: s.snap_preview,
         undocked: s.undocked_in_drag && !s.snap_preview.is_docked(),
@@ -1817,7 +2045,9 @@ pub fn start_stage_hit_poller(app: AppHandle) {
     std::thread::Builder::new()
         .name("atp-stage-hit-poller".into())
         .spawn(move || {
+            let epoch = std::time::Instant::now();
             let mut was_inside = false;
+            let mut leave_tracker = StagePollerLeaveTracker::new();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(16));
                 let Some(bar_win) = app.get_webview_window("bar") else {
@@ -1838,19 +2068,79 @@ pub fn start_stage_hit_poller(app: AppHandle) {
                         visible = IsWindowVisible(hwnd).as_bool();
                     }
                 }
-                let inside = visible && is_point_in_stage_hit_rects(hwnd, pt);
+                let sample = if visible {
+                    sample_stage_hit_rects(hwnd, pt, STAGE_UNION_LEAVE_MARGIN_DIP)
+                } else {
+                    StageHitSample {
+                        count: 0,
+                        hit_any: false,
+                        hit_union_margin: false,
+                        dip_x: 0,
+                        dip_y: 0,
+                        union: None,
+                    }
+                };
+                let inside = visible && sample.hit_any;
                 let currently_ignoring = STAGE_IGNORING_CURSOR.load(Ordering::Acquire);
                 // Keep pointer capture alive ONLY while dragging/resizing an interactive bar element (`was_inside && lbtn_down`)!
-                let should_ignore = if !currently_ignoring && was_inside && lbtn_down {
-                    false
-                } else {
-                    !inside
-                };
+                let dragging_capture = !currently_ignoring && was_inside && lbtn_down;
+                let should_ignore = if dragging_capture { false } else { !inside };
                 if should_ignore != currently_ignoring {
                     set_stage_ignore_cursor(&bar_win, should_ignore);
                 }
-                if was_inside && !inside && should_ignore {
-                    push_bar_lifecycle(&bar_win, "cursor-left", serde_json::Value::Null);
+                if !visible || sample.count == 0 {
+                    leave_tracker.reset();
+                } else {
+                    let now_ms = epoch.elapsed().as_millis() as u64;
+                    match leave_tracker.step(
+                        sample.hit_union_margin,
+                        dragging_capture,
+                        now_ms,
+                        STAGE_CURSOR_LEAVE_CONFIRM_MS,
+                    ) {
+                        StageLeaveEvent::CursorLeft { outside_ms } => {
+                            let union_desc = sample
+                                .union
+                                .map(|u| format!("({},{} {}x{})", u.x, u.y, u.w, u.h))
+                                .unwrap_or_else(|| "none".to_string());
+                            log::info!(
+                                "[STAGE] push cursor-left pt=({},{}) dip=({},{}) hit_rects={} hit_any={} union_hit={} union={} outside_ms={}",
+                                pt.x,
+                                pt.y,
+                                sample.dip_x,
+                                sample.dip_y,
+                                sample.count,
+                                sample.hit_any,
+                                sample.hit_union_margin,
+                                union_desc,
+                                outside_ms
+                            );
+                            push_bar_lifecycle(
+                                &bar_win,
+                                "cursor-left",
+                                serde_json::json!({
+                                    "outsideMs": outside_ms,
+                                    "hitRects": sample.count,
+                                    "dipX": sample.dip_x,
+                                    "dipY": sample.dip_y,
+                                }),
+                            );
+                        }
+                        StageLeaveEvent::CursorEntered => {
+                            log::info!(
+                                "[STAGE] push cursor-entered pt=({},{}) dip=({},{}) hit_rects={} hit_any={} union_hit={}",
+                                pt.x,
+                                pt.y,
+                                sample.dip_x,
+                                sample.dip_y,
+                                sample.count,
+                                sample.hit_any,
+                                sample.hit_union_margin
+                            );
+                            push_bar_lifecycle(&bar_win, "cursor-entered", serde_json::Value::Null);
+                        }
+                        StageLeaveEvent::None => {}
+                    }
                 }
                 if !lbtn_down || inside {
                     was_inside = inside;
@@ -3182,5 +3472,76 @@ mod tests {
         let preserved = clean_full_stage_style_preserving_visible(old_style, tao_attempt, true);
         assert_ne!(preserved & WS_VISIBLE.0, 0);
         assert_eq!(preserved & WS_CAPTION.0, 0);
+    }
+
+    #[test]
+    fn hit_rects_union_and_margin_containment() {
+        let rects = vec![
+            HitRectDip { x: 1520, y: 120, w: 388, h: 720 },
+            HitRectDip { x: 1520, y: 94, w: 388, h: 32 },
+            HitRectDip { x: 1902, y: 360, w: 18, h: 280 },
+        ];
+        let union = compute_hit_rects_union_dip(&rects).expect("union bbox");
+        assert_eq!(
+            union,
+            HitRectDip {
+                x: 1520,
+                y: 94,
+                w: 400,
+                h: 746,
+            }
+        );
+        // Overshooting top drag handle by 18dip stays within 24dip margin
+        assert!(is_dip_point_in_rect_with_margin(1700, 76, union, STAGE_UNION_LEAVE_MARGIN_DIP));
+        // Moving far left onto desktop exits union + 24dip margin
+        assert!(!is_dip_point_in_rect_with_margin(1480, 300, union, STAGE_UNION_LEAVE_MARGIN_DIP));
+        assert_eq!(compute_hit_rects_union_dip(&[]), None);
+    }
+
+    #[test]
+    fn stage_poller_leave_tracker_requires_continuous_outside_and_resets_on_reentry() {
+        let mut tracker = StagePollerLeaveTracker::new();
+        // Enter union
+        assert_eq!(
+            tracker.step(true, false, 1000, STAGE_CURSOR_LEAVE_CONFIRM_MS),
+            StageLeaveEvent::None
+        );
+        // Brief 120ms exit (fast mouse sweep) must NOT emit CursorLeft
+        assert_eq!(
+            tracker.step(false, false, 1016, STAGE_CURSOR_LEAVE_CONFIRM_MS),
+            StageLeaveEvent::None
+        );
+        assert_eq!(
+            tracker.step(false, false, 1136, STAGE_CURSOR_LEAVE_CONFIRM_MS),
+            StageLeaveEvent::None
+        );
+        // Re-entering resets the outside timer cleanly
+        assert_eq!(
+            tracker.step(true, false, 1152, STAGE_CURSOR_LEAVE_CONFIRM_MS),
+            StageLeaveEvent::None
+        );
+        // Continuous outside >= 260ms emits CursorLeft once
+        assert_eq!(
+            tracker.step(false, false, 1200, STAGE_CURSOR_LEAVE_CONFIRM_MS),
+            StageLeaveEvent::None
+        );
+        assert_eq!(
+            tracker.step(false, false, 1440, STAGE_CURSOR_LEAVE_CONFIRM_MS),
+            StageLeaveEvent::None
+        );
+        assert_eq!(
+            tracker.step(false, false, 1460, STAGE_CURSOR_LEAVE_CONFIRM_MS),
+            StageLeaveEvent::CursorLeft { outside_ms: 260 }
+        );
+        // Subsequent ticks while still outside do not spam CursorLeft
+        assert_eq!(
+            tracker.step(false, false, 1600, STAGE_CURSOR_LEAVE_CONFIRM_MS),
+            StageLeaveEvent::None
+        );
+        // Re-entering after CursorLeft emits CursorEntered so frontend cancels any fallback timer
+        assert_eq!(
+            tracker.step(true, false, 1650, STAGE_CURSOR_LEAVE_CONFIRM_MS),
+            StageLeaveEvent::CursorEntered
+        );
     }
 }

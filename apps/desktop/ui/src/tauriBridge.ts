@@ -669,11 +669,35 @@ export async function setBarVisibilityState(
   visible: boolean,
   pinned: boolean,
   seq?: number,
+  reason?: string,
 ): Promise<void> {
   await invokeTauri("bar_set_visibility_state", {
     visible,
     pinned,
     seq: typeof seq === "number" ? seq : null,
+    reason: reason ?? null,
+  });
+}
+
+export async function reportBarDiagnostic(
+  kind: "drag-diag" | "vis-diag" | "diag",
+  detail: string,
+): Promise<void> {
+  await invokeTauri("bar_report", {
+    payload: {
+      kind,
+      width: 0,
+      target_height: 0,
+      shapes: [],
+      expanded: false,
+      popup_open: false,
+      modal: false,
+      composer_focused: false,
+      capsule_count: 0,
+      after_insert: false,
+      sw_entity_keys: null,
+      detail,
+    },
   });
 }
 

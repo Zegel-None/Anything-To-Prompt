@@ -553,6 +553,14 @@ fn bar_report(app: AppHandle, payload: BarReportPayload) {
             log::info!("[WEBVIEW-DIAG] {}", payload.detail);
         }
 
+        "drag-diag" => {
+            log::info!("[DRAG-UI] {}", payload.detail);
+        }
+
+        "vis-diag" => {
+            log::info!("[VIS-UI] {}", payload.detail);
+        }
+
         "capsule_rejected" => {
             if !payload.detail.trim().is_empty() {
                 pick::self_heal::record_user_rejection(Some(&app), payload.detail.trim());
@@ -1114,13 +1122,15 @@ fn bar_set_visibility_state(
     visible: bool,
     pinned: Option<bool>,
     seq: Option<u64>,
+    reason: Option<String>,
 ) {
     if let Some(shared) = app.try_state::<AppShared>() {
         if !shared.hook_shared.accept_frontend_vis_seq(seq) {
             log::debug!(
-                "[VIS] ignoring stale bar_set_visibility_state visible={} seq={:?}",
+                "[VIS] ignoring stale bar_set_visibility_state visible={} seq={:?} reason={:?}",
                 visible,
-                seq
+                seq,
+                reason
             );
             return;
         }
@@ -1137,12 +1147,14 @@ fn bar_set_visibility_state(
             shared.hook_shared.set_bar_pinned(p);
         }
         let now_pin = shared.hook_shared.is_bar_pinned();
-        if prev_vis != visible || prev_pin != now_pin {
+        let reason_label = reason.as_deref().unwrap_or("unspecified");
+        if prev_vis != visible || prev_pin != now_pin || reason.is_some() {
             log::info!(
-                "[VIS] bar_set_visibility_state visible={} pinned={} seq={:?}",
+                "[VIS] bar_set_visibility_state visible={} pinned={} seq={:?} reason={}",
                 visible,
                 now_pin,
-                seq
+                seq,
+                reason_label
             );
         }
         if let Ok(mut sm) = shared.state_machine.lock() {

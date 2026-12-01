@@ -49,6 +49,7 @@ import {
   loadHarnessSessionState,
   pickWorkspaceFolder,
   registerHarnessWorkspace,
+  reportBarDiagnostic,
   saveHarnessProfile,
   sendHarnessPrompt,
   setActiveHarness,
@@ -274,6 +275,7 @@ export function DesktopBarApp() {
   const lastHitSignatureRef = useRef<string>("__init__");
   const pickSeqRef = useRef<number>(1);
   const leaveFallbackTimerRef = useRef<number | undefined>(undefined);
+  const lastVisReasonRef = useRef<string>("init");
   // The bar boots before any catalog exists, so its session slot starts as `__new__`. Without this
   // marker it would stay there forever while the panel highlighted the newest conversation, and the
   // first send would land in a session the user never picked.
@@ -369,13 +371,33 @@ export function DesktopBarApp() {
       });
     });
 
-    const rects = collectActiveHitRectsFromSpecs(specs, expandedRef.current);
+    const rects = collectActiveHitRectsFromSpecs(specs, expandedRef.current, {
+      dockEdge: edgeRef.current,
+      stageWidth: window.innerWidth,
+      stageHeight: window.innerHeight,
+    });
     const decision = shouldPushHitRects(rects, lastHitSignatureRef.current);
     if (decision.push) {
       lastHitSignatureRef.current = decision.nextSignature;
       void setBarHitRects(rects);
     }
   }, [tauriMode]);
+
+  const collapseBar = useCallback(
+    (reason: string, opts?: { unpin?: boolean }) => {
+      if (leaveFallbackTimerRef.current) {
+        window.clearTimeout(leaveFallbackTimerRef.current);
+        leaveFallbackTimerRef.current = undefined;
+      }
+      lastVisReasonRef.current = reason;
+      if (opts?.unpin) {
+        setPinned(false);
+      }
+      setLockedOpen(false);
+      setExpanded(false);
+    },
+    [],
+  );
 
   // Sync bar visibility AND pinned state back to Rust with a monotonic sequence number so Ctrl hook,
   // OutsideClick guard & Z-order topmost guard stay 100% in sync (never clobbered by slow earlier IPC).
@@ -389,7 +411,12 @@ export function DesktopBarApp() {
     }
     if (!tauriMode) return;
     visSyncSeqRef.current += 1;
-    void setBarVisibilityState(expanded, pinned, visSyncSeqRef.current);
+    void setBarVisibilityState(
+      expanded,
+      pinned,
+      visSyncSeqRef.current,
+      lastVisReasonRef.current,
+    );
     reportHitRectsNow();
   }, [expanded, pinned, reportHitRectsNow, tauriMode]);
 
@@ -672,6 +699,7 @@ export function DesktopBarApp() {
             leaveFallbackTimerRef.current = undefined;
           }
           // ALWAYS open, lock open & bring to foreground (never toggle closed on Double-Ctrl!)
+          lastVisReasonRef.current = "double-ctrl";
           setExpanded(true);
           setLockedOpen(true);
           focusComposerSoon();
@@ -684,6 +712,9 @@ export function DesktopBarApp() {
           }
           setExpanded((prev) => {
             const next = !prev;
+            lastVisReasonRef.current = next
+              ? "tray-toggle-open"
+              : "tray-toggle-close";
             setLockedOpen(next);
             if (next) focusComposerSoon();
             return next;
@@ -693,8 +724,14 @@ export function DesktopBarApp() {
         case "single-ctrl":
         case "outside-click": {
           if (pinnedRef.current || draggingRef.current) return;
-          setLockedOpen(false);
-          setExpanded(false);
+          collapseBar(action);
+          break;
+        }
+        case "cursor-entered": {
+          if (leaveFallbackTimerRef.current) {
+            window.clearTimeout(leaveFallbackTimerRef.current);
+            leaveFallbackTimerRef.current = undefined;
+          }
           break;
         }
         case "cursor-left": {
@@ -709,6 +746,13 @@ export function DesktopBarApp() {
           ) {
             return;
           }
+          const payload = rawPayload as { outsideMs?: number } | undefined;
+          const alreadyOutsideMs =
+            typeof payload?.outsideMs === "number" ? payload.outsideMs : 0;
+          const remainingMs = Math.max(
+            140,
+            DEFAULT_MOTION_PARAMS.leaveRetractDelayMs - alreadyOutsideMs,
+          );
           if (leaveFallbackTimerRef.current) {
             window.clearTimeout(leaveFallbackTimerRef.current);
           }
@@ -722,9 +766,9 @@ export function DesktopBarApp() {
               !interactingRef.current &&
               !draggingRef.current
             ) {
-              setExpanded(false);
+              collapseBar("cursor-left-timer");
             }
-          }, DEFAULT_MOTION_PARAMS.leaveRetractDelayMs);
+          }, remainingMs);
           break;
         }
         case "pick-captured": {
@@ -744,6 +788,7 @@ export function DesktopBarApp() {
             promptText: payload.promptText,
           };
           setPicks((prev) => [...prev, item]);
+          lastVisReasonRef.current = "pick-captured";
           setExpanded(true);
           setLockedOpen(true);
           focusComposerSoon();
@@ -759,6 +804,7 @@ export function DesktopBarApp() {
           setOrientation(resolved.orientation);
           setEdge(resolved.edge);
           setAnchorOffset(resolved.anchorOffset);
+          lastVisReasonRef.current = `dock-edge:${resolved.edge}`;
           setExpanded(true);
           setLockedOpen(true);
           break;
@@ -775,6 +821,7 @@ export function DesktopBarApp() {
           setOrientation(resolved.orientation);
           setEdge(resolved.edge);
           setAnchorOffset(resolved.anchorOffset);
+          lastVisReasonRef.current = `vertical-mode:${resolved.orientation}`;
           setExpanded(true);
           setLockedOpen(true);
           break;
@@ -875,7 +922,7 @@ export function DesktopBarApp() {
       }
       unsubs.forEach((u) => u());
     };
-  }, [focusComposerSoon, reportHitRectsNow, tauriMode]);
+  }, [collapseBar, focusComposerSoon, reportHitRectsNow, tauriMode]);
 
   useEffect(() => {
     if (!tauriMode) return;
@@ -942,12 +989,11 @@ export function DesktopBarApp() {
       }
       if (pinnedRef.current || interactingRef.current || !expandedRef.current)
         return;
-      setLockedOpen(false);
-      setExpanded(false);
+      collapseBar("escape-key");
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [workspaceModalOpen]);
+  }, [collapseBar, workspaceModalOpen]);
 
   // Handlers
   const handleExpand = useCallback(
@@ -961,6 +1007,7 @@ export function DesktopBarApp() {
         expandedRef.current,
         lockedOpenRef.current,
       );
+      lastVisReasonRef.current = `expand:${reason}`;
       setExpanded(true);
       setLockedOpen(nextLocked);
       if (reason !== "hover-edge" && reason !== "hover-bar") {
@@ -970,16 +1017,25 @@ export function DesktopBarApp() {
     [focusComposerSoon],
   );
 
-  const handleRetract = useCallback((reason: TriggerReason) => {
-    if (
-      (reason === "leave-retract" || reason === "blur-dismiss") &&
-      (pinnedRef.current || lockedOpenRef.current || draggingRef.current)
-    ) {
-      return;
+  const handleRetract = useCallback(
+    (reason: TriggerReason) => {
+      if (
+        (reason === "leave-retract" || reason === "blur-dismiss") &&
+        (pinnedRef.current || lockedOpenRef.current || draggingRef.current)
+      ) {
+        return;
+      }
+      if (pinnedRef.current) return;
+      collapseBar(reason);
+    },
+    [collapseBar],
+  );
+
+  const handleWindowEnter = useCallback(() => {
+    if (leaveFallbackTimerRef.current) {
+      window.clearTimeout(leaveFallbackTimerRef.current);
+      leaveFallbackTimerRef.current = undefined;
     }
-    if (pinnedRef.current) return;
-    setLockedOpen(false);
-    setExpanded(false);
   }, []);
 
   const handleTogglePin = useCallback(() => {
@@ -989,6 +1045,7 @@ export function DesktopBarApp() {
     }
     setPinned((prev) => {
       const next = !prev;
+      lastVisReasonRef.current = next ? "pin-on" : "pin-off";
       if (next) {
         setExpanded(true);
         setLockedOpen(true);
@@ -1016,6 +1073,14 @@ export function DesktopBarApp() {
     }
   }, []);
 
+  const handleDragDiag = useCallback(
+    (phase: "begin" | "step" | "end", detail: string) => {
+      if (!tauriMode) return;
+      void reportBarDiagnostic("drag-diag", `${phase} ${detail}`);
+    },
+    [tauriMode],
+  );
+
   const handleDockEdgeChange = useCallback(
     (nextEdge: DockEdge, nextOffset?: AnchorOffset) => {
       if (leaveFallbackTimerRef.current) {
@@ -1035,6 +1100,7 @@ export function DesktopBarApp() {
         });
       }
       // Stay smoothly expanded & locked open — never flash or auto-hide after docking!
+      lastVisReasonRef.current = `dock-edge-change:${valid}`;
       setExpanded(true);
       setLockedOpen(true);
     },
@@ -1054,6 +1120,7 @@ export function DesktopBarApp() {
     setOrientation(resolved.orientation);
     setEdge(resolved.edge);
     setAnchorOffset(resolved.anchorOffset);
+    lastVisReasonRef.current = `switch-orientation:${resolved.orientation}`;
     setExpanded(true);
     setLockedOpen(true);
     lastHitSignatureRef.current = "__force_resync__";
@@ -1430,8 +1497,7 @@ export function DesktopBarApp() {
               !pinnedRef.current &&
               !draggingRef.current
             ) {
-              setLockedOpen(false);
-              setExpanded(false);
+              collapseBar("stage-outside-click");
             }
             return;
           }
@@ -1442,8 +1508,7 @@ export function DesktopBarApp() {
             !pinnedRef.current &&
             !draggingRef.current
           ) {
-            setLockedOpen(false);
-            setExpanded(false);
+            collapseBar("stage-outside-click");
           }
         }}
         className="relative h-screen w-screen overflow-hidden bg-transparent select-none"
@@ -1464,8 +1529,10 @@ export function DesktopBarApp() {
           motion={motionParams}
           onExpand={handleExpand}
           onRetract={handleRetract}
+          onWindowEnter={handleWindowEnter}
           onLockOpen={handleLockOpen}
           onDragStateChange={handleDragStateChange}
+          onDragDiag={handleDragDiag}
           onWidthChange={handleWidthChange}
           onAnchorOffsetChange={setAnchorOffset}
           onDockEdgeChange={handleDockEdgeChange}
@@ -1548,9 +1615,7 @@ export function DesktopBarApp() {
               onSwitchOrientation={handleSwitchOrientation}
               onClearThread={handleClearThread}
               onDismiss={() => {
-                setPinned(false);
-                setLockedOpen(false);
-                setExpanded(false);
+                collapseBar("dismiss-button", { unpin: true });
               }}
               onInteractChange={setInteracting}
               verticalHeightClass="h-[min(540px,calc(100vh-40px))]"

@@ -174,7 +174,10 @@ export function resolveNextLockedOpenOnExpand(
   return false;
 }
 
-export const HIT_RECT_SYNC_DELAYS_MS = [36, 96, 175, 270, 390] as const;
+export const HIT_RECT_SYNC_DELAYS_MS = [24, 72, 140, 220, 320, 440] as const;
+export const STAGE_UNION_LEAVE_MARGIN_PX = 24;
+export const REHOVER_COOLDOWN_AFTER_RETRACT_MS = 450;
+export const DRAG_MOVED_ENOUGH_PX = 14;
 
 export interface RawHitElementSpec {
   kind?: string;
@@ -187,38 +190,169 @@ export interface RawHitElementSpec {
   height: number;
 }
 
+export interface HitRectCollectOptions {
+  dockEdge?: DockEdge;
+  stageWidth?: number;
+  stageHeight?: number;
+}
+
+/**
+ * Computes the union bounding box (DIP) across all non-empty hit rects.
+ */
+export function computeUnionHitRect(rects: HitRectDip[]): HitRectDip | null {
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxR = Number.NEGATIVE_INFINITY;
+  let maxB = Number.NEGATIVE_INFINITY;
+  let any = false;
+  for (const r of rects) {
+    if (r.w <= 0 || r.h <= 0) continue;
+    any = true;
+    minX = Math.min(minX, r.x);
+    minY = Math.min(minY, r.y);
+    maxR = Math.max(maxR, r.x + r.w);
+    maxB = Math.max(maxB, r.y + r.h);
+  }
+  if (!any || maxR <= minX || maxB <= minY) return null;
+  return {
+    x: minX,
+    y: minY,
+    w: maxR - minX,
+    h: maxB - minY,
+  };
+}
+
+/**
+ * Checks whether a point lies inside the union bounding box expanded by `marginPx` on all sides.
+ */
+export function isPointInUnionWithMargin(
+  x: number,
+  y: number,
+  union: HitRectDip | null,
+  marginPx = STAGE_UNION_LEAVE_MARGIN_PX,
+): boolean {
+  if (!union) return false;
+  const m = Math.max(0, marginPx);
+  return (
+    x >= union.x - m &&
+    x <= union.x + union.w + m &&
+    y >= union.y - m &&
+    y <= union.y + union.h + m
+  );
+}
+
+/**
+ * Extends an expanded window hit rect across the small `edgeGapPx` seam all the way to the
+ * docked screen border so moving between the screen edge and bar body never leaves a dead gap.
+ */
+export function bridgeWindowRectToDockedEdge(
+  rect: HitRectDip,
+  dockEdge?: DockEdge,
+  stageWidth?: number,
+  stageHeight?: number,
+): HitRectDip {
+  const sw = typeof stageWidth === "number" && stageWidth > 0 ? Math.ceil(stageWidth) : 0;
+  const sh = typeof stageHeight === "number" && stageHeight > 0 ? Math.ceil(stageHeight) : 0;
+  let { x, y, w, h } = rect;
+  if (dockEdge === "left") {
+    const right = x + w;
+    x = 0;
+    w = Math.max(w, right);
+  } else if (dockEdge === "right" && sw > 0 && x < sw) {
+    w = Math.max(w, sw - x);
+  } else if (dockEdge === "top") {
+    const bottom = y + h;
+    y = 0;
+    h = Math.max(h, bottom);
+  } else if (dockEdge === "bottom" && sh > 0 && y < sh) {
+    h = Math.max(h, sh - y);
+  }
+  return { x, y, w, h };
+}
+
 /**
  * Converts live `[data-atp-hit]` element measurements into DIP hit rects while strictly gating
  * on `expanded`:
- * - When `expanded === false`, ONLY `kind === "edge"` (docked handle) is eligible; `"window"` and
- *   `"popup"` rects are immediately dropped even if a CSS retract transition is still running,
- *   guaranteeing `WS_EX_TRANSPARENT=True` across the desktop with zero lag.
- * - When `expanded === true`, `"edge"` is excluded and `"window"` / `"popup"` rects are padded.
+ * - When `expanded === false`, ONLY `kind === "edge"` (docked handle with `pointerEvents !== "none"`)
+ *   is eligible; `"window"`, `"drag-handle"`, and `"popup"` rects are immediately dropped even if a
+ *   CSS retract transition is still running, guaranteeing `WS_EX_TRANSPARENT=True` across the desktop.
+ * - When `expanded === true`, `"window"` (padded & bridged to the docked edge), `"drag-handle"`,
+ *   `"popup"`, and the docked `"edge"` bridge (even while `pointerEvents === "none"` during slide-in)
+ *   are all included so `t=0ms` hover-peek expansion and fast sweeps toward the top drag handle
+ *   never fall into a dead hit-rect gap.
  */
 export function collectActiveHitRectsFromSpecs(
   specs: RawHitElementSpec[],
   expanded: boolean,
+  options?: HitRectCollectOptions,
 ): HitRectDip[] {
   const rects: HitRectDip[] = [];
+  const sw =
+    typeof options?.stageWidth === "number" && options.stageWidth > 0
+      ? Math.ceil(options.stageWidth)
+      : undefined;
+  const sh =
+    typeof options?.stageHeight === "number" && options.stageHeight > 0
+      ? Math.ceil(options.stageHeight)
+      : undefined;
+
   for (const s of specs) {
-    if (s.display === "none" || s.visibility === "hidden" || s.pointerEvents === "none") {
+    if (s.display === "none" || s.visibility === "hidden") {
       continue;
     }
     if (s.width < 2 || s.height < 2) {
       continue;
     }
-    if (!expanded && s.kind !== "edge") {
+    if (!expanded) {
+      if (s.kind !== "edge" || s.pointerEvents === "none") {
+        continue;
+      }
+      rects.push({
+        x: Math.max(0, Math.floor(s.left - 4)),
+        y: Math.max(0, Math.floor(s.top - 4)),
+        w: Math.ceil(s.width + 8),
+        h: Math.ceil(s.height + 8),
+      });
       continue;
     }
-    if (expanded && s.kind === "edge") {
+
+    // Expanded state: keep docked edge strip as a zero-gap bridge during slide-in even when
+    // its CSS `pointerEvents` flipped to `"none"`, while non-edge nodes must remain interactive.
+    if (s.kind !== "edge" && s.pointerEvents === "none") {
       continue;
     }
+
+    // Skip rects that are still completely outside the stage viewport mid-slide
+    if (
+      (sw !== undefined && (s.left >= sw || s.left + s.width <= 0)) ||
+      (sh !== undefined && (s.top >= sh || s.top + s.height <= 0))
+    ) {
+      continue;
+    }
+
     if (s.kind === "window") {
+      const padded: HitRectDip = {
+        x: Math.max(0, Math.floor(s.left - 16)),
+        y: Math.max(0, Math.floor(s.top - 36)),
+        w: Math.ceil(s.width + 32),
+        h: Math.ceil(s.height + 48),
+      };
+      rects.push(
+        bridgeWindowRectToDockedEdge(padded, options?.dockEdge, sw, sh),
+      );
+    } else if (s.kind === "drag-handle") {
       rects.push({
         x: Math.max(0, Math.floor(s.left - 12)),
-        y: Math.max(0, Math.floor(s.top - 28)),
+        y: Math.max(0, Math.floor(s.top - 12)),
         w: Math.ceil(s.width + 24),
-        h: Math.ceil(s.height + 36),
+        h: Math.ceil(s.height + 24),
+      });
+    } else if (s.kind === "edge") {
+      rects.push({
+        x: Math.max(0, Math.floor(s.left - 4)),
+        y: Math.max(0, Math.floor(s.top - 4)),
+        w: Math.ceil(s.width + 8),
+        h: Math.ceil(s.height + 8),
       });
     } else {
       rects.push({
@@ -230,6 +364,88 @@ export function collectActiveHitRectsFromSpecs(
     }
   }
   return rects;
+}
+
+/**
+ * Suppresses immediate re-hover expansion right after a bar retracts while the cursor is still
+ * crossing the edge hotzone, eliminating same-second `[VIS] visible=true/false` flapping.
+ */
+export function shouldSuppressRehoverAfterRetract(
+  nowMs: number,
+  lastRetractAtMs: number,
+  cooldownMs = REHOVER_COOLDOWN_AFTER_RETRACT_MS,
+): boolean {
+  if (lastRetractAtMs <= 0) return false;
+  const elapsed = nowMs - lastRetractAtMs;
+  return elapsed >= 0 && elapsed < cooldownMs;
+}
+
+export interface FloatingSnapInput {
+  clientX: number;
+  clientY: number;
+  stageW: number;
+  workH: number;
+  winLeft: number;
+  winRight: number;
+  winTop: number;
+  winBottom: number;
+  orientation: BarOrientation;
+  gapPx: number;
+  movedDistancePx: number;
+  startedFromDragHandle: boolean;
+  snapMargin?: number;
+}
+
+/**
+ * Computes the magnetic edge-snap candidate while a dragged bar is in floating state.
+ * - Enforces `DRAG_MOVED_ENOUGH_PX` (14px) before snapping.
+ * - For vertical sidebars dragged by the top drag handle (`-top-6`), excludes window-top proximity
+ *   (`winTop <= gapPx + 6`) so grabbing or nudging the top handle never accidentally snaps to Top;
+ *   explicit cursor entry into the top snap band (`clientY <= snapMargin`) is required instead.
+ */
+export function detectFloatingSnapCandidate(
+  input: FloatingSnapInput,
+): DockEdge | null {
+  if (input.movedDistancePx < DRAG_MOVED_ENOUGH_PX) {
+    return null;
+  }
+  const snapMargin = input.snapMargin ?? 24;
+  const {
+    clientX,
+    clientY,
+    stageW,
+    workH,
+    winLeft,
+    winRight,
+    winTop,
+    winBottom,
+    orientation,
+    gapPx,
+    startedFromDragHandle,
+  } = input;
+
+  const allowWindowTopSnap = !(
+    orientation === "vertical" && startedFromDragHandle
+  );
+  if (clientY <= snapMargin || (allowWindowTopSnap && winTop <= gapPx + 6)) {
+    return "top";
+  }
+  if (clientY >= workH - snapMargin || winBottom >= workH - gapPx - 6) {
+    return "bottom";
+  }
+  if (
+    orientation === "vertical" &&
+    (clientX <= snapMargin || winLeft <= gapPx + 6)
+  ) {
+    return "left";
+  }
+  if (
+    orientation === "vertical" &&
+    (clientX >= stageW - snapMargin || winRight >= stageW - gapPx - 6)
+  ) {
+    return "right";
+  }
+  return null;
 }
 
 /**
