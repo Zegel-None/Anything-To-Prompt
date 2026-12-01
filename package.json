@@ -1,6 +1,6 @@
 {
   "name": "anything-to-prompt-workspace",
-  "version": "0.12.8",
+  "version": "0.12.9",
   "private": true,
   "description": "面向 Windows 11 的桌面万物直通 AI Prompt 悬浮条与四家官方品牌停靠动效工作台",
   "scripts": {

@@ -476,10 +476,17 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
     let mut local_projects: Vec<CodexProjectDef> = Vec::new();
     let mut thread_proj_assign: HashMap<String, String> = HashMap::new();
     let mut projectless_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut has_desktop_global_state = false;
 
     let gs_path = codex_dir.join(".codex-global-state.json");
     if let Ok(raw_gs) = fs::read_to_string(&gs_path) {
         if let Ok(gs) = serde_json::from_str::<serde_json::Value>(&raw_gs) {
+            if gs.get("local-projects").is_some()
+                || gs.get("electron-saved-workspace-roots").is_some()
+                || gs.get("active-workspace-roots").is_some()
+            {
+                has_desktop_global_state = true;
+            }
             let order: Vec<String> = gs
                 .get("project-order")
                 .and_then(|v| v.as_array())
@@ -535,6 +542,26 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
                             name: label,
                             root_paths: roots,
                             root_keys,
+                        });
+                    }
+                }
+            } else if let Some(saved_roots) = gs
+                .get("electron-saved-workspace-roots")
+                .or_else(|| gs.get("active-workspace-roots"))
+                .and_then(|v| v.as_array())
+            {
+                for root_val in saved_roots {
+                    if let Some(raw) = root_val.as_str() {
+                        let cleaned = clean_windows_path(raw);
+                        if cleaned.is_empty() {
+                            continue;
+                        }
+                        let rk = normalize_win_path_key(&cleaned);
+                        local_projects.push(CodexProjectDef {
+                            id: cleaned.clone(),
+                            name: basename_of_path(&cleaned),
+                            root_paths: vec![cleaned],
+                            root_keys: vec![rk],
                         });
                     }
                 }
@@ -629,9 +656,20 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
         }
     }
 
+    log::info!(
+        "[CODEX-CATALOG-DIAG] codex_dir={} gs_exists={} has_desktop_state={} local_projects={} threads={}",
+        codex_dir.display(),
+        gs_path.is_file(),
+        has_desktop_global_state,
+        local_projects.len(),
+        all_threads.len()
+    );
+
     let mut groups: Vec<ExternalWorkspaceGroup> = Vec::new();
-    if !local_projects.is_empty() {
-        // Match Codex Desktop 1:1: show exact `local-projects` first, then `最近` (all recent threads)
+    if has_desktop_global_state {
+        // Match Codex Desktop 1:1 (#10): authoritative `.codex-global-state.json` controls which
+        // workspaces exist — even when empty (user deleted all workspaces), never resurrect old
+        // SQLite `by_cwd` workspaces!
         for proj in &local_projects {
             let mut convs: Vec<ExternalConversation> = Vec::new();
             for (conv, db_pid) in &all_threads {
@@ -711,7 +749,7 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
         });
     }
 
-    if groups.is_empty() {
+    if groups.is_empty() && !has_desktop_global_state {
         let default_dir = dirs::home_dir()
             .unwrap_or_else(|| codex_dir.clone())
             .to_string_lossy()
@@ -724,18 +762,184 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
         });
     }
 
-    remote::merge_custom_workspaces(
-        "codex",
-        ExternalHarnessCatalog {
-            harness: "codex".to_string(),
-            available: exe.is_some() || remote::is_profile_remotely_configured(&profile),
-            exe_path: exe
-                .map(|p| p.to_string_lossy().to_string())
-                .or_else(|| remote::profile_mode_badge(&profile)),
-            groups,
-            error: None,
-        },
-    )
+    let catalog = ExternalHarnessCatalog {
+        harness: "codex".to_string(),
+        available: exe.is_some() || remote::is_profile_remotely_configured(&profile),
+        exe_path: exe
+            .map(|p| p.to_string_lossy().to_string())
+            .or_else(|| remote::profile_mode_badge(&profile)),
+        groups,
+        error: None,
+    };
+    if has_desktop_global_state {
+        catalog
+    } else {
+        remote::merge_custom_workspaces("codex", catalog)
+    }
+}
+
+/// Atomically registers a workspace path into Codex Desktop's `.codex-global-state.json`
+/// (`local-projects`, `project-order`, `electron-saved-workspace-roots`, `active-workspace-roots`)
+/// so workspaces created in ATP appear immediately in Codex Desktop (#10).
+pub fn register_codex_workspace(workspace_path: &str) -> Result<String, String> {
+    let cleaned = clean_windows_path(workspace_path);
+    if cleaned.is_empty() {
+        return Err("Codex 工作区路径不能为空".to_string());
+    }
+    let profile = remote::profile_for("codex");
+    let Some(codex_dir) = resolve_codex_dir_for_profile(&profile) else {
+        return Err("无法定位 Codex 配置目录".to_string());
+    };
+    fs::create_dir_all(&codex_dir).map_err(|e| format!("创建 Codex 目录失败: {e}"))?;
+    let gs_path = codex_dir.join(".codex-global-state.json");
+    let mut gs: serde_json::Value = fs::read_to_string(&gs_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .filter(|v: &serde_json::Value| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let target_key = normalize_win_path_key(&cleaned);
+    let label = basename_of_path(&cleaned);
+    let root_obj = gs
+        .as_object_mut()
+        .ok_or_else(|| "Codex 全局状态不是 JSON 对象".to_string())?;
+
+    let mut existing_pid: Option<String> = None;
+    if let Some(proj_map) = root_obj
+        .get("local-projects")
+        .and_then(|v| v.as_object())
+    {
+        for (pid, entry) in proj_map {
+            let matched = entry
+                .get("rootPaths")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .any(|r| normalize_win_path_key(&clean_windows_path(r)) == target_key)
+                })
+                .unwrap_or(false);
+            if matched {
+                existing_pid = Some(pid.clone());
+                break;
+            }
+        }
+    }
+
+    let pid = if let Some(found) = existing_pid {
+        found
+    } else {
+        let mut h: u64 = 14695981039346656037;
+        for b in target_key.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(1099511628211);
+        }
+        let new_pid = format!("atp-{h:016x}");
+        let proj_entry = root_obj
+            .entry("local-projects".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(map) = proj_entry.as_object_mut() {
+            map.insert(
+                new_pid.clone(),
+                serde_json::json!({
+                    "id": new_pid,
+                    "name": label,
+                    "rootPaths": [cleaned],
+                }),
+            );
+        }
+        let order_entry = root_obj
+            .entry("project-order".to_string())
+            .or_insert_with(|| serde_json::json!([]));
+        if let Some(arr) = order_entry.as_array_mut() {
+            if !arr.iter().any(|v| v.as_str() == Some(new_pid.as_str())) {
+                arr.push(serde_json::Value::String(new_pid.clone()));
+            }
+        }
+        new_pid
+    };
+
+    for roots_key in ["electron-saved-workspace-roots", "active-workspace-roots"] {
+        let arr_val = root_obj
+            .entry(roots_key.to_string())
+            .or_insert_with(|| serde_json::json!([]));
+        if let Some(arr) = arr_val.as_array_mut() {
+            let exists = arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .any(|s| normalize_win_path_key(&clean_windows_path(s)) == target_key);
+            if !exists {
+                arr.push(serde_json::Value::String(cleaned.clone()));
+            }
+        }
+    }
+
+    let tmp_path = codex_dir.join(".codex-global-state.json.atp.tmp");
+    let serialized =
+        serde_json::to_string_pretty(&gs).map_err(|e| format!("序列化 Codex 状态失败: {e}"))?;
+    fs::write(&tmp_path, serialized).map_err(|e| format!("写入 Codex 临时状态失败: {e}"))?;
+    let _ = fs::rename(&tmp_path, &gs_path).or_else(|_| fs::copy(&tmp_path, &gs_path).map(|_| ()));
+    let _ = fs::remove_file(&tmp_path);
+    log::info!(
+        "[CODEX-WRITE-DIAG] registered workspace={} pid={} gs_path={}",
+        cleaned,
+        pid,
+        gs_path.display()
+    );
+    Ok(pid)
+}
+
+/// Associates a newly created Codex thread with its workspace project in `.codex-global-state.json`
+/// so Codex Desktop immediately shows conversations started from ATP under that workspace (#10).
+pub fn sync_codex_thread_to_global_state(thread_id: &str, cwd: &str) {
+    let tid = thread_id.trim();
+    let cleaned_cwd = clean_windows_path(cwd);
+    if tid.is_empty() || cleaned_cwd.is_empty() {
+        return;
+    }
+    let Ok(pid) = register_codex_workspace(&cleaned_cwd) else {
+        return;
+    };
+    let profile = remote::profile_for("codex");
+    let Some(codex_dir) = resolve_codex_dir_for_profile(&profile) else {
+        return;
+    };
+    let gs_path = codex_dir.join(".codex-global-state.json");
+    let mut gs: serde_json::Value = fs::read_to_string(&gs_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .filter(|v: &serde_json::Value| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    if let Some(root_obj) = gs.as_object_mut() {
+        let assigns = root_obj
+            .entry("thread-project-assignments".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if let Some(map) = assigns.as_object_mut() {
+            map.insert(
+                tid.to_string(),
+                serde_json::json!({ "projectId": pid }),
+            );
+        }
+        if let Some(pless) = root_obj
+            .get_mut("projectless-thread-ids")
+            .and_then(|v| v.as_array_mut())
+        {
+            pless.retain(|v| v.as_str() != Some(tid));
+        }
+    }
+    if let Ok(serialized) = serde_json::to_string_pretty(&gs) {
+        let tmp_path = codex_dir.join(".codex-global-state.json.atp.tmp");
+        if fs::write(&tmp_path, serialized).is_ok() {
+            let _ =
+                fs::rename(&tmp_path, &gs_path).or_else(|_| fs::copy(&tmp_path, &gs_path).map(|_| ()));
+            let _ = fs::remove_file(&tmp_path);
+            log::info!(
+                "[CODEX-WRITE-DIAG] synced thread_id={tid} -> projectId={pid} cwd={cleaned_cwd} gs_path={}",
+                gs_path.display()
+            );
+        }
+    }
 }
 
 pub(super) fn extract_claude_content_text(content: &serde_json::Value) -> String {

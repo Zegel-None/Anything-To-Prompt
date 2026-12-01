@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FC } from "react";
+import { useCallback, useEffect, useRef, useState, type FC } from "react";
 import {
   ActionBarPrimitive,
   AuiIf,
@@ -19,9 +19,8 @@ import {
   ChevronUp,
   Copy,
   Crosshair,
+  EyeOff,
   MessageSquareText,
-  PanelBottomClose,
-  PanelRightOpen,
   Pin,
   RotateCcw,
   Square,
@@ -72,6 +71,17 @@ export interface SchemeComponentProps {
   picks: PickAttachment[];
   pinned: boolean;
   defaultPanelOpen?: boolean;
+  /** Optional controlled menu panel state (#12) */
+  panelOpen?: boolean;
+  onPanelOpenChange?: (open: boolean) => void;
+  /** Persistent "Hide bar during pick" mode toggle (#5, #13b) */
+  hideBarDuringPick?: boolean;
+  onToggleHideBarDuringPick?: () => void;
+  /** Liquid Glass low-spec fallback toggle (#6b) */
+  liquidGlassLowSpec?: boolean;
+  onLiquidGlassLowSpecChange?: (next: boolean) => void;
+  /** True while a native OS folder/file dialog is open so menu stays open (#9) */
+  nativePickerOpen?: boolean;
   dockSide?: DockSide;
   dockEdge?: DockEdge;
   onDockEdgeChange?: (next: DockEdge) => void;
@@ -84,7 +94,7 @@ export interface SchemeComponentProps {
   onSchemeChange?: (next: SchemeId) => void;
   onPolarityChange?: (next: ThemePolarity) => void;
   onThemePreferenceChange?: (next: ThemePreference) => void;
-  onAddPick: () => void;
+  onAddPick?: () => void;
   onRemovePick: (id: string) => void;
   onClearPicks: () => void;
   onTogglePin: () => void;
@@ -99,6 +109,8 @@ export interface SchemeComponentProps {
   /** Callback to clear unread badge when user opens horizontal message drawer */
   onMarkRead?: () => void;
   verticalHeightClass?: string;
+  /** Live resizable height in px for Vertical Dock (#3) */
+  verticalHeightPx?: number;
 }
 
 const DarkMarkdown: FC = () => (
@@ -134,6 +146,13 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
   picks,
   pinned,
   defaultPanelOpen = false,
+  panelOpen: controlledPanelOpen,
+  onPanelOpenChange,
+  hideBarDuringPick = false,
+  onToggleHideBarDuringPick,
+  liquidGlassLowSpec = false,
+  onLiquidGlassLowSpecChange,
+  nativePickerOpen = false,
   dockEdge,
   onDockEdgeChange,
   onResetCenter,
@@ -147,14 +166,30 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
   onRemovePick,
   onClearPicks,
   onTogglePin,
-  onSwitchOrientation,
   onClearThread,
   onInteractChange,
   unreadCount = 0,
   latestAssistantText = "",
   onMarkRead,
 }) => {
-  const [panelOpen, setPanelOpen] = useState(defaultPanelOpen);
+  const [internalPanelOpen, setInternalPanelOpen] = useState(defaultPanelOpen);
+  const isControlledPanel = controlledPanelOpen !== undefined;
+  const panelOpen = isControlledPanel ? controlledPanelOpen : internalPanelOpen;
+  const panelOpenRef = useRef(panelOpen);
+  panelOpenRef.current = panelOpen;
+
+  const setPanelOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved =
+        typeof next === "function" ? next(panelOpenRef.current) : next;
+      if (!isControlledPanel) {
+        setInternalPanelOpen(resolved);
+      }
+      onPanelOpenChange?.(resolved);
+    },
+    [isControlledPanel, onPanelOpenChange],
+  );
+
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [peekDismissed, setPeekDismissed] = useState(false);
   const [focused, setFocused] = useState(false);
@@ -162,9 +197,11 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
   const prevUnreadRef = useRef(unreadCount);
 
   useEffect(() => {
-    setPanelOpen(defaultPanelOpen);
+    if (!isControlledPanel) {
+      setInternalPanelOpen(defaultPanelOpen);
+    }
     if (defaultPanelOpen) setDrawerOpen(false);
-  }, [defaultPanelOpen]);
+  }, [defaultPanelOpen, isControlledPanel]);
 
   useEffect(() => {
     if (unreadCount > prevUnreadRef.current) {
@@ -186,6 +223,7 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
       }
     };
     const onDown = (e: MouseEvent) => {
+      if (nativePickerOpen) return;
       if ((e.target as HTMLElement | null)?.closest?.('[data-atp-modal="env"]')) {
         return;
       }
@@ -199,7 +237,7 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("mousedown", onDown);
     };
-  }, [panelOpen, drawerOpen]);
+  }, [panelOpen, drawerOpen, nativePickerOpen, setPanelOpen]);
 
   const toggleMenuPanel = () => {
     setPanelOpen((prev) => {
@@ -326,6 +364,9 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
             <ComposerPrimitive.Input
               rows={1}
               placeholder={h.placeholder}
+              onFocus={() => {
+                if (panelOpenRef.current) setPanelOpen(false);
+              }}
               className={`max-h-24 h-7 min-h-[28px] flex-1 resize-none overflow-x-hidden bg-transparent py-0.5 text-[14px] leading-6 whitespace-nowrap outline-none ${
                 scheme === "liquid"
                   ? isLight
@@ -338,14 +379,45 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
             />
 
             <div className="flex shrink-0 items-center gap-1">
-              <button
-                type="button"
-                onClick={onAddPick}
-                title="按住 Ctrl 拾取屏幕元素"
-                className={`flex size-8 items-center justify-center rounded-full transition-colors ${quietIconBtn}`}
-              >
-                <Crosshair className="size-4" />
-              </button>
+              {onToggleHideBarDuringPick ? (
+                <button
+                  type="button"
+                  data-testid="pick-hide-toggle"
+                  onClick={onToggleHideBarDuringPick}
+                  style={hideBarDuringPick ? tokens.pinnedStyle : undefined}
+                  aria-pressed={hideBarDuringPick}
+                  aria-label={
+                    hideBarDuringPick
+                      ? "选择模式下隐藏窗口：已开启"
+                      : "选择模式下隐藏窗口：已关闭"
+                  }
+                  title={
+                    hideBarDuringPick
+                      ? "选择模式下隐藏窗口（已开启：长按 Ctrl 拾取时隐藏悬浮条，松开恢复）"
+                      : "选择模式下隐藏窗口（已关闭：长按 Ctrl 拾取时保持悬浮条可见，可直接拾取条内界面）"
+                  }
+                  className={`flex size-8 items-center justify-center rounded-full transition-colors ${
+                    hideBarDuringPick ? "" : quietIconBtn
+                  }`}
+                >
+                  {hideBarDuringPick ? (
+                    <EyeOff className="size-4" />
+                  ) : (
+                    <Crosshair className="size-4" />
+                  )}
+                </button>
+              ) : (
+                onAddPick && (
+                  <button
+                    type="button"
+                    onClick={onAddPick}
+                    title="按住 Ctrl 拾取屏幕元素"
+                    className={`flex size-8 items-center justify-center rounded-full transition-colors ${quietIconBtn}`}
+                  >
+                    <Crosshair className="size-4" />
+                  </button>
+                )
+              )}
 
               {/* Message History & Unread Notification Drawer Toggle */}
               <button
@@ -391,17 +463,6 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
                   </span>
                 )}
               </button>
-
-              {onSwitchOrientation && (
-                <button
-                  type="button"
-                  onClick={onSwitchOrientation}
-                  title="展开竖版侧边栏"
-                  className={`flex size-8 items-center justify-center rounded-full transition-colors ${quietIconBtn}`}
-                >
-                  <PanelRightOpen className="size-4" />
-                </button>
-              )}
 
               <button
                 type="button"
@@ -555,23 +616,6 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
                   <RotateCcw className="size-3.5" />
                 </button>
               )}
-              {onSwitchOrientation && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDrawerOpen(false);
-                    onSwitchOrientation();
-                  }}
-                  className={`flex h-6 items-center gap-1 rounded-md px-2 text-[11px] whitespace-nowrap transition-colors ${
-                    isLight
-                      ? "text-[#475569] hover:bg-black/[0.06] hover:text-[#0F172A]"
-                      : "text-[#94A3B8] hover:bg-white/[0.10] hover:text-white"
-                  }`}
-                >
-                  <PanelRightOpen className="size-3" />
-                  <span>切至竖版</span>
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => setDrawerOpen(false)}
@@ -669,6 +713,8 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
             onSchemeChange={onSchemeChange}
             onPolarityChange={onPolarityChange}
             onThemePreferenceChange={onThemePreferenceChange}
+            liquidGlassLowSpec={liquidGlassLowSpec}
+            onLiquidGlassLowSpecChange={onLiquidGlassLowSpecChange}
             onClose={() => setPanelOpen(false)}
             orientation="horizontal"
           />
@@ -850,6 +896,13 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
   picks,
   pinned,
   defaultPanelOpen = false,
+  panelOpen: controlledPanelOpen,
+  onPanelOpenChange,
+  hideBarDuringPick = false,
+  onToggleHideBarDuringPick,
+  liquidGlassLowSpec = false,
+  onLiquidGlassLowSpecChange,
+  nativePickerOpen = false,
   dockSide = "right",
   dockEdge,
   onDockEdgeChange,
@@ -862,13 +915,30 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
   onRemovePick,
   onClearPicks,
   onTogglePin,
-  onSwitchOrientation,
   onClearThread,
   onDismiss,
   onInteractChange,
   verticalHeightClass = "h-[540px]",
+  verticalHeightPx,
 }) => {
-  const [panelOpen, setPanelOpen] = useState(defaultPanelOpen);
+  const [internalPanelOpen, setInternalPanelOpen] = useState(defaultPanelOpen);
+  const isControlledPanel = controlledPanelOpen !== undefined;
+  const panelOpen = isControlledPanel ? controlledPanelOpen : internalPanelOpen;
+  const panelOpenRef = useRef(panelOpen);
+  panelOpenRef.current = panelOpen;
+
+  const setPanelOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved =
+        typeof next === "function" ? next(panelOpenRef.current) : next;
+      if (!isControlledPanel) {
+        setInternalPanelOpen(resolved);
+      }
+      onPanelOpenChange?.(resolved);
+    },
+    [isControlledPanel, onPanelOpenChange],
+  );
+
   const [focused, setFocused] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
   const isLight = polarity === "light";
@@ -879,8 +949,10 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
   const tokens = getBrandTokens(selection.harness, scheme, polarity);
 
   useEffect(() => {
-    setPanelOpen(defaultPanelOpen);
-  }, [defaultPanelOpen]);
+    if (!isControlledPanel) {
+      setInternalPanelOpen(defaultPanelOpen);
+    }
+  }, [defaultPanelOpen, isControlledPanel]);
 
   useEffect(() => {
     onInteractChange?.(panelOpen || focused);
@@ -892,6 +964,7 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
       if (e.key === "Escape") setPanelOpen(false);
     };
     const onDown = (e: MouseEvent) => {
+      if (nativePickerOpen) return;
       if ((e.target as HTMLElement | null)?.closest?.('[data-atp-modal="env"]')) {
         return;
       }
@@ -905,7 +978,7 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("mousedown", onDown);
     };
-  }, [panelOpen]);
+  }, [panelOpen, nativePickerOpen, setPanelOpen]);
 
   const shellCls =
     scheme === "liquid"
@@ -978,6 +1051,8 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
         onSchemeChange={onSchemeChange}
         onPolarityChange={onPolarityChange}
         onThemePreferenceChange={onThemePreferenceChange}
+        liquidGlassLowSpec={liquidGlassLowSpec}
+        onLiquidGlassLowSpecChange={onLiquidGlassLowSpecChange}
         onClose={() => setPanelOpen(false)}
         orientation="vertical"
         dockSide={dockSide}
@@ -989,7 +1064,12 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
     <div
       ref={wrapRef}
       data-harness={selection.harness}
-      className={`relative w-full ${verticalHeightClass}`}
+      style={
+        verticalHeightPx
+          ? { height: `min(${verticalHeightPx}px, calc(100vh - 40px))` }
+          : undefined
+      }
+      className={`relative w-full ${verticalHeightPx ? "" : verticalHeightClass}`}
     >
       {/* Dock-side-aware Vertical 6-Section Popout (LEFT when right-docked, RIGHT when left-docked) */}
       {sidePopout}
@@ -1031,20 +1111,6 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
                 }`}
               >
                 <RotateCcw className="size-3.5" />
-              </button>
-            )}
-            {onSwitchOrientation && (
-              <button
-                type="button"
-                onClick={onSwitchOrientation}
-                className={`flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] whitespace-nowrap transition-colors ${
-                  isLight
-                    ? "text-[#475569] hover:bg-black/[0.07]"
-                    : "text-[#9CA3B2] hover:bg-white/[0.10] hover:text-white"
-                }`}
-              >
-                <PanelBottomClose className="size-3.5" />
-                <span>横版</span>
               </button>
             )}
             <button
@@ -1181,6 +1247,9 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
                 <ComposerPrimitive.Input
                   rows={1}
                   placeholder="输入指令…"
+                  onFocus={() => {
+                    if (panelOpenRef.current) setPanelOpen(false);
+                  }}
                   className={`max-h-24 h-7 min-h-[26px] flex-1 resize-none bg-transparent py-0.5 text-[13.5px] leading-6 outline-none ${
                     isLight
                       ? "text-[#0F172A] placeholder:text-[#475569]/75"
@@ -1188,18 +1257,53 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
                   }`}
                 />
 
-                <button
-                  type="button"
-                  onClick={onAddPick}
-                  title="拾取屏幕元素"
-                  className={`flex size-7 shrink-0 items-center justify-center rounded-full transition-colors ${
-                    isLight
-                      ? "text-[#475569] hover:bg-black/[0.06]"
-                      : "text-[#9CA3B2] hover:bg-white/[0.10] hover:text-white"
-                  }`}
-                >
-                  <Crosshair className="size-3.5" />
-                </button>
+                {onToggleHideBarDuringPick ? (
+                  <button
+                    type="button"
+                    data-testid="pick-hide-toggle"
+                    onClick={onToggleHideBarDuringPick}
+                    style={hideBarDuringPick ? tokens.pinnedStyle : undefined}
+                    aria-pressed={hideBarDuringPick}
+                    aria-label={
+                      hideBarDuringPick
+                        ? "选择模式下隐藏窗口：已开启"
+                        : "选择模式下隐藏窗口：已关闭"
+                    }
+                    title={
+                      hideBarDuringPick
+                        ? "选择模式下隐藏窗口（已开启：长按 Ctrl 拾取时隐藏悬浮条，松开恢复）"
+                        : "选择模式下隐藏窗口（已关闭：长按 Ctrl 拾取时保持悬浮条可见）"
+                    }
+                    className={`flex size-7 shrink-0 items-center justify-center rounded-full transition-colors ${
+                      hideBarDuringPick
+                        ? ""
+                        : isLight
+                          ? "text-[#475569] hover:bg-black/[0.06]"
+                          : "text-[#9CA3B2] hover:bg-white/[0.10] hover:text-white"
+                    }`}
+                  >
+                    {hideBarDuringPick ? (
+                      <EyeOff className="size-3.5" />
+                    ) : (
+                      <Crosshair className="size-3.5" />
+                    )}
+                  </button>
+                ) : (
+                  onAddPick && (
+                    <button
+                      type="button"
+                      onClick={onAddPick}
+                      title="拾取屏幕元素"
+                      className={`flex size-7 shrink-0 items-center justify-center rounded-full transition-colors ${
+                        isLight
+                          ? "text-[#475569] hover:bg-black/[0.06]"
+                          : "text-[#9CA3B2] hover:bg-white/[0.10] hover:text-white"
+                      }`}
+                    >
+                      <Crosshair className="size-3.5" />
+                    </button>
+                  )
+                )}
 
                 <AuiIf condition={(s) => s.thread.isRunning}>
                   <ComposerPrimitive.Cancel

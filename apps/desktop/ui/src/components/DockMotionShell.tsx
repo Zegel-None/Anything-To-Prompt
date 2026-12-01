@@ -9,7 +9,17 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import { GripHorizontal, LocateFixed } from "lucide-react";
+import {
+  ArrowDownToLine,
+  ArrowLeftToLine,
+  ArrowRightToLine,
+  ArrowUpToLine,
+  GripHorizontal,
+  LocateFixed,
+  Move,
+  MoveHorizontal,
+  MoveVertical,
+} from "lucide-react";
 import { getBrandTokens } from "../brandThemes";
 import type {
   CompanyHarnessId,
@@ -26,9 +36,12 @@ import {
   STAGE_UNION_LEAVE_MARGIN_PX,
   bridgeWindowRectToDockedEdge,
   computeUnionHitRect,
+  computeVerticalHeightResize,
+  computeWidthResize,
   detectFloatingSnapCandidate,
   isPointInUnionWithMargin,
   shouldSuppressRehoverAfterRetract,
+  shouldToggleOrientationOnHandleTap,
 } from "../dockStateLogic";
 import type { HitRectDip } from "../tauriBridge";
 
@@ -63,6 +76,8 @@ interface DockMotionShellProps {
   unreadCount?: number;
   /** Current live window width (px), freely resizable by user */
   widthPx: number;
+  /** Current live vertical dock height (px), freely resizable via top/bottom edges (#3) */
+  heightPx?: number;
   /** Free position offset from screen center (px): X used by top/bottom/floating, Y used by left/right/floating */
   anchorOffset: AnchorOffset;
   harness: CompanyHarnessId;
@@ -76,6 +91,8 @@ interface DockMotionShellProps {
   onDragStateChange?: (dragging: boolean) => void;
   onDragDiag?: (phase: "begin" | "step" | "end", detail: string) => void;
   onWidthChange: (nextWidthPx: number, nextOffsetX?: number) => void;
+  onHeightChange?: (nextHeightPx: number, nextOffsetY?: number) => void;
+  onToggleOrientation?: () => void;
   onAnchorOffsetChange: (next: AnchorOffset) => void;
   onDockEdgeChange?: (next: DockEdge, nextOffset?: AnchorOffset) => void;
   onResetCenter: () => void;
@@ -100,6 +117,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   interactionLocked = false,
   unreadCount = 0,
   widthPx,
+  heightPx,
   anchorOffset,
   harness,
   scheme,
@@ -112,6 +130,8 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   onDragStateChange,
   onDragDiag,
   onWidthChange,
+  onHeightChange,
+  onToggleOrientation,
   onAnchorOffsetChange,
   onDockEdgeChange,
   onResetCenter,
@@ -122,7 +142,9 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   const [dragHandleHovered, setDragHandleHovered] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [snapPreviewEdge, setSnapPreviewEdge] = useState<DockEdge | null>(null);
-  const [isResizing, setIsResizing] = useState<"left" | "right" | null>(null);
+  const [isResizing, setIsResizing] = useState<
+    "left" | "right" | "top" | "bottom" | null
+  >(null);
   const [edgeJustSwitched, setEdgeJustSwitched] = useState(false);
 
   const windowRef = useRef<HTMLDivElement>(null);
@@ -133,6 +155,9 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   const prevEdgeRef = useRef<DockEdge>(edge);
   const prevExpandedRef = useRef<boolean>(expanded);
   const lastRetractAtRef = useRef<number>(0);
+  const lastHandleTapRef = useRef<{ time: number; x: number; y: number } | null>(
+    null,
+  );
 
   const dragStartRef = useRef<{
     pointerId: number;
@@ -149,6 +174,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     startedFromDragHandle: boolean;
     liveOffset: AnchorOffset;
     moved: boolean;
+    maxMoveDist: number;
     movedEnough: boolean;
     undockedInDrag: boolean;
     lastLoggedMovedEnough: boolean;
@@ -157,11 +183,15 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   } | null>(null);
 
   const resizeStartRef = useRef<{
-    side: "left" | "right";
+    side: "left" | "right" | "top" | "bottom";
     pointerX: number;
+    pointerY: number;
     startWidth: number;
+    startHeight: number;
     startOffsetX: number;
+    startOffsetY: number;
     stageW: number;
+    workH: number;
   } | null>(null);
 
   const stopMarginWatch = useCallback(() => {
@@ -438,6 +468,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
       startedFromDragHandle: immediate,
       liveOffset: { ...anchorOffset },
       moved: immediate,
+      maxMoveDist: 0,
       movedEnough: false,
       undockedInDrag: false,
       lastLoggedMovedEnough: false,
@@ -487,6 +518,9 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     const dx = e.clientX - st.pointerX;
     const dy = e.clientY - st.pointerY;
     const movedDistancePx = Math.hypot(dx, dy);
+    if (movedDistancePx > st.maxMoveDist) {
+      st.maxMoveDist = movedDistancePx;
+    }
 
     if (!st.moved) {
       if (movedDistancePx < 4) return;
@@ -632,6 +666,11 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     const startedEdge = st.startedEdge;
     const movedEnough = st.movedEnough;
     const undockedInDrag = st.undockedInDrag;
+    const startedFromDragHandle = st.startedFromDragHandle;
+    const maxMoveDist = Math.max(
+      st.maxMoveDist,
+      Math.hypot(e.clientX - st.pointerX, e.clientY - st.pointerY),
+    );
     dragStartRef.current = null;
     if (windowRef.current?.hasPointerCapture(e.pointerId)) {
       try {
@@ -648,6 +687,37 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     setIsDragging(false);
     setSnapPreviewEdge(null);
     onDragStateChange?.(false);
+
+    // Double-click on top drag handle toggles Horizontal <-> Vertical orientation (#16).
+    // Strictly gated on maxMoveDist < 4px so drags never misfire.
+    if (startedFromDragHandle && !pendingSnap && !undockedInDrag && onToggleOrientation) {
+      const now = performance.now();
+      const prevTap = lastHandleTapRef.current;
+      const tapGapPx = prevTap
+        ? Math.hypot(e.clientX - prevTap.x, e.clientY - prevTap.y)
+        : Number.POSITIVE_INFINITY;
+      if (
+        prevTap &&
+        shouldToggleOrientationOnHandleTap({
+          nowMs: now,
+          lastTapMs: prevTap.time,
+          dragDistancePx: maxMoveDist,
+          tapGapPx,
+        })
+      ) {
+        lastHandleTapRef.current = null;
+        onToggleOrientation();
+        return;
+      }
+      if (maxMoveDist < 4) {
+        lastHandleTapRef.current = { time: now, x: e.clientX, y: e.clientY };
+      } else {
+        lastHandleTapRef.current = null;
+      }
+    } else if (maxMoveDist >= 4) {
+      lastHandleTapRef.current = null;
+    }
+
     if (pendingSnap && onDockEdgeChange) {
       if (pendingSnap === "top" || pendingSnap === "bottom") {
         onDockEdgeChange(pendingSnap, { x: finalOffset.x, y: 0 });
@@ -659,7 +729,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     }
   };
 
-  /* ===== Left / Right Edge Width Resizing (1:1 Pointer Tracking) ===== */
+  /* ===== Edge Resizing: Horizontal Center-Symmetric (#15) & Vertical Width/Height (#3) ===== */
   const minW =
     orientation === "horizontal"
       ? motion.minHorizontalWidthPx
@@ -668,19 +738,35 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     orientation === "horizontal"
       ? motion.maxHorizontalWidthPx
       : motion.maxVerticalWidthPx;
+  const minH = motion.minVerticalHeightPx ?? 320;
+  const maxH = motion.maxVerticalHeightPx ?? 860;
+  const liveHeightPx = heightPx ?? motion.verticalHeightPx ?? 540;
 
   const startResize =
-    (side: "left" | "right") => (e: ReactPointerEvent<HTMLDivElement>) => {
+    (side: "left" | "right" | "top" | "bottom") =>
+    (e: ReactPointerEvent<HTMLDivElement>) => {
       e.preventDefault();
       e.stopPropagation();
       const stageEl = windowRef.current?.parentElement;
-      const stageW = stageEl?.getBoundingClientRect().width ?? 1200;
+      const stageRect = stageEl?.getBoundingClientRect();
+      const stageW = stageRect?.width ?? 1200;
+      const stageH = stageRect?.height ?? 800;
+      const workH = Math.max(
+        360,
+        stageH - motion.taskbarHeightPx - (motion.taskbarTopPx ?? 0),
+      );
+      const measuredH =
+        windowRef.current?.getBoundingClientRect().height ?? liveHeightPx;
       resizeStartRef.current = {
         side,
         pointerX: e.clientX,
+        pointerY: e.clientY,
         startWidth: widthPx,
+        startHeight: Math.round(heightPx ?? measuredH),
         startOffsetX: anchorOffset.x,
+        startOffsetY: anchorOffset.y,
         stageW,
+        workH,
       };
       setIsResizing(side);
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -688,32 +774,50 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
 
   const moveResize = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (!isResizing || !resizeStartRef.current) return;
-    const { side, pointerX, startWidth, startOffsetX, stageW } =
-      resizeStartRef.current;
-    const dx = e.clientX - pointerX;
-    const hardMax = Math.min(maxW, Math.max(minW, Math.floor(stageW - 36)));
+    const st = resizeStartRef.current;
+    if (st.side === "left" || st.side === "right") {
+      if (edge === "left" && st.side !== "right") return;
+      if (edge === "right" && st.side !== "left") return;
+      const dx = e.clientX - st.pointerX;
+      const res = computeWidthResize({
+        orientation,
+        edge,
+        side: st.side,
+        dx,
+        startW: st.startWidth,
+        startOffsetX: st.startOffsetX,
+        minW,
+        maxW,
+        stageW: st.stageW,
+        gapPx: motion.edgeGapPx,
+      });
+      if (edge === "left" || edge === "right") {
+        onWidthChange(res.width);
+      } else {
+        onWidthChange(res.width, res.offsetX);
+      }
+      return;
+    }
 
-    if (edge === "left") {
-      if (side !== "right") return;
-      const nextW = Math.round(Math.max(minW, Math.min(hardMax, startWidth + dx)));
-      onWidthChange(nextW);
-    } else if (edge === "right") {
-      if (side !== "left") return;
-      const nextW = Math.round(Math.max(minW, Math.min(hardMax, startWidth - dx)));
-      onWidthChange(nextW);
+    if (orientation !== "vertical" || !onHeightChange) return;
+    if (edge === "top" && st.side !== "bottom") return;
+    if (edge === "bottom" && st.side !== "top") return;
+    const dy = e.clientY - st.pointerY;
+    const res = computeVerticalHeightResize({
+      edge,
+      side: st.side,
+      dy,
+      startH: st.startHeight,
+      startOffsetY: st.startOffsetY,
+      minH,
+      maxH,
+      workH: st.workH,
+      gapPx: motion.edgeGapPx,
+    });
+    if (edge === "top" || edge === "bottom") {
+      onHeightChange(res.height);
     } else {
-      // Center-anchored (floating / top / bottom): shift anchorOffset.x by delta/2 so the opposite edge stays rock-solid!
-      const rawDelta = side === "right" ? dx : -dx;
-      const nextW = Math.round(
-        Math.max(minW, Math.min(hardMax, startWidth + rawDelta)),
-      );
-      const appliedDelta = nextW - startWidth;
-      const shiftX = side === "right" ? appliedDelta / 2 : -appliedDelta / 2;
-      const maxOffsetX = Math.max(20, Math.floor((stageW - nextW) / 2) - 16);
-      const nextOffsetX = Math.round(
-        Math.max(-maxOffsetX, Math.min(maxOffsetX, startOffsetX + shiftX)),
-      );
-      onWidthChange(nextW, nextOffsetX);
+      onHeightChange(res.height, res.offsetY);
     }
   };
 
@@ -760,13 +864,14 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     expandedTransform = "translate3d(-50%, -50%, 0) scale(1)";
     collapsedTransform = `translate3d(-50%, calc(-50% + ${motion.summonTranslateYPx}px), 0) scale(${motion.summonScaleFrom})`;
   } else if (edge === "top") {
+    // Reserve >=28px top clearance so the -top-6 drag handle stays 100% inside the viewport (#1)
     anchorStyle = {
       left: `calc(50% + ${centerShiftX + offX}px)`,
-      top: `${taskbarTop + gap}px`,
+      top: `${taskbarTop + Math.max(gap, 28)}px`,
       width: `min(${widthPx}px, calc(100% - 32px))`,
     };
     expandedTransform = "translate3d(-50%, 0, 0) scale(1)";
-    collapsedTransform = "translate3d(-50%, calc(-100% - 28px), 0) scale(0.985)";
+    collapsedTransform = "translate3d(-50%, calc(-100% - 36px), 0) scale(0.985)";
   } else if (edge === "bottom") {
     anchorStyle = {
       left: `calc(50% + ${centerShiftX + offX}px)`,
@@ -825,8 +930,9 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   /* ===== Collapsed Screen-Edge Hit Zone & Visual Handle Rules ===== */
   let handleHitStyle: CSSProperties = {};
   if (edge === "top") {
+    // Inset top collapsed handle downward by 10px to avoid Windows Snap Layouts & screen top edge clipping (#1)
     handleHitStyle = {
-      top: `${taskbarTop}px`,
+      top: `${taskbarTop + 10}px`,
       left: `calc(50% + ${centerShiftX + offX}px)`,
       transform: "translateX(-50%)",
       width: `${motion.handleLengthPx + 52}px`,
@@ -914,9 +1020,9 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
           ? "items-center justify-start"
           : "items-center justify-end";
 
-  const dragHintText = snapPreviewEdge
+  const dragHandleAriaLabel = snapPreviewEdge
     ? snapPreviewEdge === "floating"
-      ? "松手脱离停靠（自由悬浮）"
+      ? "松手脱离停靠"
       : snapPreviewEdge === "top"
         ? "松手贴顶停靠"
         : snapPreviewEdge === "bottom"
@@ -924,14 +1030,16 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
           : snapPreviewEdge === "left"
             ? "松手贴左停靠"
             : "松手贴右停靠"
-    : isFloating
-      ? "按住自由拖动"
-      : isHorizontalEdge
-        ? "按住左右调整停靠点"
-        : "按住上下调整停靠点";
+    : onToggleOrientation
+      ? "拖动调整位置 · 双击切换横/竖版"
+      : "拖动调整位置";
 
   const showLeftResize = edge !== "left";
   const showRightResize = edge !== "right";
+  const showTopResize =
+    orientation === "vertical" && Boolean(onHeightChange) && edge !== "top";
+  const showBottomResize =
+    orientation === "vertical" && Boolean(onHeightChange) && edge !== "bottom";
 
   return (
     <>
@@ -1064,7 +1172,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
         style={windowMotionStyle}
         className="group/win absolute z-40"
       >
-        {/* Full-width Top Drag Handle hit strip (covers entire top rim so fast upward sweeps always stay inside hit area) */}
+        {/* Full-width Top Drag Handle hit strip — icon-only capsule (#7) + double-click orientation toggle (#16) */}
         <div
           onMouseEnter={() => {
             setDragHandleHovered(true);
@@ -1074,23 +1182,72 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
           onPointerDown={onDragPointerDown}
           data-drag-handle="true"
           data-atp-hit="drag-handle"
-          className={`absolute inset-x-0 -top-6 z-50 flex h-7 items-end justify-center pb-1 ${
+          title={dragHandleAriaLabel}
+          aria-label={dragHandleAriaLabel}
+          className={`absolute inset-x-0 -top-6 z-50 flex h-6 items-end justify-center pb-0.5 ${
             isDragging ? "cursor-grabbing" : "cursor-grab"
           }`}
         >
           <div
-            className={`flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-medium whitespace-nowrap backdrop-blur-md transition-all duration-150 ${
+            data-testid="drag-handle-pill"
+            className={`flex items-center gap-1 rounded-full border px-2 py-0.5 backdrop-blur-md transition-all duration-150 ${
               dragHandleHovered || isDragging
-                ? "translate-y-0 opacity-100"
-                : "pointer-events-none translate-y-1 opacity-0"
+                ? "translate-y-0 scale-100 opacity-100"
+                : "pointer-events-none translate-y-1 scale-95 opacity-0"
             } ${
               isLight
-                ? "border-black/12 bg-white/88 text-[#334155] shadow-md"
+                ? "border-black/12 bg-white/90 text-[#334155] shadow-md"
                 : "border-white/16 bg-[#131722]/90 text-[#CBD5E1] shadow-lg"
             }`}
           >
-            <GripHorizontal className="size-3 opacity-75" />
-            <span>{dragHintText}</span>
+            {snapPreviewEdge === "top" ? (
+              <ArrowUpToLine
+                className="size-3.5 animate-bounce"
+                style={{ color: tokens.accentColor }}
+              />
+            ) : snapPreviewEdge === "bottom" ? (
+              <ArrowDownToLine
+                className="size-3.5 animate-bounce"
+                style={{ color: tokens.accentColor }}
+              />
+            ) : snapPreviewEdge === "left" ? (
+              <ArrowLeftToLine
+                className="size-3.5 animate-pulse"
+                style={{ color: tokens.accentColor }}
+              />
+            ) : snapPreviewEdge === "right" ? (
+              <ArrowRightToLine
+                className="size-3.5 animate-pulse"
+                style={{ color: tokens.accentColor }}
+              />
+            ) : isDragging ? (
+              isFloating ? (
+                <Move
+                  className="size-3.5 scale-110 transition-transform"
+                  style={{ color: tokens.accentColor }}
+                />
+              ) : isHorizontalEdge ? (
+                <MoveHorizontal
+                  className="size-3.5 scale-110 transition-transform"
+                  style={{ color: tokens.accentColor }}
+                />
+              ) : (
+                <MoveVertical
+                  className="size-3.5 scale-110 transition-transform"
+                  style={{ color: tokens.accentColor }}
+                />
+              )
+            ) : dragHandleHovered ? (
+              isFloating ? (
+                <Move className="size-3.5 opacity-85 transition-transform duration-150" />
+              ) : isHorizontalEdge ? (
+                <MoveHorizontal className="size-3.5 opacity-85 transition-transform duration-150" />
+              ) : (
+                <MoveVertical className="size-3.5 opacity-85 transition-transform duration-150" />
+              )
+            ) : (
+              <GripHorizontal className="size-3.5 opacity-75" />
+            )}
             {isOffCenter && (
               <button
                 type="button"
@@ -1098,18 +1255,68 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
                   e.stopPropagation();
                   onResetCenter();
                 }}
+                aria-label="回到屏幕正中"
                 title="一键回到屏幕正中"
                 style={{ color: tokens.accentColor }}
-                className={`ml-0.5 flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
+                className={`flex size-4 items-center justify-center rounded-full transition-colors ${
                   isLight ? "hover:bg-black/[0.06]" : "hover:bg-white/[0.12]"
                 }`}
               >
-                <LocateFixed className="size-2.5" />
-                <span>回正中</span>
+                <LocateFixed className="size-3" />
               </button>
             )}
           </div>
         </div>
+
+        {/* Top Height-Resize Handle (vertical dock only, #3) */}
+        {showTopResize && (
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="顶部拖拉调整高度"
+            title="上下拖动调整竖版高度"
+            data-testid="resize-top"
+            onPointerDown={startResize("top")}
+            onPointerMove={moveResize}
+            onPointerUp={endResize}
+            onPointerCancel={endResize}
+            className="group/rest absolute top-0 right-4 left-4 z-50 flex h-2 cursor-ns-resize items-center justify-center"
+          >
+            <div
+              style={{ backgroundColor: tokens.accentColor }}
+              className={`h-[2.5px] w-10 rounded-full transition-opacity ${
+                isResizing === "top"
+                  ? "opacity-95"
+                  : "opacity-0 group-hover/rest:opacity-75"
+              }`}
+            />
+          </div>
+        )}
+
+        {/* Bottom Height-Resize Handle (vertical dock only, #3) */}
+        {showBottomResize && (
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="底部拖拉调整高度"
+            title="上下拖动调整竖版高度"
+            data-testid="resize-bottom"
+            onPointerDown={startResize("bottom")}
+            onPointerMove={moveResize}
+            onPointerUp={endResize}
+            onPointerCancel={endResize}
+            className="group/resb absolute right-4 -bottom-1.5 left-4 z-50 flex h-3 cursor-ns-resize items-center justify-center"
+          >
+            <div
+              style={{ backgroundColor: tokens.accentColor }}
+              className={`h-[2.5px] w-10 rounded-full transition-opacity ${
+                isResizing === "bottom"
+                  ? "opacity-95"
+                  : "opacity-0 group-hover/resb:opacity-75"
+              }`}
+            />
+          </div>
+        )}
 
         {/* Left Width-Resize Handle (1:1 pointer-tracked) */}
         {showLeftResize && (
@@ -1117,7 +1324,12 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
             role="separator"
             aria-orientation="vertical"
             aria-label="左侧拖拉调整宽度"
-            title="左右拖动调整悬浮窗宽度"
+            title={
+              orientation === "horizontal"
+                ? "左右拖动居中对称调整宽度"
+                : "左右拖动调整悬浮窗宽度"
+            }
+            data-testid="resize-left"
             onPointerDown={startResize("left")}
             onPointerMove={moveResize}
             onPointerUp={endResize}
@@ -1141,7 +1353,12 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
             role="separator"
             aria-orientation="vertical"
             aria-label="右侧拖拉调整宽度"
-            title="左右拖动调整悬浮窗宽度"
+            title={
+              orientation === "horizontal"
+                ? "左右拖动居中对称调整宽度"
+                : "左右拖动调整悬浮窗宽度"
+            }
+            data-testid="resize-right"
             onPointerDown={startResize("right")}
             onPointerMove={moveResize}
             onPointerUp={endResize}
@@ -1159,7 +1376,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
           </div>
         )}
 
-        {/* Live Width Pill while actively resizing */}
+        {/* Live Size Pill while actively resizing */}
         {isResizing && (
           <div
             className={`pointer-events-none absolute -bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-full border px-2 py-0.5 font-mono text-[10px] backdrop-blur-md ${
@@ -1168,7 +1385,9 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
                 : "border-white/14 bg-[#10141E]/90 text-white shadow-md"
             }`}
           >
-            宽度 {widthPx}px
+            {isResizing === "top" || isResizing === "bottom"
+              ? `高度 ${liveHeightPx}px`
+              : `宽度 ${widthPx}px`}
           </div>
         )}
 

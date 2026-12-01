@@ -57,6 +57,10 @@ export interface DockMotionParams {
   verticalWidthPx: number;
   minVerticalWidthPx: number;
   maxVerticalWidthPx: number;
+  /** Default & allowed height range (px) for vertical sidebar resizing (#3) */
+  verticalHeightPx: number;
+  minVerticalHeightPx: number;
+  maxVerticalHeightPx: number;
 }
 
 export type MotionPresetId = "snappy" | "balanced" | "silky";
@@ -94,6 +98,9 @@ export const DEFAULT_MOTION_PARAMS: DockMotionParams = {
   verticalWidthPx: 372,
   minVerticalWidthPx: 300,
   maxVerticalWidthPx: 560,
+  verticalHeightPx: 540,
+  minVerticalHeightPx: 320,
+  maxVerticalHeightPx: 860,
 };
 
 export const MOTION_PRESETS: Record<MotionPresetId, MotionPreset> = {

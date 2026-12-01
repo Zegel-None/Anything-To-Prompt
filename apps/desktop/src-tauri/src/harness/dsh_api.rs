@@ -628,8 +628,125 @@ fn read_projection_value<'a>(proj: &'a serde_json::Value, key: &str) -> Option<&
     proj.get(key).or_else(|| proj.get("values").and_then(|v| v.get(key)))
 }
 
+fn is_truthy_archived_or_deleted_obj(obj: &serde_json::Value) -> bool {
+    for key in [
+        "archived",
+        "isArchived",
+        "deleted",
+        "isDeleted",
+        "hidden",
+        "isHidden",
+        "trashed",
+        "isTrashed",
+        "removed",
+    ] {
+        if obj.get(key).and_then(|v| v.as_bool()) == Some(true) {
+            return true;
+        }
+    }
+    for ts_key in ["archivedAt", "deletedAt", "trashedAt", "removedAt"] {
+        if let Some(v) = obj.get(ts_key) {
+            if v.as_i64().map(|n| n > 0).unwrap_or(false)
+                || v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false)
+            {
+                return true;
+            }
+        }
+    }
+    for st_key in ["status", "state", "lifecycle", "visibility"] {
+        if let Some(s) = obj.get(st_key).and_then(|v| v.as_str()) {
+            let low = s.trim().to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                "archived" | "deleted" | "trashed" | "removed" | "hidden"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn is_dsh_item_archived_or_deleted(item: &serde_json::Value) -> bool {
+    if is_truthy_archived_or_deleted_obj(item) {
+        return true;
+    }
+    if let Some(proj) = item.get("projections") {
+        if is_truthy_archived_or_deleted_obj(proj) {
+            return true;
+        }
+        if let Some(vals) = proj.get("values") {
+            if is_truthy_archived_or_deleted_obj(vals) {
+                return true;
+            }
+        }
+        if let Some(arch) = read_projection_value(proj, "archived") {
+            if arch.as_bool() == Some(true)
+                || arch.get("archived").and_then(|v| v.as_bool()) == Some(true)
+                || arch.get("currentValue").and_then(|v| v.as_bool()) == Some(true)
+            {
+                return true;
+            }
+        }
+        if let Some(del) = read_projection_value(proj, "deleted") {
+            if del.as_bool() == Some(true)
+                || del.get("deleted").and_then(|v| v.as_bool()) == Some(true)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Parses active (non-archived, non-deleted) workspace paths returned by DSH `workspace/list`.
+pub(crate) fn parse_dsh_active_workspaces(
+    ws_val: &serde_json::Value,
+) -> Option<Vec<(String, String)>> {
+    let arr = ws_val
+        .get("items")
+        .or_else(|| ws_val.get("workspaces"))
+        .and_then(|v| v.as_array())
+        .or_else(|| ws_val.as_array())?;
+    let mut active = Vec::new();
+    for entry in arr {
+        if is_truthy_archived_or_deleted_obj(entry) {
+            continue;
+        }
+        let raw_path = entry
+            .get("path")
+            .or_else(|| entry.get("rootPath"))
+            .or_else(|| entry.get("workingDirectory"))
+            .or_else(|| entry.get("cwd"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if raw_path.is_empty() {
+            continue;
+        }
+        let cleaned = clean_windows_path(raw_path);
+        let label = entry
+            .get("name")
+            .or_else(|| entry.get("label"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| basename_of_path(&cleaned));
+        active.push((cleaned, label));
+    }
+    Some(active)
+}
+
 pub(crate) fn parse_dsh_catalog_from_session_list(
     list_val: &serde_json::Value,
+) -> Vec<ExternalWorkspaceGroup> {
+    parse_dsh_catalog_from_session_list_with_workspaces(list_val, None)
+}
+
+pub(crate) fn parse_dsh_catalog_from_session_list_with_workspaces(
+    list_val: &serde_json::Value,
+    active_workspaces: Option<&[(String, String)]>,
 ) -> Vec<ExternalWorkspaceGroup> {
     let items = list_val
         .get("items")
@@ -637,9 +754,48 @@ pub(crate) fn parse_dsh_catalog_from_session_list(
         .cloned()
         .unwrap_or_default();
 
-    let mut groups_map: HashMap<String, ExternalWorkspaceGroup> = HashMap::new();
+    let active_ws_keys: Option<std::collections::HashSet<String>> = active_workspaces.map(|list| {
+        list.iter()
+            .map(|(p, _)| p.to_ascii_lowercase())
+            .collect()
+    });
 
-    for item in items {
+    let mut groups_map: HashMap<String, ExternalWorkspaceGroup> = HashMap::new();
+    if let Some(ws_list) = active_workspaces {
+        for (path, label) in ws_list {
+            let key = path.to_ascii_lowercase();
+            groups_map.entry(key).or_insert_with(|| ExternalWorkspaceGroup {
+                workspace_id: path.clone(),
+                label: label.clone(),
+                path: path.clone(),
+                convs: Vec::new(),
+            });
+        }
+    }
+
+    let mut skipped_subagent = 0usize;
+    let mut skipped_archived = 0usize;
+    let mut skipped_deleted_ws = 0usize;
+
+    for (idx, item) in items.iter().enumerate() {
+        if idx < 2 {
+            let top_keys: Vec<&str> = item
+                .as_object()
+                .map(|m| m.keys().map(|k| k.as_str()).collect())
+                .unwrap_or_default();
+            let proj_keys: Vec<&str> = item
+                .get("projections")
+                .and_then(|p| p.get("values").or(Some(p)))
+                .and_then(|v| v.as_object())
+                .map(|m| m.keys().map(|k| k.as_str()).collect())
+                .unwrap_or_default();
+            log::info!(
+                "[DSH-CATALOG-DIAG] sample[{idx}] keys={top_keys:?} proj_keys={proj_keys:?} archived={:?} deleted={:?} status={:?}",
+                item.get("archived"),
+                item.get("deleted"),
+                item.get("status")
+            );
+        }
         // Hide child subagent sessions from top-level sidebar list
         if item
             .get("parentSessionId")
@@ -647,6 +803,12 @@ pub(crate) fn parse_dsh_catalog_from_session_list(
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false)
         {
+            skipped_subagent += 1;
+            continue;
+        }
+        // Filter archived / deleted / hidden sessions (#8)
+        if is_dsh_item_archived_or_deleted(item) {
+            skipped_archived += 1;
             continue;
         }
         let sid = item
@@ -673,6 +835,14 @@ pub(crate) fn parse_dsh_catalog_from_session_list(
         } else {
             cwd.to_ascii_lowercase()
         };
+        // If DSH returned an authoritative active workspace list, drop sessions whose workspace
+        // has been deleted in DSH Desktop (#8).
+        if let Some(ref active_keys) = active_ws_keys {
+            if !active_keys.is_empty() && !cwd.is_empty() && !active_keys.contains(&ws_key) {
+                skipped_deleted_ws += 1;
+                continue;
+            }
+        }
         let ws_label = if cwd.is_empty() {
             "默认工作区".to_string()
         } else {
@@ -717,6 +887,16 @@ pub(crate) fn parse_dsh_catalog_from_session_list(
         });
     }
 
+    log::info!(
+        "[DSH-CATALOG-DIAG] raw_items={} skipped_subagent={} skipped_archived={} skipped_deleted_ws={} active_ws_list={} final_groups={}",
+        items.len(),
+        skipped_subagent,
+        skipped_archived,
+        skipped_deleted_ws,
+        active_workspaces.map(|w| w.len()).unwrap_or(0),
+        groups_map.len()
+    );
+
     let mut groups: Vec<ExternalWorkspaceGroup> = groups_map.into_values().collect();
     for g in &mut groups {
         g.convs.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
@@ -740,7 +920,19 @@ pub fn load_dsh_catalog(preferred_url: Option<&str>) -> ExternalHarnessCatalog {
         serde_json::json!({ "_request": {} }),
     ) {
         Ok((port, url, val)) => {
-            let groups = parse_dsh_catalog_from_session_list(&val);
+            // Best-effort fetch of active workspaces from DSH so deleted workspaces are pruned (#8).
+            let active_ws = call_dsh_rpc_smart(
+                Some(&url),
+                "workspace/list",
+                serde_json::json!({ "_request": {} }),
+            )
+            .ok()
+            .and_then(|(_, _, ws_val)| parse_dsh_active_workspaces(&ws_val));
+
+            let groups = parse_dsh_catalog_from_session_list_with_workspaces(
+                &val,
+                active_ws.as_deref(),
+            );
             // Logged without the token: this is the line that tells a future reader whether the bar
             // actually reached the host, which the port-only health thread cannot.
             log::info!(
@@ -1168,6 +1360,20 @@ pub fn load_dsh_messages(preferred_url: Option<&str>, session_id: &str) -> Vec<E
     parse_dsh_messages_from_records(&records)
 }
 
+fn extract_str_from_keys<'a>(obj: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    for k in keys {
+        if let Some(s) = obj
+            .get(*k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
 pub(crate) fn parse_dsh_session_state_from_projections(
     session_id: &str,
     proj_val: &serde_json::Value,
@@ -1180,38 +1386,85 @@ pub(crate) fn parse_dsh_session_state_from_projections(
         ..Default::default()
     };
 
-    if let Some(ms) = read_projection_value(proj_val, "modelSelection") {
-        let provider = ms
-            .get("provider")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
-        let model = ms
-            .get("model")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
-        if !provider.is_empty() && !model.is_empty() {
-            state.model = Some(format!("{provider}::{model}"));
+    if let Some(ms) = read_projection_value(proj_val, "modelSelection")
+        .or_else(|| read_projection_value(proj_val, "model"))
+        .or_else(|| proj_val.get("modelSelection"))
+    {
+        // Support both flat (`{ provider, model, reasoningEffort }`) and wrapped DSH projection
+        // shapes (`{ currentValue: { ... } }`, `{ selected: { ... } }`, `{ effective: { ... } }`) (#11).
+        let candidates: Vec<&serde_json::Value> = [
+            ms.get("currentValue"),
+            ms.get("effective"),
+            ms.get("selected"),
+            ms.get("active"),
+            ms.get("value"),
+            Some(ms),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        for node in &candidates {
+            if state.model.is_none() {
+                if let Some(raw_str) = node.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    state.model = Some(raw_str.to_string());
+                } else {
+                    let provider = extract_str_from_keys(node, &["provider", "providerId", "vendor"])
+                        .unwrap_or("");
+                    let model =
+                        extract_str_from_keys(node, &["model", "modelId", "id", "name"])
+                            .unwrap_or("");
+                    if !model.is_empty() {
+                        if model.contains("::") || provider.is_empty() {
+                            state.model = Some(model.to_string());
+                        } else {
+                            state.model = Some(format!("{provider}::{model}"));
+                        }
+                    }
+                }
+            }
+            if state.effort.is_none() {
+                if let Some(eff) = extract_str_from_keys(
+                    node,
+                    &[
+                        "reasoningEffort",
+                        "reasoning_effort",
+                        "effort",
+                        "thinkingEffort",
+                        "thinkingLevel",
+                    ],
+                ) {
+                    state.effort = Some(eff.to_string());
+                }
+            }
         }
-        if let Some(eff) = ms
-            .get("reasoningEffort")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+    }
+
+    if state.effort.is_none() {
+        if let Some(eff_proj) = read_projection_value(proj_val, "reasoningEffort")
+            .or_else(|| read_projection_value(proj_val, "effort"))
         {
-            state.effort = Some(eff.to_string());
+            let eff = eff_proj
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    extract_str_from_keys(eff_proj, &["currentValue", "value", "effort", "reasoningEffort"])
+                });
+            if let Some(e) = eff {
+                state.effort = Some(e.to_string());
+            }
         }
     }
 
     if let Some(perm) = read_projection_value(proj_val, "permissions") {
-        if let Some(cur) = perm
-            .get("currentValue")
-            .and_then(|v| v.as_str())
+        let cur = perm
+            .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            state.mode = Some(cur.to_string());
+            .or_else(|| extract_str_from_keys(perm, &["currentValue", "value", "mode"]));
+        if let Some(c) = cur {
+            state.mode = Some(c.to_string());
         }
     }
 
@@ -1244,7 +1497,46 @@ pub fn load_dsh_session_state(preferred_url: Option<&str>, session_id: &str) -> 
         "session/projections",
         serde_json::json!({ "request": { "sessionId": sid } }),
     ) {
-        Ok((_p, _url, val)) if !val.is_null() => parse_dsh_session_state_from_projections(sid, &val),
+        Ok((_p, url, val)) if !val.is_null() => {
+            let mut st = parse_dsh_session_state_from_projections(sid, &val);
+            let ms_raw = read_projection_value(&val, "modelSelection")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "<missing>".to_string());
+            log::info!(
+                "[DSH-SESSION-DIAG] session/projections sid={sid} raw_modelSelection={ms_raw} parsed_model={:?} parsed_effort={:?} parsed_mode={:?}",
+                st.model,
+                st.effort,
+                st.mode
+            );
+            // Fallback: if session/projections did not populate modelSelection, inspect session/state (#11)
+            if st.model.is_none() || st.effort.is_none() {
+                if let Ok((_, _, state_val)) = call_dsh_rpc_smart(
+                    Some(&url),
+                    "session/state",
+                    serde_json::json!({ "request": { "sessionId": sid } }),
+                ) {
+                    if !state_val.is_null() {
+                        let fallback = parse_dsh_session_state_from_projections(sid, &state_val);
+                        log::info!(
+                            "[DSH-SESSION-DIAG] session/state fallback sid={sid} model={:?} effort={:?} mode={:?}",
+                            fallback.model,
+                            fallback.effort,
+                            fallback.mode
+                        );
+                        if st.model.is_none() {
+                            st.model = fallback.model;
+                        }
+                        if st.effort.is_none() {
+                            st.effort = fallback.effort;
+                        }
+                        if st.mode.is_none() {
+                            st.mode = fallback.mode;
+                        }
+                    }
+                }
+            }
+            st
+        }
         _ => HarnessSessionState {
             harness: "dsh".to_string(),
             session_id: sid.to_string(),
@@ -1905,5 +2197,68 @@ mod tests {
         assert_eq!(msgs[0].text, "你好 DSH");
         assert_eq!(msgs[1].role, "assistant");
         assert_eq!(msgs[1].text, "你好！我可以帮你。");
+    }
+
+    #[test]
+    fn filters_archived_deleted_dsh_sessions_and_deleted_workspaces() {
+        let list = serde_json::json!({
+            "items": [
+                {
+                    "sessionId": "active-1",
+                    "updatedAt": 1700000005000i64,
+                    "cwd": "D:\\Projects\\Live",
+                    "projections": { "title": "正常对话", "workingDirectory": "D:\\Projects\\Live" }
+                },
+                {
+                    "sessionId": "arch-1",
+                    "updatedAt": 1700000004000i64,
+                    "archived": true,
+                    "cwd": "D:\\Projects\\Live",
+                    "projections": { "title": "已归档对话", "workingDirectory": "D:\\Projects\\Live" }
+                },
+                {
+                    "sessionId": "del-1",
+                    "updatedAt": 1700000003000i64,
+                    "deletedAt": 1700000003500i64,
+                    "cwd": "D:\\Projects\\Live",
+                    "projections": { "title": "已删除对话", "workingDirectory": "D:\\Projects\\Live" }
+                },
+                {
+                    "sessionId": "dead-ws-1",
+                    "updatedAt": 1700000002000i64,
+                    "cwd": "D:\\Projects\\DeletedWs",
+                    "projections": { "title": "旧工作区对话", "workingDirectory": "D:\\Projects\\DeletedWs" }
+                }
+            ]
+        });
+        let active_ws = vec![("D:\\Projects\\Live".to_string(), "Live".to_string())];
+        let groups =
+            parse_dsh_catalog_from_session_list_with_workspaces(&list, Some(&active_ws));
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].label, "Live");
+        assert_eq!(groups[0].convs.len(), 1);
+        assert_eq!(groups[0].convs[0].id, "active-1");
+    }
+
+    #[test]
+    fn parses_nested_dsh_model_selection_current_value_shape() {
+        let proj = serde_json::json!({
+            "values": {
+                "modelSelection": {
+                    "currentValue": {
+                        "providerId": "deepseek",
+                        "modelId": "deepseek-reasoner",
+                        "effort": "high"
+                    }
+                },
+                "permissions": {
+                    "currentValue": "full-access"
+                }
+            }
+        });
+        let st = parse_dsh_session_state_from_projections("sess-nested", &proj);
+        assert_eq!(st.model.as_deref(), Some("deepseek::deepseek-reasoner"));
+        assert_eq!(st.effort.as_deref(), Some("high"));
+        assert_eq!(st.mode.as_deref(), Some("full-access"));
     }
 }

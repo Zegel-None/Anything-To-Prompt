@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
@@ -20,12 +20,12 @@ use windows::Win32::UI::Input::{
     RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEKEYBOARD,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, PostThreadMessageW, RegisterClassW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, HHOOK, HWND_MESSAGE, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WNDCLASSW,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, PostThreadMessageW,
+    RegisterClassW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, HWND_MESSAGE,
+    MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_INPUT,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WNDCLASSW,
 };
 
 pub const DUMMY_EXTRA_INFO: usize = 0xD5B0_00E8;
@@ -64,6 +64,7 @@ enum CtrlPhase {
     },
     WaitingSecond {
         first_up_at: u64,
+        pending_single_close: bool,
     },
     SecondDown {
         down_at: u64,
@@ -151,7 +152,7 @@ impl DoubleCtrlDetector {
                 CtrlPhase::FirstDown { .. } | CtrlPhase::SecondDown { .. } => {
                     // Ignore Windows auto-repeat WM_KEYDOWN while Ctrl is held down
                 }
-                CtrlPhase::WaitingSecond { first_up_at } => {
+                CtrlPhase::WaitingSecond { first_up_at, .. } => {
                     if clean && now_ms.saturating_sub(first_up_at) <= self.double_tap_ms {
                         self.phase = CtrlPhase::SecondDown {
                             down_at: now_ms,
@@ -221,20 +222,20 @@ impl DoubleCtrlDetector {
                     } else if !(tainted || chord_contaminated) {
                         let dur = now_ms.saturating_sub(down_at);
                         if dur < self.max_first_tap_ms {
-                            // ALWAYS arm WaitingSecond so a 2nd Ctrl tap/hold within double_tap_ms
-                            // ALWAYS reaches SecondDown (never deadlocks even if bar_summoned was true)!
-                            self.phase = CtrlPhase::WaitingSecond {
-                                first_up_at: now_ms,
-                            };
                             let within_open_guard = self
                                 .last_double_open_ms
                                 .map(|t| now_ms.saturating_sub(t) < self.post_open_close_guard_ms)
                                 .unwrap_or(false);
-                            if can_single_tap_close && !within_open_guard {
-                                Some(CtrlEvent::SingleTapClose)
-                            } else {
-                                None
-                            }
+                            // ALWAYS arm WaitingSecond without immediately closing the bar (#6a/#13b):
+                            // if the user is performing Double-Ctrl+Hold while the bar is already open,
+                            // the 2nd Ctrl press cancels `pending_single_close` with zero bar flicker;
+                            // if no 2nd Ctrl arrives within `min(double_tap_ms, 260)ms`, `poll_hold`
+                            // fires `SingleTapClose` cleanly!
+                            self.phase = CtrlPhase::WaitingSecond {
+                                first_up_at: now_ms,
+                                pending_single_close: can_single_tap_close && !within_open_guard,
+                            };
+                            None
                         } else {
                             None
                         }
@@ -327,8 +328,20 @@ impl DoubleCtrlDetector {
                 }
                 None
             }
-            CtrlPhase::WaitingSecond { first_up_at } => {
-                if now_ms.saturating_sub(*first_up_at) > self.double_tap_ms {
+            CtrlPhase::WaitingSecond {
+                first_up_at,
+                pending_single_close,
+            } => {
+                let elapsed = now_ms.saturating_sub(*first_up_at);
+                let single_close_delay = self.double_tap_ms.min(260);
+                if *pending_single_close && elapsed > single_close_delay {
+                    *pending_single_close = false;
+                    if elapsed > self.double_tap_ms {
+                        self.phase = CtrlPhase::Idle;
+                    }
+                    return Some(CtrlEvent::SingleTapClose);
+                }
+                if elapsed > self.double_tap_ms {
                     self.phase = CtrlPhase::Idle;
                 }
                 None
@@ -650,6 +663,7 @@ pub struct HookSharedConfig {
     last_open_mono_ms: AtomicU64,
     frontend_vis_seq: AtomicU64,
     pen_overlay_active: AtomicBool,
+    native_modal_depth: AtomicUsize,
     last_cursor_x: AtomicI32,
     last_cursor_y: AtomicI32,
 }
@@ -668,9 +682,26 @@ impl HookSharedConfig {
             last_open_mono_ms: AtomicU64::new(0),
             frontend_vis_seq: AtomicU64::new(0),
             pen_overlay_active: AtomicBool::new(false),
+            native_modal_depth: AtomicUsize::new(0),
             last_cursor_x: AtomicI32::new(0),
             last_cursor_y: AtomicI32::new(0),
         })
+    }
+
+    pub fn begin_native_modal(&self) {
+        self.native_modal_depth.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn end_native_modal(&self) {
+        let _ = self
+            .native_modal_depth
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+    }
+
+    pub fn is_native_modal_active(&self) -> bool {
+        self.native_modal_depth.load(Ordering::Acquire) > 0
     }
 
     pub fn set_bar_hwnd(&self, hwnd: HWND) {
@@ -690,6 +721,13 @@ impl HookSharedConfig {
         if !visible {
             self.pen_overlay_active.store(false, Ordering::Release);
         }
+    }
+
+    /// Hides the floating bar during Selection Mode (Mode A: `hide_bar_during_pick == true`)
+    /// WITHOUT clearing `pen_overlay_active`, so mouse clicks continue to be swallowed for picking (#13b).
+    pub fn set_bar_hidden_for_pick(&self) {
+        self.vis_tier.store(0, Ordering::Release);
+        self.bar_visible.store(false, Ordering::Release);
     }
 
     /// Marks the bar as freshly opened/summoned and starts the millisecond race guard window.
@@ -862,8 +900,29 @@ fn is_pt_inside_bar_or_hosted(pt: POINT, bar_raw: u64, hosted_raw: u64) -> bool 
     on_bar || is_pt_inside_hwnd_rect(pt, hosted_raw)
 }
 
+/// Returns true if the current foreground window is a Win32 native modal dialog (`#32770`),
+/// such as `IFileOpenDialog` opened by "添加工作区" or file attachment pickers (#9).
+pub fn is_foreground_native_file_dialog() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 64];
+        let len = GetClassNameW(fg, &mut buf);
+        if len <= 0 {
+            return false;
+        }
+        let cls = String::from_utf16_lossy(&buf[..len as usize]);
+        cls == "#32770"
+    }
+}
+
 fn should_emit_outside_click(shared: &HookSharedConfig, bar_vis: bool, on_bar: bool) -> bool {
     if !bar_vis || on_bar {
+        return false;
+    }
+    if shared.is_native_modal_active() || is_foreground_native_file_dialog() {
         return false;
     }
     if shared.is_within_open_guard(350) {
@@ -1974,10 +2033,11 @@ mod tests {
             Some(CtrlEvent::DoubleTapOpen)
         );
 
-        // 3. Launched (Summon) -> single tap Ctrl immediately closes!
+        // 3. Launched (Summon) -> single tap Ctrl closes cleanly once double-tap grace elapses
         assert_eq!(d.on_key_down(VK_LCONTROL_U32, 3000, false), None);
+        assert_eq!(d.on_key_up(VK_LCONTROL_U32, 3110, true), None);
         assert_eq!(
-            d.on_key_up(VK_LCONTROL_U32, 3110, true),
+            d.poll_hold(3380, true, false),
             Some(CtrlEvent::SingleTapClose)
         );
     }
@@ -2007,10 +2067,11 @@ mod tests {
         );
         assert!(!d.is_pen_open());
 
-        // User immediately single-taps Ctrl to exit -> closes on the VERY FIRST TAP!
+        // User immediately single-taps Ctrl to exit -> closes cleanly after double-tap debounce!
         assert_eq!(d.on_key_down(VK_LCONTROL_U32, 1500, false), None);
+        assert_eq!(d.on_key_up(VK_LCONTROL_U32, 1590, true), None);
         assert_eq!(
-            d.on_key_up(VK_LCONTROL_U32, 1590, true),
+            d.poll_hold(1860, true, false),
             Some(CtrlEvent::SingleTapClose)
         );
     }
@@ -2040,14 +2101,12 @@ mod tests {
         assert!(!d.is_pen_open());
         assert_eq!(d.on_key_up(VK_LCONTROL_U32, 1350, true), None);
 
-        // Double-Ctrl-Hold ("双击Ctrl不撒手") enters selection mode, release keeps Bar open
+        // Double-Ctrl-Hold ("双击Ctrl不撒手") while Bar is ALREADY OPEN enters selection mode
+        // WITHOUT prematurely emitting SingleTapClose on the 1st Ctrl tap (#6a/#13b)!
         assert_eq!(d.on_key_down(VK_LCONTROL_U32, 1500, false), None);
-        assert_eq!(
-            d.on_key_up(VK_LCONTROL_U32, 1570, true),
-            Some(CtrlEvent::SingleTapClose)
-        );
+        assert_eq!(d.on_key_up(VK_LCONTROL_U32, 1570, true), None);
         assert_eq!(d.on_key_down(VK_LCONTROL_U32, 1680, false), None);
-        assert_eq!(d.poll_hold(1910, false, false), Some(CtrlEvent::HoldStart));
+        assert_eq!(d.poll_hold(1910, true, false), Some(CtrlEvent::HoldStart));
         assert!(d.is_pen_open());
         assert_eq!(
             d.on_key_up(VK_LCONTROL_U32, 2200, true),
@@ -2056,10 +2115,11 @@ mod tests {
             })
         );
 
-        // And single-tap Ctrl closes immediately when unpinned!
+        // And single-tap Ctrl closes cleanly once no 2nd Ctrl arrives!
         assert_eq!(d.on_key_down(VK_LCONTROL_U32, 2600, false), None);
+        assert_eq!(d.on_key_up(VK_LCONTROL_U32, 2690, true), None);
         assert_eq!(
-            d.on_key_up(VK_LCONTROL_U32, 2690, true),
+            d.poll_hold(2960, true, false),
             Some(CtrlEvent::SingleTapClose)
         );
     }
@@ -2079,12 +2139,9 @@ mod tests {
         );
 
         // Case B: Bar is marked summoned & unpinned (can_single_tap_close == true), e.g. covered behind
-        // another window: 1st tap emits SingleTapClose AND still arms WaitingSecond so 2nd tap fires DoubleTapOpen!
+        // another window: 1st tap defers SingleTapClose and 2nd tap cancels it & fires DoubleTapOpen cleanly!
         assert_eq!(d.on_key_down(VK_LCONTROL_U32, 1000, false), None);
-        assert_eq!(
-            d.on_key_up(VK_LCONTROL_U32, 1080, true),
-            Some(CtrlEvent::SingleTapClose)
-        );
+        assert_eq!(d.on_key_up(VK_LCONTROL_U32, 1080, true), None);
         assert_eq!(d.on_key_down(VK_LCONTROL_U32, 1170, false), None);
         assert_eq!(
             d.on_key_up(VK_LCONTROL_U32, 1250, true),
@@ -2259,11 +2316,13 @@ mod tests {
         // Mechanical switch bounce / 3rd tap 120ms later (< 350ms guard) MUST NOT close the bar!
         assert_eq!(d.on_key_down(VK_LCONTROL_U32, 1260, false), None);
         assert_eq!(d.on_key_up(VK_LCONTROL_U32, 1300, true), None);
+        assert_eq!(d.poll_hold(1650, true, false), None);
 
         // Deliberate single tap after guard expires (> 350ms, and outside double_tap_ms) cleanly closes!
         assert_eq!(d.on_key_down(VK_LCONTROL_U32, 1800, false), None);
+        assert_eq!(d.on_key_up(VK_LCONTROL_U32, 1860, true), None);
         assert_eq!(
-            d.on_key_up(VK_LCONTROL_U32, 1860, true),
+            d.poll_hold(2130, true, false),
             Some(CtrlEvent::SingleTapClose)
         );
     }

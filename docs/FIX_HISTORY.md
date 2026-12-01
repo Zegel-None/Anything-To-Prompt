@@ -6,6 +6,68 @@
 
 ---
 
+## v0.12.9 — 修复 v0.12.8 全部 18 项缺陷与体验需求（停靠/把手/拾取计数与模式/液态玻璃/字体/DSH 与 Codex 同步/二级菜单）
+
+**提交**：标签 `v0.12.9`（对应缺陷与需求报告 [`docs/BUG_REPORT_v0.12.8_sixteen_issues.md`](BUG_REPORT_v0.12.8_sixteen_issues.md)）
+
+### 症状
+
+1. **#1 贴顶停靠把手被切**：贴顶停靠时展开态 `-top-6` 拖动把手超出屏幕顶部被截断，折叠把手紧贴 `y=0` 易与系统贴顶热区冲突。
+2. **#2 横版拖至左右不自动切竖版**：横版悬浮条拖至屏幕左/右边无法触发侧边吸附与自动转竖版。
+3. **#3 竖版不可上下拉伸**：竖版侧边栏写死高度 `540px`，缺少顶部/底部拉伸把手及高度持久化。
+4. **#4 拾取序号跨轮未重置或删减错位**：重复拾取与清空胶囊/发送后，编号未按「仅清空全部或发送后归零、删单项不复用」的单调策略递增。
+5. **#5 / #13b 选择模式显隐切换与自拾取**：工具栏拾取按钮无「选择模式下隐藏窗口」开关，长按 Ctrl 拾取时要么挡住背景、要么无法在保持悬浮条可见时直接拾取 ATP 自身 UI。
+6. **#6a / #13b 长按 Ctrl 唤出延迟与首次敲击闪烁**：全屏舞台分支 `PenStarted` 仅置位 `pen_active` 未唤出悬浮条；展开态下双击+长按 Ctrl 在第一次抬起即触发 `SingleTapClose` 导致先隐后现闪烁。
+7. **#6b 液态玻璃质感不足**：方案 B 仅用纯 CSS 磨砂，缺少 iOS 26 / macOS Tahoe 风格光学边缘折射、Fresnel 镜面扫光与低配降级开关。
+8. **#7 顶部拖动把手文字冗余**：把手胶囊显示大段中文提示与「回正中」文字，视觉噪声大。
+9. **#8 DSH 工作区列表残留已删项目**：DSH 存活时前端/后端仍合并旧 `custom_workspaces["dsh"]` 且未过滤归档/已删标记。
+10. **#9 原生目录选择弹窗触发收起**：点击添加工作区弹出 Win32 文件/目录选择框（`#32770`）时，外部点击或失焦误判导致悬浮条与设置菜单被收起。
+11. **#10 Codex 工作区与对话同步缺失**：`.codex-global-state.json` 中已删工作区仍被 CLI SQLite 回退复活；ATP 新建工作区与发送对话未同步写回 `.codex-global-state.json` 且缺少诊断日志。
+12. **#11 切换会话模型/思考等级不同步**：DSH 仅读取浅层字段，未兼容 `currentValue/effective/selected/providerId::modelId` 结构及目录匹配。
+13. **#12 聚焦输入框或重开条时设置菜单残留**：`panelOpen` 局部存储在 `FourSchemes`，条收起再展开或点击输入框时菜单未自动收起。
+14. **#13a 三套皮肤共用字体且含专有系统字体名**：未按三套皮肤区分独立商用开源字体。
+15. **#14 竖版二级悬浮菜单易断链**：Level-2 容器 `overflow-hidden` 裁掉了跨缝桥接区，且 `onMouseLeave` 0ms 立刻关闭。
+16. **#15 横版拉宽导致位置偏移**：横版拖拉左/右边会同步偏移 `anchorOffset.x`，而非居中对称扩展。
+17. **#16 冗余的独立横/竖切换按钮**：横版工具栏、消息抽屉顶栏、竖版顶栏共存在 3 处独立横竖切换按钮，缺少顶部把手双击切换交互。
+
+### 根因
+
+1. **停靠吸附与几何计算（`window.rs`、`DockMotionShell.tsx`、`dockStateLogic.ts`）**：
+   - `window.rs:detect_snap_edge_for_cursor_oriented` 与 `dockStateLogic.ts:detectFloatingSnapCandidate` 在左/右检测前加了 `vertical_mode &&` 屏蔽，导致 `apply_dock_edge_inner` 的「横版贴左/右自动转竖版」不变量从未触发（#2）。
+   - `DockMotionShell.tsx` 贴顶态仅留 `gap=12px`，而 `-top-6` 把手向上延伸 `24px` 被视口顶边截断（#1）；横版调宽沿用了单边锚定移位逻辑而非居中对称 `startW + 2 * rawDelta`（#15）。
+2. **键盘钩子与全舞台拾取生命周期（`hooks.rs`、`lib.rs`、`pick/mod.rs`）**：
+   - `lib.rs:dispatch_state_event` 全舞台 `StateEvent::PenStarted` 仅设置 `pen_active=true` 即提前 `return`；`hooks.rs:DoubleCtrlDetector` 展开态首次抬起 `Ctrl` 无延迟即发 `SingleTapClose`（#6a/#13b）。
+   - `hooks.rs:should_emit_outside_click` 未感知原生 `#32770` 模态对话框深度（#9）；`pick/mod.rs:resolve_root_window_at` 在 60Hz 穿透切换滞后时未显式放行可见的 `BAR_HWND_RAW`（#13b）。
+3. **DSH / Codex 宿主集成（`harness/dsh_api.rs`、`harness/catalog.rs`、`harness/executors.rs`、`lib.rs`）**：
+   - `lib.rs` 在 DSH 在线时仍叠加本地 `custom_workspaces`，`dsh_api.rs` 未交叉校验 `workspace/list` 与归档字段，会话状态解析未覆盖嵌套字段（#8/#11）。
+   - `catalog.rs` 无法区分「桌面端 `.codex-global-state.json` 存在但列表已删空」与「未安装桌面端」，回退 SQLite 导致已删工作区复活，且未将新增工作区/会话同步写回 `.codex-global-state.json`（#10）。
+4. **前端菜单、视觉与交互状态（`SixColumnPanel.tsx`、`FourSchemes.tsx`、`DesktopBarApp.tsx`、`index.css`）**：
+   - `SixColumnPanel.tsx` 将 `overflow-hidden` 直接放在 Level-2 定位外框上，裁剪了 `-right-2.5/-left-2.5` 悬浮桥且无关闭防抖（#14）；`FourSchemes.tsx` 局部持有 `panelOpen` 未随 `collapseBar` 或输入聚焦重置（#12）。
+
+### 改动位置
+
+- `apps/desktop/src-tauri/src/config.rs`：`AppConfig` 新增 `vertical_height: i32`（默认 `540`，夹取 `320..=1200`）与 `hide_bar_during_pick: bool`（默认 `false`）。
+- `apps/desktop/src-tauri/src/window.rs`：`compute_dock_collapsed_shape_phys` 与 `is_cursor_in_dock_peek_zone`（贴顶 `10dip` 下移避让，#1）；`detect_snap_edge_for_cursor_oriented`（移除 `vertical_mode &&` 屏蔽，保留竖版贴顶/底不转横版，#2）及对应单元测试。
+- `apps/desktop/src-tauri/src/hooks.rs`：`CtrlPhase::WaitingSecond.pending_single_close` + `poll_hold` 延迟单次关闭消除双击长按闪烁（#6a/#13b）；`HookSharedConfig::set_bar_hidden_for_pick`、`begin_native_modal`/`end_native_modal`/`is_native_modal_active` 与 `is_foreground_native_file_dialog`（#9/#13b）及单元测试。
+- `apps/desktop/src-tauri/src/lib.rs`：`PickCounterState` 严格单调 `last_issued` 与 `capsules_cleared`/`submitted` 归零（#4）；`NativeModalGuard` 保护目录/文件选择弹窗（#9）；全舞台 `PenStarted`/`PenEnded` 完整实现模式 A（隐藏并恢复）与模式 B（保持可见立即唤出，#6a/#13b）；停止合并过时 DSH `custom_workspaces`（#8）；`harness_register_workspace` 同步 Codex（#10）；透传 `hide_bar_during_pick` 与 `vertical_height` 设置项（#3/#5）。
+- `apps/desktop/src-tauri/src/pick/mod.rs`、`pick/blue_selection.rs`：`BAR_HWND_RAW` / `set_bar_hwnd` 支持模式 B 拾取 ATP 自身 UI（#13b）；更新 `[DSB-PICK seq=... badge=...]` 标头（#4）。
+- `apps/desktop/src-tauri/src/harness/dsh_api.rs`：`is_dsh_item_archived_or_deleted`、`parse_dsh_active_workspaces`、`workspace/list` 交叉校验与 `[DSH-CATALOG-DIAG]` 日志（#8）；扩展 `parse_dsh_session_state_from_projections` 与 `session/state` 兜底及 `[DSH-SESSION-DIAG]` 日志 + 2 个新增单元测试（#11）。
+- `apps/desktop/src-tauri/src/harness/catalog.rs`、`harness/executors.rs`：`has_desktop_global_state` 判定与 `electron-saved-workspace-roots` 读取、`register_codex_workspace`、`sync_codex_thread_to_global_state`、`persistExtendedHistory: true` 及 `[CODEX-CATALOG-DIAG]` / `[CODEX-WRITE-DIAG]` / `[CODEX-TURN-DIAG]` 日志（#10）。
+- `apps/desktop/ui/src/dockStateLogic.ts`、`dockStateLogic.test.ts`、`motionConfig.ts`、`tauriBridge.ts`：新增并单测 `resolveDockEdgeChange`（#2）、`computeWidthResize`（#15）、`computeVerticalHeightResize`（#3）、`shouldToggleOrientationOnHandleTap`（#16）、`matchSessionModelAndEffort`（#11）；扩展 `getAppSettings`、`updateAppSettings`、`reportCapsulesCount`。
+- `apps/desktop/ui/src/components/LiquidGlassSvgDefs.tsx`、`apps/desktop/ui/src/index.css`、`docs/FONT_LICENSES.md`：原创 SVG `feDisplacementMap` 凸面透镜滤镜 `#atp-liquid-lens` + Fresnel 高光 + `[data-liquid-low-spec="1"]` 低配降级（#6b）；按需打包 5 套 SIL OFL 1.1 Latin 字体并绑定 `[data-scheme="daylight"|"liquid"|"linear"]` 独立字族（#13a）。
+- `apps/desktop/ui/src/components/DockMotionShell.tsx`、`SixColumnPanel.tsx`、`FourSchemes.tsx`、`DesktopBarApp.tsx`、`App.tsx`：贴顶 28px 留白与折叠 10px 下移（#1）；竖版上下拉高把手（#3）；图标化动态拖动把手（#7）；工具栏「选择模式下隐藏窗口」开关（#5/#13b）；液态玻璃低配降级开关（#6b）；原生目录选择期防关闭保护（#9）；`panelOpen` 受控上提与输入聚焦/收起重置（#12）；Level-2 外框去裁剪 + 24px 悬浮桥 + 180ms 缓冲（#14）；移除 3 处独立横竖切换按钮并接入顶部把手双击切换（#16）。
+- `apps/desktop/src/bar-ui.html` 与 6 处版本清单同步递增至 `0.12.9`。
+
+### 回滚方法
+
+```
+git revert <v0.12.9 提交哈希>
+```
+
+回滚时需连同 `apps/desktop/src/bar-ui.html`、`apps/desktop/ui/package.json`、`apps/desktop/ui/package-lock.json` 与 `docs/FONT_LICENSES.md` 一并回退，并在本地 Windows 重新执行 `cargo build --release` 以保持单文件 UI 与后端设置项（`vertical_height`、`hide_bar_during_pick`）及 `"pick-hide"` 事件协议一致。
+
+---
+
 ## v0.12.8 — 修复侧边停靠 hover 弹出后快速上移立即收起（无法抓取拖动把手）与同秒可见性抖动，补全拖拽/命中区/收起原因观测日志
 
 **提交**：标签 `v0.12.8`（对应缺陷报告 [`docs/BUG_REPORT_v0.12.7_side_dock_fast_move_retract.md`](BUG_REPORT_v0.12.7_side_dock_fast_move_retract.md)）

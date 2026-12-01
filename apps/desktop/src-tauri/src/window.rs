@@ -923,7 +923,11 @@ pub fn compute_dock_collapsed_shape_phys(
         DockEdge::Top => {
             if unread {
                 let l = ((phys_w - bar_w_phys) / 2).max(0);
-                Some((l, 0, (l + bar_w_phys).min(phys_w), peek.min(phys_h), r_edge))
+                // Inset downward slightly from y=0 so the top handle stays completely inside the
+                // clickable safe area away from Windows Aero Snap / monitor bezel edge (#1).
+                let top_inset = (10.0 * scale).round() as i32;
+                let bottom = (top_inset + peek).min(phys_h);
+                Some((l, top_inset, (l + bar_w_phys).min(phys_w), bottom, r_edge))
             } else {
                 None
             }
@@ -949,13 +953,15 @@ pub fn detect_snap_edge_for_cursor(
 }
 
 /// Orientation-aware edge snap:
-/// - Horizontal (`vertical_mode == false`): forbids Left/Right docking (only Top/Bottom/None).
-/// - Vertical (`vertical_mode == true`): allows ALL 4 edges (Top/Bottom/Left/Right) + None.
+/// - Both Horizontal and Vertical bars can snap to ALL 4 edges (Top/Bottom/Left/Right) + None.
+/// - Dragging a Horizontal bar to Left/Right snaps to that side edge, and `apply_dock_edge_inner`
+///   enforces the invariant `Left|Right => vertical_mode = true` (auto-switching to Vertical),
+///   while dragging a Vertical bar to Top/Bottom preserves `vertical_mode = true` (#2).
 pub fn detect_snap_edge_for_cursor_oriented(
     cur: POINT,
     work_bounds: (i32, i32, i32, i32),
     moved_enough: bool,
-    vertical_mode: bool,
+    _vertical_mode: bool,
 ) -> DockEdge {
     if !moved_enough {
         return DockEdge::None;
@@ -968,10 +974,10 @@ pub fn detect_snap_edge_for_cursor_oriented(
 
     // Pick closest edge within magnetic snap zone (Bottom requires explicit pull to taskbar seam)
     let mut best = (DockEdge::None, i32::MAX);
-    if vertical_mode && cur.x <= wl + EDGE_SNAP_THRESHOLD_PX && d_left < best.1 {
+    if cur.x <= wl + EDGE_SNAP_THRESHOLD_PX && d_left < best.1 {
         best = (DockEdge::Left, d_left);
     }
-    if vertical_mode && cur.x >= wr - EDGE_SNAP_THRESHOLD_PX && d_right < best.1 {
+    if cur.x >= wr - EDGE_SNAP_THRESHOLD_PX && d_right < best.1 {
         best = (DockEdge::Right, d_right);
     }
     if cur.y <= wt + EDGE_SNAP_THRESHOLD_PX && d_top < best.1 {
@@ -1035,7 +1041,11 @@ pub fn is_cursor_in_dock_peek_zone(bar_win: &WebviewWindow) -> bool {
                     && pt.y <= wb + 2
             }
             DockEdge::Top => {
-                pt.x >= rc.left && pt.x <= rc.right && pt.y >= wt - 2 && pt.y <= wt + edge_zone
+                // Include the 10dip downward inset so hovering the inset top collapsed handle
+                // reliably wakes the bar without fighting the y=0 screen bezel (#1).
+                let top_inset = (10.0 * scale).round() as i32;
+                let top_zone = (top_inset + edge_zone).max((24.0 * scale).round() as i32);
+                pt.x >= rc.left && pt.x <= rc.right && pt.y >= wt - 2 && pt.y <= wt + top_zone
             }
             DockEdge::Left => {
                 pt.y >= rc.top && pt.y <= rc.bottom && pt.x >= wl - 2 && pt.x <= wl + edge_zone
@@ -3361,8 +3371,8 @@ mod tests {
         assert_eq!(ty, 0);
         assert_eq!(compute_dock_collapsed_shape_phys(DockEdge::Top, false, tw, th, 1.0), None);
         assert_eq!(
-            compute_dock_collapsed_shape_phys(DockEdge::Top, true, tw, th, 1.0).map(|s| s.3),
-            Some(DOCK_PEEK_DIP)
+            compute_dock_collapsed_shape_phys(DockEdge::Top, true, tw, th, 1.0).map(|s| (s.1, s.3)),
+            Some((10, 10 + DOCK_PEEK_DIP))
         );
 
         // Left dock: constant stage flush at left; collapsed RGN is None idle / 9dip unread
@@ -3402,9 +3412,10 @@ mod tests {
         assert_eq!(detect_snap_edge_for_cursor(POINT { x: 960, y: 520 }, work, true), DockEdge::None);
         assert_eq!(detect_snap_edge_for_cursor(POINT { x: 10, y: 500 }, work, false), DockEdge::None);
 
-        // Horizontal bar forbids Left/Right docking; Vertical sidebar allows ALL 4 edges
-        assert_eq!(detect_snap_edge_for_cursor_oriented(POINT { x: 10, y: 500 }, work, true, false), DockEdge::None);
-        assert_eq!(detect_snap_edge_for_cursor_oriented(POINT { x: 1910, y: 500 }, work, true, false), DockEdge::None);
+        // Both Horizontal and Vertical bars can snap to ALL 4 edges; Left/Right auto-switches
+        // horizontal bars to vertical in apply_dock_edge_inner (#2).
+        assert_eq!(detect_snap_edge_for_cursor_oriented(POINT { x: 10, y: 500 }, work, true, false), DockEdge::Left);
+        assert_eq!(detect_snap_edge_for_cursor_oriented(POINT { x: 1910, y: 500 }, work, true, false), DockEdge::Right);
         assert_eq!(detect_snap_edge_for_cursor_oriented(POINT { x: 960, y: 12 }, work, true, false), DockEdge::Top);
         assert_eq!(detect_snap_edge_for_cursor_oriented(POINT { x: 960, y: 1030 }, work, true, false), DockEdge::Bottom);
         assert_eq!(detect_snap_edge_for_cursor_oriented(POINT { x: 10, y: 500 }, work, true, true), DockEdge::Left);

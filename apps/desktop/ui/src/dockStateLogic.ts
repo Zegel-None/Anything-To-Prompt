@@ -433,16 +433,12 @@ export function detectFloatingSnapCandidate(
   if (clientY >= workH - snapMargin || winBottom >= workH - gapPx - 6) {
     return "bottom";
   }
-  if (
-    orientation === "vertical" &&
-    (clientX <= snapMargin || winLeft <= gapPx + 6)
-  ) {
+  // Both Horizontal and Vertical bars can snap to Left/Right (#2):
+  // Horizontal -> Left/Right automatically transitions to Vertical sidebar in resolveDockEdgeChange.
+  if (clientX <= snapMargin || winLeft <= gapPx + 6) {
     return "left";
   }
-  if (
-    orientation === "vertical" &&
-    (clientX >= stageW - snapMargin || winRight >= stageW - gapPx - 6)
-  ) {
+  if (clientX >= stageW - snapMargin || winRight >= stageW - gapPx - 6) {
     return "right";
   }
   return null;
@@ -483,4 +479,225 @@ export function shouldPushHitRects(
     return { push: true, nextSignature };
   }
   return { push: false, nextSignature };
+}
+
+/**
+ * Resolves a user-initiated dock edge transition (drag snap or edge selector) (#2):
+ * - Dragging a Horizontal bar to `"left"` or `"right"` automatically switches orientation to `"vertical"`.
+ * - Dragging a Vertical sidebar to `"top"` or `"bottom"` preserves `"vertical"` (never auto-flips to horizontal).
+ */
+export function resolveDockEdgeChange(
+  curOrientation: BarOrientation,
+  nextEdge: DockEdge,
+  curOffset: AnchorOffset,
+  explicitOffset?: AnchorOffset,
+): {
+  orientation: BarOrientation;
+  edge: DockEdge;
+  anchorOffset: AnchorOffset;
+} {
+  const nextOrientation: BarOrientation =
+    nextEdge === "left" || nextEdge === "right" ? "vertical" : curOrientation;
+  const baseOffset = explicitOffset ?? curOffset;
+  const anchorOffset: AnchorOffset =
+    nextEdge === "top" || nextEdge === "bottom"
+      ? { x: baseOffset.x, y: 0 }
+      : nextEdge === "left" || nextEdge === "right"
+        ? { x: 0, y: baseOffset.y }
+        : { x: baseOffset.x, y: baseOffset.y };
+  return {
+    orientation: nextOrientation,
+    edge: nextEdge,
+    anchorOffset,
+  };
+}
+
+export interface WidthResizeInput {
+  orientation: BarOrientation;
+  edge: DockEdge;
+  side: "left" | "right";
+  dx: number;
+  startW: number;
+  startOffsetX: number;
+  minW: number;
+  maxW: number;
+  stageW: number;
+  gapPx: number;
+}
+
+/**
+ * Computes next width and anchor X offset during horizontal left/right edge resizing (#15):
+ * - Horizontal bar: center-symmetric (dragging either edge expands/contracts both sides equally by `2 * delta`, keeping `anchorOffset.x` unchanged!).
+ * - Vertical sidebar: single-sided (opposite edge remains fixed; shifts `anchorOffset.x` by `±appliedDelta / 2` when floating/top/bottom).
+ */
+export function computeWidthResize(input: WidthResizeInput): {
+  width: number;
+  offsetX: number;
+} {
+  const {
+    orientation,
+    edge,
+    side,
+    dx,
+    startW,
+    startOffsetX,
+    minW,
+    maxW,
+    stageW,
+    gapPx,
+  } = input;
+  const rawDelta = side === "right" ? dx : -dx;
+  const stageHardMax = Math.max(minW, Math.min(maxW, stageW - 2 * gapPx));
+
+  if (orientation === "horizontal") {
+    // Bound symmetric expansion so neither side clips outside the viewport around startOffsetX
+    const symMax = Math.max(
+      minW,
+      Math.min(stageHardMax, stageW - 2 * gapPx - 2 * Math.abs(startOffsetX)),
+    );
+    const nextW = Math.round(
+      Math.max(minW, Math.min(symMax, startW + 2 * rawDelta)),
+    );
+    return { width: nextW, offsetX: Math.round(startOffsetX) };
+  }
+
+  const nextW = Math.round(
+    Math.max(minW, Math.min(stageHardMax, startW + rawDelta)),
+  );
+  const appliedDelta = nextW - startW;
+  if (edge === "floating" || edge === "top" || edge === "bottom") {
+    const nextOffsetX = Math.round(
+      startOffsetX + (side === "right" ? appliedDelta / 2 : -appliedDelta / 2),
+    );
+    return { width: nextW, offsetX: nextOffsetX };
+  }
+  return { width: nextW, offsetX: Math.round(startOffsetX) };
+}
+
+export interface VerticalHeightResizeInput {
+  edge: DockEdge;
+  side: "top" | "bottom";
+  dy: number;
+  startH: number;
+  startOffsetY: number;
+  minH: number;
+  maxH: number;
+  workH: number;
+  gapPx: number;
+}
+
+/**
+ * Computes next height and anchor Y offset during vertical sidebar top/bottom edge resizing (#3):
+ * - Single-sided: opposite edge remains anchored in place.
+ */
+export function computeVerticalHeightResize(input: VerticalHeightResizeInput): {
+  height: number;
+  offsetY: number;
+} {
+  const { edge, side, dy, startH, startOffsetY, minH, maxH, workH, gapPx } =
+    input;
+  const rawDelta = side === "bottom" ? dy : -dy;
+  const hardMax = Math.max(minH, Math.min(maxH, workH - 2 * gapPx - 20));
+  const nextH = Math.round(
+    Math.max(minH, Math.min(hardMax, startH + rawDelta)),
+  );
+  const appliedDelta = nextH - startH;
+  if (edge === "top" || edge === "bottom") {
+    return { height: nextH, offsetY: 0 };
+  }
+  const nextOffsetY = Math.round(
+    startOffsetY + (side === "bottom" ? appliedDelta / 2 : -appliedDelta / 2),
+  );
+  return { height: nextH, offsetY: nextOffsetY };
+}
+
+export interface HandleDoubleTapInput {
+  nowMs: number;
+  lastTapMs: number;
+  dragDistancePx: number;
+  tapGapPx: number;
+  windowMs?: number;
+  maxDragPx?: number;
+}
+
+/**
+ * Decides whether a pointerup on the top drag handle completes a clean double-click
+ * to toggle horizontal/vertical orientation (#16).
+ * Strictly rejects drags (`dragDistancePx >= 4px`) so dragging never misfires orientation toggle.
+ */
+export function shouldToggleOrientationOnHandleTap(
+  input: HandleDoubleTapInput,
+): boolean {
+  const windowMs = input.windowMs ?? 320;
+  const maxDragPx = input.maxDragPx ?? 4;
+  if (input.dragDistancePx >= maxDragPx) return false;
+  if (input.lastTapMs <= 0) return false;
+  const dt = input.nowMs - input.lastTapMs;
+  return dt >= 0 && dt <= windowMs && input.tapGapPx <= 12;
+}
+
+export interface ModelMatchLike {
+  id: string;
+  efforts: { id: string }[];
+  defaultEffort?: string;
+}
+
+/**
+ * Matches a session's reported `model` and `effort` against the live harness catalog (#11).
+ * Handles exact ID match, case-insensitive match, and `provider::model` suffix fallback,
+ * and ensures `effort` always resolves to a valid effort supported by the matched model.
+ */
+export function matchSessionModelAndEffort(
+  models: ModelMatchLike[],
+  incomingModel: string | null | undefined,
+  incomingEffort: string | null | undefined,
+  fallbackModel: string,
+  fallbackEffort: string,
+): { model: string; effort: string } {
+  const rawModel = (incomingModel ?? "").trim();
+  const rawEffort = (incomingEffort ?? "").trim();
+
+  let matchedModel: ModelMatchLike | undefined;
+  if (rawModel) {
+    const low = rawModel.toLowerCase();
+    matchedModel =
+      models.find((m) => m.id === rawModel) ??
+      models.find((m) => m.id.toLowerCase() === low) ??
+      models.find((m) => {
+        const idx = m.id.indexOf("::");
+        if (idx < 0) return false;
+        const suffix = m.id.slice(idx + 2).toLowerCase();
+        return suffix === low || (low.includes("::") && low.endsWith(`::${suffix}`));
+      }) ??
+      models.find((m) => {
+        const idx = low.indexOf("::");
+        return idx >= 0 && m.id.toLowerCase() === low.slice(idx + 2);
+      });
+  }
+
+  const finalModel = matchedModel?.id ?? (rawModel || fallbackModel);
+  const modelObj =
+    matchedModel ?? models.find((m) => m.id === finalModel);
+
+  let finalEffort = fallbackEffort;
+  if (modelObj && modelObj.efforts.length > 0) {
+    if (rawEffort) {
+      const lowEff = rawEffort.toLowerCase();
+      const matchedEff = modelObj.efforts.find(
+        (e) => e.id.toLowerCase() === lowEff,
+      );
+      finalEffort = matchedEff?.id ?? rawEffort;
+    } else {
+      const stillValid = modelObj.efforts.some(
+        (e) => e.id.toLowerCase() === fallbackEffort.toLowerCase(),
+      );
+      finalEffort = stillValid
+        ? fallbackEffort
+        : (modelObj.defaultEffort || modelObj.efforts[0]?.id || "");
+    }
+  } else if (rawEffort) {
+    finalEffort = rawEffort;
+  }
+
+  return { model: finalModel, effort: finalEffort };
 }

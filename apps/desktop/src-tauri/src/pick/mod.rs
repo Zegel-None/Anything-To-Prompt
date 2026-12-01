@@ -179,9 +179,14 @@ unsafe fn is_window_passive_overlay(hwnd: HWND, fg_hwnd: HWND) -> bool {
 }
 
 static OVERLAY_HWND_RAW: AtomicU64 = AtomicU64::new(0);
+static BAR_HWND_RAW: AtomicU64 = AtomicU64::new(0);
 
 pub fn set_overlay_hwnd(hwnd: HWND) {
     OVERLAY_HWND_RAW.store(hwnd.0 as usize as u64, Ordering::Release);
+}
+
+pub fn set_bar_hwnd(hwnd: HWND) {
+    BAR_HWND_RAW.store(hwnd.0 as usize as u64, Ordering::Release);
 }
 
 fn is_own_overlay_window(hwnd: HWND) -> bool {
@@ -208,6 +213,25 @@ fn is_own_overlay_window(hwnd: HWND) -> bool {
 pub fn resolve_root_window_at(x: i32, y: i32) -> (HWND, u32, String, String) {
     unsafe {
         let fg_hwnd = GetForegroundWindow();
+
+        // 0. Mode B self-pick guard (#13b): when full-stage bar is visible and cursor is directly
+        // inside one of its active interactive hit rects, allow picking ATP's own bar UI reliably
+        // even if a 60Hz WS_EX_TRANSPARENT tick lagged slightly behind pointer arrival.
+        let bar_raw = BAR_HWND_RAW.load(Ordering::Acquire);
+        if bar_raw != 0 && crate::window::is_full_stage_bar_active() {
+            let bar_hwnd = HWND(bar_raw as usize as *mut std::ffi::c_void);
+            if IsWindowVisible(bar_hwnd).as_bool()
+                && crate::window::is_point_in_stage_hit_rects(bar_hwnd, POINT { x, y })
+            {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(bar_hwnd, Some(&mut pid));
+                if pid != 0 {
+                    let title = get_window_title(bar_hwnd);
+                    let class_name = get_hwnd_class_name(bar_hwnd);
+                    return (bar_hwnd, pid, title, class_name);
+                }
+            }
+        }
 
         // 1. Fast path: Win32 WindowFromPoint natively skips WS_EX_TRANSPARENT / per-pixel transparent overlays
         let hit = WindowFromPoint(POINT { x, y });

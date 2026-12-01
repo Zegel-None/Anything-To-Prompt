@@ -1494,13 +1494,20 @@ pub(super) fn run_codex_app_server_turn_in_medium(
                     })
                 } else {
                     let mut start_params = serde_json::Map::new();
-                    start_params.insert("cwd".to_string(), serde_json::json!(cleaned_cwd.clone().unwrap_or_default()));
+                    let start_cwd = cleaned_cwd.clone().unwrap_or_default();
+                    start_params.insert("cwd".to_string(), serde_json::json!(start_cwd));
+                    start_params.insert("persistExtendedHistory".to_string(), serde_json::json!(true));
                     if let Some(fast) = fast_speed {
                         start_params.insert(
                             "serviceTier".to_string(),
                             serde_json::json!(if fast { "priority" } else { "default" }),
                         );
                     }
+                    log::info!(
+                        "[CODEX-TURN-DIAG] thread/start cwd={start_cwd} model={:?} effort={:?}",
+                        model,
+                        effort
+                    );
                     serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": 2,
@@ -1536,6 +1543,13 @@ pub(super) fn run_codex_app_server_turn_in_medium(
                     .and_then(|s| s.as_str())
                 {
                     resolved_thread_id = Some(tid.to_string());
+                    log::info!(
+                        "[CODEX-TURN-DIAG] thread resolved tid={tid} cwd={:?}",
+                        cleaned_cwd
+                    );
+                    if let Some(ref cwd_str) = cleaned_cwd {
+                        super::catalog::sync_codex_thread_to_global_state(tid, cwd_str);
+                    }
                     emit_stream_event(
                         pipe_writer,
                         &HarnessStreamEvent {

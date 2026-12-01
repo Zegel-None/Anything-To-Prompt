@@ -354,6 +354,13 @@ pub struct AppConfig {
     /// User-resized width (DIP) of the vertical side panel (360..=960, independent of horizontal `bar_width`).
     #[serde(default = "default_side_width")]
     pub side_width: i32,
+    /// User-resized height (DIP) of the vertical side panel (320..=1200).
+    #[serde(default = "default_vertical_height")]
+    pub vertical_height: i32,
+    /// When true, hide the floating bar during Double-Ctrl+Hold pick mode and auto-restore after pick completes.
+    /// Defaults to false so users can see the bar immediately and optionally pick elements on the bar itself.
+    #[serde(default)]
+    pub hide_bar_during_pick: bool,
     /// Multi-tier visual audit & natural-photo semantic matting engine settings.
     #[serde(default)]
     pub vision: VisionConfig,
@@ -391,6 +398,10 @@ fn default_side_width() -> i32 {
     420
 }
 
+fn default_vertical_height() -> i32 {
+    540
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -416,6 +427,8 @@ impl Default for AppConfig {
             dock_edge: DockEdge::None,
             vertical_mode: false,
             side_width: 420,
+            vertical_height: 540,
+            hide_bar_during_pick: false,
             vision: VisionConfig::default(),
             orchestrator_orientation: LayoutOrientation::Horizontal,
             orchestrator_dock_side: OrchestratorDockSide::Right,
@@ -519,6 +532,8 @@ impl AppConfig {
 
     pub fn clamp(&mut self) {
         self.bar_width = self.bar_width.clamp(480, 1200);
+        self.side_width = self.side_width.clamp(360, 960);
+        self.vertical_height = self.vertical_height.clamp(320, 1200);
         self.double_tap_ms = self.double_tap_ms.clamp(150, 1000);
         self.ctrl_hold_ms = self.ctrl_hold_ms.clamp(150, 600);
         if self.capture_keep_messages == 0 {

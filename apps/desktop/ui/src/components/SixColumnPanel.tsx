@@ -1,4 +1,4 @@
-import { useRef, useState, type FC } from "react";
+import { useCallback, useEffect, useRef, useState, type FC } from "react";
 import {
   Check,
   ChevronLeft,
@@ -63,6 +63,8 @@ interface SixColumnPanelProps {
   onSchemeChange?: (next: SchemeId) => void;
   onPolarityChange?: (next: ThemePolarity) => void;
   onThemePreferenceChange?: (next: ThemePreference) => void;
+  liquidGlassLowSpec?: boolean;
+  onLiquidGlassLowSpecChange?: (next: boolean) => void;
   dockEdge?: DockEdge;
   onDockEdgeChange?: (next: DockEdge) => void;
   onResetCenter?: () => void;
@@ -123,6 +125,8 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
   onSchemeChange,
   onPolarityChange,
   onThemePreferenceChange,
+  liquidGlassLowSpec = false,
+  onLiquidGlassLowSpecChange,
   dockEdge,
   onDockEdgeChange,
   onResetCenter,
@@ -135,6 +139,25 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
   const [envModalHarness, setEnvModalHarness] =
     useState<CompanyHarnessId | null>(null);
   const railRef = useRef<HTMLDivElement>(null);
+  const closeTimerRef = useRef<number | undefined>(undefined);
+
+  const cancelScheduledClose = useCallback(() => {
+    if (closeTimerRef.current !== undefined) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = undefined;
+    }
+  }, []);
+
+  const scheduleClose = useCallback(() => {
+    cancelScheduledClose();
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = undefined;
+      setHoveredSection(null);
+    }, 180);
+  }, [cancelScheduledClose]);
+
+  useEffect(() => cancelScheduledClose, [cancelScheduledClose]);
+
   const isLight = polarity === "light";
   const activeThemePref: ThemePreference = themePreference ?? polarity;
   const { h, ws, sess, model, effort, perm } = resolveSelectionLabels(
@@ -668,13 +691,52 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                       {s.id === "daylight"
                         ? "温润瓷感表面"
                         : s.id === "liquid"
-                          ? "64px 厚磨砂折射"
+                          ? "光学液态玻璃折射"
                           : "Linear 锐利工程"}
                     </span>
                   </button>
                 );
               })}
             </div>
+
+            {scheme === "liquid" && onLiquidGlassLowSpecChange && (
+              <div
+                className={`mt-1 flex items-center justify-between gap-2 border-t px-0.5 pt-1.5 ${dividerCls}`}
+              >
+                <div className="flex flex-col leading-tight">
+                  <span className="text-[10.5px] font-medium">低配降级</span>
+                  <span className={`text-[9.5px] ${subTextCls}`}>
+                    关闭折射滤镜省 GPU
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={liquidGlassLowSpec}
+                  aria-label="液态玻璃低配降级模式"
+                  data-testid="liquid-low-spec-toggle"
+                  onClick={() => onLiquidGlassLowSpecChange(!liquidGlassLowSpec)}
+                  style={
+                    liquidGlassLowSpec
+                      ? { backgroundColor: tokens.accentColor }
+                      : undefined
+                  }
+                  className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                    liquidGlassLowSpec
+                      ? ""
+                      : isLight
+                        ? "bg-black/15"
+                        : "bg-white/20"
+                  }`}
+                >
+                  <span
+                    className={`inline-block size-3 rounded-full bg-white shadow-sm transition-transform ${
+                      liquidGlassLowSpec ? "translate-x-3.5" : "translate-x-0.5"
+                    }`}
+                  />
+                </button>
+              </div>
+            )}
 
             {(onThemePreferenceChange || onPolarityChange) && (
               <div
@@ -728,19 +790,14 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                   )}
                 </div>
                 <div className="flex items-center gap-1">
-                  {(orientation === "vertical"
-                    ? ([
-                        { id: "floating", label: "悬浮" },
-                        { id: "top", label: "顶" },
-                        { id: "bottom", label: "底" },
-                        { id: "left", label: "左" },
-                        { id: "right", label: "右" },
-                      ] as const)
-                    : ([
-                        { id: "floating", label: "悬浮" },
-                        { id: "top", label: "贴顶" },
-                        { id: "bottom", label: "贴底" },
-                      ] as const)
+                  {(
+                    [
+                      { id: "floating", label: "悬浮" },
+                      { id: "top", label: "顶" },
+                      { id: "bottom", label: "底" },
+                      { id: "left", label: "左" },
+                      { id: "right", label: "右" },
+                    ] as const
                   ).map((ed) => {
                     const active = dockEdge === ed.id;
                     return (
@@ -829,7 +886,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
     const flyoutPosCls =
       rawFlyoutSide === "right" ? "right-full mr-2" : "left-full ml-2";
     const bridgePosCls =
-      rawFlyoutSide === "right" ? "-right-2.5 w-3" : "-left-2.5 w-3";
+      rawFlyoutSide === "right" ? "-right-5 w-6" : "-left-5 w-6";
 
     // Align Level-2's FIRST option row horizontally with the hovered Level-1 header row (shortest cursor path!)
     // Level-2 has 2.5px accent strip + 6px top padding = 8.5px above Option #1, so top = hoveredRowTop - 8px puts Option #1 dead-level.
@@ -840,7 +897,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
       model: 176,
       effort: 196,
       permission: 158,
-      skin: onDockEdgeChange ? 248 : 196,
+      skin: onDockEdgeChange ? 290 : 230,
     };
     const estH = hoveredSection ? estHeightMap[hoveredSection] : 180;
     const rawAlignedTop = Math.max(0, hoveredRowTop - 8);
@@ -857,6 +914,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
       key: SectionKey,
       btnEl: HTMLButtonElement | null,
     ) => {
+      cancelScheduledClose();
       if (btnEl && railRef.current) {
         const railRect = railRef.current.getBoundingClientRect();
         const btnRect = btnEl.getBoundingClientRect();
@@ -869,54 +927,61 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
       <div
         ref={railRef}
         data-harness={selection.harness}
-        onMouseLeave={() => setHoveredSection(null)}
+        onMouseEnter={cancelScheduledClose}
+        onMouseLeave={scheduleClose}
         className="relative flex items-end"
       >
-        {/* Level 2: Hover-triggered Single-Section Flyout Box — First item horizontally aligned with hovered header! */}
+        {/* Level 2: Outer wrapper has NO overflow-hidden so the hover bridge spans the gap cleanly (#14) */}
         {hoveredSection && (
           <div
             data-atp-hit="popup"
             data-flyout-section={hoveredSection}
-            style={{
-              ...(scheme === "liquid" ? {} : tokens.shellStyle),
-              top: `${alignedTop}px`,
-            }}
-            className={`animate-panel absolute z-50 flex max-h-[340px] w-[252px] flex-col overflow-hidden ${flyoutPosCls} ${shellCls}`}
+            onMouseEnter={cancelScheduledClose}
+            onMouseLeave={scheduleClose}
+            style={{ top: `${alignedTop}px` }}
+            className={`animate-panel absolute z-50 ${flyoutPosCls}`}
             role="menu"
             aria-label={`${SECTION_TITLES[hoveredSection]} 二级选项面板`}
           >
-            {/* Invisible hover bridge so horizontal cursor travel into Option #1 never closes flyout */}
+            {/* Unclipped hover bridge spanning the gap between Level-1 header rail and Level-2 flyout (#14) */}
             <div
               aria-hidden="true"
-              className={`absolute top-0 bottom-0 ${bridgePosCls}`}
+              data-testid="flyout-hover-bridge"
+              onMouseEnter={cancelScheduledClose}
+              className={`absolute -top-2 -bottom-2 ${bridgePosCls}`}
             />
             <div
-              className="h-[2.5px] w-full shrink-0"
-              style={tokens.topStripStyle}
-            />
-            {/* Option #1 begins immediately at the top so it sits on the exact same row as the hovered header */}
-            <div
-              className={`flex-1 overflow-y-auto p-1.5 ${
-                isLight ? "atp-scroll-light" : "atp-scroll-dark"
-              }`}
+              style={scheme === "liquid" ? {} : tokens.shellStyle}
+              className={`flex max-h-[340px] w-[252px] flex-col overflow-hidden ${shellCls}`}
             >
-              {renderSectionList(hoveredSection)}
-            </div>
-            <div
-              className={`flex h-6 shrink-0 items-center justify-between border-t px-2.5 text-[10px] ${dividerCls} ${subTextCls}`}
-            >
-              <span className="flex items-center gap-1 font-medium">
-                {hoveredSection === "skin" && (
-                  <Palette
-                    className="size-2.5"
-                    style={{ color: tokens.accentColor }}
-                  />
+              <div
+                className="h-[2.5px] w-full shrink-0"
+                style={tokens.topStripStyle}
+              />
+              {/* Option #1 begins immediately at the top so it sits on the exact same row as the hovered header */}
+              <div
+                className={`flex-1 overflow-y-auto p-1.5 ${
+                  isLight ? "atp-scroll-light" : "atp-scroll-dark"
+                }`}
+              >
+                {renderSectionList(hoveredSection)}
+              </div>
+              <div
+                className={`flex h-6 shrink-0 items-center justify-between border-t px-2.5 text-[10px] ${dividerCls} ${subTextCls}`}
+              >
+                <span className="flex items-center gap-1 font-medium">
+                  {hoveredSection === "skin" && (
+                    <Palette
+                      className="size-2.5"
+                      style={{ color: tokens.accentColor }}
+                    />
+                  )}
+                  <span>{SECTION_TITLES[hoveredSection]}</span>
+                </span>
+                {countMap[hoveredSection] !== undefined && (
+                  <span>共 {countMap[hoveredSection]} 项</span>
                 )}
-                <span>{SECTION_TITLES[hoveredSection]}</span>
-              </span>
-              {countMap[hoveredSection] !== undefined && (
-                <span>共 {countMap[hoveredSection]} 项</span>
-              )}
+              </div>
             </div>
           </div>
         )}
@@ -1084,7 +1149,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                 </span>
               </div>
               <div
-                className={`max-h-[236px] overflow-y-auto ${
+                className={`max-h-[288px] overflow-y-auto ${
                   isLight ? "atp-scroll-light" : "atp-scroll-dark"
                 }`}
               >

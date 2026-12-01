@@ -264,20 +264,17 @@ pub struct CachedLayout {
 pub struct PickCounterState {
     pub composer_count: usize,
     pub in_flight: usize,
+    pub last_issued: usize,
     pub last_alloc_at: Option<std::time::Instant>,
 }
 
 impl PickCounterState {
+    /// Strictly monotonic session-level badge allocator (#4):
+    /// Deleting one capsule mid-session never restarts numbering back to ①;
+    /// numbering only resets to 0 when all capsules are explicitly cleared or submitted.
     pub fn allocate_next(&mut self) -> usize {
-        if self.in_flight > 0
-            && self
-                .last_alloc_at
-                .map(|t| t.elapsed() > Duration::from_secs(4))
-                .unwrap_or(false)
-        {
-            self.in_flight = 0;
-        }
-        let next = self.composer_count + self.in_flight + 1;
+        let next = self.last_issued.max(self.composer_count) + 1;
+        self.last_issued = next;
         self.in_flight += 1;
         self.last_alloc_at = Some(std::time::Instant::now());
         next
@@ -287,19 +284,23 @@ impl PickCounterState {
         self.composer_count = live_count;
         if after_insert {
             self.in_flight = self.in_flight.saturating_sub(1);
+            self.last_issued = self.last_issued.max(live_count);
         } else if live_count == 0
-            && self
-                .last_alloc_at
-                .map(|t| t.elapsed() > Duration::from_millis(600))
-                .unwrap_or(true)
+            && (self.in_flight == 0
+                || self
+                    .last_alloc_at
+                    .map(|t| t.elapsed() > Duration::from_millis(600))
+                    .unwrap_or(true))
         {
             self.in_flight = 0;
+            self.last_issued = 0;
         }
     }
 
     pub fn reset(&mut self) {
         self.composer_count = 0;
         self.in_flight = 0;
+        self.last_issued = 0;
         self.last_alloc_at = None;
     }
 }
@@ -321,6 +322,7 @@ pub struct AppShared {
     pub last_target_window: Mutex<Option<universal::TargetWindowInfo>>,
     pub attached_sw_entities: Mutex<std::collections::HashSet<String>>,
     pub pending_native_picks: Mutex<Vec<orchestrator::native_inject::NativePickItem>>,
+    pub was_visible_before_pick: AtomicBool,
 }
 
 /// Persists `explicit_user_quit = true` so companion `--ensure-running` hooks respect user intent,
@@ -490,7 +492,21 @@ fn bar_report(app: AppHandle, payload: BarReportPayload) {
             if let Ok(mut set) = shared.attached_sw_entities.lock() {
                 set.clear();
             }
+            if let Ok(mut st) = shared.pick_counter.lock() {
+                st.reset();
+                log::info!("[CAPSULES] submitted -> pick_counter reset to 0");
+            }
             dispatch_state_event(&app, StateEvent::Submitted);
+        }
+
+        "capsules_cleared" => {
+            if let Ok(mut set) = shared.attached_sw_entities.lock() {
+                set.clear();
+            }
+            if let Ok(mut st) = shared.pick_counter.lock() {
+                st.reset();
+                log::info!("[CAPSULES] capsules_cleared -> pick_counter reset to 0");
+            }
         }
 
         "capsules" => {
@@ -509,10 +525,11 @@ fn bar_report(app: AppHandle, payload: BarReportPayload) {
             if let Ok(mut st) = shared.pick_counter.lock() {
                 st.sync_from_composer(payload.capsule_count, payload.after_insert);
                 log::info!(
-                    "[CAPSULES] composer_count={} after_insert={} in_flight={}",
+                    "[CAPSULES] composer_count={} after_insert={} in_flight={} last_issued={}",
                     st.composer_count,
                     payload.after_insert,
-                    st.in_flight
+                    st.in_flight,
+                    st.last_issued
                 );
             }
         }
@@ -1321,10 +1338,16 @@ fn harness_load_catalog(app: AppHandle, harness: String) -> harness::ExternalHar
         harness::HarnessKind::Antigravity => harness::load_antigravity_catalog(),
         harness::HarnessKind::Codex => harness::load_codex_catalog(),
         harness::HarnessKind::ClaudeCode => harness::load_claude_code_catalog(),
-        harness::HarnessKind::Dsh => harness::merge_custom_workspaces(
-            "dsh",
-            harness::load_dsh_catalog(active_dsh_url.as_deref()),
-        ),
+        harness::HarnessKind::Dsh => {
+            // When DSH host is live, treat DSH RPC as the single source of truth so workspaces
+            // deleted inside DSH Desktop are never resurrected from stale local `custom_workspaces` (#8).
+            let cat = harness::load_dsh_catalog(active_dsh_url.as_deref());
+            if cat.available {
+                cat
+            } else {
+                harness::merge_custom_workspaces("dsh", cat)
+            }
+        }
     }
 }
 
@@ -1665,6 +1688,10 @@ async fn harness_register_workspace(
     tauri::async_runtime::spawn_blocking(move || {
         if norm_clone == "dsh" {
             let _ = harness::create_dsh_workspace(active_dsh_url.as_deref(), &cleaned_clone);
+        } else if norm_clone == "codex" {
+            if let Err(e) = harness::register_codex_workspace(&cleaned_clone) {
+                log::warn!("[CODEX-WRITE-DIAG] register_codex_workspace failed: {e}");
+            }
         }
         let mut cfg = config::AppConfig::load_or_create();
         let list = cfg.custom_workspaces.entry(norm_clone.clone()).or_default();
@@ -2122,6 +2149,8 @@ struct AppSettingsPatch {
     sync_external_plugins: Option<bool>,
     prefer_admin: Option<bool>,
     autostart: Option<bool>,
+    hide_bar_during_pick: Option<bool>,
+    vertical_height: Option<i32>,
 }
 
 fn build_settings_snapshot(app: &AppHandle) -> AppSettingsSnapshot {
@@ -2467,8 +2496,33 @@ fn app_ensure_default_workspace() -> String {
         .to_string()
 }
 
+struct NativeModalGuard {
+    hook_shared: Option<Arc<HookSharedConfig>>,
+}
+
+impl NativeModalGuard {
+    fn acquire(app: &AppHandle) -> Self {
+        let hook_shared = app
+            .try_state::<AppShared>()
+            .map(|s| s.hook_shared.clone());
+        if let Some(ref hs) = hook_shared {
+            hs.begin_native_modal();
+        }
+        Self { hook_shared }
+    }
+}
+
+impl Drop for NativeModalGuard {
+    fn drop(&mut self) {
+        if let Some(ref hs) = self.hook_shared {
+            hs.end_native_modal();
+        }
+    }
+}
+
 #[tauri::command]
-async fn app_pick_folder(initial_dir: Option<String>) -> Option<String> {
+async fn app_pick_folder(app: AppHandle, initial_dir: Option<String>) -> Option<String> {
+    let _modal_guard = NativeModalGuard::acquire(&app);
     tauri::async_runtime::spawn_blocking(move || pick_folder_dialog_blocking(initial_dir))
         .await
         .ok()
@@ -2477,9 +2531,11 @@ async fn app_pick_folder(initial_dir: Option<String>) -> Option<String> {
 
 #[tauri::command]
 async fn app_pick_files(
+    app: AppHandle,
     initial_dir: Option<String>,
     images_only: Option<bool>,
 ) -> Vec<PickedAttachment> {
+    let _modal_guard = NativeModalGuard::acquire(&app);
     let img = images_only.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || pick_files_dialog_blocking(initial_dir, img))
         .await
@@ -2587,6 +2643,13 @@ fn app_update_settings(app: AppHandle, patch: AppSettingsPatch) -> AppSettingsSn
                     cfg.autostart = v;
                     autostart_changed = Some(v);
                 }
+            }
+            if let Some(v) = patch.hide_bar_during_pick {
+                cfg.hide_bar_during_pick = v;
+                log::info!("[SETTINGS] hide_bar_during_pick={v}");
+            }
+            if let Some(v) = patch.vertical_height {
+                cfg.vertical_height = v.clamp(320, 1200);
             }
             let _ = cfg.save();
         }
@@ -2782,6 +2845,48 @@ pub fn dispatch_state_event(app: &AppHandle, event: StateEvent) {
                 if let Ok(mut sm) = shared.state_machine.lock() {
                     sm.pen_active = true;
                 }
+                let hide_during_pick = shared
+                    .config
+                    .lock()
+                    .map(|c| c.hide_bar_during_pick)
+                    .unwrap_or(false);
+                let was_vis = shared.hook_shared.is_bar_summoned();
+                shared
+                    .was_visible_before_pick
+                    .store(was_vis, Ordering::Release);
+                if hide_during_pick {
+                    // Mode A (#13b): hide bar during selection WITHOUT clearing pen_overlay_active,
+                    // and restore it automatically in PenEnded.
+                    log::info!(
+                        "[VIS] PenStarted (Mode A: hide_bar_during_pick=true, was_vis={was_vis}) -> hiding bar for pick"
+                    );
+                    shared.hook_shared.set_bar_hidden_for_pick();
+                    if let Ok(mut sm) = shared.state_machine.lock() {
+                        sm.visibility = VisibilityState::Hidden;
+                    }
+                    if let Some(bar_win) = app.get_webview_window("bar") {
+                        window::push_bar_lifecycle(&bar_win, "pick-hide", serde_json::Value::Null);
+                    }
+                } else {
+                    // Mode B (#6a/#13b): immediately summon & keep bar visible when Double-Ctrl+Hold
+                    // enters selection mode (while preserving pen_active = true and avoiding focus steal).
+                    log::info!(
+                        "[VIS] PenStarted (Mode B: hide_bar_during_pick=false, was_vis={was_vis}) -> summoning bar immediately"
+                    );
+                    shared.hook_shared.mark_bar_opened();
+                    if let Ok(mut sm) = shared.state_machine.lock() {
+                        sm.visibility = VisibilityState::Summon;
+                    }
+                    if let Some(bar_win) = app.get_webview_window("bar") {
+                        let _ = window::refresh_display_geometry(&bar_win);
+                        window::raise_bar_topmost_noactivate(&bar_win);
+                        window::push_bar_lifecycle(
+                            &bar_win,
+                            "double-ctrl",
+                            serde_json::Value::Null,
+                        );
+                    }
+                }
                 return;
             }
             StateEvent::PenEnded {
@@ -2791,20 +2896,60 @@ pub fn dispatch_state_event(app: &AppHandle, event: StateEvent) {
                 if let Ok(mut sm) = shared.state_machine.lock() {
                     sm.pen_active = false;
                 }
+                let hide_during_pick = shared
+                    .config
+                    .lock()
+                    .map(|c| c.hide_bar_during_pick)
+                    .unwrap_or(false);
+                let was_vis = shared
+                    .was_visible_before_pick
+                    .swap(false, Ordering::AcqRel);
                 if *cancelled_by_other_key {
                     if let Ok(mut q) = shared.pending_native_picks.lock() {
                         q.clear();
                     }
+                    if hide_during_pick && was_vis {
+                        shared.hook_shared.mark_bar_opened();
+                        if let Ok(mut sm) = shared.state_machine.lock() {
+                            sm.visibility = VisibilityState::Summon;
+                        }
+                        if let Some(bar_win) = app.get_webview_window("bar") {
+                            window::raise_bar_topmost_noactivate(&bar_win);
+                            window::push_bar_lifecycle(
+                                &bar_win,
+                                "double-ctrl",
+                                serde_json::Value::Null,
+                            );
+                        }
+                    }
                     return;
                 }
-                if *picked_any {
+                if *picked_any || (hide_during_pick && was_vis) {
+                    shared.hook_shared.mark_bar_opened();
+                    if let Ok(mut sm) = shared.state_machine.lock() {
+                        sm.visibility = VisibilityState::Summon;
+                    }
                     if let Some(bar_win) = app.get_webview_window("bar") {
+                        let _ = window::refresh_display_geometry(&bar_win);
+                        window::push_bar_lifecycle(
+                            &bar_win,
+                            "double-ctrl",
+                            serde_json::Value::Null,
+                        );
                         window::focus_bar_window_foreground(&bar_win);
                     }
                 }
                 return;
             }
             StateEvent::OutsideClickHide => {
+                if shared.hook_shared.is_native_modal_active()
+                    || hooks::is_foreground_native_file_dialog()
+                {
+                    log::info!(
+                        "[VIS] OutsideClickHide suppressed while native modal file/folder dialog is active (#9)"
+                    );
+                    return;
+                }
                 if shared.hook_shared.is_within_open_guard(350) {
                     log::info!(
                         "[VIS] OutsideClickHide within 350ms post-open guard -> ignoring"
@@ -3901,6 +4046,7 @@ pub fn run() {
         last_target_window: Mutex::new(None),
         attached_sw_entities: Mutex::new(std::collections::HashSet::new()),
         pending_native_picks: Mutex::new(Vec::new()),
+        was_visible_before_pick: AtomicBool::new(false),
     };
 
     let startup_dev_state = cli.dev_state;
@@ -4176,6 +4322,7 @@ pub fn run() {
             window::start_stage_hit_poller(app_handle.clone());
             if let Some(h) = hwnd_of(&bar_win) {
                 hook_shared.set_bar_hwnd(h);
+                pick::set_bar_hwnd(h);
             }
             // Start un-summoned until React mounts and reports `bar_set_visibility_state(true, ...)`
             // + initial `bar_set_hit_rects` so desktop clicks during WebView2 boot never misfire OutsideClick.
@@ -4262,30 +4409,31 @@ mod tests {
     fn pick_counter_follows_live_composer_capsule_count_and_handles_rapid_picks() {
         let mut st = PickCounterState::default();
 
-        // Empty composer -> #1, then JS reports 1 capsule
+        // Empty composer -> #1, then #2, #3, #4 monotonically even without composer report (#4)
         assert_eq!(st.allocate_next(), 1);
-        st.sync_from_composer(1, true);
-        assert_eq!(st.in_flight, 0);
-
-        // Second pick -> #2, then JS reports 2 capsules
         assert_eq!(st.allocate_next(), 2);
         st.sync_from_composer(2, true);
+        assert_eq!(st.allocate_next(), 3);
+        assert_eq!(st.allocate_next(), 4);
+        st.sync_from_composer(4, true);
 
-        // User deletes one capsule -> composer now has 1 -> next pick is #2 (not #3!)
-        st.sync_from_composer(1, false);
-        assert_eq!(st.allocate_next(), 2);
-        st.sync_from_composer(2, true);
+        // User deletes one capsule (4 -> 3): numbering MUST stay monotonic -> next pick is #5!
+        st.sync_from_composer(3, false);
+        assert_eq!(st.allocate_next(), 5);
+        st.sync_from_composer(4, true);
 
-        // User deletes ALL capsules -> composer now has 0 -> next pick resets to #1!
-        st.sync_from_composer(0, false);
+        // User clears ALL capsules or submits -> resets cleanly to #1!
+        st.reset();
         assert_eq!(st.allocate_next(), 1);
-
-        // Rapid second pick before #1 finishes inserting -> gets #2 with zero collision
         assert_eq!(st.allocate_next(), 2);
         st.sync_from_composer(1, true);
         st.sync_from_composer(2, true);
         assert_eq!(st.in_flight, 0);
         assert_eq!(st.allocate_next(), 3);
+
+        // Explicit empty sync when nothing is in flight also resets to #1
+        st.sync_from_composer(0, false);
+        assert_eq!(st.allocate_next(), 1);
     }
 
     #[test]

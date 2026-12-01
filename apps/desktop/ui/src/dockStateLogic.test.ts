@@ -4,16 +4,21 @@ import {
   clampAnchorOffsetToViewport,
   collectActiveHitRectsFromSpecs,
   computeUnionHitRect,
+  computeVerticalHeightResize,
+  computeWidthResize,
   detectFloatingSnapCandidate,
   enforceEdgeRule,
   isPointInUnionWithMargin,
+  matchSessionModelAndEffort,
   normalizeTaskbarInsets,
+  resolveDockEdgeChange,
   resolveExternalDockEdge,
   resolveNextLockedOpenOnExpand,
   resolveOrientationSwitch,
   shouldAcceptVisibilitySeq,
   shouldPushHitRects,
   shouldSuppressRehoverAfterRetract,
+  shouldToggleOrientationOnHandleTap,
 } from "./dockStateLogic";
 
 test("enforceEdgeRule forbids left/right in horizontal mode and allows all in vertical", () => {
@@ -299,3 +304,201 @@ test("shouldAcceptVisibilitySeq rejects out-of-order stale visibility IPC update
   const stale = shouldAcceptVisibilitySeq(1, s2.nextSeq);
   assert.deepEqual(stale, { accept: false, nextSeq: 2 });
 });
+
+test("horizontal bar snaps to Left/Right and auto-switches to vertical while vertical stays vertical on Top/Bottom (#2)", () => {
+  const snapLeft = detectFloatingSnapCandidate({
+    clientX: 12,
+    clientY: 500,
+    stageW: 1920,
+    workH: 1032,
+    winLeft: 4,
+    winRight: 644,
+    winTop: 450,
+    winBottom: 540,
+    orientation: "horizontal",
+    gapPx: 12,
+    movedDistancePx: 120,
+    startedFromDragHandle: true,
+  });
+  assert.equal(snapLeft, "left");
+
+  const snapRight = detectFloatingSnapCandidate({
+    clientX: 1908,
+    clientY: 500,
+    stageW: 1920,
+    workH: 1032,
+    winLeft: 1276,
+    winRight: 1916,
+    winTop: 450,
+    winBottom: 540,
+    orientation: "horizontal",
+    gapPx: 12,
+    movedDistancePx: 120,
+    startedFromDragHandle: true,
+  });
+  assert.equal(snapRight, "right");
+
+  // Horizontal -> Left/Right transitions to Vertical
+  const hToLeft = resolveDockEdgeChange("horizontal", "left", { x: 100, y: 40 });
+  assert.equal(hToLeft.orientation, "vertical");
+  assert.equal(hToLeft.edge, "left");
+  assert.deepEqual(hToLeft.anchorOffset, { x: 0, y: 40 });
+
+  // Vertical -> Top/Bottom stays Vertical (directionality invariant!)
+  const vToTop = resolveDockEdgeChange("vertical", "top", { x: 0, y: 60 }, { x: 80, y: 0 });
+  assert.equal(vToTop.orientation, "vertical");
+  assert.equal(vToTop.edge, "top");
+  assert.deepEqual(vToTop.anchorOffset, { x: 80, y: 0 });
+
+  const vToBottom = resolveDockEdgeChange("vertical", "bottom", { x: 0, y: -30 }, { x: -45, y: 0 });
+  assert.equal(vToBottom.orientation, "vertical");
+  assert.equal(vToBottom.edge, "bottom");
+  assert.deepEqual(vToBottom.anchorOffset, { x: -45, y: 0 });
+});
+
+test("computeWidthResize expands horizontal bar symmetrically around center and vertical single-sided (#15)", () => {
+  // Horizontal right-drag +50px -> width increases by +100px, anchorOffset.x stays locked at 40!
+  const hRight = computeWidthResize({
+    orientation: "horizontal",
+    edge: "bottom",
+    side: "right",
+    dx: 50,
+    startW: 640,
+    startOffsetX: 40,
+    minW: 440,
+    maxW: 920,
+    stageW: 1920,
+    gapPx: 12,
+  });
+  assert.deepEqual(hRight, { width: 740, offsetX: 40 });
+
+  // Horizontal left-drag -40px (pulling left outward) -> width increases by +80px, offsetX still 40!
+  const hLeft = computeWidthResize({
+    orientation: "horizontal",
+    edge: "floating",
+    side: "left",
+    dx: -40,
+    startW: 640,
+    startOffsetX: 40,
+    minW: 440,
+    maxW: 920,
+    stageW: 1920,
+    gapPx: 12,
+  });
+  assert.deepEqual(hLeft, { width: 720, offsetX: 40 });
+
+  // Vertical floating right-drag +60px -> width +60px, offsetX shifts +30px so left edge stays pinned
+  const vFloat = computeWidthResize({
+    orientation: "vertical",
+    edge: "floating",
+    side: "right",
+    dx: 60,
+    startW: 380,
+    startOffsetX: 100,
+    minW: 300,
+    maxW: 560,
+    stageW: 1920,
+    gapPx: 12,
+  });
+  assert.deepEqual(vFloat, { width: 440, offsetX: 130 });
+});
+
+test("computeVerticalHeightResize resizes vertical sidebar top/bottom within clamped range (#3)", () => {
+  const expandBottom = computeVerticalHeightResize({
+    edge: "right",
+    side: "bottom",
+    dy: 80,
+    startH: 540,
+    startOffsetY: 0,
+    minH: 320,
+    maxH: 860,
+    workH: 1032,
+    gapPx: 12,
+  });
+  assert.deepEqual(expandBottom, { height: 620, offsetY: 40 });
+
+  const shrinkTop = computeVerticalHeightResize({
+    edge: "right",
+    side: "top",
+    dy: 60,
+    startH: 540,
+    startOffsetY: 0,
+    minH: 320,
+    maxH: 860,
+    workH: 1032,
+    gapPx: 12,
+  });
+  assert.deepEqual(shrinkTop, { height: 480, offsetY: 30 });
+
+  // Clamp at minH (320)
+  const clampedMin = computeVerticalHeightResize({
+    edge: "top",
+    side: "bottom",
+    dy: -500,
+    startH: 540,
+    startOffsetY: 0,
+    minH: 320,
+    maxH: 860,
+    workH: 1032,
+    gapPx: 12,
+  });
+  assert.deepEqual(clampedMin, { height: 320, offsetY: 0 });
+});
+
+test("shouldToggleOrientationOnHandleTap accepts crisp double-click and rejects drags >= 4px (#16)", () => {
+  assert.equal(
+    shouldToggleOrientationOnHandleTap({
+      nowMs: 1220,
+      lastTapMs: 1000,
+      dragDistancePx: 1.5,
+      tapGapPx: 3,
+    }),
+    true,
+  );
+  // Drag distance >= 4px must NEVER misfire orientation toggle
+  assert.equal(
+    shouldToggleOrientationOnHandleTap({
+      nowMs: 1200,
+      lastTapMs: 1000,
+      dragDistancePx: 4,
+      tapGapPx: 2,
+    }),
+    false,
+  );
+  // Too slow (> 320ms)
+  assert.equal(
+    shouldToggleOrientationOnHandleTap({
+      nowMs: 1450,
+      lastTapMs: 1000,
+      dragDistancePx: 0,
+      tapGapPx: 0,
+    }),
+    false,
+  );
+});
+
+test("matchSessionModelAndEffort resolves provider::model IDs and valid per-model effort (#11)", () => {
+  const models = [
+    {
+      id: "openai::gpt-5.4",
+      efforts: [{ id: "low" }, { id: "medium" }, { id: "high" }],
+      defaultEffort: "medium",
+    },
+    {
+      id: "anthropic::claude-sonnet-4-6",
+      efforts: [{ id: "standard" }, { id: "extended" }],
+      defaultEffort: "standard",
+    },
+  ];
+  // Suffix match when session reports bare model id
+  assert.deepEqual(
+    matchSessionModelAndEffort(models, "gpt-5.4", "HIGH", "anthropic::claude-sonnet-4-6", "standard"),
+    { model: "openai::gpt-5.4", effort: "high" },
+  );
+  // Switches to matched model's defaultEffort if previous effort doesn't belong to new model
+  assert.deepEqual(
+    matchSessionModelAndEffort(models, "anthropic::claude-sonnet-4-6", null, "openai::gpt-5.4", "high"),
+    { model: "anthropic::claude-sonnet-4-6", effort: "standard" },
+  );
+});
+

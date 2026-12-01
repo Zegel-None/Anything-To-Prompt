@@ -680,7 +680,7 @@ export async function setBarVisibilityState(
 }
 
 export async function reportBarDiagnostic(
-  kind: "drag-diag" | "vis-diag" | "diag",
+  kind: "drag-diag" | "vis-diag" | "diag" | "capsules_cleared" | "submitted",
   detail: string,
 ): Promise<void> {
   await invokeTauri("bar_report", {
@@ -698,6 +698,49 @@ export async function reportBarDiagnostic(
       sw_entity_keys: null,
       detail,
     },
+  });
+}
+
+export async function reportCapsulesCount(
+  capsuleCount: number,
+  afterInsert = false,
+): Promise<void> {
+  await invokeTauri("bar_report", {
+    payload: {
+      kind: capsuleCount === 0 && !afterInsert ? "capsules_cleared" : "capsules",
+      width: 0,
+      target_height: 0,
+      shapes: [],
+      expanded: true,
+      popup_open: false,
+      modal: false,
+      composer_focused: false,
+      capsule_count: capsuleCount,
+      after_insert: afterInsert,
+      sw_entity_keys: null,
+      detail: `capsules=${capsuleCount}`,
+    },
+  });
+}
+
+export interface AppSettingsSnapshotDto {
+  version: string;
+  config: {
+    hideBarDuringPick?: boolean;
+    verticalHeight?: number;
+  };
+}
+
+export async function getAppSettings(): Promise<AppSettingsSnapshotDto | null> {
+  return invokeTauri<AppSettingsSnapshotDto>("app_get_settings");
+}
+
+export async function updateAppSettings(patch: {
+  hideBarDuringPick?: boolean;
+  verticalHeight?: number;
+}): Promise<AppSettingsSnapshotDto | null> {
+  return invokeTauri<AppSettingsSnapshotDto>("app_update_settings", {
+    patch,
   });
 }
 

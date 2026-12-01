@@ -39,6 +39,7 @@ import {
   SchemeHorizontalBar,
   SchemeVerticalDock,
 } from "./components/FourSchemes";
+import { LiquidGlassSvgDefs } from "./components/LiquidGlassSvgDefs";
 
 type StageMode =
   | "dock-motion"
@@ -363,7 +364,11 @@ export function App() {
       onSendText={sendMessage}
       onCancel={cancelReply}
     >
-      <div className="min-h-screen bg-[#0D0F14] text-[#ECEEF2]">
+      <div
+        data-scheme={activeScheme}
+        className="min-h-screen bg-[#0D0F14] text-[#ECEEF2]"
+      >
+        <LiquidGlassSvgDefs />
         {/* Top Workbench Header */}
         <header className="sticky top-0 z-40 border-b border-white/[0.08] bg-[#0D0F14]/94 backdrop-blur-md">
           <div className="mx-auto flex h-14 max-w-[1520px] items-center justify-between gap-3 px-5">

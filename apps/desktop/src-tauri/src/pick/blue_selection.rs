@@ -833,7 +833,7 @@ pub(super) fn execute_blue_selection_pick(
 
         let mut lines = Vec::new();
         lines.push(format!(
-            "[DSB-PICK #{n} badge={badge} kind=blue_text_select chars={char_count} app=\"{}\"]",
+            "[DSB-PICK seq={n} badge={badge} kind=blue_text_select chars={char_count} app=\"{}\"]",
             proc_meta.exe_name
         ));
         lines.push(format!("window_title: {}", win_title.trim()));
@@ -1137,7 +1137,7 @@ pub(super) fn build_blue_element_group_capsule(
 
     let mut lines = Vec::new();
     lines.push(format!(
-        "[DSB-PICK #{n} badge={badge} kind=element_group gesture={gesture_tag} count={count} app=\"{}\"]",
+        "[DSB-PICK seq={n} badge={badge} kind=element_group gesture={gesture_tag} count={count} app=\"{}\"]",
         proc_meta.exe_name
     ));
     lines.push(format!("window_title: {}", win_title.trim()));

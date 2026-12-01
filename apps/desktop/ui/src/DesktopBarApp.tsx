@@ -32,6 +32,7 @@ import {
   SchemeVerticalDock,
 } from "./components/FourSchemes";
 import { HarnessRuntime } from "./components/HarnessRuntime";
+import { LiquidGlassSvgDefs } from "./components/LiquidGlassSvgDefs";
 import {
   cancelHarnessTurn,
   createHarnessSession,
@@ -39,6 +40,7 @@ import {
   focusBarWindow,
   fromBackendHarness,
   getActiveHarness,
+  getAppSettings,
   getHarnessProfiles,
   getMonitorMetrics,
   isTauriRuntime,
@@ -50,12 +52,14 @@ import {
   pickWorkspaceFolder,
   registerHarnessWorkspace,
   reportBarDiagnostic,
+  reportCapsulesCount,
   saveHarnessProfile,
   sendHarnessPrompt,
   setActiveHarness,
   setBarHitRects,
   setBarVisibilityState,
   syncHarnessPrefs,
+  updateAppSettings,
   type DetectedRuntimeEnvironmentsDto,
   type HarnessAvailabilityDto,
   type HarnessConnectionProfileDto,
@@ -68,7 +72,9 @@ import {
   clampAnchorOffsetToViewport,
   collectActiveHitRectsFromSpecs,
   enforceEdgeRule,
+  matchSessionModelAndEffort,
   normalizeTaskbarInsets,
+  resolveDockEdgeChange,
   resolveExternalDockEdge,
   resolveNextLockedOpenOnExpand,
   resolveOrientationSwitch,
@@ -86,8 +92,11 @@ interface PersistedPrefs {
   edge: DockEdge;
   horizontalWidth: number;
   verticalWidth: number;
+  verticalHeight: number;
   anchorOffset: AnchorOffset;
   pinned: boolean;
+  hideBarDuringPick: boolean;
+  liquidGlassLowSpec: boolean;
   harness: CompanyHarnessId;
 }
 
@@ -98,8 +107,11 @@ const DEFAULT_PREFS: PersistedPrefs = {
   edge: "bottom",
   horizontalWidth: 640,
   verticalWidth: 380,
+  verticalHeight: 540,
   anchorOffset: { x: 0, y: 0 },
   pinned: false,
+  hideBarDuringPick: false,
+  liquidGlassLowSpec: false,
   harness: "antigravity",
 };
 
@@ -158,6 +170,10 @@ function loadPersistedPrefs(): PersistedPrefs {
         typeof parsed.verticalWidth === "number"
           ? Math.max(300, Math.min(560, parsed.verticalWidth))
           : DEFAULT_PREFS.verticalWidth,
+      verticalHeight:
+        typeof parsed.verticalHeight === "number"
+          ? Math.max(320, Math.min(860, parsed.verticalHeight))
+          : DEFAULT_PREFS.verticalHeight,
       anchorOffset:
         parsed.anchorOffset &&
         typeof parsed.anchorOffset.x === "number" &&
@@ -165,6 +181,8 @@ function loadPersistedPrefs(): PersistedPrefs {
           ? parsed.anchorOffset
           : { x: 0, y: 0 },
       pinned: Boolean(parsed.pinned),
+      hideBarDuringPick: Boolean(parsed.hideBarDuringPick),
+      liquidGlassLowSpec: Boolean(parsed.liquidGlassLowSpec),
       harness,
     };
   } catch {
@@ -195,12 +213,23 @@ export function DesktopBarApp() {
   const [verticalWidth, setVerticalWidth] = useState<number>(
     initial.verticalWidth,
   );
+  const [verticalHeight, setVerticalHeight] = useState<number>(
+    initial.verticalHeight,
+  );
   const [anchorOffset, setAnchorOffset] = useState<AnchorOffset>(
     initial.anchorOffset,
   );
   const [pinned, setPinned] = useState<boolean>(initial.pinned);
+  const [hideBarDuringPick, setHideBarDuringPick] = useState<boolean>(
+    initial.hideBarDuringPick,
+  );
+  const [liquidGlassLowSpec, setLiquidGlassLowSpec] = useState<boolean>(
+    initial.liquidGlassLowSpec,
+  );
   const [expanded, setExpanded] = useState<boolean>(true);
   const [lockedOpen, setLockedOpen] = useState<boolean>(true);
+  const [panelOpen, setPanelOpen] = useState<boolean>(false);
+  const [nativePickerOpen, setNativePickerOpen] = useState<boolean>(false);
   const [interacting, setInteracting] = useState<boolean>(false);
   const [taskbarInsets, setTaskbarInsets] = useState<TaskbarInsetsDip>(
     DEFAULT_TASKBAR_INSETS,
@@ -264,14 +293,19 @@ export function DesktopBarApp() {
   const anchorOffsetRef = useRef<AnchorOffset>(anchorOffset);
   const horizontalWidthRef = useRef<number>(horizontalWidth);
   const verticalWidthRef = useRef<number>(verticalWidth);
+  const verticalHeightRef = useRef<number>(verticalHeight);
   const pinnedRef = useRef<boolean>(pinned);
-  const interactingRef = useRef<boolean>(interacting || workspaceModalOpen);
+  const nativePickerOpenRef = useRef<boolean>(nativePickerOpen);
+  const interactingRef = useRef<boolean>(
+    interacting || workspaceModalOpen || nativePickerOpen,
+  );
   const draggingRef = useRef<boolean>(false);
   const selectionRef = useRef<CommandSelection>(selection);
   const liveCatalogRef = useRef(liveCatalog);
   const lastLifecycleSeqRef = useRef<number>(0);
   const visSyncSeqRef = useRef<number>(0);
   const syncTimerRef = useRef<number | undefined>(undefined);
+  const heightSyncTimerRef = useRef<number | undefined>(undefined);
   const lastHitSignatureRef = useRef<string>("__init__");
   const pickSeqRef = useRef<number>(1);
   const leaveFallbackTimerRef = useRef<number | undefined>(undefined);
@@ -288,8 +322,11 @@ export function DesktopBarApp() {
   anchorOffsetRef.current = anchorOffset;
   horizontalWidthRef.current = horizontalWidth;
   verticalWidthRef.current = verticalWidth;
+  verticalHeightRef.current = verticalHeight;
   pinnedRef.current = pinned;
-  interactingRef.current = interacting || workspaceModalOpen;
+  nativePickerOpenRef.current = nativePickerOpen;
+  interactingRef.current =
+    interacting || workspaceModalOpen || nativePickerOpen;
   selectionRef.current = selection;
   liveCatalogRef.current = liveCatalog;
 
@@ -329,8 +366,11 @@ export function DesktopBarApp() {
         edge,
         horizontalWidth,
         verticalWidth,
+        verticalHeight,
         anchorOffset,
         pinned,
+        hideBarDuringPick,
+        liquidGlassLowSpec,
         harness: selection.harness,
       };
       window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(payload));
@@ -344,8 +384,11 @@ export function DesktopBarApp() {
     edge,
     horizontalWidth,
     verticalWidth,
+    verticalHeight,
     anchorOffset,
     pinned,
+    hideBarDuringPick,
+    liquidGlassLowSpec,
     selection.harness,
   ]);
 
@@ -393,6 +436,8 @@ export function DesktopBarApp() {
       if (opts?.unpin) {
         setPinned(false);
       }
+      // Always reset settings menu panel on bar close while preserving chosen selections (#12)
+      setPanelOpen(false);
       setLockedOpen(false);
       setExpanded(false);
     },
@@ -435,7 +480,7 @@ export function DesktopBarApp() {
     };
   }, [tauriMode]);
 
-  // Hydrate active harness, availability, saved profiles & runtime environment scan on startup
+  // Hydrate active harness, availability, saved profiles, backend settings & runtime environment scan on startup
   useEffect(() => {
     if (!tauriMode) return;
     let alive = true;
@@ -444,11 +489,24 @@ export function DesktopBarApp() {
       loadHarnessAvailability(),
       getHarnessProfiles(),
       detectRuntimeEnvironments(),
-    ]).then(([hid, avail, profs, env]) => {
+      getAppSettings(),
+    ]).then(([hid, avail, profs, env, settings]) => {
       if (!alive) return;
       setAvailability(avail);
       setProfiles(profs);
       if (env) setDetectedEnv(env);
+      if (settings?.config) {
+        if (typeof settings.config.hideBarDuringPick === "boolean") {
+          setHideBarDuringPick(settings.config.hideBarDuringPick);
+        }
+        if (
+          typeof settings.config.verticalHeight === "number" &&
+          settings.config.verticalHeight >= 320 &&
+          settings.config.verticalHeight <= 860
+        ) {
+          setVerticalHeight(settings.config.verticalHeight);
+        }
+      }
       if (hid) {
         setSelection((prev) =>
           prev.harness === hid
@@ -541,22 +599,32 @@ export function DesktopBarApp() {
     void loadHarnessSessionState(hid, sid).then((st) => {
       if (!alive || !st) return;
       if (st.sourceNote) setSyncStatusText(st.sourceNote);
+      const catalogModels = liveCatalogRef.current[hid]?.models ?? [];
+      void reportBarDiagnostic(
+        "diag",
+        `[DSH-SESSION-UI] harness=${hid} session=${sid} incoming_model=${st.model ?? "none"} incoming_effort=${st.effort ?? "none"} incoming_mode=${st.mode ?? "none"} catalog_models=${catalogModels.length}`,
+      );
       setSelection((prev) => {
         if (prev.harness !== hid || prev.session !== sid) return prev;
-        const nextModel = st.model?.trim() || prev.model;
-        const nextEffort = st.effort?.trim() || prev.effort;
+        const matched = matchSessionModelAndEffort(
+          catalogModels,
+          st.model,
+          st.effort,
+          prev.model,
+          prev.effort,
+        );
         const nextPerm = st.mode?.trim() || prev.permission;
         if (
-          nextModel === prev.model &&
-          nextEffort === prev.effort &&
+          matched.model === prev.model &&
+          matched.effort === prev.effort &&
           nextPerm === prev.permission
         ) {
           return prev;
         }
         return {
           ...prev,
-          model: nextModel,
-          effort: nextEffort,
+          model: matched.model,
+          effort: matched.effort,
           permission: nextPerm,
         };
       });
@@ -721,9 +789,20 @@ export function DesktopBarApp() {
           });
           break;
         }
+        case "pick-hide": {
+          // Mode A: user enabled "Hide bar during pick" — temporarily collapse without unpinning (#13b)
+          collapseBar("pick-hide");
+          break;
+        }
         case "single-ctrl":
         case "outside-click": {
-          if (pinnedRef.current || draggingRef.current) return;
+          if (
+            pinnedRef.current ||
+            draggingRef.current ||
+            nativePickerOpenRef.current
+          ) {
+            return;
+          }
           collapseBar(action);
           break;
         }
@@ -848,7 +927,10 @@ export function DesktopBarApp() {
               orientationRef.current === "horizontal"
                 ? horizontalWidthRef.current
                 : verticalWidthRef.current;
-            const winH = orientationRef.current === "vertical" ? 540 : 92;
+            const winH =
+              orientationRef.current === "vertical"
+                ? verticalHeightRef.current
+                : 92;
             setAnchorOffset((prev) =>
               clampAnchorOffsetToViewport(
                 prev,
@@ -970,8 +1052,10 @@ export function DesktopBarApp() {
     orientation,
     horizontalWidth,
     verticalWidth,
+    verticalHeight,
     anchorOffset,
     interacting,
+    panelOpen,
     workspaceModalOpen,
     taskbarInsets,
     picks.length,
@@ -1087,24 +1171,23 @@ export function DesktopBarApp() {
         window.clearTimeout(leaveFallbackTimerRef.current);
         leaveFallbackTimerRef.current = undefined;
       }
-      const valid = enforceEdgeRule(orientation, nextEdge);
-      setEdge(valid);
-      if (nextOffset !== undefined) {
-        setAnchorOffset(nextOffset);
-      } else {
-        // Keep the user's natural axis position instead of teleporting to center
-        setAnchorOffset((prev) => {
-          if (valid === "top" || valid === "bottom") return { x: prev.x, y: 0 };
-          if (valid === "left" || valid === "right") return { x: 0, y: prev.y };
-          return prev;
-        });
-      }
+      // Horizontal -> Left/Right automatically transitions to Vertical; Vertical -> Top/Bottom stays Vertical (#2)
+      const resolved = resolveDockEdgeChange(
+        orientationRef.current,
+        nextEdge,
+        anchorOffsetRef.current,
+        nextOffset,
+      );
+      setOrientation(resolved.orientation);
+      setEdge(resolved.edge);
+      setAnchorOffset(resolved.anchorOffset);
       // Stay smoothly expanded & locked open — never flash or auto-hide after docking!
-      lastVisReasonRef.current = `dock-edge-change:${valid}`;
+      lastVisReasonRef.current = `dock-edge-change:${resolved.edge}`;
       setExpanded(true);
       setLockedOpen(true);
+      lastHitSignatureRef.current = "__force_resync__";
     },
-    [orientation],
+    [],
   );
 
   const handleSwitchOrientation = useCallback(() => {
@@ -1140,6 +1223,35 @@ export function DesktopBarApp() {
     [orientation],
   );
 
+  const handleHeightChange = useCallback(
+    (nextH: number, nextOffsetY?: number) => {
+      setVerticalHeight(nextH);
+      if (nextOffsetY !== undefined) {
+        setAnchorOffset((prev) => ({ ...prev, y: nextOffsetY }));
+      }
+      if (tauriMode) {
+        if (heightSyncTimerRef.current !== undefined) {
+          window.clearTimeout(heightSyncTimerRef.current);
+        }
+        heightSyncTimerRef.current = window.setTimeout(() => {
+          heightSyncTimerRef.current = undefined;
+          void updateAppSettings({ verticalHeight: nextH });
+        }, 250);
+      }
+    },
+    [tauriMode],
+  );
+
+  const handleToggleHideBarDuringPick = useCallback(() => {
+    setHideBarDuringPick((prev) => {
+      const next = !prev;
+      if (tauriMode) {
+        void updateAppSettings({ hideBarDuringPick: next });
+      }
+      return next;
+    });
+  }, [tauriMode]);
+
   const handleResetCenter = useCallback(() => {
     setAnchorOffset({ x: 0, y: 0 });
   }, []);
@@ -1154,7 +1266,7 @@ export function DesktopBarApp() {
       ]);
       return;
     }
-    // In desktop mode, remind user cleanly via a lightweight assistant hint if they click the crosshair button
+    // In desktop mode, remind user cleanly via a lightweight assistant hint
     setMessages((prev) => [
       ...prev,
       {
@@ -1165,11 +1277,25 @@ export function DesktopBarApp() {
     ]);
   }, [tauriMode]);
 
-  const handleRemovePick = useCallback((id: string) => {
-    setPicks((prev) => prev.filter((p) => p.id !== id));
-  }, []);
+  const handleRemovePick = useCallback(
+    (id: string) => {
+      setPicks((prev) => {
+        const next = prev.filter((p) => p.id !== id);
+        if (tauriMode) {
+          void reportCapsulesCount(next.length, false);
+        }
+        return next;
+      });
+    },
+    [tauriMode],
+  );
 
-  const handleClearPicks = useCallback(() => setPicks([]), []);
+  const handleClearPicks = useCallback(() => {
+    setPicks([]);
+    if (tauriMode) {
+      void reportCapsulesCount(0, false);
+    }
+  }, [tauriMode]);
 
   const handleSelectionChange = useCallback(
     (next: CommandSelection) => {
@@ -1279,6 +1405,20 @@ export function DesktopBarApp() {
     [refreshActiveHarness, tauriMode],
   );
 
+  const pickFolderGuarded = useCallback(async (): Promise<string | null> => {
+    nativePickerOpenRef.current = true;
+    setNativePickerOpen(true);
+    try {
+      return await pickWorkspaceFolder();
+    } finally {
+      // Keep nativePickerOpen guard briefly across focus return so Windows focus-loss / mouseup never collapses the bar (#9)
+      window.setTimeout(() => {
+        nativePickerOpenRef.current = false;
+        setNativePickerOpen(false);
+      }, 280);
+    }
+  }, []);
+
   const handleAddWorkspace = useCallback(async () => {
     const hid = selectionRef.current.harness;
     const prof = profiles[hid];
@@ -1292,7 +1432,7 @@ export function DesktopBarApp() {
         Boolean(prof.sshHost?.trim()));
 
     if (tauriMode && !isRemote) {
-      const chosenPath = await pickWorkspaceFolder();
+      const chosenPath = await pickFolderGuarded();
       if (chosenPath) {
         await commitWorkspacePath(chosenPath);
       }
@@ -1306,7 +1446,7 @@ export function DesktopBarApp() {
     );
     setWorkspacePathInput(prof?.containerWorkdir || "");
     setWorkspaceModalOpen(true);
-  }, [commitWorkspacePath, profiles, tauriMode]);
+  }, [commitWorkspacePath, pickFolderGuarded, profiles, tauriMode]);
 
   const handleCreateSession = useCallback(async () => {
     if (activeTurnIdRef.current) {
@@ -1367,6 +1507,9 @@ export function DesktopBarApp() {
       };
       setMessages((prev) => [...prev, userTurn]);
       setPicks([]);
+      if (tauriMode) {
+        void reportBarDiagnostic("submitted", `picks=${capturedPicks.length}`);
+      }
       setIsRunning(true);
 
       if (!tauriMode) {
@@ -1482,7 +1625,10 @@ export function DesktopBarApp() {
     >
       <div
         ref={stageRef}
+        data-scheme={scheme}
+        data-liquid-low-spec={liquidGlassLowSpec ? "1" : "0"}
         onMouseDown={(e) => {
+          if (nativePickerOpenRef.current) return;
           const target = e.target as HTMLElement | null;
           const insideInteractive = Boolean(
             target &&
@@ -1513,6 +1659,7 @@ export function DesktopBarApp() {
         }}
         className="relative h-screen w-screen overflow-hidden bg-transparent select-none"
       >
+        <LiquidGlassSvgDefs />
         <DockMotionShell
           edge={edge}
           orientation={orientation}
@@ -1522,6 +1669,7 @@ export function DesktopBarApp() {
           interactionLocked={interacting}
           unreadCount={unreadCount}
           widthPx={activeWidthPx}
+          heightPx={verticalHeight}
           anchorOffset={anchorOffset}
           harness={selection.harness}
           scheme={scheme}
@@ -1534,6 +1682,8 @@ export function DesktopBarApp() {
           onDragStateChange={handleDragStateChange}
           onDragDiag={handleDragDiag}
           onWidthChange={handleWidthChange}
+          onHeightChange={handleHeightChange}
+          onToggleOrientation={handleSwitchOrientation}
           onAnchorOffsetChange={setAnchorOffset}
           onDockEdgeChange={handleDockEdgeChange}
           onResetCenter={handleResetCenter}
@@ -1555,9 +1705,16 @@ export function DesktopBarApp() {
               detectedEnv={detectedEnv}
               onDetectEnv={handleDetectEnv}
               onSaveProfile={handleSaveProfile}
-              onPickFolder={tauriMode ? pickWorkspaceFolder : undefined}
+              onPickFolder={tauriMode ? pickFolderGuarded : undefined}
               picks={picks}
               pinned={pinned}
+              panelOpen={panelOpen}
+              onPanelOpenChange={setPanelOpen}
+              hideBarDuringPick={hideBarDuringPick}
+              onToggleHideBarDuringPick={handleToggleHideBarDuringPick}
+              liquidGlassLowSpec={liquidGlassLowSpec}
+              onLiquidGlassLowSpecChange={setLiquidGlassLowSpec}
+              nativePickerOpen={nativePickerOpen}
               dockEdge={edge}
               onDockEdgeChange={handleDockEdgeChange}
               onResetCenter={handleResetCenter}
@@ -1575,7 +1732,6 @@ export function DesktopBarApp() {
               onRemovePick={handleRemovePick}
               onClearPicks={handleClearPicks}
               onTogglePin={handleTogglePin}
-              onSwitchOrientation={handleSwitchOrientation}
               onClearThread={handleClearThread}
               onInteractChange={setInteracting}
             />
@@ -1596,9 +1752,16 @@ export function DesktopBarApp() {
               detectedEnv={detectedEnv}
               onDetectEnv={handleDetectEnv}
               onSaveProfile={handleSaveProfile}
-              onPickFolder={tauriMode ? pickWorkspaceFolder : undefined}
+              onPickFolder={tauriMode ? pickFolderGuarded : undefined}
               picks={picks}
               pinned={pinned}
+              panelOpen={panelOpen}
+              onPanelOpenChange={setPanelOpen}
+              hideBarDuringPick={hideBarDuringPick}
+              onToggleHideBarDuringPick={handleToggleHideBarDuringPick}
+              liquidGlassLowSpec={liquidGlassLowSpec}
+              onLiquidGlassLowSpecChange={setLiquidGlassLowSpec}
+              nativePickerOpen={nativePickerOpen}
               dockSide={verticalDockSide}
               dockEdge={edge}
               onDockEdgeChange={handleDockEdgeChange}
@@ -1612,13 +1775,12 @@ export function DesktopBarApp() {
               onRemovePick={handleRemovePick}
               onClearPicks={handleClearPicks}
               onTogglePin={handleTogglePin}
-              onSwitchOrientation={handleSwitchOrientation}
               onClearThread={handleClearThread}
               onDismiss={() => {
                 collapseBar("dismiss-button", { unpin: true });
               }}
               onInteractChange={setInteracting}
-              verticalHeightClass="h-[min(540px,calc(100vh-40px))]"
+              verticalHeightPx={verticalHeight}
             />
           )}
         </DockMotionShell>
