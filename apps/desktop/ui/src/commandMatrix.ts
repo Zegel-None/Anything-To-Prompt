@@ -80,7 +80,7 @@ export const SCHEMES: SchemeMeta[] = [
     id: "liquid",
     code: "方案 B",
     name: "液态玻璃",
-    tagline: "64px 厚光学磨砂 + 品牌色折射光晕与镜面折边，透色不透字",
+    tagline: "内缩 SDF 光学位移折射 + 底部厚度内阴影 + 体积光与果冻回弹",
   },
   {
     id: "linear",

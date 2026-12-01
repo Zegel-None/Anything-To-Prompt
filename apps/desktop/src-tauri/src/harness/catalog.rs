@@ -466,17 +466,16 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
         );
     };
 
-    // 1. Read Codex Desktop's `.codex-global-state.json` (read-only) for exact Projects / Assignments / Projectless IDs
-    struct CodexProjectDef {
-        id: String,
-        name: String,
-        root_paths: Vec<String>,
-        root_keys: Vec<String>,
-    }
+    // 1. Read authoritative Codex Desktop workspaces from `state_5.sqlite` (`projects` + `project_roots`,
+    //    strictly READ-ONLY!). Only fall back to `.codex-global-state.json` `local-projects` when the
+    //    `projects` table does not exist or fails to query (e.g. older Codex CLI installs).
+    //    Always keep reading `thread-project-assignments` & `projectless-thread-ids` from JSON.
+    let (sqlite_table_present, sqlite_projects) = load_codex_sqlite_projects(&conn);
     let mut local_projects: Vec<CodexProjectDef> = Vec::new();
     let mut thread_proj_assign: HashMap<String, String> = HashMap::new();
     let mut projectless_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut has_desktop_global_state = false;
+    let mut has_desktop_global_state = sqlite_table_present;
+    let mut json_projects_count = 0usize;
 
     let gs_path = codex_dir.join(".codex-global-state.json");
     if let Ok(raw_gs) = fs::read_to_string(&gs_path) {
@@ -487,84 +486,10 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
             {
                 has_desktop_global_state = true;
             }
-            let order: Vec<String> = gs
-                .get("project-order")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            if let Some(proj_obj) = gs.get("local-projects").and_then(|v| v.as_object()) {
-                let mut seen_pids = std::collections::HashSet::new();
-                let mut ordered_keys: Vec<String> = Vec::new();
-                for pid in order {
-                    if proj_obj.contains_key(&pid) && seen_pids.insert(pid.clone()) {
-                        ordered_keys.push(pid);
-                    }
-                }
-                for pid in proj_obj.keys() {
-                    if seen_pids.insert(pid.clone()) {
-                        ordered_keys.push(pid.clone());
-                    }
-                }
-                for pid in ordered_keys {
-                    if let Some(entry) = proj_obj.get(&pid).and_then(|v| v.as_object()) {
-                        let name = entry
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        let roots: Vec<String> = entry
-                            .get("rootPaths")
-                            .and_then(|v| v.as_array())
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|x| x.as_str().map(clean_windows_path))
-                                    .filter(|s| !s.is_empty())
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let label = if !name.is_empty() {
-                            name
-                        } else if let Some(first) = roots.first() {
-                            basename_of_path(first)
-                        } else {
-                            continue;
-                        };
-                        let root_keys: Vec<String> =
-                            roots.iter().map(|r| normalize_win_path_key(r)).collect();
-                        local_projects.push(CodexProjectDef {
-                            id: pid,
-                            name: label,
-                            root_paths: roots,
-                            root_keys,
-                        });
-                    }
-                }
-            } else if let Some(saved_roots) = gs
-                .get("electron-saved-workspace-roots")
-                .or_else(|| gs.get("active-workspace-roots"))
-                .and_then(|v| v.as_array())
-            {
-                for root_val in saved_roots {
-                    if let Some(raw) = root_val.as_str() {
-                        let cleaned = clean_windows_path(raw);
-                        if cleaned.is_empty() {
-                            continue;
-                        }
-                        let rk = normalize_win_path_key(&cleaned);
-                        local_projects.push(CodexProjectDef {
-                            id: cleaned.clone(),
-                            name: basename_of_path(&cleaned),
-                            root_paths: vec![cleaned],
-                            root_keys: vec![rk],
-                        });
-                    }
-                }
+            let json_projects = parse_codex_json_projects(&gs);
+            json_projects_count = json_projects.len();
+            if !sqlite_table_present {
+                local_projects = json_projects;
             }
 
             if let Some(assigns) = gs
@@ -589,6 +514,15 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
             }
         }
     }
+
+    let workspace_source = if sqlite_table_present {
+        local_projects = sqlite_projects;
+        "sqlite"
+    } else if has_desktop_global_state {
+        "json_fallback"
+    } else {
+        "cli_fallback"
+    };
 
     let index_names = load_codex_session_index_names_in_dir(&codex_dir);
     let mut all_threads: Vec<(ExternalConversation, String)> = Vec::new(); // (conv, db_project_id)
@@ -657,11 +591,13 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
     }
 
     log::info!(
-        "[CODEX-CATALOG-DIAG] codex_dir={} gs_exists={} has_desktop_state={} local_projects={} threads={}",
+        "[CODEX-CATALOG-DIAG] codex_dir={} workspace_source={} gs_exists={} has_desktop_state={} active_projects={} json_projects={} threads={}",
         codex_dir.display(),
+        workspace_source,
         gs_path.is_file(),
         has_desktop_global_state,
         local_projects.len(),
+        json_projects_count,
         all_threads.len()
     );
 
@@ -778,132 +714,237 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
     }
 }
 
-/// Atomically registers a workspace path into Codex Desktop's `.codex-global-state.json`
-/// (`local-projects`, `project-order`, `electron-saved-workspace-roots`, `active-workspace-roots`)
-/// so workspaces created in ATP appear immediately in Codex Desktop (#10).
-pub fn register_codex_workspace(workspace_path: &str) -> Result<String, String> {
-    let cleaned = clean_windows_path(workspace_path);
-    if cleaned.is_empty() {
-        return Err("Codex 工作区路径不能为空".to_string());
-    }
-    // Build fix: every other call site resolves through `env::`; `remote::profile_for` and
-    // `resolve_codex_dir_for_profile` do not exist, which made the crate uncompilable.
-    let profile = env::profile_for("codex");
-    let Some(codex_dir) = env::resolve_codex_home(Some(&profile)) else {
-        return Err("无法定位 Codex 配置目录".to_string());
-    };
-    fs::create_dir_all(&codex_dir).map_err(|e| format!("创建 Codex 目录失败: {e}"))?;
-    let gs_path = codex_dir.join(".codex-global-state.json");
-    let mut gs: serde_json::Value = fs::read_to_string(&gs_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .filter(|v: &serde_json::Value| v.is_object())
-        .unwrap_or_else(|| serde_json::json!({}));
-
-    let target_key = normalize_win_path_key(&cleaned);
-    let label = basename_of_path(&cleaned);
-    let root_obj = gs
-        .as_object_mut()
-        .ok_or_else(|| "Codex 全局状态不是 JSON 对象".to_string())?;
-
-    let mut existing_pid: Option<String> = None;
-    if let Some(proj_map) = root_obj
-        .get("local-projects")
-        .and_then(|v| v.as_object())
-    {
-        for (pid, entry) in proj_map {
-            let matched = entry
-                .get("rootPaths")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str())
-                        .any(|r| normalize_win_path_key(&clean_windows_path(r)) == target_key)
-                })
-                .unwrap_or(false);
-            if matched {
-                existing_pid = Some(pid.clone());
-                break;
-            }
-        }
-    }
-
-    let pid = if let Some(found) = existing_pid {
-        found
-    } else {
-        let mut h: u64 = 14695981039346656037;
-        for b in target_key.as_bytes() {
-            h ^= *b as u64;
-            h = h.wrapping_mul(1099511628211);
-        }
-        let new_pid = format!("atp-{h:016x}");
-        let proj_entry = root_obj
-            .entry("local-projects".to_string())
-            .or_insert_with(|| serde_json::json!({}));
-        if let Some(map) = proj_entry.as_object_mut() {
-            map.insert(
-                new_pid.clone(),
-                serde_json::json!({
-                    "id": new_pid,
-                    "name": label,
-                    "rootPaths": [cleaned],
-                }),
-            );
-        }
-        let order_entry = root_obj
-            .entry("project-order".to_string())
-            .or_insert_with(|| serde_json::json!([]));
-        if let Some(arr) = order_entry.as_array_mut() {
-            if !arr.iter().any(|v| v.as_str() == Some(new_pid.as_str())) {
-                arr.push(serde_json::Value::String(new_pid.clone()));
-            }
-        }
-        new_pid
-    };
-
-    for roots_key in ["electron-saved-workspace-roots", "active-workspace-roots"] {
-        let arr_val = root_obj
-            .entry(roots_key.to_string())
-            .or_insert_with(|| serde_json::json!([]));
-        if let Some(arr) = arr_val.as_array_mut() {
-            let exists = arr
-                .iter()
-                .filter_map(|v| v.as_str())
-                .any(|s| normalize_win_path_key(&clean_windows_path(s)) == target_key);
-            if !exists {
-                arr.push(serde_json::Value::String(cleaned.clone()));
-            }
-        }
-    }
-
-    let tmp_path = codex_dir.join(".codex-global-state.json.atp.tmp");
-    let serialized =
-        serde_json::to_string_pretty(&gs).map_err(|e| format!("序列化 Codex 状态失败: {e}"))?;
-    fs::write(&tmp_path, serialized).map_err(|e| format!("写入 Codex 临时状态失败: {e}"))?;
-    let _ = fs::rename(&tmp_path, &gs_path).or_else(|_| fs::copy(&tmp_path, &gs_path).map(|_| ()));
-    let _ = fs::remove_file(&tmp_path);
-    log::info!(
-        "[CODEX-WRITE-DIAG] registered workspace={} pid={} gs_path={}",
-        cleaned,
-        pid,
-        gs_path.display()
-    );
-    Ok(pid)
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CodexProjectDef {
+    id: String,
+    name: String,
+    root_paths: Vec<String>,
+    root_keys: Vec<String>,
 }
 
-/// Associates a newly created Codex thread with its workspace project in `.codex-global-state.json`
-/// so Codex Desktop immediately shows conversations started from ATP under that workspace (#10).
+/// Strictly read-only query of Codex Desktop's authoritative `projects` + `project_roots` tables
+/// in `state_5.sqlite`. Returns `(table_exists, projects)` so an empty `projects` table (user deleted
+/// all workspaces) is distinguished from a legacy database lacking the `projects` table.
+fn load_codex_sqlite_projects(conn: &Connection) -> (bool, Vec<CodexProjectDef>) {
+    let table_exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projects' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .unwrap_or(false);
+    if !table_exists {
+        return (false, Vec::new());
+    }
+
+    let mut roots_by_pid: HashMap<String, Vec<String>> = HashMap::new();
+    if let Ok(mut root_stmt) = conn.prepare(
+        "SELECT project_id, COALESCE(path, '') FROM project_roots ORDER BY position",
+    ) {
+        if let Ok(rows) = root_stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for (pid, raw_path) in rows.flatten() {
+                let cleaned = clean_windows_path(&raw_path);
+                if !cleaned.is_empty() {
+                    roots_by_pid.entry(pid).or_default().push(cleaned);
+                }
+            }
+        }
+    }
+
+    let mut projects: Vec<CodexProjectDef> = Vec::new();
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT p.id, COALESCE(p.name, ''), COALESCE(p.metadata, ''), \
+         COALESCE((SELECT r.path FROM project_roots r WHERE r.project_id = p.id ORDER BY r.position LIMIT 1), '') \
+         FROM projects p ORDER BY p.position",
+    ) else {
+        return (false, Vec::new());
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    }) else {
+        return (false, Vec::new());
+    };
+
+    for (id, raw_name, _metadata, first_root) in rows.flatten() {
+        let mut root_paths = roots_by_pid.remove(&id).unwrap_or_default();
+        if root_paths.is_empty() {
+            let cleaned = clean_windows_path(&first_root);
+            if !cleaned.is_empty() {
+                root_paths.push(cleaned);
+            }
+        }
+        let trimmed_name = raw_name.trim().to_string();
+        let label = if !trimmed_name.is_empty() {
+            trimmed_name
+        } else if let Some(first) = root_paths.first() {
+            basename_of_path(first)
+        } else {
+            continue;
+        };
+        let root_keys: Vec<String> = root_paths.iter().map(|r| normalize_win_path_key(r)).collect();
+        projects.push(CodexProjectDef {
+            id,
+            name: label,
+            root_paths,
+            root_keys,
+        });
+    }
+
+    (true, projects)
+}
+
+fn parse_codex_json_projects(gs: &serde_json::Value) -> Vec<CodexProjectDef> {
+    let mut out: Vec<CodexProjectDef> = Vec::new();
+    let order: Vec<String> = gs
+        .get("project-order")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(proj_obj) = gs.get("local-projects").and_then(|v| v.as_object()) {
+        let mut seen_pids = std::collections::HashSet::new();
+        let mut ordered_keys: Vec<String> = Vec::new();
+        for pid in order {
+            if proj_obj.contains_key(&pid) && seen_pids.insert(pid.clone()) {
+                ordered_keys.push(pid);
+            }
+        }
+        for pid in proj_obj.keys() {
+            if seen_pids.insert(pid.clone()) {
+                ordered_keys.push(pid.clone());
+            }
+        }
+        for pid in ordered_keys {
+            if let Some(entry) = proj_obj.get(&pid).and_then(|v| v.as_object()) {
+                let name = entry
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let roots: Vec<String> = entry
+                    .get("rootPaths")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(clean_windows_path))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let label = if !name.is_empty() {
+                    name
+                } else if let Some(first) = roots.first() {
+                    basename_of_path(first)
+                } else {
+                    continue;
+                };
+                let root_keys: Vec<String> =
+                    roots.iter().map(|r| normalize_win_path_key(r)).collect();
+                out.push(CodexProjectDef {
+                    id: pid,
+                    name: label,
+                    root_paths: roots,
+                    root_keys,
+                });
+            }
+        }
+    } else if let Some(saved_roots) = gs
+        .get("electron-saved-workspace-roots")
+        .or_else(|| gs.get("active-workspace-roots"))
+        .and_then(|v| v.as_array())
+    {
+        for root_val in saved_roots {
+            if let Some(raw) = root_val.as_str() {
+                let cleaned = clean_windows_path(raw);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                let rk = normalize_win_path_key(&cleaned);
+                out.push(CodexProjectDef {
+                    id: cleaned.clone(),
+                    name: basename_of_path(&cleaned),
+                    root_paths: vec![cleaned],
+                    root_keys: vec![rk],
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Resolves an existing Codex workspace `project_id` strictly read-only from `state_5.sqlite`
+/// (falling back to existing `.codex-global-state.json` `local-projects` only if SQLite `projects`
+/// table does not exist). Never mutates SQLite and never mints phantom `atp-*` workspaces.
+fn find_existing_codex_project_id(codex_dir: &Path, cleaned_cwd: &str) -> Option<String> {
+    let target_key = normalize_win_path_key(cleaned_cwd);
+    if target_key.is_empty() {
+        return None;
+    }
+
+    let db_path = codex_dir.join("state_5.sqlite");
+    if let Some(conn) = open_sqlite_readonly(&db_path) {
+        let (table_exists, sqlite_projects) = load_codex_sqlite_projects(&conn);
+        if table_exists {
+            return sqlite_projects
+                .into_iter()
+                .find(|p| {
+                    p.root_keys
+                        .iter()
+                        .any(|rk| target_key == *rk || target_key.starts_with(&format!("{rk}\\")))
+                })
+                .map(|p| p.id);
+        }
+    }
+
+    let gs_path = codex_dir.join(".codex-global-state.json");
+    let raw_gs = fs::read_to_string(&gs_path).ok()?;
+    let gs = serde_json::from_str::<serde_json::Value>(&raw_gs).ok()?;
+    parse_codex_json_projects(&gs)
+        .into_iter()
+        .find(|p| {
+            p.root_keys
+                .iter()
+                .any(|rk| target_key == *rk || target_key.starts_with(&format!("{rk}\\")))
+        })
+        .map(|p| p.id)
+}
+
+/// Codex Desktop manages workspaces exclusively through its own Electron main process and
+/// `state_5.sqlite` (`projects`/`project_roots`); external writes either get ignored or crash
+/// Codex Desktop on startup (see `docs/CODEX_INTEGRATION_BOUNDARY.md`).
+pub fn register_codex_workspace(_workspace_path: &str) -> Result<String, String> {
+    Err("Codex 工作区由 Codex 客户端托管，请在 Codex 客户端中添加或管理工作区".to_string())
+}
+
+/// Associates a newly created Codex thread with its existing Codex Desktop workspace project in
+/// `.codex-global-state.json` (`thread-project-assignments`), using the real `project_id` read
+/// strictly read-only from `state_5.sqlite` without creating phantom `atp-*` workspaces.
 pub fn sync_codex_thread_to_global_state(thread_id: &str, cwd: &str) {
     let tid = thread_id.trim();
     let cleaned_cwd = clean_windows_path(cwd);
     if tid.is_empty() || cleaned_cwd.is_empty() {
         return;
     }
-    let Ok(pid) = register_codex_workspace(&cleaned_cwd) else {
-        return;
-    };
     let profile = env::profile_for("codex");
     let Some(codex_dir) = env::resolve_codex_home(Some(&profile)) else {
+        return;
+    };
+    let Some(pid) = find_existing_codex_project_id(&codex_dir, &cleaned_cwd) else {
+        log::info!(
+            "[CODEX-WRITE-DIAG] skip thread-project-assignments for thread_id={tid}: no existing Codex project matches cwd={cleaned_cwd}"
+        );
         return;
     };
     let gs_path = codex_dir.join(".codex-global-state.json");
@@ -1218,4 +1259,49 @@ pub fn load_claude_code_catalog() -> ExternalHarnessCatalog {
             error: None,
         },
     )
+}
+
+#[cfg(test)]
+mod codex_workspace_tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_projects_table_overrides_stale_json_local_projects() {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        conn.execute_batch(
+            "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, metadata TEXT, position INTEGER);
+             CREATE TABLE project_roots (project_id TEXT, path TEXT, position INTEGER);
+             INSERT INTO projects VALUES ('proj-active', 'ActiveWorkspace', '{}', 0);
+             INSERT INTO project_roots VALUES ('proj-active', 'C:\\Work\\ActiveWorkspace', 0);",
+        )
+        .expect("seed sqlite");
+
+        let (exists, projects) = load_codex_sqlite_projects(&conn);
+        assert!(exists);
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, "proj-active");
+        assert_eq!(projects[0].name, "ActiveWorkspace");
+        assert_eq!(projects[0].root_paths, vec!["C:\\Work\\ActiveWorkspace"]);
+    }
+
+    #[test]
+    fn missing_sqlite_projects_table_signals_json_fallback_cleanly() {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        conn.execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY);")
+            .expect("seed legacy sqlite");
+
+        let (exists, projects) = load_codex_sqlite_projects(&conn);
+        assert!(!exists);
+        assert!(projects.is_empty());
+
+        let stale_json = serde_json::json!({
+            "project-order": ["p1"],
+            "local-projects": {
+                "p1": { "name": "LegacyWs", "rootPaths": ["D:\\LegacyWs"] }
+            }
+        });
+        let fallback = parse_codex_json_projects(&stale_json);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].name, "LegacyWs");
+    }
 }

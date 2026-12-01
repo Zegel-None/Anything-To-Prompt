@@ -597,7 +597,7 @@ export function DesktopBarApp() {
   // when the session was first opened. `state_5.sqlite` already holds the new value, so the fix is
   // to ask again - on expand, on window focus, and on a slow tick while the bar is open.
   const refreshSessionState = useCallback(
-    (hid: string, sid: string, alive?: () => boolean) => {
+    (hid: CompanyHarnessId, sid: string, alive?: () => boolean) => {
       void loadHarnessSessionState(hid, sid).then((st) => {
         if (alive && !alive()) return;
         if (!st) return;

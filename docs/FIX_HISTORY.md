@@ -6,6 +6,33 @@
 
 ---
 
+## v0.12.9+ — 方案 B 液态玻璃完全按 `xiaofangstudio/liquid-glass-web` 算法与交互重构
+
+### 症状
+
+方案 B 原先使用静态 256×256 线性渐变 SVG 位移图（固定 `scale=11`）叠加 `blur(18px)`，高模糊把折射边缘彻底糊掉，视觉更接近普通毛玻璃而非真实的光学液态玻璃，也缺少按压加厚、椭球体积光、玻璃互照和果冻弹簧物理。
+
+### 根因
+
+- 静态位移贴图与元素真实宽高脱节，且高像素模糊（`18px`）抹平了边缘弯曲折射带；未实现 `xiaofangstudio/liquid-glass-web`（基于 `shuding/liquid-glass` MIT）的内缩圆角矩形 SDF 位移场、`maxScale * 0.5` 归一化、`ResizeObserver` 实时重算以及苹果 WWDC25 风格动效。
+
+### 改动位置
+
+- `apps/desktop/ui/src/liquidGlassEngine.ts` & `apps/desktop/ui/src/liquidGlassEngine.test.ts`（新增）
+  - 完整移植纯数学引擎：`smoothStep`、`roundedRectSDF(ix, iy, 0.3, 0.2, 0.62)`、`generateDisplacementMap`（`ref=1.05`、`edge=1.40`、`rad=0.62`、`tint=0.12`、`maxScale *= 0.5` 归一化、大面板自适应分辨率保持 `filterScale` 不变）、`buildBackdropFilterCss`（`blur(6px) contrast(1.2) brightness(1.05) saturate(1.1)`）、`springEase`（`1 - exp(-5t)cos(9t)`）、`computePressStretch`、`computeIlluminationIntensity`、`computeVolumetricLightScale`，并配套 `node:test` 单元测试。
+- `apps/desktop/ui/src/components/LiquidGlassSvgDefs.tsx`
+  - 升级为响应式 DOM 光学引擎：通过 `MutationObserver` + `ResizeObserver` 自动为每个 `.liquid-glass-*` / `.liquid-panel-*` 合成独立 `filterUnits="userSpaceOnUse"` 的 `<filter>` 与 PNG 位移贴图；接入按压加厚（`strength = 1.3`）、胶囊按压椭球 2.6× 体积光（`emitVolumetricLight`）、玻璃间 `soft-light` 互照（`illuminateNeighbors`）与果冻压扁/定向拉伸/500ms 弹簧回弹；切离方案 B 或开启 `[data-liquid-low-spec="1"]` 时即时解绑并清理滤镜。
+- `apps/desktop/ui/src/index.css`、`apps/desktop/ui/src/commandMatrix.ts`、`docs/FONT_LICENSES.md`
+  - 切换为清透高对比液态玻璃表层（底部厚度内阴影不压顶边）+ `.liquid-lit-glow` / `.liquid-vl-*` 动效样式 + 低配降级样式；同步更新方案 B 文案与 MIT 授权清单。
+- `apps/desktop/src/bar-ui.html`、`package.json`
+  - 重新生成单文件前端产物 `bar-ui.html`，并将 `liquidGlassEngine.test.ts` 纳入 `npm test`。
+
+### 回滚方法
+
+还原上述 5 个前端/文档文件及 `apps/desktop/src/bar-ui.html` 到重构前提交，并删除 `apps/desktop/ui/src/liquidGlassEngine.ts` 与 `apps/desktop/ui/src/liquidGlassEngine.test.ts` 即可。
+
+---
+
 ## v0.12.9 — 修复 v0.12.8 全部 18 项缺陷与体验需求（停靠/把手/拾取计数与模式/液态玻璃/字体/DSH 与 Codex 同步/二级菜单）
 
 **提交**：标签 `v0.12.9`（对应缺陷与需求报告 [`docs/BUG_REPORT_v0.12.8_sixteen_issues.md`](BUG_REPORT_v0.12.8_sixteen_issues.md)）

@@ -1,38 +1,556 @@
-import React, { useMemo } from "react";
+import React, { useEffect, useRef } from "react";
+import {
+  LIQUID_GLASS_ROLE_PARAMS,
+  type LiquidGlassRole,
+  buildBackdropFilterCss,
+  computeIlluminationIntensity,
+  computePressStretch,
+  computeVolumetricLightScale,
+  generateDisplacementMap,
+  springEase,
+} from "../liquidGlassEngine";
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const XLINK_NS = "http://www.w3.org/1999/xlink";
+
+const LIQUID_SELECTOR =
+  ".liquid-glass-light, .liquid-glass-dark, .liquid-glass-pill-light, .liquid-glass-pill-dark, .liquid-panel-light, .liquid-panel-dark";
+
+const PILL_PRESS_SHADOW_LIGHT =
+  "0 2px 4px rgba(0,0,0,0.22), inset 0 -8px 18px rgba(0,0,0,0.16), 0 0 18px 4px rgba(255,255,255,0.85), 0 0 46px 10px rgba(255,255,255,0.38), inset 0 0 14px 2px rgba(255,255,255,0.55)";
+
+const PILL_PRESS_SHADOW_DARK =
+  "0 2px 4px rgba(0,0,0,0.36), inset 0 -8px 18px rgba(0,0,0,0.26), 0 0 18px 4px rgba(255,255,255,0.45), 0 0 42px 10px rgba(255,255,255,0.20), inset 0 0 14px 2px rgba(255,255,255,0.34)";
+
+interface GlassBinding {
+  id: string;
+  filterId: string;
+  role: LiquidGlassRole;
+  isPill: boolean;
+  isDark: boolean;
+  el: HTMLElement;
+  filterEl: SVGFilterElement;
+  feImageEl: SVGFEImageElement;
+  feDispEl: SVGFEDisplacementMapElement;
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D | null;
+  glowEl: HTMLSpanElement;
+  resizeObserver: ResizeObserver;
+  strength: number;
+  lastW: number;
+  lastH: number;
+  lastStrength: number;
+  lastRole: LiquidGlassRole;
+  rafId: number | null;
+  jellyRafId: number | null;
+  pointerActive: boolean;
+  startX: number;
+  startY: number;
+  lastK: number;
+  cleanupListeners: () => void;
+}
+
+function detectRole(el: HTMLElement): {
+  role: LiquidGlassRole;
+  isPill: boolean;
+  isDark: boolean;
+} | null {
+  const cl = el.classList;
+  if (cl.contains("liquid-glass-pill-light")) {
+    return { role: "pill", isPill: true, isDark: false };
+  }
+  if (cl.contains("liquid-glass-pill-dark")) {
+    return { role: "pill", isPill: true, isDark: true };
+  }
+  if (cl.contains("liquid-glass-light")) {
+    return { role: "bar", isPill: false, isDark: false };
+  }
+  if (cl.contains("liquid-glass-dark")) {
+    return { role: "bar", isPill: false, isDark: true };
+  }
+  if (cl.contains("liquid-panel-light")) {
+    return { role: "panel", isPill: false, isDark: false };
+  }
+  if (cl.contains("liquid-panel-dark")) {
+    return { role: "panel", isPill: false, isDark: true };
+  }
+  return null;
+}
+
+function isLowSpecActive(el: HTMLElement): boolean {
+  return Boolean(el.closest('[data-liquid-low-spec="1"]'));
+}
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
 
 /**
- * Procedural optical lens normal/displacement map for Apple iOS 26 / macOS Tahoe-style Liquid Glass (#6b).
+ * Emits elliptical 2.6x silhouette volumetric light from a pressed glass pill/button
+ * (docs-算法与参数.md §2). Completely pointer-events: none and self-cleans after 1450ms.
+ */
+function emitVolumetricLight(el: HTMLElement): void {
+  if (prefersReducedMotion() || isLowSpecActive(el)) return;
+  const r = el.getBoundingClientRect();
+  if (r.width < 12 || r.height < 12) return;
+
+  const { scaleX, scaleY } = computeVolumetricLightScale(r.width, r.height);
+  const wrap = document.createElement("div");
+  wrap.className = "liquid-vl-wrap";
+  wrap.setAttribute("aria-hidden", "true");
+  wrap.style.left = `${r.left + r.width / 2}px`;
+  wrap.style.top = `${r.top + r.height / 2}px`;
+  wrap.style.transform = `translate(-50%, -50%) scale(${scaleX.toFixed(4)}, ${scaleY.toFixed(4)})`;
+
+  const core = document.createElement("div");
+  core.className = "liquid-vl-core";
+  const rays = document.createElement("div");
+  rays.className = "liquid-vl-rays";
+
+  wrap.appendChild(core);
+  wrap.appendChild(rays);
+  document.body.appendChild(wrap);
+
+  requestAnimationFrame(() => {
+    wrap.classList.add("is-playing");
+  });
+
+  window.setTimeout(() => {
+    wrap.remove();
+  }, 1480);
+}
+
+/**
+ * Reactive Liquid Glass Optical Engine — faithful React/TypeScript port of
+ * https://github.com/xiaofangstudio/liquid-glass-web (MIT, based on shuding/liquid-glass MIT).
  *
- * Uses pure SVG `feDisplacementMap` with a smooth convex-bezel normal map encoded as an inline SVG data URI
- * (original math, zero external dependencies, 100% commercial-safe).
- *
- * R channel = horizontal refractive deflection (128 = neutral, <128 / >128 deflects inward along edges)
- * G channel = vertical refractive deflection (128 = neutral, <128 / >128 deflects inward along top/bottom bezel)
+ * Automatically discovers every `.liquid-glass-*` and `.liquid-panel-*` surface in the DOM,
+ * synthesizes its exact-size inset-SDF displacement map on an offscreen `<canvas>`, mounts a
+ * dedicated `<filter filterUnits="userSpaceOnUse">` synced via `ResizeObserver`, and wires
+ * press-thickening, elliptical volumetric light, mutual cross-glass illumination, and damped
+ * jelly spring physics — while respecting `[data-liquid-low-spec="1"]` instant fallback.
  */
 export const LiquidGlassSvgDefs: React.FC = () => {
-  const displacementMapDataUri = useMemo(() => {
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
-      <defs>
-        <linearGradient id="rx" x1="0%" y1="0%" x2="100%" y2="0%">
-          <stop offset="0%" stop-color="rgb(240,128,128)"/>
-          <stop offset="12%" stop-color="rgb(154,128,128)"/>
-          <stop offset="50%" stop-color="rgb(128,128,128)"/>
-          <stop offset="88%" stop-color="rgb(102,128,128)"/>
-          <stop offset="100%" stop-color="rgb(16,128,128)"/>
-        </linearGradient>
-        <linearGradient id="gy" x1="0%" y1="0%" x2="0%" y2="100%">
-          <stop offset="0%" stop-color="rgb(128,242,128)"/>
-          <stop offset="14%" stop-color="rgb(128,156,128)"/>
-          <stop offset="50%" stop-color="rgb(128,128,128)"/>
-          <stop offset="86%" stop-color="rgb(128,100,128)"/>
-          <stop offset="100%" stop-color="rgb(128,14,128)"/>
-        </linearGradient>
-      </defs>
-      <rect width="256" height="256" fill="rgb(128,128,128)"/>
-      <rect width="256" height="256" rx="34" fill="url(#rx)" style="mix-blend-mode:hard-light"/>
-      <rect width="256" height="256" rx="34" fill="url(#gy)" opacity="0.72"/>
-    </svg>`;
-    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  const defsRef = useRef<SVGDefsElement | null>(null);
+
+  useEffect(() => {
+    const defs = defsRef.current;
+    if (!defs) return;
+
+    const bindings = new Map<HTMLElement, GlassBinding>();
+    let nextUid = 0;
+
+    const setLit = (binding: GlassBinding, cx: number, cy: number, intensity: number) => {
+      if (intensity <= 0.02 || isLowSpecActive(binding.el)) {
+        binding.glowEl.style.opacity = "0";
+        return;
+      }
+      const r = binding.el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return;
+      const lx = ((cx - r.left) / r.width) * 100;
+      const ly = ((cy - r.top) / r.height) * 100;
+      binding.glowEl.style.setProperty("--lx", `${lx.toFixed(1)}%`);
+      binding.glowEl.style.setProperty("--ly", `${ly.toFixed(1)}%`);
+      binding.glowEl.style.opacity = Math.min(1, intensity).toFixed(2);
+    };
+
+    const illuminateNeighbors = (
+      srcEl: HTMLElement,
+      cx: number,
+      cy: number,
+      radius: number,
+      base: number,
+    ) => {
+      bindings.forEach((b) => {
+        if (b.el === srcEl) return;
+        const r = b.el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return;
+        const intensity = computeIlluminationIntensity(
+          cx,
+          cy,
+          r.left + r.width / 2,
+          r.top + r.height / 2,
+          radius,
+          base,
+        );
+        setLit(b, cx, cy, intensity);
+      });
+    };
+
+    const clearAllIllumination = () => {
+      bindings.forEach((b) => {
+        b.glowEl.style.opacity = "0";
+      });
+    };
+
+    const rasterizeBinding = (binding: GlassBinding, force = false) => {
+      const { el, filterEl, feImageEl, feDispEl, canvas, ctx } = binding;
+      if (!el.isConnected) return;
+
+      if (isLowSpecActive(el)) {
+        el.style.removeProperty("backdrop-filter");
+        el.style.removeProperty("-webkit-backdrop-filter");
+        el.removeAttribute("data-lg-filter");
+        binding.glowEl.style.opacity = "0";
+        binding.lastW = 0;
+        binding.lastH = 0;
+        return;
+      }
+
+      const cssW = Math.round(el.offsetWidth);
+      const cssH = Math.round(el.offsetHeight);
+      if (cssW < 4 || cssH < 4) return;
+
+      if (
+        !force &&
+        cssW === binding.lastW &&
+        cssH === binding.lastH &&
+        binding.strength === binding.lastStrength &&
+        binding.role === binding.lastRole
+      ) {
+        return;
+      }
+
+      binding.lastW = cssW;
+      binding.lastH = cssH;
+      binding.lastStrength = binding.strength;
+      binding.lastRole = binding.role;
+
+      const params = LIQUID_GLASS_ROLE_PARAMS[binding.role];
+      const map = generateDisplacementMap(cssW, cssH, {
+        rad: params.rad,
+        edge: params.edge,
+        ref: params.ref,
+        strength: binding.strength,
+      });
+
+      canvas.width = map.width;
+      canvas.height = map.height;
+
+      if (ctx) {
+        const imgData = ctx.createImageData(map.width, map.height);
+        imgData.data.set(map.data);
+        ctx.putImageData(imgData, 0, 0);
+        const dataUrl = canvas.toDataURL("image/png");
+        feImageEl.setAttribute("href", dataUrl);
+        feImageEl.setAttributeNS(XLINK_NS, "href", dataUrl);
+      }
+
+      filterEl.setAttribute("width", String(cssW));
+      filterEl.setAttribute("height", String(cssH));
+      feImageEl.setAttribute("width", String(cssW));
+      feImageEl.setAttribute("height", String(cssH));
+      feDispEl.setAttribute("scale", map.filterScale.toFixed(3));
+
+      const filterCss = buildBackdropFilterCss(binding.filterId, params);
+      el.style.backdropFilter = filterCss;
+      el.style.setProperty("-webkit-backdrop-filter", filterCss);
+      el.setAttribute("data-lg-filter", binding.filterId);
+    };
+
+    const scheduleRasterize = (binding: GlassBinding, force = false) => {
+      if (binding.rafId !== null) {
+        cancelAnimationFrame(binding.rafId);
+      }
+      binding.rafId = requestAnimationFrame(() => {
+        binding.rafId = null;
+        rasterizeBinding(binding, force);
+      });
+    };
+
+    const runJellyBack = (binding: GlassBinding, fromK: number) => {
+      if (binding.jellyRafId !== null) {
+        cancelAnimationFrame(binding.jellyRafId);
+        binding.jellyRafId = null;
+      }
+      if (prefersReducedMotion()) {
+        binding.el.style.removeProperty("transform");
+        binding.el.style.removeProperty("transform-origin");
+        return;
+      }
+      const start = performance.now();
+      const dur = 500;
+      const amp = Math.max(0.055, fromK * 1.15);
+
+      const step = (now: number) => {
+        const t = Math.min(1, (now - start) / dur);
+        const wobble = amp * (1 - springEase(t));
+        const sx = 1 + wobble;
+        const sy = 1 - wobble * 0.45;
+        binding.el.style.transform = `scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
+        if (t < 1 && binding.el.isConnected) {
+          binding.jellyRafId = requestAnimationFrame(step);
+        } else {
+          binding.jellyRafId = null;
+          binding.el.style.removeProperty("transform");
+          binding.el.style.removeProperty("transform-origin");
+        }
+      };
+
+      binding.jellyRafId = requestAnimationFrame(step);
+    };
+
+    const attachElement = (el: HTMLElement) => {
+      const detected = detectRole(el);
+      if (!detected) return;
+
+      const existing = bindings.get(el);
+      if (existing) {
+        const changed =
+          existing.role !== detected.role ||
+          existing.isPill !== detected.isPill ||
+          existing.isDark !== detected.isDark;
+        if (changed) {
+          existing.role = detected.role;
+          existing.isPill = detected.isPill;
+          existing.isDark = detected.isDark;
+          rasterizeBinding(existing, true);
+        }
+        return;
+      }
+
+      const id = `atp-lg-${++nextUid}`;
+      const filterId = `${id}_filter`;
+      const mapId = `${id}_map`;
+
+      const filterEl = document.createElementNS(SVG_NS, "filter");
+      filterEl.setAttribute("id", filterId);
+      filterEl.setAttribute("filterUnits", "userSpaceOnUse");
+      filterEl.setAttribute("color-interpolation-filters", "sRGB");
+      filterEl.setAttribute("x", "0");
+      filterEl.setAttribute("y", "0");
+      filterEl.setAttribute("width", String(Math.max(2, el.offsetWidth)));
+      filterEl.setAttribute("height", String(Math.max(2, el.offsetHeight)));
+
+      const feImageEl = document.createElementNS(SVG_NS, "feImage");
+      feImageEl.setAttribute("id", mapId);
+      feImageEl.setAttribute("result", mapId);
+      feImageEl.setAttribute("preserveAspectRatio", "none");
+
+      const feDispEl = document.createElementNS(SVG_NS, "feDisplacementMap");
+      feDispEl.setAttribute("in", "SourceGraphic");
+      feDispEl.setAttribute("in2", mapId);
+      feDispEl.setAttribute("xChannelSelector", "R");
+      feDispEl.setAttribute("yChannelSelector", "G");
+      feDispEl.setAttribute("scale", "0");
+
+      filterEl.appendChild(feImageEl);
+      filterEl.appendChild(feDispEl);
+      defs.appendChild(filterEl);
+
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d");
+
+      // Mutual illumination overlay (soft-light radial gradient facing light source)
+      const glowEl = document.createElement("span");
+      glowEl.className = "liquid-lit-glow";
+      glowEl.setAttribute("aria-hidden", "true");
+      el.appendChild(glowEl);
+
+      const binding: GlassBinding = {
+        id,
+        filterId,
+        role: detected.role,
+        isPill: detected.isPill,
+        isDark: detected.isDark,
+        el,
+        filterEl,
+        feImageEl,
+        feDispEl,
+        canvas,
+        ctx,
+        glowEl,
+        resizeObserver: null as unknown as ResizeObserver,
+        strength: 1.0,
+        lastW: 0,
+        lastH: 0,
+        lastStrength: 1.0,
+        lastRole: detected.role,
+        rafId: null,
+        jellyRafId: null,
+        pointerActive: false,
+        startX: 0,
+        startY: 0,
+        lastK: 0,
+        cleanupListeners: () => {},
+      };
+
+      const onPointerDown = (e: PointerEvent) => {
+        if (isLowSpecActive(el)) return;
+        binding.pointerActive = true;
+        binding.startX = e.clientX;
+        binding.startY = e.clientY;
+        binding.lastK = 0;
+
+        // Press thickening: exact docs-算法与参数.md §1.2 (1.3 on pills, 1.2 on bar/panel)
+        binding.strength = binding.isPill ? 1.3 : 1.18;
+        scheduleRasterize(binding, true);
+
+        // Mutual illumination across neighboring glass surfaces
+        illuminateNeighbors(
+          el,
+          e.clientX,
+          e.clientY,
+          binding.isPill ? 720 : 520,
+          binding.isPill ? 0.92 : 0.45,
+        );
+
+        // Jelly squash + elliptical volumetric light on interactive pills/buttons
+        if (binding.isPill && !prefersReducedMotion()) {
+          if (binding.jellyRafId !== null) {
+            cancelAnimationFrame(binding.jellyRafId);
+            binding.jellyRafId = null;
+          }
+          el.style.boxShadow = binding.isDark
+            ? PILL_PRESS_SHADOW_DARK
+            : PILL_PRESS_SHADOW_LIGHT;
+          el.style.transformOrigin = "50% 50%";
+          el.style.transform = "scale(1.05, 0.93)";
+          emitVolumetricLight(el);
+        }
+      };
+
+      const onPointerMove = (e: PointerEvent) => {
+        if (!binding.pointerActive || isLowSpecActive(el)) return;
+        illuminateNeighbors(
+          el,
+          e.clientX,
+          e.clientY,
+          binding.isPill ? 720 : 480,
+          binding.isPill ? 0.9 : 0.4,
+        );
+        if (binding.isPill && !prefersReducedMotion()) {
+          const stretch = computePressStretch(
+            e.clientX - binding.startX,
+            e.clientY - binding.startY,
+          );
+          binding.lastK = stretch.k;
+          el.style.transformOrigin = `${stretch.originX.toFixed(1)}% ${stretch.originY.toFixed(1)}%`;
+          el.style.transform = `translate(${stretch.translateX.toFixed(2)}px, ${stretch.translateY.toFixed(2)}px) scale(${stretch.scaleX.toFixed(4)}, ${stretch.scaleY.toFixed(4)})`;
+        }
+      };
+
+      const onPointerEnd = () => {
+        if (!binding.pointerActive) return;
+        binding.pointerActive = false;
+        binding.strength = 1.0;
+        scheduleRasterize(binding, true);
+        clearAllIllumination();
+
+        if (binding.isPill) {
+          el.style.removeProperty("box-shadow");
+          runJellyBack(binding, binding.lastK);
+        }
+      };
+
+      el.addEventListener("pointerdown", onPointerDown, { passive: true });
+      window.addEventListener("pointermove", onPointerMove, { passive: true });
+      window.addEventListener("pointerup", onPointerEnd, { passive: true });
+      window.addEventListener("pointercancel", onPointerEnd, { passive: true });
+
+      binding.cleanupListeners = () => {
+        el.removeEventListener("pointerdown", onPointerDown);
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", onPointerEnd);
+        window.removeEventListener("pointercancel", onPointerEnd);
+      };
+
+      const ro = new ResizeObserver(() => {
+        scheduleRasterize(binding, false);
+      });
+      ro.observe(el);
+      binding.resizeObserver = ro;
+
+      bindings.set(el, binding);
+      rasterizeBinding(binding, true);
+    };
+
+    const detachElement = (el: HTMLElement) => {
+      const binding = bindings.get(el);
+      if (!binding) return;
+      bindings.delete(el);
+
+      if (binding.rafId !== null) cancelAnimationFrame(binding.rafId);
+      if (binding.jellyRafId !== null) cancelAnimationFrame(binding.jellyRafId);
+      binding.resizeObserver.disconnect();
+      binding.cleanupListeners();
+      binding.filterEl.remove();
+      binding.glowEl.remove();
+
+      el.style.removeProperty("backdrop-filter");
+      el.style.removeProperty("-webkit-backdrop-filter");
+      el.style.removeProperty("box-shadow");
+      el.style.removeProperty("transform");
+      el.style.removeProperty("transform-origin");
+      el.removeAttribute("data-lg-filter");
+    };
+
+    const syncAll = () => {
+      const liveSet = new Set<HTMLElement>();
+      document.querySelectorAll<HTMLElement>(LIQUID_SELECTOR).forEach((el) => {
+        liveSet.add(el);
+        attachElement(el);
+      });
+
+      bindings.forEach((binding, el) => {
+        if (!liveSet.has(el) || !el.isConnected) {
+          detachElement(el);
+        } else {
+          // Re-check low-spec state transitions
+          const lowSpec = isLowSpecActive(el);
+          const hasFilter = el.hasAttribute("data-lg-filter");
+          if (lowSpec && hasFilter) {
+            rasterizeBinding(binding, true);
+          } else if (!lowSpec && !hasFilter) {
+            rasterizeBinding(binding, true);
+          }
+        }
+      });
+    };
+
+    syncAll();
+
+    let syncRaf: number | null = null;
+    const scheduleSync = () => {
+      if (syncRaf !== null) return;
+      syncRaf = requestAnimationFrame(() => {
+        syncRaf = null;
+        syncAll();
+      });
+    };
+
+    const mo = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        // Ignore our own inline filter/glow updates
+        if (
+          m.type === "attributes" &&
+          m.attributeName === "class" &&
+          m.target instanceof HTMLElement &&
+          m.target.classList.contains("liquid-vl-wrap")
+        ) {
+          continue;
+        }
+        scheduleSync();
+        break;
+      }
+    });
+
+    mo.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class", "data-liquid-low-spec"],
+    });
+
+    return () => {
+      if (syncRaf !== null) cancelAnimationFrame(syncRaf);
+      mo.disconnect();
+      Array.from(bindings.keys()).forEach((el) => detachElement(el));
+    };
   }, []);
 
   return (
@@ -41,39 +559,18 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       focusable="false"
       width="0"
       height="0"
+      data-testid="liquid-glass-svg-host"
       style={{
         position: "fixed",
+        top: 0,
+        left: 0,
         width: 0,
         height: 0,
         pointerEvents: "none",
         overflow: "hidden",
       }}
     >
-      <defs>
-        <filter
-          id="atp-liquid-lens"
-          x="-6%"
-          y="-6%"
-          width="112%"
-          height="112%"
-          colorInterpolationFilters="sRGB"
-        >
-          <feImage
-            href={displacementMapDataUri}
-            result="lensMap"
-            preserveAspectRatio="none"
-          />
-          <feDisplacementMap
-            in="SourceGraphic"
-            in2="lensMap"
-            scale="11"
-            xChannelSelector="R"
-            yChannelSelector="G"
-            result="refracted"
-          />
-          <feGaussianBlur in="refracted" stdDeviation="0.35" result="smoothLens" />
-        </filter>
-      </defs>
+      <defs ref={defsRef} />
     </svg>
   );
 };

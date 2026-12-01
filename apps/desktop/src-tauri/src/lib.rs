@@ -2179,6 +2179,7 @@ struct AppSettingsPatch {
     prefer_admin: Option<bool>,
     autostart: Option<bool>,
     hide_bar_during_pick: Option<bool>,
+    allow_self_pick: Option<bool>,
     vertical_height: Option<i32>,
 }
 
@@ -2676,6 +2677,11 @@ fn app_update_settings(app: AppHandle, patch: AppSettingsPatch) -> AppSettingsSn
             if let Some(v) = patch.hide_bar_during_pick {
                 cfg.hide_bar_during_pick = v;
                 log::info!("[SETTINGS] hide_bar_during_pick={v}");
+            }
+            if let Some(v) = patch.allow_self_pick {
+                cfg.allow_self_pick = v;
+                pick::set_allow_self_pick(v);
+                log::info!("[SETTINGS] allow_self_pick={v}");
             }
             if let Some(v) = patch.vertical_height {
                 cfg.vertical_height = v.clamp(320, 1200);
@@ -4094,6 +4100,7 @@ pub fn run() {
     );
     let initial_width = config.bar_width;
     let exclude_capture = config.hide_from_screen_capture && !cli.dev_allow_capture;
+    let initial_allow_self_pick = config.allow_self_pick;
     let startup_breath_pulse = config.startup_breath_pulse;
     let show_tray_icon = config.show_tray_icon;
     let sync_external_plugins = config.sync_external_plugins;
@@ -4417,6 +4424,7 @@ pub fn run() {
 
             window::init_full_stage_bar_window(&bar_win, exclude_capture);
             window::start_stage_hit_poller(app_handle.clone());
+            pick::set_allow_self_pick(initial_allow_self_pick);
             if let Some(h) = hwnd_of(&bar_win) {
                 hook_shared.set_bar_hwnd(h);
                 pick::set_bar_hwnd(h);

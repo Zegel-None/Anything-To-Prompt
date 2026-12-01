@@ -40,7 +40,7 @@ use crate::AppShared;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::{AppHandle, Emitter, Manager};
 use uiautomation::patterns::UITextPattern;
 use uiautomation::types::{
@@ -180,6 +180,7 @@ unsafe fn is_window_passive_overlay(hwnd: HWND, fg_hwnd: HWND) -> bool {
 
 static OVERLAY_HWND_RAW: AtomicU64 = AtomicU64::new(0);
 static BAR_HWND_RAW: AtomicU64 = AtomicU64::new(0);
+static ALLOW_SELF_PICK: AtomicBool = AtomicBool::new(false);
 
 pub fn set_overlay_hwnd(hwnd: HWND) {
     OVERLAY_HWND_RAW.store(hwnd.0 as usize as u64, Ordering::Release);
@@ -187,6 +188,20 @@ pub fn set_overlay_hwnd(hwnd: HWND) {
 
 pub fn set_bar_hwnd(hwnd: HWND) {
     BAR_HWND_RAW.store(hwnd.0 as usize as u64, Ordering::Release);
+}
+
+pub fn set_allow_self_pick(allow: bool) {
+    ALLOW_SELF_PICK.store(allow, Ordering::Release);
+}
+
+pub fn allow_self_pick() -> bool {
+    ALLOW_SELF_PICK.load(Ordering::Acquire)
+}
+
+/// Pure gate deciding whether ATP's own floating-bar stage window must be skipped during pick.
+/// Default (`allow_self_pick = false`) ALWAYS skips the bar stage so underlying apps are attributed accurately.
+pub fn should_skip_bar_stage_for_pick(is_bar_stage: bool, allow_self_pick: bool) -> bool {
+    is_bar_stage && !allow_self_pick
 }
 
 fn is_own_overlay_window(hwnd: HWND) -> bool {
@@ -207,18 +222,38 @@ fn is_own_overlay_window(hwnd: HWND) -> bool {
     false
 }
 
+fn is_own_bar_stage(hwnd: HWND) -> bool {
+    let raw = BAR_HWND_RAW.load(Ordering::Acquire);
+    if raw != 0 && hwnd.0 as usize as u64 == raw {
+        return true;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == std::process::id() {
+        let title = get_window_title(hwnd);
+        if title != "Anything-to-Prompt Overlay" {
+            return true;
+        }
+    }
+    false
+}
+
 /// Finds the topmost interactive (non-click-through, non-cloaked) root window at `(x, y)`
-/// — automatically passes through Anything-to-Prompt Overlay, NVIDIA GeForce Overlay (`CEF-OSC-WIDGET`),
-/// Game Bar, and any other `WS_EX_TRANSPARENT` HUD, while allowing picks on Anything-to-Prompt itself.
+/// — automatically passes through Anything-to-Prompt Overlay, ATP's own full-stage Bar window
+/// (unless `allow_self_pick` is explicitly enabled), NVIDIA GeForce Overlay (`CEF-OSC-WIDGET`),
+/// Game Bar, and any other `WS_EX_TRANSPARENT` HUD.
 pub fn resolve_root_window_at(x: i32, y: i32) -> (HWND, u32, String, String) {
+    let allow_self = allow_self_pick();
     unsafe {
         let fg_hwnd = GetForegroundWindow();
 
-        // 0. Mode B self-pick guard (#13b): when full-stage bar is visible and cursor is directly
-        // inside one of its active interactive hit rects, allow picking ATP's own bar UI reliably
-        // even if a 60Hz WS_EX_TRANSPARENT tick lagged slightly behind pointer arrival.
+        // 0. Explicit opt-in self-pick branch (`allow_self_pick == true` only):
+        // Never intercept picks by default, otherwise any stale or padded stage hit rect
+        // hijacks picks meant for underlying desktop apps (e.g. Edge/VS Code).
         let bar_raw = BAR_HWND_RAW.load(Ordering::Acquire);
-        if bar_raw != 0 && crate::window::is_full_stage_bar_active() {
+        if allow_self && bar_raw != 0 && crate::window::is_full_stage_bar_active() {
             let bar_hwnd = HWND(bar_raw as usize as *mut std::ffi::c_void);
             if IsWindowVisible(bar_hwnd).as_bool()
                 && crate::window::is_point_in_stage_hit_rects(bar_hwnd, POINT { x, y })
@@ -228,6 +263,13 @@ pub fn resolve_root_window_at(x: i32, y: i32) -> (HWND, u32, String, String) {
                 if pid != 0 {
                     let title = get_window_title(bar_hwnd);
                     let class_name = get_hwnd_class_name(bar_hwnd);
+                    log::info!(
+                        "[PICK-ATTR] resolved=bar hwnd=0x{:x} pid={} title=\"{}\" source=step0 allow_self_pick={}",
+                        bar_hwnd.0 as usize,
+                        pid,
+                        title,
+                        allow_self
+                    );
                     return (bar_hwnd, pid, title, class_name);
                 }
             }
@@ -240,14 +282,28 @@ pub fn resolve_root_window_at(x: i32, y: i32) -> (HWND, u32, String, String) {
             let top = if root.0.is_null() { hit } else { root };
             let mut pid = 0u32;
             GetWindowThreadProcessId(top, Some(&mut pid));
-            if pid != 0 && !is_own_overlay_window(top) && !is_window_passive_overlay(top, fg_hwnd) {
+            let is_bar = is_own_bar_stage(top);
+            if pid != 0
+                && !is_own_overlay_window(top)
+                && !should_skip_bar_stage_for_pick(is_bar, allow_self)
+                && !is_window_passive_overlay(top, fg_hwnd)
+            {
                 let title = get_window_title(top);
                 let class_name = get_hwnd_class_name(top);
+                log::debug!(
+                    "[PICK-ATTR] resolved={} hwnd=0x{:x} pid={} title=\"{}\" source=step1 allow_self_pick={}",
+                    if is_bar { "bar" } else { "external" },
+                    top.0 as usize,
+                    pid,
+                    title,
+                    allow_self
+                );
                 return (top, pid, title, class_name);
             }
         }
 
-        // 2. Z-order fallback walk (skipping our overlay, cloaked windows, and all click-through/transparent overlays)
+        // 2. Z-order fallback walk (skipping our overlay, our full-stage bar unless allow_self_pick,
+        // cloaked windows, and all click-through/transparent overlays)
         let mut cur = GetTopWindow(None).unwrap_or_default();
         while !cur.0.is_null() {
             if IsWindowVisible(cur).as_bool() && !IsIconic(cur).as_bool() {
@@ -258,8 +314,10 @@ pub fn resolve_root_window_at(x: i32, y: i32) -> (HWND, u32, String, String) {
                     &mut cloaked as *mut _ as *mut _,
                     std::mem::size_of::<u32>() as u32,
                 );
+                let is_bar = is_own_bar_stage(cur);
                 if cloaked == 0
                     && !is_own_overlay_window(cur)
+                    && !should_skip_bar_stage_for_pick(is_bar, allow_self)
                     && !is_window_passive_overlay(cur, fg_hwnd)
                 {
                     let mut rc = RECT::default();
@@ -276,6 +334,14 @@ pub fn resolve_root_window_at(x: i32, y: i32) -> (HWND, u32, String, String) {
                         if pid != 0 {
                             let title = get_window_title(cur);
                             let class_name = get_hwnd_class_name(cur);
+                            log::debug!(
+                                "[PICK-ATTR] resolved={} hwnd=0x{:x} pid={} title=\"{}\" source=step2 allow_self_pick={}",
+                                if is_bar { "bar" } else { "external" },
+                                cur.0 as usize,
+                                pid,
+                                title,
+                                allow_self
+                            );
                             return (cur, pid, title, class_name);
                         }
                     }
@@ -2377,6 +2443,95 @@ fn emit_pick_toast(app: &AppHandle, text: &str) {
     }
 }
 
+/// Classifies a captured pick capsule into a stable `(category, short_zh_label, compat_kind)`
+/// triple so the floating bar can render concise `[分类 #序号]` pills by default and reveal the
+/// untruncated `summary` on hover.
+pub fn classify_capsule_category(
+    label: &str,
+    title: &str,
+    detail: &str,
+    prompt_text: &str,
+) -> (&'static str, &'static str, &'static str) {
+    let hay = format!("{} {} {}", label, title, detail).to_ascii_lowercase();
+    let body_head: String = prompt_text.chars().take(600).collect();
+    let body_low = body_head.to_ascii_lowercase();
+
+    if hay.contains("表格")
+        || hay.contains("单元格")
+        || hay.contains("excel")
+        || hay.contains("bom")
+        || hay.contains("table")
+        || hay.contains("datagrid")
+        || body_low.contains("control_type=\"table\"")
+        || body_low.contains("control_type=\"datagrid\"")
+    {
+        return ("table", "表格", "table");
+    }
+    if hay.contains("按钮")
+        || hay.contains("开关")
+        || hay.contains("下拉")
+        || hay.contains("button")
+        || hay.contains("checkbox")
+        || hay.contains("radiobutton")
+        || hay.contains("menuitem")
+        || hay.contains("tabitem")
+        || body_low.contains("control_type=\"button\"")
+        || body_low.contains("control_type=\"menuitem\"")
+        || body_low.contains("control_type=\"hyperlink\"")
+    {
+        return ("button", "按钮", "button");
+    }
+    if hay.contains("背景")
+        || hay.contains("空白")
+        || hay.contains("background")
+        || body_low.contains("kind: background")
+        || body_low.contains("target_kind=background")
+    {
+        return ("background", "背景", "region");
+    }
+    if hay.contains("日志")
+        || hay.contains("堆栈")
+        || hay.contains("报错")
+        || hay.contains("console")
+        || hay.contains("devtools")
+        || hay.contains("powershell")
+        || hay.contains("terminal")
+    {
+        return ("log", "日志", "region");
+    }
+    if hay.contains("代码")
+        || hay.contains("源码")
+        || hay.contains("code")
+        || hay.contains("diff")
+    {
+        return ("code", "代码", "region");
+    }
+    if hay.contains("图标") || hay.contains("icon") || hay.contains("logo") {
+        return ("icon", "图标", "button");
+    }
+    if hay.contains("图片")
+        || hay.contains("图像")
+        || hay.contains("image")
+        || body_low.contains("control_type=\"image\"")
+    {
+        return ("image", "图片", "region");
+    }
+    if hay.contains("文字")
+        || hay.contains("文本")
+        || hay.contains("输入框")
+        || hay.contains("text")
+        || body_low.contains("control_type=\"text\"")
+        || body_low.contains("control_type=\"edit\"")
+        || body_low.contains("control_type=\"document\"")
+    {
+        return ("text", "文字", "region");
+    }
+    if hay.contains("窗口") || hay.contains("window") || hay.contains("dialog") {
+        return ("window", "窗口", "region");
+    }
+    ("region", "区域", "region")
+}
+
 fn inject_capsule_into_bar(app: &AppHandle, capsule: &CapsulePayload) {
     inject_capsule_into_bar_with_meta(app, capsule, None, None);
 }
@@ -2414,8 +2569,29 @@ pub(super) fn inject_capsule_into_bar_with_meta(
     let image_paths =
         crate::orchestrator::native_inject::extract_existing_screenshot_paths(&capsule.text);
 
-    // Full-Stage Bar UI direct injection: emit compact pick pill straight into bar-ui.html!
+    // Full-Stage Bar UI direct injection: emit structured two-tier pick capsule straight into bar-ui.html!
     if crate::window::is_full_stage_bar_active() {
+        let (category, category_label, compat_kind) = classify_capsule_category(
+            &capsule.summary.label,
+            &capsule.summary.title,
+            &capsule.summary.detail,
+            &capsule.text,
+        );
+        let full_summary = if !capsule.summary.title.trim().is_empty() {
+            capsule.summary.title.trim().to_string()
+        } else if !capsule.summary.body.trim().is_empty() {
+            capsule.summary.body.trim().to_string()
+        } else {
+            category_label.to_string()
+        };
+        log::info!(
+            "[PICK-CAPSULE] category={} category_label={} summary=\"{}\" app=\"{}\" detail=\"{}\"",
+            category,
+            category_label,
+            full_summary,
+            capsule.summary.label,
+            capsule.summary.detail
+        );
         if let Some(bar_win) = app.get_webview_window("bar") {
             crate::window::push_bar_lifecycle(
                 &bar_win,
@@ -2423,8 +2599,11 @@ pub(super) fn inject_capsule_into_bar_with_meta(
                 serde_json::json!({
                     "id": _capsule_id,
                     "title": capsule.summary.title,
+                    "summary": full_summary,
+                    "category": category,
+                    "categoryLabel": category_label,
                     "appName": capsule.summary.label,
-                    "kind": "region",
+                    "kind": compat_kind,
                     "resolution": capsule.summary.detail,
                     "imagePaths": image_paths,
                     "promptText": capsule.text,
@@ -3028,5 +3207,33 @@ mod tests {
         assert_eq!(out[1].name, "刷新");
         assert_eq!(out[2].name, "2分钟前");
         assert_eq!(out[3].name, "第二行");
+    }
+
+    #[test]
+    fn bar_stage_is_skipped_by_default_and_allowed_only_when_opted_in() {
+        assert!(should_skip_bar_stage_for_pick(true, false));
+        assert!(!should_skip_bar_stage_for_pick(true, true));
+        assert!(!should_skip_bar_stage_for_pick(false, false));
+        assert!(!should_skip_bar_stage_for_pick(false, true));
+    }
+
+    #[test]
+    fn classifies_capsule_categories_cleanly() {
+        assert_eq!(
+            classify_capsule_category("Microsoft Edge", "完全权限按钮", "128x32", ""),
+            ("button", "按钮", "button")
+        );
+        assert_eq!(
+            classify_capsule_category("Microsoft Edge", "Microsoft Edge 背景", "1920x1080", ""),
+            ("background", "背景", "region")
+        );
+        assert_eq!(
+            classify_capsule_category("Excel", "L3-N5 表格区域", "400x120", ""),
+            ("table", "表格", "table")
+        );
+        assert_eq!(
+            classify_capsule_category("Edge", "摘要文字段落", "320x48", "control_type=\"Text\""),
+            ("text", "文字", "region")
+        );
     }
 }

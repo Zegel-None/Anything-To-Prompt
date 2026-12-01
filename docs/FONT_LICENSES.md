@@ -19,6 +19,6 @@
 
 ## 2. 方案 B 液态玻璃光学滤镜组件
 
-| 组件 | 文件位置 | 授权协议 | 技术说明 |
+| 组件 | 文件位置 | 授权协议 | 技术说明与上游出处 |
 | :--- | :--- | :--- | :--- |
-| `LiquidGlassSvgDefs` | `apps/desktop/ui/src/components/LiquidGlassSvgDefs.tsx` | 本项目 MIT（原创实现） | 参考 Chromium/WebView2 SVG `feDisplacementMap` 凸面边缘折射原理原创编写，无第三方受限源码拷贝；配合 `index.css` 中 `.liquid-glass-*` Fresnel 镜面扫光与冷暖色散高光实现 iOS 26 / macOS Tahoe 风格液态玻璃，并提供 `[data-liquid-low-spec="1"]` 低配降级开关。 |
+| `liquidGlassEngine` + `LiquidGlassSvgDefs` | `apps/desktop/ui/src/liquidGlassEngine.ts`<br>`apps/desktop/ui/src/components/LiquidGlassSvgDefs.tsx` | **MIT License**（允许免费商用与再分发） | 完全参考 [`xiaofangstudio/liquid-glass-web`](https://github.com/xiaofangstudio/liquid-glass-web)（MIT）及上游 [`shuding/liquid-glass`](https://github.com/shuding/liquid-glass)（MIT, © Shu Ding）逐项移植：基于内缩圆角矩形 SDF (`roundedRectSDF(ix, iy, 0.3, 0.2, 0.6)`) 与 `maxScale * 0.5` 归一化在离屏 Canvas 生成逐元素位移贴图，挂载 `filterUnits="userSpaceOnUse"` 的 `<feDisplacementMap>` 并通过 `ResizeObserver` 随尺寸实时重算，叠加按压加厚、椭球轮廓体积光、玻璃间 `soft-light` 互照及阻尼弹簧果冻物理，并保留 `[data-liquid-low-spec="1"]` 低配降级开关。 |

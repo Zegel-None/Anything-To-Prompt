@@ -358,9 +358,13 @@ pub struct AppConfig {
     #[serde(default = "default_vertical_height")]
     pub vertical_height: i32,
     /// When true, hide the floating bar during Double-Ctrl+Hold pick mode and auto-restore after pick completes.
-    /// Defaults to false so users can see the bar immediately and optionally pick elements on the bar itself.
+    /// Defaults to false so users can see the bar immediately while picking underlying applications.
     #[serde(default)]
     pub hide_bar_during_pick: bool,
+    /// Opt-in flag allowing picks to target ATP's own floating bar UI.
+    /// Defaults to `false` so picks always pass through the full-stage bar window to underlying apps.
+    #[serde(default)]
+    pub allow_self_pick: bool,
     /// Multi-tier visual audit & natural-photo semantic matting engine settings.
     #[serde(default)]
     pub vision: VisionConfig,
@@ -429,6 +433,8 @@ impl Default for AppConfig {
             side_width: 420,
             vertical_height: 540,
             hide_bar_during_pick: false,
+            allow_self_pick: false,
+            allow_self_pick: false,
             vision: VisionConfig::default(),
             orchestrator_orientation: LayoutOrientation::Horizontal,
             orchestrator_dock_side: OrchestratorDockSide::Right,
