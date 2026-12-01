@@ -1150,13 +1150,13 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
             handleWindowEnter();
           }}
           onMouseLeave={() => setDragHandleHovered(false)}
-          className="absolute inset-x-0 -top-10 z-50 flex h-10 items-end pb-1"
+            className="absolute inset-x-0 -top-8 z-50 flex h-8 items-end justify-center pb-1"
         >
           <div
             data-testid="drag-handle-bar"
-            className={`flex h-9 w-full items-stretch overflow-hidden border backdrop-blur-xl transition-colors ${
-              scheme === "linear" ? "rounded-lg" : "rounded-xl"
-            } ${
+              className={`flex h-7 w-auto max-w-[min(320px,92%)] items-stretch overflow-hidden border px-0.5 backdrop-blur-xl transition-colors ${
+                scheme === "linear" ? "rounded-md" : "rounded-full"
+              } ${
               isLight
                 ? scheme === "liquid"
                   ? "border-black/12 bg-white/84 text-[#1E293B] shadow-[0_6px_18px_-6px_rgba(15,23,42,0.16)]"
@@ -1187,9 +1187,9 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
                   ? "切换为竖版侧栏"
                   : "切换为横版悬浮条"
               }
-              className={`flex h-full shrink-0 items-center justify-center transition-colors disabled:opacity-40 ${
-                orientation === "vertical" ? "w-12" : "w-14"
-              } ${
+                className={`flex h-full shrink-0 items-center justify-center rounded-full transition-colors disabled:opacity-40 ${
+                  orientation === "vertical" ? "w-7" : "w-8"
+                } ${
                 isLight
                   ? "hover:bg-black/[0.06] active:bg-black/[0.10]"
                   : "hover:bg-white/[0.10] active:bg-white/[0.16]"
@@ -1216,9 +1216,9 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
               onPointerDown={onDragPointerDown}
               title={dragHandleAriaLabel}
               aria-label={dragHandleAriaLabel}
-              className={`flex h-full min-w-0 flex-1 items-center justify-center transition-colors ${
-                isDragging ? "cursor-grabbing" : "cursor-grab"
-              } ${
+                className={`flex h-full w-16 shrink-0 items-center justify-center transition-colors ${
+                  isDragging ? "cursor-grabbing" : "cursor-grab"
+                } ${
                 isLight
                   ? "hover:bg-black/[0.04]"
                   : "hover:bg-white/[0.06]"
@@ -1276,10 +1276,10 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
 
             <div
               aria-hidden="true"
-              className={`my-1.5 w-px shrink-0 ${
-                isLight ? "bg-black/12" : "bg-white/14"
-              }`}
-            />
+                className={`my-1 w-px shrink-0 ${
+                  isLight ? "bg-black/12" : "bg-white/14"
+                }`}
+              />
 
             {/* Right Section: Recenter to Screen Center (icon-only button, never starts drag) */}
             <button
@@ -1294,9 +1294,9 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
               aria-label="回到屏幕正中"
               title="一键回到屏幕正中"
               style={isOffCenter ? { color: tokens.accentColor } : undefined}
-              className={`flex h-full shrink-0 items-center justify-center transition-colors ${
-                orientation === "vertical" ? "w-12" : "w-14"
-              } ${
+                className={`flex h-full shrink-0 items-center justify-center rounded-full transition-colors ${
+                  orientation === "vertical" ? "w-7" : "w-8"
+                } ${
                 isLight
                   ? "hover:bg-black/[0.06] active:bg-black/[0.10]"
                   : "hover:bg-white/[0.10] active:bg-white/[0.16]"
