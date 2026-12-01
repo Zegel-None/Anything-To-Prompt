@@ -50,7 +50,7 @@
 
 ### 机制 1（首要怀疑）：命中矩形不覆盖整个可见条体
 
-- 全屏舞台模式下"鼠标是否在条上"完全依赖前端上报的 `bar_set_hit_rects`，Rust 侧只在 `is_point_in_stage_hit_rects()` 里比对这批矩形 — `hooks.rs:782` 起 `is_pt_inside_bar_or_hosted`
+- 全屏舞台模式下"鼠标是否在条上"完全依赖前端上报的 `bar_set_hit_rects`，Rust 侧只在 `is_point_in_stage_hit_rects()` 里比对这批矩形 — `hooks.rs:853` 起 `is_pt_inside_bar_or_hosted`（内部走 `window.rs:251` 的 `is_point_in_stage_hit_rects`）
 - 轮询器对"从内到外"的**单次**采样跳变即推送 `cursor-left`，随后前端按 `leaveRetractDelayMs` 收起 — `DesktopBarApp.tsx` 的 `case "cursor-left"`
 - 上一版（v0.12.6）带诊断日志时，实测 **`hit_rects=1`**：展开态只上报了 1 个命中矩形。若该矩形只覆盖输入框/面板而**不含条体的其余部分**，则在条体内部移动也会被判为"移出"
 
@@ -64,7 +64,7 @@
 
 ### 机制 3（次要）：拖动吸附与 `moved_enough` 阈值
 
-- `step_bar_drag` 用 `dx.abs() >= 14 || dy.abs() >= 14` 置 `moved_enough`，随后 `detect_snap_edge_for_cursor` 以 **28px** 吸附带判定边缘 — `window.rs:1017`、`window.rs:763-792`
+- `step_bar_drag` 用 `dx.abs() >= 14 || dy.abs() >= 14` 置 `moved_enough`，随后 `detect_snap_edge_for_cursor` 以 **28px** 吸附带判定边缘 — `window.rs:1017-1019`、`window.rs:763-793`
 - 侧边停靠展开时条体高度为工作区 84%（`SIDE_DOCK_HEIGHT_RATIO = 0.84`），顶端约在 `y≈82`；快速上移会直接进入顶部 28px 吸附带，`snap_preview` 变 `Top`
 - 吸附只在 pointerup 时生效（`DockMotionShell.tsx:430-456`），因此它更可能造成"拖到顶部就变成顶部停靠"，而非本次的"缩回"
 
@@ -105,3 +105,4 @@
 4. 松手时若未进入吸附带，条保持原停靠位置，不改变停靠边
 5. 双击 Ctrl 唤出的条与 hover 展开的条，收起行为一致（不会出现一个能保持、一个立即收起的差异）
 6. 收起后 `[VIS]` 不应出现同一秒内 `true/false` 反复翻转
+
