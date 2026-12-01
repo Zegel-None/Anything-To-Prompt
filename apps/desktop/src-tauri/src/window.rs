@@ -157,6 +157,19 @@ pub fn set_stage_hit_rects(rects: Vec<HitRectDip>) {
     }
 }
 
+/// Drops the frontend-pushed hit rects so the window is click-through until the UI re-measures.
+///
+/// The rects are DIP coordinates measured against the viewport that existed when they were pushed.
+/// The moment the stage is moved or resized (a display change, a summon onto another monitor) they
+/// describe the old viewport, and the cursor poller would then keep the window interactive over the
+/// wrong area. Clearing them fails safe: no rects means "click-through" until a fresh measurement
+/// arrives.
+pub fn invalidate_stage_hit_rects() {
+    if let Ok(mut guard) = STAGE_HIT_RECTS.lock() {
+        guard.clear();
+    }
+}
+
 /// Non-blocking hit-test safe to call from `WH_MOUSE_LL` hook and 60Hz cursor poller.
 pub fn is_point_in_stage_hit_rects(hwnd: HWND, pt: POINT) -> bool {
     let Ok(guard) = STAGE_HIT_RECTS.try_lock() else {
@@ -305,24 +318,65 @@ pub fn query_taskbar_geometry(monitor: (i32, i32, i32, i32)) -> TaskbarGeometry 
     let Some((rect, _)) = best else {
         return TaskbarGeometry::absent();
     };
+    classify_taskbar_rect(monitor, rect)
+}
+
+/// Classifies one taskbar rect against one monitor.
+///
+/// Split out from window enumeration so the rejection rules can be tested directly: during a display
+/// mode transition the monitor and the taskbar describe different desktops, and a bogus
+/// classification there is what parked the docked handle inside an invisible sliver.
+pub fn classify_taskbar_rect(
+    monitor: (i32, i32, i32, i32),
+    rect: (i32, i32, i32, i32),
+) -> TaskbarGeometry {
+    let (ml, mt, mr, mb) = monitor;
     let (l, t, r, b) = rect;
     let (thickness_v, thickness_h) = (b - t, r - l);
+    if thickness_v <= 0 || thickness_h <= 0 {
+        return TaskbarGeometry::absent();
+    }
+    let (mon_w, mon_h) = (mr - ml, mb - mt);
 
-    // A taskbar hugging an edge is long on one axis and thin on the other; the thin one is the
-    // thickness that has to be excluded from the usable area.
-    let (edge, thickness) = if b >= mb - 2 && thickness_v <= thickness_h {
-        (TaskbarEdge::Bottom, thickness_v)
-    } else if t <= mt + 2 && thickness_v <= thickness_h {
-        (TaskbarEdge::Top, thickness_v)
-    } else if l <= ml + 2 {
-        (TaskbarEdge::Left, thickness_h)
-    } else if r >= mr - 2 {
-        (TaskbarEdge::Right, thickness_h)
-    } else if thickness_v <= thickness_h {
-        (TaskbarEdge::Bottom, thickness_v)
-    } else {
-        (TaskbarEdge::Right, thickness_h)
-    };
+    // Classify by which edge the rect actually hugs, and reject anything implausible.
+    //
+    // A transition between display modes (a reboot settling, or a remote-desktop session
+    // connecting) briefly leaves the queried monitor and the real taskbar describing different
+    // desktops: a taskbar 1920px wide can be seen inside a monitor reported as 2560px wide. The
+    // previous fallback chain then called that a *left* taskbar 1920px thick and derived a
+    // 640x1440 "usable area", which parked the docked handle in a sliver nobody could see or click.
+    // Requiring a tight hug plus a plausible thickness turns that state into `Absent`, which simply
+    // means "no taskbar to subtract here" and leaves the geometry alone.
+    let hug_tolerance = 4;
+    let mut candidates: [(TaskbarEdge, i32, i32); 4] = [
+        (TaskbarEdge::Bottom, thickness_v, (mb - b).abs()),
+        (TaskbarEdge::Top, thickness_v, (t - mt).abs()),
+        (TaskbarEdge::Left, thickness_h, (l - ml).abs()),
+        (TaskbarEdge::Right, thickness_h, (r - mr).abs()),
+    ];
+    // Thinnest-hug first: the edge the rect is flush against is the one that describes it.
+    candidates.sort_by_key(|(_, _, hug)| *hug);
+
+    let (edge, thickness) = candidates
+        .into_iter()
+        .find(|(edge, thickness, hug)| {
+            if *hug > hug_tolerance || *thickness <= 0 {
+                return false;
+            }
+            // Thickness must be a thin band, never most of the screen.
+            let limit = match edge {
+                TaskbarEdge::Top | TaskbarEdge::Bottom => mon_h / 2,
+                TaskbarEdge::Left | TaskbarEdge::Right => mon_w / 2,
+                TaskbarEdge::Absent => 0,
+            };
+            *thickness < limit
+        })
+        .map(|(edge, thickness, _)| (edge, thickness))
+        .unwrap_or((TaskbarEdge::Absent, 0));
+
+    if edge == TaskbarEdge::Absent {
+        return TaskbarGeometry::absent();
+    }
 
     TaskbarGeometry {
         edge,
@@ -342,7 +396,7 @@ pub fn work_bounds_from_taskbar(
 ) -> (i32, i32, i32, i32) {
     let (ml, mt, mr, mb) = monitor;
     let (tl, tt, tr, tb) = taskbar.rect;
-    match taskbar.edge {
+    let bounds = match taskbar.edge {
         // The usable area stops at the taskbar's inner edge: the bar sits against the taskbar's
         // near side, not the monitor's outer border.
         TaskbarEdge::Bottom => (ml, mt, mr, tt.clamp(mt, mb)),
@@ -350,6 +404,17 @@ pub fn work_bounds_from_taskbar(
         TaskbarEdge::Left => (tr.clamp(ml, mr), mt, mr, mb),
         TaskbarEdge::Right => (ml, mt, tl.clamp(ml, mr), mb),
         TaskbarEdge::Absent => (ml, mt, mr, mb),
+    };
+
+    // Last line of defence: a docked handle placed inside a sliver is invisible and unclickable, so
+    // never return an area that is less than half the monitor on either axis. Better to ignore a
+    // taskbar we could not make sense of than to shrink the desktop to nothing.
+    let (bl, bt, br, bb) = bounds;
+    let plausible = (br - bl) * 2 >= (mr - ml) && (bb - bt) * 2 >= (mb - mt);
+    if plausible {
+        bounds
+    } else {
+        (ml, mt, mr, mb)
     }
 }
 
@@ -1011,9 +1076,16 @@ pub fn scale_shape_to_phys(shape: &ShapeRectDip, scale: f64) -> (i32, i32, i32, 
 }
 
 pub fn query_cursor_monitor_geometry(own_bar_hwnd: Option<HWND>) -> MonitorGeometry {
+    let mut pt = POINT::default();
     unsafe {
-        let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
+    }
+    query_monitor_geometry_at(pt, own_bar_hwnd)
+}
+
+/// Same geometry as `query_cursor_monitor_geometry`, for an explicit point.
+pub fn query_monitor_geometry_at(pt: POINT, own_bar_hwnd: Option<HWND>) -> MonitorGeometry {
+    unsafe {
         let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
 
         let mut mi = MONITORINFO {
@@ -1355,7 +1427,31 @@ pub fn init_full_stage_bar_window(bar_win: &WebviewWindow, exclude_from_capture:
 /// desktop mode changes under us — a reboot that briefly reports an interim mode, or a remote
 /// desktop session that resizes the screen while the app keeps running.
 pub fn sync_stage_geometry_hwnd(hwnd: HWND) -> bool {
-    let mon = query_cursor_monitor_geometry(Some(hwnd));
+    let dock = ACTIVE_DOCK.lock().ok().map(|d| *d);
+
+    // A docked bar belongs to the display it was parked against; the cursor is free to be
+    // elsewhere. Following the cursor here would drag the handle onto a screen the user never
+    // docked it to — and, because the dock's own work bounds would then describe the wrong display,
+    // leave it laid out against a seam that is not there.
+    let anchor_pt = unsafe {
+        let docked_work = dock
+            .filter(|d| d.edge.is_docked())
+            .map(|d| d.work_bounds)
+            .filter(|(l, t, r, b)| r > l && b > t);
+        match docked_work {
+            Some((l, t, r, b)) => POINT {
+                x: (l + r) / 2,
+                y: (t + b) / 2,
+            },
+            None => {
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                pt
+            }
+        }
+    };
+
+    let mon = query_monitor_geometry_at(anchor_pt, Some(hwnd));
     let monitor_rect = (
         mon.monitor_left,
         mon.monitor_top,
@@ -1364,6 +1460,71 @@ pub fn sync_stage_geometry_hwnd(hwnd: HWND) -> bool {
     );
     let taskbar = query_taskbar_geometry(monitor_rect);
     let work = work_bounds_from_taskbar(monitor_rect, taskbar);
+    let scale = dpi_scale_for_hwnd(hwnd).max(0.5);
+
+    // While docked, the dock state owns the geometry. Re-derive the docked rect and re-assert the
+    // collapsed handle region instead of stretching the window over the whole monitor: a full-monitor
+    // window with no region applied is invisible yet still swallows clicks, which is exactly the
+    // "bar vanished and I cannot click anything" failure.
+    if let Some(d) = dock.filter(|d| d.edge.is_docked()) {
+        if let Ok(mut guard) = ACTIVE_DOCK.lock() {
+            guard.work_bounds = work;
+        }
+        let (x, y, w, h) = compute_docked_bar_rect(
+            d.edge,
+            d.collapsed,
+            d.unread,
+            d.vertical_mode,
+            work,
+            d.bar_width_dip,
+            d.composer_height_dip,
+            scale,
+        );
+        let mut before = RECT::default();
+        let had_rect = unsafe { GetWindowRect(hwnd, &mut before).is_ok() };
+        let changed = !had_rect
+            || before.left != x
+            || before.top != y
+            || (before.right - before.left) != w
+            || (before.bottom - before.top) != h;
+        if changed {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            // The docked stage just changed size/place; any hit rects the frontend pushed for the
+            // previous viewport are now wrong and must not steer the pointer.
+            invalidate_stage_hit_rects();
+        }
+        if d.collapsed {
+            let clip = Some((work.0 - x, work.1 - y, work.2 - x, work.3 - y));
+            unsafe {
+                apply_collapsed_dock_rgn(hwnd, d.edge, d.unread, w, h, scale, clip);
+            }
+        }
+        if changed {
+            log::info!(
+                "[STAGE] docked {:?} re-laid out on monitor {:?} taskbar={:?} thickness={} work={:?} rect=({},{} {}x{})",
+                d.edge,
+                monitor_rect,
+                taskbar.edge,
+                taskbar.thickness,
+                work,
+                x,
+                y,
+                w,
+                h
+            );
+        }
+        return changed;
+    }
 
     let phys_w = (monitor_rect.2 - monitor_rect.0).max(640);
     let phys_h = (monitor_rect.3 - monitor_rect.1).max(480);
@@ -1388,6 +1549,7 @@ pub fn sync_stage_geometry_hwnd(hwnd: HWND) -> bool {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
+        invalidate_stage_hit_rects();
     }
 
     if let Ok(mut guard) = ACTIVE_DOCK.lock() {
@@ -1530,7 +1692,12 @@ pub fn start_stage_hit_poller(app: AppHandle) {
                     continue;
                 }
                 let lbtn_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16) & 0x8000 != 0 };
-                let inside = is_point_in_stage_hit_rects(hwnd, pt);
+                // An invisible bar must never capture the pointer. The hit rects are pushed by the
+                // frontend and describe a viewport, so they can outlive the geometry they were
+                // measured against; trusting them while the window is hidden is what leaves an
+                // invisible window eating desktop clicks.
+                let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+                let inside = visible && is_point_in_stage_hit_rects(hwnd, pt);
                 // Keep pointer capture alive while dragging or resizing!
                 let should_ignore = if !currently_ignoring && lbtn_down {
                     false
@@ -2539,6 +2706,40 @@ mod tests {
             rect,
             thickness,
         }
+    }
+
+    #[test]
+    fn classify_accepts_a_normal_bottom_taskbar() {
+        let tb = classify_taskbar_rect((0, 0, 2560, 1440), (0, 1380, 2560, 1440));
+        assert_eq!(tb.edge, TaskbarEdge::Bottom);
+        assert_eq!(tb.thickness, 60);
+    }
+
+    #[test]
+    fn classify_rejects_a_taskbar_describing_another_desktop() {
+        // Taken from a live log line during a remote-desktop resolution transition: the monitor was
+        // reported as 2560x1440 while the taskbar still spanned a 1920-wide desktop and sat 5px
+        // above the reported bottom edge. The old fallback chain read that as a *left* taskbar
+        // 1920px thick and produced work bounds of (1920,0,2560,1440) — a 640px sliver that made the
+        // docked handle invisible and unclickable.
+        let monitor = (0, 0, 2560, 1440);
+        let bogus = (0, 1375, 1920, 1435);
+        assert_eq!(classify_taskbar_rect(monitor, bogus).edge, TaskbarEdge::Absent);
+        assert_eq!(
+            work_bounds_from_taskbar(monitor, classify_taskbar_rect(monitor, bogus)),
+            monitor,
+            "an unusable taskbar must leave the full monitor usable, never a sliver"
+        );
+    }
+
+    #[test]
+    fn classify_rejects_a_band_thicker_than_half_the_screen() {
+        let monitor = (0, 0, 1000, 800);
+        // Flush to the bottom but 500px tall: not a taskbar, so it must not be subtracted.
+        assert_eq!(
+            classify_taskbar_rect(monitor, (0, 300, 1000, 800)).edge,
+            TaskbarEdge::Absent
+        );
     }
 
     #[test]
