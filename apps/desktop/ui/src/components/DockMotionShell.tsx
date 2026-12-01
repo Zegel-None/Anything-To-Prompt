@@ -174,6 +174,13 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   edgeLiveRef.current = edge;
 
   useEffect(() => {
+    if (expanded && hoverTimerRef.current !== undefined) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = undefined;
+    }
+  }, [expanded]);
+
+  useEffect(() => {
     if (pinned || busy || edge === "floating") {
       if (leaveTimerRef.current !== undefined) {
         window.clearTimeout(leaveTimerRef.current);
@@ -524,6 +531,11 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
 
   const gap = motion.edgeGapPx;
   const taskbar = motion.taskbarHeightPx;
+  const taskbarTop = motion.taskbarTopPx ?? 0;
+  const taskbarLeft = motion.taskbarLeftPx ?? 0;
+  const taskbarRight = motion.taskbarRightPx ?? 0;
+  const centerShiftX = (taskbarLeft - taskbarRight) / 2;
+  const centerShiftY = (taskbarTop - taskbar) / 2;
   const offX = edge === "left" || edge === "right" ? 0 : anchorOffset.x;
   const offY = edge === "top" || edge === "bottom" ? 0 : anchorOffset.y;
   const isOffCenter =
@@ -538,23 +550,23 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
 
   if (edge === "floating") {
     anchorStyle = {
-      left: `calc(50% + ${offX}px)`,
-      top: `calc(50% - ${taskbar / 2}px + ${offY}px)`,
+      left: `calc(50% + ${centerShiftX + offX}px)`,
+      top: `calc(50% + ${centerShiftY + offY}px)`,
       width: `min(${widthPx}px, calc(100% - 32px))`,
     };
     expandedTransform = "translate3d(-50%, -50%, 0) scale(1)";
     collapsedTransform = `translate3d(-50%, calc(-50% + ${motion.summonTranslateYPx}px), 0) scale(${motion.summonScaleFrom})`;
   } else if (edge === "top") {
     anchorStyle = {
-      left: `calc(50% + ${offX}px)`,
-      top: `${gap}px`,
+      left: `calc(50% + ${centerShiftX + offX}px)`,
+      top: `${taskbarTop + gap}px`,
       width: `min(${widthPx}px, calc(100% - 32px))`,
     };
     expandedTransform = "translate3d(-50%, 0, 0) scale(1)";
     collapsedTransform = "translate3d(-50%, calc(-100% - 28px), 0) scale(0.985)";
   } else if (edge === "bottom") {
     anchorStyle = {
-      left: `calc(50% + ${offX}px)`,
+      left: `calc(50% + ${centerShiftX + offX}px)`,
       bottom: `${taskbar + gap}px`,
       width: `min(${widthPx}px, calc(100% - 32px))`,
     };
@@ -562,16 +574,16 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     collapsedTransform = "translate3d(-50%, calc(100% + 28px), 0) scale(0.985)";
   } else if (edge === "left") {
     anchorStyle = {
-      left: `${gap}px`,
-      top: `calc(50% - ${taskbar / 2}px + ${offY}px)`,
+      left: `${taskbarLeft + gap}px`,
+      top: `calc(50% + ${centerShiftY + offY}px)`,
       width: `min(${widthPx}px, calc(100% - 32px))`,
     };
     expandedTransform = "translate3d(0, -50%, 0) scale(1)";
     collapsedTransform = "translate3d(calc(-100% - 28px), -50%, 0) scale(0.985)";
   } else if (edge === "right") {
     anchorStyle = {
-      right: `${gap}px`,
-      top: `calc(50% - ${taskbar / 2}px + ${offY}px)`,
+      right: `${taskbarRight + gap}px`,
+      top: `calc(50% + ${centerShiftY + offY}px)`,
       width: `min(${widthPx}px, calc(100% - 32px))`,
     };
     expandedTransform = "translate3d(0, -50%, 0) scale(1)";
@@ -611,8 +623,8 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   let handleHitStyle: CSSProperties = {};
   if (edge === "top") {
     handleHitStyle = {
-      top: 0,
-      left: `calc(50% + ${offX}px)`,
+      top: `${taskbarTop}px`,
+      left: `calc(50% + ${centerShiftX + offX}px)`,
       transform: "translateX(-50%)",
       width: `${motion.handleLengthPx + 52}px`,
       height: "24px",
@@ -620,31 +632,31 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   } else if (edge === "bottom") {
     handleHitStyle = {
       bottom: `${taskbar}px`,
-      left: `calc(50% + ${offX}px)`,
+      left: `calc(50% + ${centerShiftX + offX}px)`,
       transform: "translateX(-50%)",
       width: `${motion.handleLengthPx + 52}px`,
       height: "24px",
     };
   } else if (edge === "left") {
-    // Invisible edge hotzone anchored right at the user's docked vertical offset!
     handleHitStyle = {
-      left: 0,
-      top: `calc(50% - ${taskbar / 2}px + ${offY}px)`,
+      left: `${taskbarLeft}px`,
+      top: `calc(50% + ${centerShiftY + offY}px)`,
       transform: "translateY(-50%)",
       width: "18px",
       height: orientation === "vertical" ? "280px" : "180px",
     };
   } else if (edge === "right") {
     handleHitStyle = {
-      right: 0,
-      top: `calc(50% - ${taskbar / 2}px + ${offY}px)`,
+      right: `${taskbarRight}px`,
+      top: `calc(50% + ${centerShiftY + offY}px)`,
       transform: "translateY(-50%)",
       width: "18px",
       height: orientation === "vertical" ? "280px" : "180px",
     };
   }
 
-  // Top/Bottom subtle, low-attention handle (full size kept for easy targeting!)
+  // Dual-contrast optical pill so the collapsed handle remains clearly visible against BOTH
+  // bright white windows AND dark desktop wallpapers regardless of ATP's internal theme polarity.
   const tbThickness = handleHovered
     ? motion.handleHoverThicknessPx
     : motion.handleThicknessPx;
@@ -652,34 +664,43 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     ? motion.handleLengthPx + 14
     : motion.handleLengthPx;
 
+  const dualContrastFill = handleHovered
+    ? isLight
+      ? "rgba(30, 41, 59, 0.68)"
+      : "rgba(241, 245, 249, 0.78)"
+    : isLight
+      ? "rgba(30, 41, 59, 0.44)"
+      : "rgba(226, 232, 240, 0.54)";
+
+  const dualContrastShadow = handleHovered
+    ? "0 2px 8px rgba(15, 23, 42, 0.36), 0 0 0 1px rgba(15, 23, 42, 0.28), inset 0 0 0 1px rgba(255, 255, 255, 0.65)"
+    : "0 1px 4px rgba(15, 23, 42, 0.28), 0 0 0 1px rgba(15, 23, 42, 0.22), inset 0 0 0 1px rgba(255, 255, 255, 0.52)";
+
   const topBottomPillStyle: CSSProperties = {
     width: `${tbLength}px`,
     height: `${tbThickness}px`,
-    backgroundColor:
-      unreadCount > 0
-        ? tokens.accentColor
-        : handleHovered
-          ? isLight
-            ? "rgba(30, 41, 59, 0.44)"
-            : "rgba(226, 232, 240, 0.48)"
-          : isLight
-            ? `rgba(15, 23, 42, ${Math.min(0.45, motion.handleIdleOpacity * 0.72)})`
-            : `rgba(226, 232, 240, ${Math.min(0.45, motion.handleIdleOpacity * 0.78)})`,
+    backgroundColor: unreadCount > 0 ? tokens.accentColor : dualContrastFill,
     boxShadow:
       unreadCount > 0
-        ? `0 0 12px 1px ${tokens.accentColor}66`
-        : handleHovered
-          ? isLight
-            ? "0 1px 6px rgba(15,23,42,0.18), inset 0 0 0 1px rgba(255,255,255,0.45)"
-            : "0 1px 8px rgba(0,0,0,0.42), inset 0 0 0 1px rgba(255,255,255,0.30)"
-          : "inset 0 0 0 1px rgba(255,255,255,0.20)",
-    opacity: unreadCount > 0 ? 0.85 : handleHovered ? 0.86 : 1,
+        ? `0 0 12px 1px ${tokens.accentColor}66, inset 0 0 0 1px rgba(255,255,255,0.45)`
+        : dualContrastShadow,
+    opacity: unreadCount > 0 ? 0.92 : handleHovered ? 0.96 : 0.88,
     transition:
       "width 180ms cubic-bezier(0.2, 0.8, 0.2, 1), height 180ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 180ms ease, box-shadow 180ms ease, opacity 180ms ease",
   };
 
-  // Left/Right side edges: 100% hidden when idle; subtle wallet-card unread peek ONLY when unreadCount > 0
-  const showSideUnreadPeek = isSideEdge && unreadCount > 0;
+  const sideTabStyle: CSSProperties = {
+    width: unreadCount > 0 ? "7px" : handleHovered ? "6px" : "4px",
+    height: unreadCount > 0 ? "92px" : handleHovered ? "84px" : "64px",
+    backgroundColor: unreadCount > 0 ? tokens.accentColor : dualContrastFill,
+    boxShadow:
+      unreadCount > 0
+        ? `0 0 12px 1px ${tokens.accentColor}77, inset 0 0 0 1px rgba(255,255,255,0.45)`
+        : dualContrastShadow,
+    opacity: unreadCount > 0 ? 0.92 : handleHovered ? 0.95 : 0.82,
+    transition:
+      "width 180ms cubic-bezier(0.2, 0.8, 0.2, 1), height 180ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 180ms ease, box-shadow 180ms ease, opacity 180ms ease",
+  };
 
   const handleAlignCls =
     edge === "top"
@@ -719,19 +740,25 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
           tabIndex={expanded ? -1 : 0}
           aria-label={
             isSideEdge
-              ? `${edge === "left" ? "左侧" : "右侧"}隐形贴边唤出区`
+              ? `${edge === "left" ? "左侧" : "右侧"}柔和唤出把手`
               : `${edge === "top" ? "顶部" : "底部"}柔和唤出把手`
           }
           title={
             isSideEdge
-              ? `贴${edge === "left" ? "左" : "右"}隐形热区（鼠标贴边即滑出${unreadCount > 0 ? ` · ${unreadCount} 条未读` : ""}）`
-              : `悬停 ${motion.hoverExpandDelayMs}ms 或点击展开（低存在感大尺寸把手）`
+              ? `贴${edge === "left" ? "左" : "右"}停靠把手（悬停或点击即滑出${unreadCount > 0 ? ` · ${unreadCount} 条未读` : ""}）`
+              : `悬停 ${motion.hoverExpandDelayMs}ms 或点击展开（低存在感双对比度把手）`
           }
           onMouseEnter={handleEdgeEnter}
           onMouseLeave={handleEdgeLeave}
-          onClick={() => onExpand("click-bar")}
+          onClick={(e) => {
+            e.stopPropagation();
+            onExpand("click-bar");
+          }}
           onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") onExpand("click-bar");
+            if (e.key === "Enter" || e.key === " ") {
+              e.stopPropagation();
+              onExpand("click-bar");
+            }
           }}
           style={{
             ...handleHitStyle,
@@ -741,7 +768,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
           }}
           className={`group/edge absolute z-30 flex cursor-pointer ${handleAlignCls}`}
         >
-          {/* Top / Bottom: Generous-sized low-attention translucent handle */}
+          {/* Top / Bottom: Generous-sized dual-contrast translucent handle */}
           {isHorizontalEdge && (
             <div className="relative flex items-center justify-center">
               <div
@@ -761,18 +788,17 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
             </div>
           )}
 
-          {/* Left / Right: 100% hidden when idle! Only peeks a subtle wallet-card strip on unread (legacy window.rs) */}
-          {showSideUnreadPeek && (
+          {/* Left / Right: Refined dual-contrast edge handle tab (glows & pulses with dot on unread) */}
+          {isSideEdge && (
             <div
-              style={{
-                backgroundColor: tokens.accentColor,
-                boxShadow: `0 0 12px 1px ${tokens.accentColor}77`,
-              }}
-              className={`animate-pulse flex h-[92px] w-[7px] items-center justify-center ${
-                edge === "left" ? "rounded-r-full" : "rounded-l-full"
-              }`}
+              style={sideTabStyle}
+              className={`flex items-center justify-center backdrop-blur-sm ${
+                unreadCount > 0 ? "animate-pulse" : ""
+              } ${edge === "left" ? "rounded-r-full" : "rounded-l-full"}`}
             >
-              <span className="size-1.5 rounded-full bg-white" />
+              {unreadCount > 0 && (
+                <span className="size-1.5 rounded-full bg-white" />
+              )}
             </div>
           )}
         </div>

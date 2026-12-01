@@ -25,7 +25,7 @@ Built with **Tauri v2 + Rust** (Win32 / UI Automation / NTFS USN MFT / Medium-In
 
 ### 2. Pure `Ctrl` Loop + Dual-Button Pen (CAD Auto-Box↔Lasso + Red Dual-Screenshot)
 - **Zero-Conflict `Ctrl` State Machine (8ms OS physical key-state polling)**:
-  - Double-tap `Ctrl` to summon & focus; tap-then-hold `Ctrl` (or hold `Ctrl` while summoned) to enter Selection Mode; single-tap `Ctrl` or click outside to hide.
+  - Double-tap `Ctrl` to summon & focus; tap-then-hold `Ctrl` (first tap `< 300ms`, hold second tap) in any state to enter Selection Mode (holding a single `Ctrl` never triggers Pen mode); single-tap `Ctrl` (`< 300ms`) while summoned or click outside to hide.
   - All chords (`Ctrl+C/V/A/Z/X`, `Ctrl+Click`, `Ctrl+Alt`) pass through untouched.
 - **Left Click**: Lossless single-element pick (buttons, URLs, IDE workspaces, terminal buffers, Office/WPS elements, SolidWorks 3D features).
 - **Left Drag (Blue Ink — CAD Auto-Switch Box ↔ Freehand Lasso + Diagonal Text Sweep)**:

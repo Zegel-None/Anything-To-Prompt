@@ -925,6 +925,19 @@ pub fn apply_vertical_mode(app: &AppHandle, vertical: bool) {
         760
     };
     window::set_dock_vertical_mode(vertical);
+    if window::is_full_stage_bar_active() {
+        if next_edge != current_snap.edge {
+            window::set_active_dock_state(next_edge, false, None);
+        }
+        if let Some(bar_win) = app.get_webview_window("bar") {
+            window::push_bar_lifecycle(
+                &bar_win,
+                "vertical-mode",
+                serde_json::json!({ "vertical": vertical }),
+            );
+        }
+        return;
+    }
     let mut pushed_by_state = false;
     if next_edge != current_snap.edge {
         window::set_active_dock_state(next_edge, false, None);
@@ -1002,6 +1015,12 @@ fn bar_drag_reset(app: AppHandle) {
         return;
     };
     apply_dock_edge(&app, config::DockEdge::None, false);
+    if window::is_full_stage_bar_active() {
+        if let Some(bar_win) = app.get_webview_window("bar") {
+            window::push_bar_lifecycle(&bar_win, "reset-center", serde_json::Value::Null);
+        }
+        return;
+    }
     let cached = shared
         .last_layout
         .lock()
@@ -1041,6 +1060,9 @@ fn bar_set_dock_unread(app: AppHandle, unread: bool) {
         return;
     }
     window::set_dock_unread(unread);
+    if window::is_full_stage_bar_active() {
+        return;
+    }
     if prev.edge.is_docked() && prev.collapsed {
         let bar_width = app
             .try_state::<AppShared>()
@@ -1078,6 +1100,9 @@ fn bar_get_monitor_metrics(app: AppHandle) -> window::MonitorMetricsDip {
             width_dip: 1920,
             height_dip: 1080,
             taskbar_height_dip: 48,
+            taskbar_top_dip: 0,
+            taskbar_left_dip: 0,
+            taskbar_right_dip: 0,
             scale_factor: 1.0,
         }
     }
@@ -2790,6 +2815,7 @@ pub fn dispatch_state_event(app: &AppHandle, event: StateEvent) {
                     sm.visibility = VisibilityState::Summon;
                 }
                 if let Some(bar_win) = app.get_webview_window("bar") {
+                    let _ = window::refresh_display_geometry(&bar_win);
                     window::focus_bar_window_foreground(&bar_win);
                     window::push_bar_lifecycle(&bar_win, "double-ctrl", serde_json::Value::Null);
                 }
@@ -2809,6 +2835,7 @@ pub fn dispatch_state_event(app: &AppHandle, event: StateEvent) {
                 }
                 if let Some(bar_win) = app.get_webview_window("bar") {
                     if will_show {
+                        let _ = window::refresh_display_geometry(&bar_win);
                         window::focus_bar_window_foreground(&bar_win);
                     }
                     window::push_bar_lifecycle(&bar_win, "tray-toggle", serde_json::Value::Null);

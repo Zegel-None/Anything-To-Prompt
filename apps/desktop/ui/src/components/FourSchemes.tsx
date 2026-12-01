@@ -1203,6 +1203,8 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
 
                 <AuiIf condition={(s) => s.thread.isRunning}>
                   <ComposerPrimitive.Cancel
+                    aria-label="停止生成"
+                    title="停止生成"
                     style={tokens.sendBtnStyle}
                     className={`flex size-7 shrink-0 items-center justify-center transition-all hover:brightness-110 ${sendRadiusCls}`}
                   >
@@ -1211,6 +1213,8 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
                 </AuiIf>
                 <AuiIf condition={(s) => !s.thread.isRunning}>
                   <ComposerPrimitive.Send
+                    aria-label="发送"
+                    title="发送"
                     style={tokens.sendBtnStyle}
                     className={`flex size-7 shrink-0 items-center justify-center transition-all hover:brightness-110 disabled:opacity-40 ${sendRadiusCls}`}
                   >

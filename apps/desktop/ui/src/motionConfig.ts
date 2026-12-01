@@ -45,6 +45,10 @@ export interface DockMotionParams {
   edgeGapPx: number;
   /** Windows 11 taskbar reservation height (px) for bottom dock clearance */
   taskbarHeightPx: number;
+  /** Optional top/left/right taskbar clearances (px) when taskbar is docked on non-bottom edge */
+  taskbarTopPx?: number;
+  taskbarLeftPx?: number;
+  taskbarRightPx?: number;
   /** Default & allowed width range (px) for horizontal bar resizing */
   horizontalWidthPx: number;
   minHorizontalWidthPx: number;

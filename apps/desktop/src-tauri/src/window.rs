@@ -140,15 +140,30 @@ pub struct MonitorMetricsDip {
     pub width_dip: i32,
     pub height_dip: i32,
     pub taskbar_height_dip: i32,
+    #[serde(default)]
+    pub taskbar_top_dip: i32,
+    #[serde(default)]
+    pub taskbar_left_dip: i32,
+    #[serde(default)]
+    pub taskbar_right_dip: i32,
     pub scale_factor: f64,
 }
 
 static FULL_STAGE_BAR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STAGE_HIT_RECTS: Mutex<Vec<HitRectDip>> = Mutex::new(Vec::new());
 static STAGE_POLLER_STARTED: AtomicBool = AtomicBool::new(false);
+/// Shared atomic click-through state across `init_full_stage_bar_window`, `focus_bar_window_foreground`,
+/// and `start_stage_hit_poller` so OS `set_ignore_cursor_events` can never desync from the 60Hz poller.
+static STAGE_IGNORING_CURSOR: AtomicBool = AtomicBool::new(true);
+static STAGE_APP_HANDLE: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 
 pub fn is_full_stage_bar_active() -> bool {
     FULL_STAGE_BAR_ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn set_stage_ignore_cursor(bar_win: &WebviewWindow, ignore: bool) {
+    STAGE_IGNORING_CURSOR.store(ignore, Ordering::Release);
+    let _ = bar_win.set_ignore_cursor_events(ignore);
 }
 
 pub fn set_stage_hit_rects(rects: Vec<HitRectDip>) {
@@ -167,6 +182,34 @@ pub fn set_stage_hit_rects(rects: Vec<HitRectDip>) {
 pub fn invalidate_stage_hit_rects() {
     if let Ok(mut guard) = STAGE_HIT_RECTS.lock() {
         guard.clear();
+    }
+}
+
+/// Converts physical `TaskbarGeometry` into per-edge `(top, bottom, left, right)` DIP insets.
+/// Ensures a Left/Right/Top taskbar never misreports its thickness as `taskbar_height_dip` (bottom).
+pub fn compute_taskbar_insets_dip(taskbar: TaskbarGeometry, scale: f64) -> (i32, i32, i32, i32) {
+    let safe_scale = scale.max(0.5);
+    let dip = ((taskbar.thickness.max(0) as f64) / safe_scale).round() as i32;
+    match taskbar.edge {
+        TaskbarEdge::Top => (dip, 0, 0, 0),
+        TaskbarEdge::Bottom => (0, dip, 0, 0),
+        TaskbarEdge::Left => (0, 0, dip, 0),
+        TaskbarEdge::Right => (0, 0, 0, dip),
+        TaskbarEdge::Absent => (0, 0, 0, 0),
+    }
+}
+
+fn notify_full_stage_resynced() {
+    if !is_full_stage_bar_active() {
+        return;
+    }
+    if let Some(app) = STAGE_APP_HANDLE.get() {
+        if let Some(bar_win) = app.get_webview_window("bar") {
+            let metrics = query_stage_monitor_metrics(&bar_win);
+            if let Ok(payload) = serde_json::to_value(metrics) {
+                push_bar_lifecycle(&bar_win, "stage-resynced", payload);
+            }
+        }
     }
 }
 
@@ -1378,7 +1421,8 @@ pub fn init_control_strip_window(bar_win: &WebviewWindow, exclude_from_capture: 
 /// and 100% click-through outside frontend-reported hit rects (zero flash, zero WM_SIZE thrashing).
 pub fn init_full_stage_bar_window(bar_win: &WebviewWindow, exclude_from_capture: bool) {
     FULL_STAGE_BAR_ACTIVE.store(true, Ordering::Release);
-    let _ = bar_win.set_ignore_cursor_events(true);
+    let _ = STAGE_APP_HANDLE.set(bar_win.app_handle().clone());
+    set_stage_ignore_cursor(bar_win, true);
 
     let Some(hwnd) = hwnd_of(bar_win) else {
         return;
@@ -1427,17 +1471,20 @@ pub fn init_full_stage_bar_window(bar_win: &WebviewWindow, exclude_from_capture:
 /// desktop mode changes under us — a reboot that briefly reports an interim mode, or a remote
 /// desktop session that resizes the screen while the app keeps running.
 pub fn sync_stage_geometry_hwnd(hwnd: HWND) -> bool {
+    let full_stage = is_full_stage_bar_active();
     let dock = ACTIVE_DOCK.lock().ok().map(|d| *d);
 
-    // A docked bar belongs to the display it was parked against; the cursor is free to be
-    // elsewhere. Following the cursor here would drag the handle onto a screen the user never
-    // docked it to — and, because the dock's own work bounds would then describe the wrong display,
-    // leave it laid out against a seam that is not there.
+    // Legacy 960dip GDI-RGN dock mode (`!full_stage`) anchors to the display it was parked against;
+    // Full-Stage DirectComposition mode (`full_stage`) always spans the active cursor monitor with
+    // ZERO GDI `SetWindowRgn` because docking, edge handles, and animations live inside `bar-ui.html`.
     let anchor_pt = unsafe {
-        let docked_work = dock
-            .filter(|d| d.edge.is_docked())
-            .map(|d| d.work_bounds)
-            .filter(|(l, t, r, b)| r > l && b > t);
+        let docked_work = if !full_stage {
+            dock.filter(|d| d.edge.is_docked())
+                .map(|d| d.work_bounds)
+                .filter(|(l, t, r, b)| r > l && b > t)
+        } else {
+            None
+        };
         match docked_work {
             Some((l, t, r, b)) => POINT {
                 x: (l + r) / 2,
@@ -1462,68 +1509,67 @@ pub fn sync_stage_geometry_hwnd(hwnd: HWND) -> bool {
     let work = work_bounds_from_taskbar(monitor_rect, taskbar);
     let scale = dpi_scale_for_hwnd(hwnd).max(0.5);
 
-    // While docked, the dock state owns the geometry. Re-derive the docked rect and re-assert the
-    // collapsed handle region instead of stretching the window over the whole monitor: a full-monitor
-    // window with no region applied is invisible yet still swallows clicks, which is exactly the
-    // "bar vanished and I cannot click anything" failure.
-    if let Some(d) = dock.filter(|d| d.edge.is_docked()) {
-        if let Ok(mut guard) = ACTIVE_DOCK.lock() {
-            guard.work_bounds = work;
-        }
-        let (x, y, w, h) = compute_docked_bar_rect(
-            d.edge,
-            d.collapsed,
-            d.unread,
-            d.vertical_mode,
-            work,
-            d.bar_width_dip,
-            d.composer_height_dip,
-            scale,
-        );
-        let mut before = RECT::default();
-        let had_rect = unsafe { GetWindowRect(hwnd, &mut before).is_ok() };
-        let changed = !had_rect
-            || before.left != x
-            || before.top != y
-            || (before.right - before.left) != w
-            || (before.bottom - before.top) != h;
-        if changed {
-            unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
+    // Legacy non-Full-Stage docked path ONLY: never shrink or install GDI `SetWindowRgn` on the
+    // DirectComposition Full-Stage window (`bar-ui.html`), which caused collapsed handles above the
+    // taskbar to be clipped invisible and broke full-screen React layout coordinates.
+    if !full_stage {
+        if let Some(d) = dock.filter(|d| d.edge.is_docked()) {
+            if let Ok(mut guard) = ACTIVE_DOCK.lock() {
+                guard.work_bounds = work;
+            }
+            let (x, y, w, h) = compute_docked_bar_rect(
+                d.edge,
+                d.collapsed,
+                d.unread,
+                d.vertical_mode,
+                work,
+                d.bar_width_dip,
+                d.composer_height_dip,
+                scale,
+            );
+            let mut before = RECT::default();
+            let had_rect = unsafe { GetWindowRect(hwnd, &mut before).is_ok() };
+            let changed = !had_rect
+                || before.left != x
+                || before.top != y
+                || (before.right - before.left) != w
+                || (before.bottom - before.top) != h;
+            if changed {
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        x,
+                        y,
+                        w,
+                        h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                invalidate_stage_hit_rects();
+            }
+            if d.collapsed {
+                let clip = Some((work.0 - x, work.1 - y, work.2 - x, work.3 - y));
+                unsafe {
+                    apply_collapsed_dock_rgn(hwnd, d.edge, d.unread, w, h, scale, clip);
+                }
+            }
+            if changed {
+                log::info!(
+                    "[STAGE] docked {:?} re-laid out on monitor {:?} taskbar={:?} thickness={} work={:?} rect=({},{} {}x{})",
+                    d.edge,
+                    monitor_rect,
+                    taskbar.edge,
+                    taskbar.thickness,
+                    work,
                     x,
                     y,
                     w,
-                    h,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    h
                 );
             }
-            // The docked stage just changed size/place; any hit rects the frontend pushed for the
-            // previous viewport are now wrong and must not steer the pointer.
-            invalidate_stage_hit_rects();
+            return changed;
         }
-        if d.collapsed {
-            let clip = Some((work.0 - x, work.1 - y, work.2 - x, work.3 - y));
-            unsafe {
-                apply_collapsed_dock_rgn(hwnd, d.edge, d.unread, w, h, scale, clip);
-            }
-        }
-        if changed {
-            log::info!(
-                "[STAGE] docked {:?} re-laid out on monitor {:?} taskbar={:?} thickness={} work={:?} rect=({},{} {}x{})",
-                d.edge,
-                monitor_rect,
-                taskbar.edge,
-                taskbar.thickness,
-                work,
-                x,
-                y,
-                w,
-                h
-            );
-        }
-        return changed;
     }
 
     let phys_w = (monitor_rect.2 - monitor_rect.0).max(640);
@@ -1536,6 +1582,16 @@ pub fn sync_stage_geometry_hwnd(hwnd: HWND) -> bool {
         || before.top != monitor_rect.1
         || (before.right - before.left) != phys_w
         || (before.bottom - before.top) != phys_h;
+
+    let prev_work = dock.map(|d| d.work_bounds).unwrap_or((0, 0, 0, 0));
+    let work_changed = prev_work != work;
+
+    if full_stage {
+        // Guarantee zero residual GDI region can ever clip DirectComposition WebView2 content.
+        unsafe {
+            let _ = SetWindowRgn(hwnd, None, false);
+        }
+    }
 
     if changed {
         unsafe {
@@ -1554,6 +1610,10 @@ pub fn sync_stage_geometry_hwnd(hwnd: HWND) -> bool {
 
     if let Ok(mut guard) = ACTIVE_DOCK.lock() {
         guard.work_bounds = work;
+    }
+
+    if changed || (full_stage && work_changed) {
+        notify_full_stage_resynced();
     }
 
     if changed {
@@ -1584,24 +1644,40 @@ pub fn refresh_display_geometry(bar_win: &WebviewWindow) -> bool {
 pub fn query_stage_monitor_metrics(bar_win: &WebviewWindow) -> MonitorMetricsDip {
     let hwnd = hwnd_of(bar_win);
     let scale = hwnd.map(dpi_scale_for_hwnd).unwrap_or(1.0).max(0.5);
-    let mon = query_cursor_monitor_geometry(hwnd);
+    // Measure the monitor the stage window actually occupies when valid, falling back to cursor monitor.
+    let mon = if let Some(h) = hwnd {
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(h, &mut rc).is_ok() } && (rc.right > rc.left) && (rc.bottom > rc.top) {
+            query_monitor_geometry_at(
+                POINT {
+                    x: (rc.left + rc.right) / 2,
+                    y: (rc.top + rc.bottom) / 2,
+                },
+                Some(h),
+            )
+        } else {
+            query_cursor_monitor_geometry(Some(h))
+        }
+    } else {
+        query_cursor_monitor_geometry(None)
+    };
     let width_dip = (((mon.monitor_right - mon.monitor_left) as f64) / scale).round() as i32;
     let height_dip = (((mon.monitor_bottom - mon.monitor_top) as f64) / scale).round() as i32;
-    // Read the live taskbar thickness instead of trusting `monitor_bottom - anchor_bottom`, which
-    // only agrees with reality until the desktop mode changes.
-    let taskbar_phys = query_taskbar_geometry((
+    let taskbar = query_taskbar_geometry((
         mon.monitor_left,
         mon.monitor_top,
         mon.monitor_right,
         mon.monitor_bottom,
-    ))
-    .thickness
-    .max(0);
-    let taskbar_height_dip = ((taskbar_phys as f64) / scale).round() as i32;
+    ));
+    let (taskbar_top_dip, taskbar_height_dip, taskbar_left_dip, taskbar_right_dip) =
+        compute_taskbar_insets_dip(taskbar, scale);
     MonitorMetricsDip {
         width_dip: width_dip.max(640),
         height_dip: height_dip.max(480),
         taskbar_height_dip,
+        taskbar_top_dip,
+        taskbar_left_dip,
+        taskbar_right_dip,
         scale_factor: scale,
     }
 }
@@ -1648,7 +1724,7 @@ pub fn raise_bar_topmost_noactivate(bar_win: &WebviewWindow) {
 }
 
 pub fn focus_bar_window_foreground(bar_win: &WebviewWindow) {
-    let _ = bar_win.set_ignore_cursor_events(false);
+    set_stage_ignore_cursor(bar_win, false);
     let Some(hwnd) = hwnd_of(bar_win) else {
         return;
     };
@@ -1672,13 +1748,14 @@ pub fn focus_bar_window_foreground(bar_win: &WebviewWindow) {
 /// so desktop apps remain 100% clickable outside active bar/menu/edge-hotzone rects while
 /// dragging/resizing never drops pointer capture mid-drag.
 pub fn start_stage_hit_poller(app: AppHandle) {
+    let _ = STAGE_APP_HANDLE.set(app.clone());
     if STAGE_POLLER_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
     std::thread::Builder::new()
         .name("atp-stage-hit-poller".into())
         .spawn(move || {
-            let mut currently_ignoring = true;
+            let mut was_inside = false;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(16));
                 let Some(bar_win) = app.get_webview_window("bar") else {
@@ -1692,24 +1769,23 @@ pub fn start_stage_hit_poller(app: AppHandle) {
                     continue;
                 }
                 let lbtn_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16) & 0x8000 != 0 };
-                // An invisible bar must never capture the pointer. The hit rects are pushed by the
-                // frontend and describe a viewport, so they can outlive the geometry they were
-                // measured against; trusting them while the window is hidden is what leaves an
-                // invisible window eating desktop clicks.
                 let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
                 let inside = visible && is_point_in_stage_hit_rects(hwnd, pt);
-                // Keep pointer capture alive while dragging or resizing!
-                let should_ignore = if !currently_ignoring && lbtn_down {
+                let currently_ignoring = STAGE_IGNORING_CURSOR.load(Ordering::Acquire);
+                // Keep pointer capture alive ONLY while dragging/resizing an interactive bar element (`was_inside && lbtn_down`)!
+                let should_ignore = if !currently_ignoring && was_inside && lbtn_down {
                     false
                 } else {
                     !inside
                 };
                 if should_ignore != currently_ignoring {
-                    currently_ignoring = should_ignore;
-                    let _ = bar_win.set_ignore_cursor_events(should_ignore);
-                    if should_ignore {
-                        push_bar_lifecycle(&bar_win, "cursor-left", serde_json::Value::Null);
-                    }
+                    set_stage_ignore_cursor(&bar_win, should_ignore);
+                }
+                if was_inside && !inside && should_ignore {
+                    push_bar_lifecycle(&bar_win, "cursor-left", serde_json::Value::Null);
+                }
+                if !lbtn_down || inside {
+                    was_inside = inside;
                 }
             }
         })
@@ -2987,5 +3063,35 @@ mod tests {
         assert!(should_undock_on_inward_pull(DockEdge::Top, POINT { x: 960, y: 10 }, POINT { x: 960, y: 70 }));
         assert!(!should_undock_on_inward_pull(DockEdge::Bottom, POINT { x: 960, y: 1030 }, POINT { x: 960, y: 1000 }));
         assert!(should_undock_on_inward_pull(DockEdge::Bottom, POINT { x: 960, y: 1030 }, POINT { x: 960, y: 960 }));
+    }
+
+    #[test]
+    fn taskbar_insets_dip_maps_only_to_matching_edge() {
+        let bottom = TaskbarGeometry {
+            edge: TaskbarEdge::Bottom,
+            rect: (0, 1380, 2560, 1440),
+            thickness: 60,
+        };
+        assert_eq!(compute_taskbar_insets_dip(bottom, 1.25), (0, 48, 0, 0));
+
+        // A Left/Right/Top taskbar must NEVER pollute `taskbar_height_dip` (bottom inset).
+        let left = TaskbarGeometry {
+            edge: TaskbarEdge::Left,
+            rect: (0, 0, 72, 1440),
+            thickness: 72,
+        };
+        assert_eq!(compute_taskbar_insets_dip(left, 1.5), (0, 0, 48, 0));
+
+        let top = TaskbarGeometry {
+            edge: TaskbarEdge::Top,
+            rect: (0, 0, 1920, 48),
+            thickness: 48,
+        };
+        assert_eq!(compute_taskbar_insets_dip(top, 1.0), (48, 0, 0, 0));
+
+        assert_eq!(
+            compute_taskbar_insets_dip(TaskbarGeometry::absent(), 1.25),
+            (0, 0, 0, 0)
+        );
     }
 }

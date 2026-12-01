@@ -60,8 +60,19 @@ import {
   type HarnessConnectionProfileDto,
   type HarnessStreamEventPayload,
   type HitRectDip,
+  type MonitorMetricsDip,
   type PickCapturedPayload,
 } from "./tauriBridge";
+import {
+  clampAnchorOffsetToViewport,
+  enforceEdgeRule,
+  normalizeTaskbarInsets,
+  resolveExternalDockEdge,
+  resolveNextLockedOpenOnExpand,
+  resolveOrientationSwitch,
+  shouldPushHitRects,
+  type TaskbarInsetsDip,
+} from "./dockStateLogic";
 
 const PREFS_STORAGE_KEY = "atp.desktop.bar.prefs.v1";
 
@@ -89,12 +100,12 @@ const DEFAULT_PREFS: PersistedPrefs = {
   harness: "antigravity",
 };
 
-function enforceEdgeRule(orientation: BarOrientation, edge: DockEdge): DockEdge {
-  if (orientation === "horizontal" && (edge === "left" || edge === "right")) {
-    return "bottom";
-  }
-  return edge;
-}
+const DEFAULT_TASKBAR_INSETS: TaskbarInsetsDip = {
+  top: 0,
+  bottom: DEFAULT_MOTION_PARAMS.taskbarHeightPx,
+  left: 0,
+  right: 0,
+};
 
 function loadPersistedPrefs(): PersistedPrefs {
   try {
@@ -188,9 +199,12 @@ export function DesktopBarApp() {
   const [expanded, setExpanded] = useState<boolean>(true);
   const [lockedOpen, setLockedOpen] = useState<boolean>(true);
   const [interacting, setInteracting] = useState<boolean>(false);
-  const [taskbarHeightPx, setTaskbarHeightPx] = useState<number>(
-    DEFAULT_MOTION_PARAMS.taskbarHeightPx,
+  const [taskbarInsets, setTaskbarInsets] = useState<TaskbarInsetsDip>(
+    DEFAULT_TASKBAR_INSETS,
   );
+  const [workspaceModalOpen, setWorkspaceModalOpen] = useState<boolean>(false);
+  const [workspaceModalHint, setWorkspaceModalHint] = useState<string>("");
+  const [workspacePathInput, setWorkspacePathInput] = useState<string>("");
 
   const initialLiveCatalog = useMemo<
     Partial<Record<CompanyHarnessId, HarnessMatrixDef>>
@@ -242,9 +256,13 @@ export function DesktopBarApp() {
   const activeAssistantMsgIdRef = useRef<string | null>(null);
   const expandedRef = useRef<boolean>(expanded);
   const lockedOpenRef = useRef<boolean>(lockedOpen);
+  const orientationRef = useRef<BarOrientation>(orientation);
   const edgeRef = useRef<DockEdge>(edge);
+  const anchorOffsetRef = useRef<AnchorOffset>(anchorOffset);
+  const horizontalWidthRef = useRef<number>(horizontalWidth);
+  const verticalWidthRef = useRef<number>(verticalWidth);
   const pinnedRef = useRef<boolean>(pinned);
-  const interactingRef = useRef<boolean>(interacting);
+  const interactingRef = useRef<boolean>(interacting || workspaceModalOpen);
   const draggingRef = useRef<boolean>(false);
   const selectionRef = useRef<CommandSelection>(selection);
   const liveCatalogRef = useRef(liveCatalog);
@@ -260,9 +278,13 @@ export function DesktopBarApp() {
 
   expandedRef.current = expanded;
   lockedOpenRef.current = lockedOpen;
+  orientationRef.current = orientation;
   edgeRef.current = edge;
+  anchorOffsetRef.current = anchorOffset;
+  horizontalWidthRef.current = horizontalWidth;
+  verticalWidthRef.current = verticalWidth;
   pinnedRef.current = pinned;
-  interactingRef.current = interacting;
+  interactingRef.current = interacting || workspaceModalOpen;
   selectionRef.current = selection;
   liveCatalogRef.current = liveCatalog;
 
@@ -339,9 +361,9 @@ export function DesktopBarApp() {
     let alive = true;
     void getMonitorMetrics().then((m) => {
       if (!alive || !m) return;
-      if (m.taskbarHeightDip >= 0 && m.taskbarHeightDip <= 120) {
-        setTaskbarHeightPx(m.taskbarHeightDip);
-      }
+      setTaskbarInsets(
+        normalizeTaskbarInsets(m, DEFAULT_MOTION_PARAMS.taskbarHeightPx),
+      );
     });
     return () => {
       alive = false;
@@ -691,20 +713,100 @@ export function DesktopBarApp() {
         }
         case "dock-edge": {
           const p = rawPayload as { edge?: string } | undefined;
-          const raw = (p?.edge || "").toLowerCase();
-          const mapped: DockEdge =
-            raw === "top" ||
-            raw === "bottom" ||
-            raw === "left" ||
-            raw === "right"
-              ? raw
-              : "floating";
-          setOrientation((curOri) => {
-            const validEdge = enforceEdgeRule(curOri, mapped);
-            setEdge(validEdge);
-            setExpanded(true);
-            setLockedOpen(true);
-            return curOri;
+          const resolved = resolveExternalDockEdge(
+            orientationRef.current,
+            p?.edge,
+            anchorOffsetRef.current,
+          );
+          setOrientation(resolved.orientation);
+          setEdge(resolved.edge);
+          setAnchorOffset(resolved.anchorOffset);
+          setExpanded(true);
+          setLockedOpen(true);
+          break;
+        }
+        case "vertical-mode": {
+          const p = rawPayload as { vertical?: boolean } | undefined;
+          const target: BarOrientation = p?.vertical ? "vertical" : "horizontal";
+          const resolved = resolveOrientationSwitch(
+            orientationRef.current,
+            edgeRef.current,
+            anchorOffsetRef.current,
+            target,
+          );
+          setOrientation(resolved.orientation);
+          setEdge(resolved.edge);
+          setAnchorOffset(resolved.anchorOffset);
+          setExpanded(true);
+          setLockedOpen(true);
+          break;
+        }
+        case "reset-center": {
+          setAnchorOffset({ x: 0, y: 0 });
+          break;
+        }
+        case "stage-resynced": {
+          // Rust just moved/resized the stage window (or taskbar changed) and cleared `STAGE_HIT_RECTS`.
+          // Update per-edge taskbar insets, clamp offset to the new monitor, and force hit-rect push!
+          const m = rawPayload as Partial<MonitorMetricsDip> | undefined;
+          const nextInsets = normalizeTaskbarInsets(
+            m,
+            DEFAULT_MOTION_PARAMS.taskbarHeightPx,
+          );
+          setTaskbarInsets(nextInsets);
+          if (
+            m &&
+            typeof m.widthDip === "number" &&
+            typeof m.heightDip === "number"
+          ) {
+            const winW =
+              orientationRef.current === "horizontal"
+                ? horizontalWidthRef.current
+                : verticalWidthRef.current;
+            const winH = orientationRef.current === "vertical" ? 540 : 92;
+            setAnchorOffset((prev) =>
+              clampAnchorOffsetToViewport(
+                prev,
+                edgeRef.current,
+                m.widthDip!,
+                m.heightDip!,
+                winW,
+                winH,
+                nextInsets,
+                DEFAULT_MOTION_PARAMS.edgeGapPx,
+              ),
+            );
+          }
+          lastHitSignatureRef.current = "__force_resync__";
+          window.requestAnimationFrame(() => {
+            lastHitSignatureRef.current = "__force_resync__";
+            const nodes = document.querySelectorAll<HTMLElement>("[data-atp-hit]");
+            const rects: HitRectDip[] = [];
+            nodes.forEach((el) => {
+              const cs = window.getComputedStyle(el);
+              if (cs.display === "none" || cs.visibility === "hidden" || cs.pointerEvents === "none") return;
+              const r = el.getBoundingClientRect();
+              if (r.width < 2 || r.height < 2) return;
+              if (el.dataset.atpHit === "window") {
+                rects.push({
+                  x: Math.max(0, Math.floor(r.left - 12)),
+                  y: Math.max(0, Math.floor(r.top - 28)),
+                  w: Math.ceil(r.width + 24),
+                  h: Math.ceil(r.height + 36),
+                });
+              } else {
+                rects.push({
+                  x: Math.max(0, Math.floor(r.left - 4)),
+                  y: Math.max(0, Math.floor(r.top - 4)),
+                  w: Math.ceil(r.width + 8),
+                  h: Math.ceil(r.height + 8),
+                });
+              }
+            });
+            lastHitSignatureRef.current = rects
+              .map((rc) => `${rc.x},${rc.y},${rc.w},${rc.h}`)
+              .join("|");
+            void setBarHitRects(rects);
           });
           break;
         }
@@ -796,9 +898,9 @@ export function DesktopBarApp() {
       }
     });
 
-    const sig = rects.map((r) => `${r.x},${r.y},${r.w},${r.h}`).join("|");
-    if (sig !== lastHitSignatureRef.current) {
-      lastHitSignatureRef.current = sig;
+    const decision = shouldPushHitRects(rects, lastHitSignatureRef.current);
+    if (decision.push) {
+      lastHitSignatureRef.current = decision.nextSignature;
       void setBarHitRects(rects);
     }
   }, [tauriMode]);
@@ -853,6 +955,8 @@ export function DesktopBarApp() {
     verticalWidth,
     anchorOffset,
     interacting,
+    workspaceModalOpen,
+    taskbarInsets,
     picks.length,
     unreadCount,
     reportHitRectsNow,
@@ -862,6 +966,10 @@ export function DesktopBarApp() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      if (workspaceModalOpen) {
+        setWorkspaceModalOpen(false);
+        return;
+      }
       if (pinnedRef.current || interactingRef.current || !expandedRef.current)
         return;
       setLockedOpen(false);
@@ -869,7 +977,7 @@ export function DesktopBarApp() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [workspaceModalOpen]);
 
   // Handlers
   const handleExpand = useCallback(
@@ -878,11 +986,14 @@ export function DesktopBarApp() {
         window.clearTimeout(leaveFallbackTimerRef.current);
         leaveFallbackTimerRef.current = undefined;
       }
-      const isPureHoverPeek =
-        reason === "hover-edge" || reason === "hover-bar";
+      const nextLocked = resolveNextLockedOpenOnExpand(
+        reason,
+        expandedRef.current,
+        lockedOpenRef.current,
+      );
       setExpanded(true);
-      setLockedOpen(!isPureHoverPeek);
-      if (!isPureHoverPeek) {
+      setLockedOpen(nextLocked);
+      if (reason !== "hover-edge" && reason !== "hover-bar") {
         focusComposerSoon();
       }
     },
@@ -961,12 +1072,21 @@ export function DesktopBarApp() {
   );
 
   const handleSwitchOrientation = useCallback(() => {
-    setOrientation((prev) => {
-      const next: BarOrientation =
-        prev === "horizontal" ? "vertical" : "horizontal";
-      setEdge((curEdge) => enforceEdgeRule(next, curEdge));
-      return next;
-    });
+    if (leaveFallbackTimerRef.current) {
+      window.clearTimeout(leaveFallbackTimerRef.current);
+      leaveFallbackTimerRef.current = undefined;
+    }
+    const resolved = resolveOrientationSwitch(
+      orientationRef.current,
+      edgeRef.current,
+      anchorOffsetRef.current,
+    );
+    setOrientation(resolved.orientation);
+    setEdge(resolved.edge);
+    setAnchorOffset(resolved.anchorOffset);
+    setExpanded(true);
+    setLockedOpen(true);
+    lastHitSignatureRef.current = "__force_resync__";
   }, []);
 
   const handleWidthChange = useCallback(
@@ -1082,6 +1202,46 @@ export function DesktopBarApp() {
     [refreshActiveHarness, tauriMode],
   );
 
+  const commitWorkspacePath = useCallback(
+    async (rawPath: string) => {
+      const chosenPath = rawPath.trim();
+      if (!chosenPath) return;
+      const hid = selectionRef.current.harness;
+      setWorkspaceModalOpen(false);
+
+      if (!tauriMode) {
+        const label =
+          chosenPath.split(/[\\/]/).filter(Boolean).pop() || chosenPath;
+        setLiveCatalog((prev) => {
+          const cur = prev[hid] ?? HARNESS_MATRIX[hid];
+          const exists = cur.workspaces.some((w) => w.id === chosenPath);
+          const nextWs = exists
+            ? cur.workspaces
+            : [{ id: chosenPath, label, sessions: [] }, ...cur.workspaces];
+          return { ...prev, [hid]: { ...cur, workspaces: nextWs } };
+        });
+        setSelection((prev) => ({
+          ...prev,
+          workspace: chosenPath,
+          session: "__new__",
+        }));
+        setSyncStatusText(`预览：已添加工作区 ${label}`);
+        return;
+      }
+
+      setSyncing(true);
+      const res = await registerHarnessWorkspace(hid, chosenPath);
+      setSyncing(false);
+      if (res.ok) {
+        setSyncStatusText("已添加工作区");
+        await refreshActiveHarness(hid, chosenPath);
+      } else {
+        setSyncStatusText(`添加工作区失败: ${res.error || "未知错误"}`);
+      }
+    },
+    [refreshActiveHarness, tauriMode],
+  );
+
   const handleAddWorkspace = useCallback(async () => {
     const hid = selectionRef.current.harness;
     const prof = profiles[hid];
@@ -1094,50 +1254,22 @@ export function DesktopBarApp() {
         Boolean(prof.wslDistro?.trim()) ||
         Boolean(prof.sshHost?.trim()));
 
-    let chosenPath: string | null = null;
     if (tauriMode && !isRemote) {
-      chosenPath = await pickWorkspaceFolder();
-    } else {
-      const hint = isRemote
-        ? "请输入容器 / WSL / SSH 远程工作区路径（例如 /workspace/app 或 ~/project）："
-        : "请输入工作区绝对路径（例如 D:/Projects/my-app）：";
-      const val = window.prompt(hint, prof?.containerWorkdir || "");
-      chosenPath = val?.trim() || null;
-    }
-    if (!chosenPath) return;
-
-    if (!tauriMode) {
-      const label = chosenPath.split(/[\\/]/).filter(Boolean).pop() || chosenPath;
-      setLiveCatalog((prev) => {
-        const cur = prev[hid] ?? HARNESS_MATRIX[hid];
-        const exists = cur.workspaces.some((w) => w.id === chosenPath);
-        const nextWs = exists
-          ? cur.workspaces
-          : [
-              { id: chosenPath!, label, sessions: [] },
-              ...cur.workspaces,
-            ];
-        return { ...prev, [hid]: { ...cur, workspaces: nextWs } };
-      });
-      setSelection((prev) => ({
-        ...prev,
-        workspace: chosenPath!,
-        session: "__new__",
-      }));
-      setSyncStatusText(`预览：已添加工作区 ${label}`);
+      const chosenPath = await pickWorkspaceFolder();
+      if (chosenPath) {
+        await commitWorkspacePath(chosenPath);
+      }
       return;
     }
 
-    setSyncing(true);
-    const res = await registerHarnessWorkspace(hid, chosenPath);
-    setSyncing(false);
-    if (res.ok) {
-      setSyncStatusText("已添加工作区");
-      await refreshActiveHarness(hid, chosenPath);
-    } else {
-      setSyncStatusText(`添加工作区失败: ${res.error || "未知错误"}`);
-    }
-  }, [profiles, refreshActiveHarness, tauriMode]);
+    setWorkspaceModalHint(
+      isRemote
+        ? "请输入容器 / WSL / SSH 远程工作区路径（例如 /workspace/app 或 ~/project）"
+        : "请输入工作区绝对路径（例如 D:/Projects/my-app）",
+    );
+    setWorkspacePathInput(prof?.containerWorkdir || "");
+    setWorkspaceModalOpen(true);
+  }, [commitWorkspacePath, profiles, tauriMode]);
 
   const handleCreateSession = useCallback(async () => {
     if (activeTurnIdRef.current) {
@@ -1277,9 +1409,12 @@ export function DesktopBarApp() {
   const motionParams: DockMotionParams = useMemo(
     () => ({
       ...DEFAULT_MOTION_PARAMS,
-      taskbarHeightPx,
+      taskbarHeightPx: taskbarInsets.bottom,
+      taskbarTopPx: taskbarInsets.top,
+      taskbarLeftPx: taskbarInsets.left,
+      taskbarRightPx: taskbarInsets.right,
     }),
-    [taskbarHeightPx],
+    [taskbarInsets],
   );
 
   const activeWidthPx =
@@ -1311,16 +1446,28 @@ export function DesktopBarApp() {
       <div
         ref={stageRef}
         onMouseDown={(e) => {
+          const target = e.target as HTMLElement | null;
+          const insideInteractive = Boolean(
+            target &&
+              (target.closest("[data-atp-hit]") ||
+                target.closest('[data-atp-modal="env"]')),
+          );
           if (tauriMode) {
-            void focusBarWindow();
+            if (insideInteractive) {
+              void focusBarWindow();
+            } else if (
+              expandedRef.current &&
+              !pinnedRef.current &&
+              !draggingRef.current
+            ) {
+              setLockedOpen(false);
+              setExpanded(false);
+            }
             return;
           }
           // In browser preview (?mode=desktop), clicking outside the bar/popups simulates native OutsideClickHide
-          const target = e.target as HTMLElement | null;
           if (
-            target &&
-            !target.closest("[data-atp-hit]") &&
-            !target.closest('[data-atp-modal="env"]') &&
+            !insideInteractive &&
             expandedRef.current &&
             !pinnedRef.current &&
             !draggingRef.current
@@ -1436,10 +1583,86 @@ export function DesktopBarApp() {
                 setExpanded(false);
               }}
               onInteractChange={setInteracting}
-              verticalHeightClass="h-[540px]"
+              verticalHeightClass="h-[min(540px,calc(100vh-40px))]"
             />
           )}
         </DockMotionShell>
+
+        {workspaceModalOpen && (
+          <div
+            data-atp-modal="env"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) setWorkspaceModalOpen(false);
+            }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-[2px]"
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="atp-add-ws-title"
+              data-atp-hit="popup"
+              data-atp-modal="env"
+              className={`w-full max-w-md rounded-2xl border p-4 shadow-2xl ${
+                effectivePolarity === "light"
+                  ? "border-slate-200 bg-white text-slate-900"
+                  : "border-white/14 bg-[#141821] text-slate-100"
+              }`}
+            >
+              <h3 id="atp-add-ws-title" className="text-sm font-semibold">
+                添加工作区路径
+              </h3>
+              <label
+                htmlFor="atp-ws-path-input"
+                className="mt-1.5 block text-xs opacity-75"
+              >
+                {workspaceModalHint}
+              </label>
+              <input
+                id="atp-ws-path-input"
+                type="text"
+                autoFocus
+                value={workspacePathInput}
+                onChange={(e) => setWorkspacePathInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void commitWorkspacePath(workspacePathInput);
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    setWorkspaceModalOpen(false);
+                  }
+                }}
+                placeholder="例如 D:/Projects/my-app 或 /workspace/app"
+                className={`mt-2.5 w-full rounded-xl border px-3 py-2 text-xs outline-none transition-colors select-text ${
+                  effectivePolarity === "light"
+                    ? "border-slate-300 bg-slate-50 text-slate-900 focus:border-blue-500 focus:bg-white"
+                    : "border-white/16 bg-black/30 text-white focus:border-blue-400"
+                }`}
+              />
+              <div className="mt-3.5 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setWorkspaceModalOpen(false)}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                    effectivePolarity === "light"
+                      ? "text-slate-600 hover:bg-slate-100"
+                      : "text-slate-300 hover:bg-white/10"
+                  }`}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  disabled={!workspacePathInput.trim()}
+                  onClick={() => void commitWorkspacePath(workspacePathInput)}
+                  className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-opacity hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-45"
+                >
+                  确认添加
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </HarnessRuntime>
   );

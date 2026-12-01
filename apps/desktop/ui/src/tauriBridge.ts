@@ -56,6 +56,9 @@ export interface MonitorMetricsDip {
   widthDip: number;
   heightDip: number;
   taskbarHeightDip: number;
+  taskbarTopDip?: number;
+  taskbarLeftDip?: number;
+  taskbarRightDip?: number;
   scaleFactor: number;
 }
 
