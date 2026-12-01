@@ -786,8 +786,10 @@ pub fn register_codex_workspace(workspace_path: &str) -> Result<String, String> 
     if cleaned.is_empty() {
         return Err("Codex 工作区路径不能为空".to_string());
     }
-    let profile = remote::profile_for("codex");
-    let Some(codex_dir) = resolve_codex_dir_for_profile(&profile) else {
+    // Build fix: every other call site resolves through `env::`; `remote::profile_for` and
+    // `resolve_codex_dir_for_profile` do not exist, which made the crate uncompilable.
+    let profile = env::profile_for("codex");
+    let Some(codex_dir) = env::resolve_codex_home(Some(&profile)) else {
         return Err("无法定位 Codex 配置目录".to_string());
     };
     fs::create_dir_all(&codex_dir).map_err(|e| format!("创建 Codex 目录失败: {e}"))?;
@@ -900,8 +902,8 @@ pub fn sync_codex_thread_to_global_state(thread_id: &str, cwd: &str) {
     let Ok(pid) = register_codex_workspace(&cleaned_cwd) else {
         return;
     };
-    let profile = remote::profile_for("codex");
-    let Some(codex_dir) = resolve_codex_dir_for_profile(&profile) else {
+    let profile = env::profile_for("codex");
+    let Some(codex_dir) = env::resolve_codex_home(Some(&profile)) else {
         return;
     };
     let gs_path = codex_dir.join(".codex-global-state.json");
@@ -1217,4 +1219,3 @@ pub fn load_claude_code_catalog() -> ExternalHarnessCatalog {
         },
     )
 }
-
