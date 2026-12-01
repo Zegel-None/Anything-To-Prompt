@@ -1317,6 +1317,45 @@ pub fn build_codex_turn_start_params(
     turn_params
 }
 
+/// Delivers a message through `codex queue`, Codex's own entry point for an external process.
+///
+/// Codex allows a single writer per thread, so a thread that the Desktop app has open cannot be
+/// resumed by a second app-server. `codex queue` writes the message into the thread's store
+/// (rollout JSONL + `thread_history` tables) without taking the writer, which is what makes sends
+/// succeed while that app holds the conversation. Returns whether the CLI reported success.
+fn queue_codex_message(exe: &str, thread_id: &str, prompt: &str) -> bool {
+    let mut cmd = Command::new(exe);
+    cmd.arg("queue")
+        .arg("--thread")
+        .arg(thread_id)
+        .arg("--message")
+        .arg(prompt)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW.0);
+    match cmd.output() {
+        Ok(out) => {
+            if out.status.success() {
+                true
+            } else {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                log::warn!(
+                    "[CODEX-QUEUE] codex queue exited {} for thread {}: {}",
+                    out.status.code().unwrap_or(-1),
+                    thread_id,
+                    stderr.trim().chars().take(240).collect::<String>()
+                );
+                false
+            }
+        }
+        Err(e) => {
+            log::warn!("[CODEX-QUEUE] failed to spawn codex queue: {e}");
+            false
+        }
+    }
+}
+
 pub(super) fn run_codex_app_server_turn_in_medium(
     turn_id: &str,
     exe: &str,
@@ -1472,6 +1511,51 @@ pub(super) fn run_codex_app_server_turn_in_medium(
                     .and_then(|m| m.as_str())
                     .unwrap_or("Codex app-server 返回错误")
                     .to_string();
+                // Codex enforces one writer per thread. When the Desktop app already has the
+                // conversation open, a second app-server cannot resume it and the turn dies with
+                // "already has an active writer". Its CLI exposes `queue`, which writes the message
+                // into the thread's own store (rollout + thread history) instead of taking the
+                // writer, so the message is still delivered and Codex processes it when the thread
+                // is free. Fall back to that rather than failing the turn outright.
+                if msg.contains("active writer") {
+                    if let Some(ref tid) = resolved_thread_id {
+                        if queue_codex_message(exe, tid, prompt) {
+                            log::info!(
+                                "[CODEX-QUEUE] thread {tid} is held by another writer; message queued via codex queue"
+                            );
+                            emit_stream_event(
+                                pipe_writer,
+                                &HarnessStreamEvent {
+                                    turn_id: turn_id.to_string(),
+                                    harness: "codex".to_string(),
+                                    kind: "session".to_string(),
+                                    session_id: Some(tid.to_string()),
+                                    text: None,
+                                    tool_name: None,
+                                    error: None,
+                                },
+                            );
+                            emit_stream_event(
+                                pipe_writer,
+                                &HarnessStreamEvent {
+                                    turn_id: turn_id.to_string(),
+                                    harness: "codex".to_string(),
+                                    kind: "delta".to_string(),
+                                    session_id: Some(tid.to_string()),
+                                    text: Some(
+                                        "消息已排入 Codex 队列：该会话正被 Codex 占用，Codex 会在其就绪时处理并回复。"
+                                            .to_string(),
+                                    ),
+                                    tool_name: None,
+                                    error: None,
+                                },
+                            );
+                            finished = true;
+                            break;
+                        }
+                        log::warn!("[CODEX-QUEUE] fallback for thread {tid} failed; surfacing the original error");
+                    }
+                }
                 emit_stream_event(
                     pipe_writer,
                     &HarnessStreamEvent {
