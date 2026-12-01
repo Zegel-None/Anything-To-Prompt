@@ -1543,7 +1543,7 @@ pub(super) fn run_codex_app_server_turn_in_medium(
                                     kind: "delta".to_string(),
                                     session_id: Some(tid.to_string()),
                                     text: Some(
-                                        "消息已排入 Codex 队列：该会话正被 Codex 占用，Codex 会在其就绪时处理并回复。"
+                                        "消息已排入 Codex 队列（不会丢）。该会话正被 Codex 占用，Codex 会在其就绪时处理并回复；Codex 客户端界面需切换会话或重启后才会显示这条消息。"
                                             .to_string(),
                                     ),
                                     tool_name: None,

@@ -1652,10 +1652,20 @@ async fn harness_sync_prefs(
                 }
                 Err(err) => return Err(err),
             }
-            Ok(harness::load_session_state(
-                harness::HarnessKind::Codex,
-                &sid_clone,
-            ))
+            // Be explicit about what a Codex write actually achieves. Codex Desktop keeps a
+            // per-thread copy of these settings in its own process and does not re-read them when
+            // the database changes underneath it, so writing the thread row cannot change what an
+            // already-loaded conversation shows - and Codex overwrites the row on its next write.
+            // Only the global defaults in config.toml take effect for real, and only for sessions
+            // started afterwards. Claiming "已同步" here would be a lie the user cannot see through.
+            let mut st = harness::load_session_state(harness::HarnessKind::Codex, &sid_clone);
+            st.source_note = if sid_clone.trim().is_empty() {
+                "已写入 Codex 全局默认（config.toml），对之后新建的会话生效".to_string()
+            } else {
+                "已写入 Codex 存储，但 Codex 已加载该会话时会用它自己的内存值；需在该会话内修改，或重启 Codex 才生效"
+                    .to_string()
+            };
+            Ok(st)
         }
         "claude_code" => {
             let note = harness::sync_claude_code_prefs(
