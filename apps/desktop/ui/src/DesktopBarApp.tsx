@@ -590,45 +590,59 @@ export function DesktopBarApp() {
     void refreshActiveHarness(hid);
   }, [selection.harness, refreshActiveHarness, tauriMode]);
 
+  // Re-read the live per-session model/effort/mode.
+  //
+  // Reading only when the selected session changes is not enough: the model and reasoning effort
+  // are edited from Codex's own window, and without a re-read the bar keeps showing whatever it saw
+  // when the session was first opened. `state_5.sqlite` already holds the new value, so the fix is
+  // to ask again - on expand, on window focus, and on a slow tick while the bar is open.
+  const refreshSessionState = useCallback(
+    (hid: string, sid: string, alive?: () => boolean) => {
+      void loadHarnessSessionState(hid, sid).then((st) => {
+        if (alive && !alive()) return;
+        if (!st) return;
+        if (st.sourceNote) setSyncStatusText(st.sourceNote);
+        const catalogModels = liveCatalogRef.current[hid]?.models ?? [];
+        void reportBarDiagnostic(
+          "diag",
+          `[DSH-SESSION-UI] harness=${hid} session=${sid} incoming_model=${st.model ?? "none"} incoming_effort=${st.effort ?? "none"} incoming_mode=${st.mode ?? "none"} catalog_models=${catalogModels.length}`,
+        );
+        setSelection((prev) => {
+          if (prev.harness !== hid) return prev;
+          const matched = matchSessionModelAndEffort(
+            catalogModels,
+            st.model,
+            st.effort,
+            prev.model,
+            prev.effort,
+          );
+          const nextPerm = st.mode?.trim() || prev.permission;
+          if (
+            matched.model === prev.model &&
+            matched.effort === prev.effort &&
+            nextPerm === prev.permission
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            model: matched.model,
+            effort: matched.effort,
+            permission: nextPerm,
+          };
+        });
+      });
+    },
+    [],
+  );
+
   // Load external messages & real per-session model/effort/mode whenever active session changes
   useEffect(() => {
     if (!tauriMode) return;
     let alive = true;
     const hid = selection.harness;
     const sid = selection.session;
-    void loadHarnessSessionState(hid, sid).then((st) => {
-      if (!alive || !st) return;
-      if (st.sourceNote) setSyncStatusText(st.sourceNote);
-      const catalogModels = liveCatalogRef.current[hid]?.models ?? [];
-      void reportBarDiagnostic(
-        "diag",
-        `[DSH-SESSION-UI] harness=${hid} session=${sid} incoming_model=${st.model ?? "none"} incoming_effort=${st.effort ?? "none"} incoming_mode=${st.mode ?? "none"} catalog_models=${catalogModels.length}`,
-      );
-      setSelection((prev) => {
-        if (prev.harness !== hid || prev.session !== sid) return prev;
-        const matched = matchSessionModelAndEffort(
-          catalogModels,
-          st.model,
-          st.effort,
-          prev.model,
-          prev.effort,
-        );
-        const nextPerm = st.mode?.trim() || prev.permission;
-        if (
-          matched.model === prev.model &&
-          matched.effort === prev.effort &&
-          nextPerm === prev.permission
-        ) {
-          return prev;
-        }
-        return {
-          ...prev,
-          model: matched.model,
-          effort: matched.effort,
-          permission: nextPerm,
-        };
-      });
-    });
+    refreshSessionState(hid, sid, () => alive);
     if (!sid || sid === "__new__") {
       setMessages([]);
       return () => {
@@ -642,7 +656,29 @@ export function DesktopBarApp() {
     return () => {
       alive = false;
     };
-  }, [selection.harness, selection.session, tauriMode]);
+  }, [selection.harness, selection.session, tauriMode, refreshSessionState]);
+
+  // Keep the per-session model/effort in step with edits made in the harness's own window: re-read
+  // when the bar expands, when the window regains focus, and on a slow tick while it stays open.
+  useEffect(() => {
+    if (!tauriMode || !expanded) return;
+    const hid = selectionRef.current.harness;
+    const sid = selectionRef.current.session;
+    if (!sid || sid === "__new__") return;
+    let alive = true;
+    const tick = () => {
+      if (!alive) return;
+      refreshSessionState(hid, sid, () => alive);
+    };
+    tick();
+    const timer = window.setInterval(tick, 4000);
+    window.addEventListener("focus", tick);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", tick);
+    };
+  }, [tauriMode, expanded, refreshSessionState]);
 
   // Listen to live streaming harness replies injected via window.__DSB_HARNESS_EVENT__
   useEffect(() => {
