@@ -434,7 +434,6 @@ impl Default for AppConfig {
             vertical_height: 540,
             hide_bar_during_pick: false,
             allow_self_pick: false,
-            allow_self_pick: false,
             vision: VisionConfig::default(),
             orchestrator_orientation: LayoutOrientation::Horizontal,
             orchestrator_dock_side: OrchestratorDockSide::Right,
