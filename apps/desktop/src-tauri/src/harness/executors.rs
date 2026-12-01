@@ -1443,6 +1443,15 @@ pub(super) fn run_codex_app_server_turn_in_medium(
     let mut resolved_thread_id = session_id
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.trim().to_string());
+    // Register the thread->workspace binding as soon as the id is known, instead of waiting for the
+    // `thread/resume` reply. Codex Desktop lists a thread without a binding under "最近" as an
+    // unnamed new conversation, and that reply never arrives when resume is rejected because the
+    // desktop app already holds the thread's writer lock - which is exactly the case this product
+    // hits when a conversation is open in Codex. The call is idempotent, so also running it on the
+    // success path costs nothing.
+    if let (Some(tid), Some(cwd_str)) = (resolved_thread_id.as_deref(), cleaned_cwd.as_deref()) {
+        super::catalog::sync_codex_thread_to_global_state(tid, cwd_str);
+    }
     let mut emitted_delta = false;
     let mut finished = false;
 
