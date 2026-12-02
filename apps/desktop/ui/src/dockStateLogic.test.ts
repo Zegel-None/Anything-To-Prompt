@@ -8,6 +8,7 @@ import {
   computeWidthResize,
   detectFloatingSnapCandidate,
   enforceEdgeRule,
+  isPointerInTopHandleProximity,
   isPointInUnionWithMargin,
   matchSessionModelAndEffort,
   normalizeTaskbarInsets,
@@ -500,5 +501,30 @@ test("matchSessionModelAndEffort resolves provider::model IDs and valid per-mode
     matchSessionModelAndEffort(models, "anthropic::claude-sonnet-4-6", null, "openai::gpt-5.4", "high"),
     { model: "anthropic::claude-sonnet-4-6", effort: "standard" },
   );
+  // Clears stale effort when matched model (e.g. Orchestrator) exposes no independent efforts
+  const withOrchestrator = [
+    ...models,
+    { id: "gemini-pro-orchestrator-neon", efforts: [] },
+  ];
+  assert.deepEqual(
+    matchSessionModelAndEffort(withOrchestrator, "gemini-pro-orchestrator-neon", null, "openai::gpt-5.4", "high"),
+    { model: "gemini-pro-orchestrator-neon", effort: "" },
+  );
+});
+
+test("isPointerInTopHandleProximity triggers only near top-center handle halo", () => {
+  const win = { left: 500, top: 400, width: 720, height: 96 };
+  // cx = 860, halfW = min(max(72, 720 * 0.14 = 100.8), 88) = 88
+  // Inside 22px halo just above the bar
+  assert.equal(isPointerInTopHandleProximity(860, 386, win), true);
+  // Inside top 8px bezel inside the bar
+  assert.equal(isPointerInTopHandleProximity(910, 405, win), true);
+  // Outside horizontal ±88px band around top-center
+  assert.equal(isPointerInTopHandleProximity(760, 402, win), false);
+  assert.equal(isPointerInTopHandleProximity(960, 402, win), false);
+  // Main body below top 8px bezel stays unobtrusive
+  assert.equal(isPointerInTopHandleProximity(860, 414, win), false);
+  // More than 22px above the bar stays hidden
+  assert.equal(isPointerInTopHandleProximity(860, 372, win), false);
 });
 

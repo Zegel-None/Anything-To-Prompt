@@ -3,10 +3,13 @@ import {
   LIQUID_GLASS_ROLE_PARAMS,
   type LiquidGlassRole,
   buildBackdropFilterCss,
+  buildRefractionLayerFilterCss,
+  buildSafeBackdropFilterCss,
   computeIlluminationIntensity,
   computePressStretch,
   computeVolumetricLightScale,
   generateDisplacementMap,
+  shouldSyncBackdropOffset,
   springEase,
 } from "../liquidGlassEngine";
 
@@ -34,11 +37,15 @@ interface GlassBinding {
   feDispEl: SVGFEDisplacementMapElement;
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D | null;
+  backdropEl: HTMLDivElement;
+  sliceEl: HTMLDivElement;
   glowEl: HTMLSpanElement;
   resizeObserver: ResizeObserver;
   strength: number;
   lastW: number;
   lastH: number;
+  lastLeft: number;
+  lastTop: number;
   lastStrength: number;
   lastRole: LiquidGlassRole;
   rafId: number | null;
@@ -188,12 +195,13 @@ export const LiquidGlassSvgDefs: React.FC = () => {
     };
 
     const rasterizeBinding = (binding: GlassBinding, force = false) => {
-      const { el, filterEl, feImageEl, feDispEl, canvas, ctx } = binding;
+      const { el, filterEl, feImageEl, feDispEl, canvas, ctx, backdropEl } = binding;
       if (!el.isConnected) return;
 
       if (isLowSpecActive(el)) {
         el.style.removeProperty("backdrop-filter");
         el.style.removeProperty("-webkit-backdrop-filter");
+        binding.sliceEl.style.removeProperty("filter");
         el.removeAttribute("data-lg-filter");
         binding.glowEl.style.opacity = "0";
         binding.lastW = 0;
@@ -246,9 +254,36 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       feImageEl.setAttribute("height", String(cssH));
       feDispEl.setAttribute("scale", map.filterScale.toFixed(3));
 
-      const filterCss = buildBackdropFilterCss(binding.filterId, params);
-      el.style.backdropFilter = filterCss;
-      el.style.setProperty("-webkit-backdrop-filter", filterCss);
+      const hasDesktopBackdrop =
+        document.documentElement.getAttribute("data-atp-has-backdrop") === "1";
+
+      if (hasDesktopBackdrop) {
+        // Transparent desktop window mode (Fix A + Fix C):
+        // Exact 1:1 `cssW × cssH` `.liquid-refract-bg` carries the screen-aligned desktop image via
+        // `background-position: -left -top` and applies SVG `feDisplacementMap` via standard `filter:`,
+        // while outer `backdrop-filter` stays on the safe standard blur chain (never `none`).
+        const safeCss = buildSafeBackdropFilterCss(params);
+        el.style.backdropFilter = safeCss;
+        el.style.setProperty("-webkit-backdrop-filter", safeCss);
+        binding.sliceEl.style.filter = buildRefractionLayerFilterCss(
+          binding.filterId,
+          params,
+        );
+      } else {
+        // Same-page preview mode (or fallback before desktop snapshot arrives):
+        // Apply SVG `feDisplacementMap` directly via `backdrop-filter: url(#...)`, with automatic
+        // runtime fallback to `buildSafeBackdropFilterCss` if the browser drops `url()` to `"none"`.
+        binding.sliceEl.style.removeProperty("filter");
+        const fullCss = buildBackdropFilterCss(binding.filterId, params);
+        el.style.backdropFilter = fullCss;
+        el.style.setProperty("-webkit-backdrop-filter", fullCss);
+        const computed = window.getComputedStyle(el).backdropFilter;
+        if (!computed || computed === "none") {
+          const safeCss = buildSafeBackdropFilterCss(params);
+          el.style.backdropFilter = safeCss;
+          el.style.setProperty("-webkit-backdrop-filter", safeCss);
+        }
+      }
       el.setAttribute("data-lg-filter", binding.filterId);
     };
 
@@ -345,6 +380,21 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       const canvas = document.createElement("canvas");
       const ctx = canvas.getContext("2d");
 
+      // Fix A: Exact-size `100% × 100%` screen-aligned desktop backdrop layer behind glass children
+      // (`z-index: -1` inside `isolation: isolate`). Uses `background-position: -left -top` so
+      // `SourceGraphic` matches `<filter filterUnits="userSpaceOnUse" width=cssW height=cssH>` 1:1.
+      const backdropEl = document.createElement("div");
+      backdropEl.className = "liquid-refract-backdrop";
+      backdropEl.setAttribute("aria-hidden", "true");
+      backdropEl.setAttribute("data-atp-desktop-backdrop", "1");
+      const sliceEl = document.createElement("div");
+      sliceEl.className = "liquid-refract-bg";
+      const tintEl = document.createElement("div");
+      tintEl.className = "liquid-refract-tint";
+      backdropEl.appendChild(sliceEl);
+      backdropEl.appendChild(tintEl);
+      el.insertBefore(backdropEl, el.firstChild);
+
       // Mutual illumination overlay (soft-light radial gradient facing light source)
       const glowEl = document.createElement("span");
       glowEl.className = "liquid-lit-glow";
@@ -363,11 +413,15 @@ export const LiquidGlassSvgDefs: React.FC = () => {
         feDispEl,
         canvas,
         ctx,
+        backdropEl,
+        sliceEl,
         glowEl,
         resizeObserver: null as unknown as ResizeObserver,
         strength: 1.0,
         lastW: 0,
         lastH: 0,
+        lastLeft: Number.NaN,
+        lastTop: Number.NaN,
         lastStrength: 1.0,
         lastRole: detected.role,
         rafId: null,
@@ -479,6 +533,7 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       binding.resizeObserver.disconnect();
       binding.cleanupListeners();
       binding.filterEl.remove();
+      binding.backdropEl.remove();
       binding.glowEl.remove();
 
       el.style.removeProperty("backdrop-filter");
@@ -487,6 +542,42 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       el.style.removeProperty("transform");
       el.style.removeProperty("transform-origin");
       el.removeAttribute("data-lg-filter");
+    };
+
+    const syncBackdropPositions = () => {
+      if (document.documentElement.getAttribute("data-atp-has-backdrop") !== "1") {
+        return;
+      }
+      bindings.forEach((b) => {
+        if (!b.el.isConnected) return;
+        const r = b.el.getBoundingClientRect();
+        if (shouldSyncBackdropOffset(r.left, r.top, b.lastLeft, b.lastTop)) {
+          b.lastLeft = r.left;
+          b.lastTop = r.top;
+          b.sliceEl.style.backgroundPosition = `${(-r.left).toFixed(1)}px ${(-r.top).toFixed(1)}px`;
+        }
+      });
+    };
+
+    let posRaf: number | null = null;
+    const tickPositions = () => {
+      posRaf = null;
+      if (
+        bindings.size > 0 &&
+        document.documentElement.getAttribute("data-atp-has-backdrop") === "1"
+      ) {
+        syncBackdropPositions();
+        posRaf = requestAnimationFrame(tickPositions);
+      }
+    };
+    const ensurePosLoop = () => {
+      if (
+        posRaf === null &&
+        bindings.size > 0 &&
+        document.documentElement.getAttribute("data-atp-has-backdrop") === "1"
+      ) {
+        posRaf = requestAnimationFrame(tickPositions);
+      }
     };
 
     const syncAll = () => {
@@ -510,6 +601,8 @@ export const LiquidGlassSvgDefs: React.FC = () => {
           }
         }
       });
+      syncBackdropPositions();
+      ensurePosLoop();
     };
 
     syncAll();
@@ -525,12 +618,13 @@ export const LiquidGlassSvgDefs: React.FC = () => {
 
     const mo = new MutationObserver((mutations) => {
       for (const m of mutations) {
-        // Ignore our own inline filter/glow updates
+        // Ignore our own inline filter/glow/backdrop updates
         if (
           m.type === "attributes" &&
           m.attributeName === "class" &&
           m.target instanceof HTMLElement &&
-          m.target.classList.contains("liquid-vl-wrap")
+          (m.target.classList.contains("liquid-vl-wrap") ||
+            m.target.classList.contains("liquid-refract-backdrop"))
         ) {
           continue;
         }
@@ -546,9 +640,25 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       attributeFilter: ["class", "data-liquid-low-spec"],
     });
 
+    const htmlMo = new MutationObserver(() => {
+      bindings.forEach((b) => {
+        b.lastLeft = Number.NaN;
+        b.lastTop = Number.NaN;
+        rasterizeBinding(b, true);
+      });
+      syncBackdropPositions();
+      ensurePosLoop();
+    });
+    htmlMo.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-atp-has-backdrop"],
+    });
+
     return () => {
       if (syncRaf !== null) cancelAnimationFrame(syncRaf);
+      if (posRaf !== null) cancelAnimationFrame(posRaf);
       mo.disconnect();
+      htmlMo.disconnect();
       Array.from(bindings.keys()).forEach((el) => detachElement(el));
     };
   }, []);

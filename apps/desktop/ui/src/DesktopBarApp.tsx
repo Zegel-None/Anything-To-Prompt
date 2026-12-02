@@ -4,13 +4,20 @@ import {
   HARNESS_MATRIX,
   INITIAL_MESSAGES,
   PICK_POOL_12,
+  disposedSessionKey,
+  filterDisposedSessionsFromCatalog,
   makeDefaultSelection,
   makeEmptyLiveHarnessDef,
+  mergePendingSessionsIntoCatalog,
+  normalizeNewSessionTitle,
+  pendingSessionKey,
   resolveSelectionLabels,
+  upsertOptimisticWorkspace,
   type CommandSelection,
   type CompanyHarnessId,
   type DockSide,
   type HarnessMatrixDef,
+  type PendingSessionEntry,
   type SchemeId,
   type ThemePolarity,
   type ThemePreference,
@@ -35,13 +42,12 @@ import { HarnessRuntime } from "./components/HarnessRuntime";
 import { LiquidGlassSvgDefs } from "./components/LiquidGlassSvgDefs";
 import {
   cancelHarnessTurn,
-  createHarnessSession,
-  detectRuntimeEnvironments,
+  captureDesktopBackdrop,
+  disposeHarnessSession,
   focusBarWindow,
   fromBackendHarness,
   getActiveHarness,
   getAppSettings,
-  getHarnessProfiles,
   getMonitorMetrics,
   isTauriRuntime,
   listenTauriEvent,
@@ -53,17 +59,16 @@ import {
   registerHarnessWorkspace,
   reportBarDiagnostic,
   reportCapsulesCount,
-  saveHarnessProfile,
   sendHarnessPrompt,
   setActiveHarness,
   setBarHitRects,
   setBarVisibilityState,
   syncHarnessPrefs,
+  toBackendHarness,
   updateAppSettings,
-  type DetectedRuntimeEnvironmentsDto,
   type HarnessAvailabilityDto,
-  type HarnessConnectionProfileDto,
   type HarnessStreamEventPayload,
+  type HarnessSyncPushPayload,
   type MonitorMetricsDip,
   type PickCapturedPayload,
 } from "./tauriBridge";
@@ -225,9 +230,11 @@ export function DesktopBarApp() {
   const [hideBarDuringPick, setHideBarDuringPick] = useState<boolean>(
     initial.hideBarDuringPick,
   );
+  const [allowSelfPick, setAllowSelfPick] = useState<boolean>(false);
   const [liquidGlassLowSpec, setLiquidGlassLowSpec] = useState<boolean>(
     initial.liquidGlassLowSpec,
   );
+  const [backdropRefreshTick, setBackdropRefreshTick] = useState<number>(0);
   const [expanded, setExpanded] = useState<boolean>(true);
   const [lockedOpen, setLockedOpen] = useState<boolean>(true);
   const [panelOpen, setPanelOpen] = useState<boolean>(false);
@@ -254,14 +261,15 @@ export function DesktopBarApp() {
   const [liveCatalog, setLiveCatalog] = useState<
     Partial<Record<CompanyHarnessId, HarnessMatrixDef>>
   >(initialLiveCatalog);
+  const [pendingSessions, setPendingSessions] = useState<
+    Record<string, PendingSessionEntry>
+  >({});
+  const [disposedSessions, setDisposedSessions] = useState<Record<string, number>>({});
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editingSessionDraft, setEditingSessionDraft] = useState<string>("");
   const [availability, setAvailability] = useState<
     Partial<Record<CompanyHarnessId, HarnessAvailabilityDto>>
   >({});
-  const [profiles, setProfiles] = useState<
-    Partial<Record<CompanyHarnessId, HarnessConnectionProfileDto>>
-  >({});
-  const [detectedEnv, setDetectedEnv] =
-    useState<DetectedRuntimeEnvironmentsDto | null>(null);
   const [syncStatusText, setSyncStatusText] = useState<string>("");
   const [syncing, setSyncing] = useState<boolean>(false);
   const workspacePathsRef = useRef<
@@ -298,8 +306,12 @@ export function DesktopBarApp() {
   const verticalHeightRef = useRef<number>(verticalHeight);
   const pinnedRef = useRef<boolean>(pinned);
   const nativePickerOpenRef = useRef<boolean>(nativePickerOpen);
+  const editingSessionIdRef = useRef<string | null>(editingSessionId);
+  const editingSessionDraftRef = useRef<string>(editingSessionDraft);
+  const pendingSessionsRef = useRef<Record<string, PendingSessionEntry>>(pendingSessions);
+  const disposedSessionsRef = useRef<Record<string, number>>(disposedSessions);
   const interactingRef = useRef<boolean>(
-    interacting || workspaceModalOpen || nativePickerOpen,
+    interacting || workspaceModalOpen || nativePickerOpen || editingSessionId !== null,
   );
   const draggingRef = useRef<boolean>(false);
   const selectionRef = useRef<CommandSelection>(selection);
@@ -309,6 +321,7 @@ export function DesktopBarApp() {
   const syncTimerRef = useRef<number | undefined>(undefined);
   const heightSyncTimerRef = useRef<number | undefined>(undefined);
   const lastHitSignatureRef = useRef<string>("__init__");
+  const lastBackdropCaptureAtRef = useRef<number>(0);
   const pickSeqRef = useRef<number>(1);
   const leaveFallbackTimerRef = useRef<number | undefined>(undefined);
   const lastVisReasonRef = useRef<string>("init");
@@ -327,10 +340,29 @@ export function DesktopBarApp() {
   verticalHeightRef.current = verticalHeight;
   pinnedRef.current = pinned;
   nativePickerOpenRef.current = nativePickerOpen;
+  editingSessionIdRef.current = editingSessionId;
+  editingSessionDraftRef.current = editingSessionDraft;
+  pendingSessionsRef.current = pendingSessions;
+  disposedSessionsRef.current = disposedSessions;
   interactingRef.current =
-    interacting || workspaceModalOpen || nativePickerOpen;
+    interacting ||
+    workspaceModalOpen ||
+    nativePickerOpen ||
+    editingSessionId !== null;
   selectionRef.current = selection;
   liveCatalogRef.current = liveCatalog;
+
+  const displayCatalog = useMemo(
+    () =>
+      filterDisposedSessionsFromCatalog(
+        mergePendingSessionsIntoCatalog(
+          tauriMode ? liveCatalog : HARNESS_MATRIX,
+          pendingSessions,
+        ),
+        disposedSessions,
+      ),
+    [disposedSessions, liveCatalog, pendingSessions, tauriMode],
+  );
 
   // Enable transparent desktop root CSS
   useEffect(() => {
@@ -482,24 +514,23 @@ export function DesktopBarApp() {
     };
   }, [tauriMode]);
 
-  // Hydrate active harness, availability, saved profiles, backend settings & runtime environment scan on startup
+  // Hydrate active harness, availability, and backend settings on startup
   useEffect(() => {
     if (!tauriMode) return;
     let alive = true;
     void Promise.all([
       getActiveHarness(),
       loadHarnessAvailability(),
-      getHarnessProfiles(),
-      detectRuntimeEnvironments(),
       getAppSettings(),
-    ]).then(([hid, avail, profs, env, settings]) => {
+    ]).then(([hid, avail, settings]) => {
       if (!alive) return;
       setAvailability(avail);
-      setProfiles(profs);
-      if (env) setDetectedEnv(env);
       if (settings?.config) {
         if (typeof settings.config.hideBarDuringPick === "boolean") {
           setHideBarDuringPick(settings.config.hideBarDuringPick);
+        }
+        if (typeof settings.config.allowSelfPick === "boolean") {
+          setAllowSelfPick(settings.config.allowSelfPick);
         }
         if (
           typeof settings.config.verticalHeight === "number" &&
@@ -538,8 +569,22 @@ export function DesktopBarApp() {
       setSelection((prev) => {
         if (prev.harness !== hid) return prev;
         const targetWsId = preferredWorkspace || prev.workspace;
+        const normTarget = targetWsId
+          .trim()
+          .replace(/\\/g, "/")
+          .replace(/\/+$/, "")
+          .toLowerCase();
         const ws =
           live.def.workspaces.find((w) => w.id === targetWsId) ??
+          live.def.workspaces.find((w) => {
+            const wp = live.workspacePaths[w.id] ?? "";
+            const nw = wp
+              .trim()
+              .replace(/\\/g, "/")
+              .replace(/\/+$/, "")
+              .toLowerCase();
+            return Boolean(normTarget) && nw === normTarget;
+          }) ??
           live.def.workspaces[0];
         const sess =
           ws?.sessions.find((s) => s.id === prev.session) ?? ws?.sessions[0];
@@ -660,16 +705,14 @@ export function DesktopBarApp() {
     };
   }, [selection.harness, selection.session, tauriMode, refreshSessionState]);
 
-  // No polling. The Codex bridge is event-driven: a native watcher on `~/.codex` pushes
-  // `codex-state-changed` when the settings database or the writer-lock directory really changed,
-  // and the bar re-reads exactly once. Opening the settings panel and regaining focus also re-read,
-  // because those are the moments a stale value would become visible to the user.
+  // No polling. Codex & Antigravity bridges are event-driven: native watchers push
+  // `codex-state-changed` / `antigravity-state-changed` when on-disk state changes,
+  // and opening the settings panel / regaining focus also re-reads once.
   useEffect(() => {
     if (!tauriMode) return;
     const pull = (alsoCatalog: boolean) => {
       const hid = selectionRef.current.harness;
       const sid = selectionRef.current.session;
-      if (!sid || sid === "__new__") return;
       refreshSessionState(hid, sid);
       if (alsoCatalog) void refreshActiveHarness(hid);
     };
@@ -683,17 +726,34 @@ export function DesktopBarApp() {
     if (!tauriMode || !panelOpen) return;
     const hid = selectionRef.current.harness;
     const sid = selectionRef.current.session;
-    if (!sid || sid === "__new__") return;
     refreshSessionState(hid, sid);
-  }, [tauriMode, panelOpen, refreshSessionState]);
+    if (hid === "antigravity") {
+      void refreshActiveHarness(hid);
+    }
+  }, [tauriMode, panelOpen, refreshSessionState, refreshActiveHarness]);
 
   // Listen to live streaming harness replies injected via window.__DSB_HARNESS_EVENT__
   useEffect(() => {
     const handler = (evt: HarnessStreamEventPayload) => {
       if (!evt) return;
       if (evt.kind === "session" && evt.sessionId) {
+        const curSel = selectionRef.current;
+        const wsKey = pendingSessionKey(curSel.harness, curSel.workspace);
+        const existingPending = pendingSessionsRef.current[wsKey];
+        if (existingPending && existingPending.id === "__new__") {
+          const upgraded: PendingSessionEntry = {
+            ...existingPending,
+            id: evt.sessionId,
+            time: "刚刚",
+          };
+          pendingSessionsRef.current = {
+            ...pendingSessionsRef.current,
+            [wsKey]: upgraded,
+          };
+          setPendingSessions(pendingSessionsRef.current);
+        }
         setSelection((prev) => ({ ...prev, session: evt.sessionId! }));
-        void refreshActiveHarness(selectionRef.current.harness);
+        void refreshActiveHarness(curSel.harness);
         return;
       }
       if (evt.kind === "delta" || evt.kind === "replace") {
@@ -777,6 +837,48 @@ export function DesktopBarApp() {
     };
   }, [refreshActiveHarness]);
 
+  // Listen to real-time hook & transcript-tail pushes from `harness_sync.rs`
+  useEffect(() => {
+    if (!tauriMode) return;
+    const syncHandler = (payload: HarnessSyncPushPayload) => {
+      if (!payload) return;
+      const cur = selectionRef.current;
+      if (toBackendHarness(cur.harness) !== payload.harness) return;
+      if (
+        payload.sessionId === cur.session &&
+        Array.isArray(payload.messages) &&
+        payload.messages.length > 0 &&
+        !activeTurnIdRef.current
+      ) {
+        setMessages(
+          payload.messages.map((m, i) => ({
+            id: m.id || `sync-${i}`,
+            role: m.role === "user" ? "user" : "assistant",
+            text: m.text || "",
+          })),
+        );
+      }
+      if (payload.sessionId) {
+        if (payload.sessionId === cur.session) {
+          refreshSessionState(cur.harness, payload.sessionId);
+        }
+        const catalogWs = liveCatalogRef.current[cur.harness]?.workspaces ?? [];
+        const known = catalogWs.some((w) =>
+          w.sessions.some((s) => s.id === payload.sessionId),
+        );
+        if (!known) {
+          void refreshActiveHarness(cur.harness);
+        }
+      }
+    };
+    window.__DSB_HARNESS_SYNC__ = syncHandler;
+    return () => {
+      if (window.__DSB_HARNESS_SYNC__ === syncHandler) {
+        delete window.__DSB_HARNESS_SYNC__;
+      }
+    };
+  }, [tauriMode, refreshActiveHarness, refreshSessionState]);
+
   // Helper to focus composer textarea smoothly after waking bar
   const focusComposerSoon = useCallback(() => {
     void focusBarWindow();
@@ -813,6 +915,7 @@ export function DesktopBarApp() {
           lastVisReasonRef.current = "double-ctrl";
           setExpanded(true);
           setLockedOpen(true);
+          setBackdropRefreshTick((n) => n + 1);
           focusComposerSoon();
           break;
         }
@@ -901,6 +1004,10 @@ export function DesktopBarApp() {
           const item: PickAttachment = {
             id: payload.id || `pick-${Date.now()}-${pickSeqRef.current}`,
             title: payload.title,
+            summary: payload.summary || payload.title,
+            category: payload.category,
+            categoryLabel: payload.categoryLabel,
+            seq: pickSeqRef.current,
             appName: payload.appName || "屏幕拾取",
             kind: payload.kind || "region",
             resolution: payload.resolution || "已截取",
@@ -969,6 +1076,32 @@ export function DesktopBarApp() {
             }
             break;
           }
+          case "antigravity-state-changed": {
+            if (selectionRef.current.harness !== "antigravity") break;
+            const p = rawPayload as
+              | { reason?: string; sessionId?: string | null }
+              | undefined;
+            const reason = p?.reason ?? "settings";
+            const targetSid = p?.sessionId ?? undefined;
+            const curSid = selectionRef.current.session;
+            refreshSessionState("antigravity", curSid);
+            if (reason === "catalog" || reason === "annotations") {
+              void refreshActiveHarness("antigravity");
+            }
+            if (
+              reason === "annotations" &&
+              targetSid &&
+              targetSid === curSid &&
+              !activeTurnIdRef.current
+            ) {
+              void loadHarnessMessages("antigravity", targetSid).then((rows) => {
+                if (rows && selectionRef.current.session === targetSid) {
+                  setMessages(rows);
+                }
+              });
+            }
+            break;
+          }
         case "stage-resynced": {
           // Rust just moved/resized the stage window (or taskbar changed) and cleared `STAGE_HIT_RECTS`.
           // Update per-edge taskbar insets, clamp offset to the new monitor, and force hit-rect push!
@@ -978,6 +1111,7 @@ export function DesktopBarApp() {
             DEFAULT_MOTION_PARAMS.taskbarHeightPx,
           );
           setTaskbarInsets(nextInsets);
+          setBackdropRefreshTick((n) => n + 1);
           if (
             m &&
             typeof m.widthDip === "number" &&
@@ -1214,6 +1348,9 @@ export function DesktopBarApp() {
         leaveFallbackTimerRef.current = undefined;
       }
       setLockedOpen(true);
+      if (performance.now() - lastBackdropCaptureAtRef.current >= 400) {
+        setBackdropRefreshTick((n) => n + 1);
+      }
     }
   }, []);
 
@@ -1245,9 +1382,18 @@ export function DesktopBarApp() {
       lastVisReasonRef.current = `dock-edge-change:${resolved.edge}`;
       setExpanded(true);
       setLockedOpen(true);
+      if (tauriMode && expandedRef.current) {
+        visSyncSeqRef.current += 1;
+        void setBarVisibilityState(
+          true,
+          pinnedRef.current,
+          visSyncSeqRef.current,
+          lastVisReasonRef.current,
+        );
+      }
       lastHitSignatureRef.current = "__force_resync__";
     },
-    [],
+    [tauriMode],
   );
 
   const handleSwitchOrientation = useCallback(() => {
@@ -1311,6 +1457,42 @@ export function DesktopBarApp() {
       return next;
     });
   }, [tauriMode]);
+
+  const handleAllowSelfPickChange = useCallback(
+    (next: boolean) => {
+      setAllowSelfPick(next);
+      if (tauriMode) {
+        void updateAppSettings({ allowSelfPick: next });
+      }
+    },
+    [tauriMode],
+  );
+
+  // Scheme B (Liquid Glass) transparent-window desktop backdrop lifecycle (Fix A):
+  // Captures the live desktop behind the full-stage window on show / scheme switch / resync,
+  // and releases it immediately when collapsed or switched away from Liquid Glass.
+  useEffect(() => {
+    const root = document.documentElement;
+    if (!tauriMode || !expanded || scheme !== "liquid") {
+      root.removeAttribute("data-atp-has-backdrop");
+      root.style.removeProperty("--atp-backdrop-url");
+      root.style.removeProperty("--atp-stage-w");
+      root.style.removeProperty("--atp-stage-h");
+      return;
+    }
+    let cancelled = false;
+    lastBackdropCaptureAtRef.current = performance.now();
+    void captureDesktopBackdrop().then((shot) => {
+      if (cancelled || !shot?.dataUrl) return;
+      root.style.setProperty("--atp-backdrop-url", `url("${shot.dataUrl}")`);
+      root.style.setProperty("--atp-stage-w", `${shot.stageWidthDip}px`);
+      root.style.setProperty("--atp-stage-h", `${shot.stageHeightDip}px`);
+      root.setAttribute("data-atp-has-backdrop", "1");
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [tauriMode, expanded, scheme, backdropRefreshTick]);
 
   const handleResetCenter = useCallback(() => {
     setAnchorOffset({ x: 0, y: 0 });
@@ -1398,33 +1580,6 @@ export function DesktopBarApp() {
     [tauriMode],
   );
 
-  const handleDetectEnv = useCallback(() => {
-    if (!tauriMode) return;
-    void detectRuntimeEnvironments().then((env) => {
-      if (env) setDetectedEnv(env);
-    });
-  }, [tauriMode]);
-
-  const handleSaveProfile = useCallback(
-    async (hid: CompanyHarnessId, profile: HarnessConnectionProfileDto) => {
-      setProfiles((prev) => ({ ...prev, [hid]: profile }));
-      if (!tauriMode) {
-        setSyncStatusText(`预览：已更新 ${HARNESS_MATRIX[hid].name} 连接配置`);
-        return;
-      }
-      setSyncing(true);
-      const res = await saveHarnessProfile(hid, profile);
-      setSyncing(false);
-      if (res.ok) {
-        setSyncStatusText("连接配置已保存，正在重新探测…");
-        await refreshActiveHarness(hid);
-      } else {
-        setSyncStatusText(`保存配置失败: ${res.error || "未知错误"}`);
-      }
-    },
-    [refreshActiveHarness, tauriMode],
-  );
-
   const commitWorkspacePath = useCallback(
     async (rawPath: string) => {
       const chosenPath = rawPath.trim();
@@ -1435,14 +1590,13 @@ export function DesktopBarApp() {
       if (!tauriMode) {
         const label =
           chosenPath.split(/[\\/]/).filter(Boolean).pop() || chosenPath;
-        setLiveCatalog((prev) => {
-          const cur = prev[hid] ?? HARNESS_MATRIX[hid];
-          const exists = cur.workspaces.some((w) => w.id === chosenPath);
-          const nextWs = exists
-            ? cur.workspaces
-            : [{ id: chosenPath, label, sessions: [] }, ...cur.workspaces];
-          return { ...prev, [hid]: { ...cur, workspaces: nextWs } };
-        });
+        setLiveCatalog((prev) => ({
+          ...prev,
+          [hid]: upsertOptimisticWorkspace(
+            prev[hid] ?? HARNESS_MATRIX[hid],
+            chosenPath,
+          ),
+        }));
         setSelection((prev) => ({
           ...prev,
           workspace: chosenPath,
@@ -1456,6 +1610,18 @@ export function DesktopBarApp() {
       const res = await registerHarnessWorkspace(hid, chosenPath);
       setSyncing(false);
       if (res.ok) {
+        setLiveCatalog((prev) => ({
+          ...prev,
+          [hid]: upsertOptimisticWorkspace(
+            prev[hid] ?? makeEmptyLiveHarnessDef(hid),
+            chosenPath,
+          ),
+        }));
+        setSelection((prev) => ({
+          ...prev,
+          workspace: chosenPath,
+          session: "__new__",
+        }));
         setSyncStatusText("已添加工作区");
         await refreshActiveHarness(hid, chosenPath);
       } else {
@@ -1480,18 +1646,7 @@ export function DesktopBarApp() {
   }, []);
 
   const handleAddWorkspace = useCallback(async () => {
-    const hid = selectionRef.current.harness;
-    const prof = profiles[hid];
-    const isRemote =
-      prof &&
-      (prof.mode === "docker" ||
-        prof.mode === "wsl" ||
-        prof.mode === "ssh" ||
-        Boolean(prof.dockerContainer?.trim()) ||
-        Boolean(prof.wslDistro?.trim()) ||
-        Boolean(prof.sshHost?.trim()));
-
-    if (tauriMode && !isRemote) {
+    if (tauriMode) {
       const chosenPath = await pickFolderGuarded();
       if (chosenPath) {
         await commitWorkspacePath(chosenPath);
@@ -1499,52 +1654,241 @@ export function DesktopBarApp() {
       return;
     }
 
-    setWorkspaceModalHint(
-      isRemote
-        ? "请输入容器 / WSL / SSH 远程工作区路径（例如 /workspace/app 或 ~/project）"
-        : "请输入工作区绝对路径（例如 D:/Projects/my-app）",
-    );
-    setWorkspacePathInput(prof?.containerWorkdir || "");
+    setWorkspaceModalHint("请输入本机工作区绝对路径（例如 D:/Projects/my-app）");
+    setWorkspacePathInput("");
     setWorkspaceModalOpen(true);
-  }, [commitWorkspacePath, pickFolderGuarded, profiles, tauriMode]);
+  }, [commitWorkspacePath, pickFolderGuarded, tauriMode]);
 
-  const handleCreateSession = useCallback(async () => {
-    if (activeTurnIdRef.current) {
-      void cancelHarnessTurn(activeTurnIdRef.current);
-      activeTurnIdRef.current = null;
-    }
-    activeAssistantMsgIdRef.current = null;
-    setIsRunning(false);
-    setMessages([]);
+  const commitNewSessionWithTitle = useCallback(
+    (rawTitle: string, curSel?: CommandSelection) => {
+      const cur = curSel ?? selectionRef.current;
+      const wsKey = pendingSessionKey(cur.harness, cur.workspace);
+      const { customTitle, displayLabel } = normalizeNewSessionTitle(rawTitle);
 
-    const cur = selectionRef.current;
-    if (!tauriMode) {
-      setSelection((prev) => ({ ...prev, session: "__new__" }));
-      setSyncStatusText("已新建空白对话");
-      return;
-    }
-    const cwd = workspacePathsRef.current[cur.harness]?.[cur.workspace];
-    setSyncing(true);
-    const res = await createHarnessSession(cur.harness, cwd);
-    setSyncing(false);
-    if (res.ok && res.sessionId) {
-      setSelection((prev) => ({ ...prev, session: res.sessionId! }));
-      if (res.sessionId !== "__new__") {
-        setSyncStatusText("已在主程序新建对话");
+      // Keep the newly created conversation as an unsent local draft (`__new__`) so clicking
+      // `+ 新建对话` NEVER spawns empty "Untitled Conversation" rows in Antigravity/DSH before
+      // a message is actually sent. First-message send creates the real conversation on the host,
+      // and deleting an unsent draft cleanly discards it locally.
+      const draftEntry: PendingSessionEntry = {
+        id: "__new__",
+        label: displayLabel,
+        time: "新对话",
+        customTitle,
+      };
+      pendingSessionsRef.current = {
+        ...pendingSessionsRef.current,
+        [wsKey]: draftEntry,
+      };
+      setPendingSessions(pendingSessionsRef.current);
+      setSelection((prev) =>
+        prev.harness === cur.harness && prev.workspace === cur.workspace
+          ? { ...prev, session: "__new__" }
+          : prev,
+      );
+      setSyncStatusText(
+        tauriMode
+          ? `新对话「${displayLabel}」已就绪（发首条消息时同步创建，点右侧删除可取消）`
+          : `已新建对话：${displayLabel}`,
+      );
+    },
+    [tauriMode],
+  );
+
+  const handleDisposeSession = useCallback(
+    async (sessionId: string, action: "archive" | "delete") => {
+      const cur = selectionRef.current;
+      const wsKey = pendingSessionKey(cur.harness, cur.workspace);
+
+      if (sessionId === "__new__") {
+        editingSessionIdRef.current = null;
+        editingSessionDraftRef.current = "";
+        setEditingSessionId(null);
+        setEditingSessionDraft("");
+
+        const nextPending = { ...pendingSessionsRef.current };
+        delete nextPending[wsKey];
+        pendingSessionsRef.current = nextPending;
+        setPendingSessions(nextPending);
+
+        const baseWs = (tauriMode ? liveCatalogRef.current : HARNESS_MATRIX)[
+          cur.harness
+        ]?.workspaces.find((w) => w.id === cur.workspace);
+        const fallbackSid = baseWs?.sessions[0]?.id ?? "";
+        if (cur.session === "__new__") {
+          setMessages([]);
+          setSelection((prev) => ({ ...prev, session: fallbackSid }));
+        }
+        setSyncStatusText("已取消新建对话（未创建主程序会话）");
+        return;
+      }
+
+      if (activeTurnIdRef.current && cur.session === sessionId) {
+        void cancelHarnessTurn(activeTurnIdRef.current);
+        activeTurnIdRef.current = null;
+        activeAssistantMsgIdRef.current = null;
+        setIsRunning(false);
+      }
+
+      if (pendingSessionsRef.current[wsKey]?.id === sessionId) {
+        const nextPending = { ...pendingSessionsRef.current };
+        delete nextPending[wsKey];
+        pendingSessionsRef.current = nextPending;
+        setPendingSessions(nextPending);
+      }
+
+      const curCatalogDef = (tauriMode ? liveCatalogRef.current : HARNESS_MATRIX)[cur.harness];
+      const targetWs = curCatalogDef?.workspaces.find((w) => w.id === cur.workspace);
+      const removedIndex = targetWs?.sessions.findIndex((s) => s.id === sessionId) ?? -1;
+      const removedSession =
+        removedIndex >= 0 && targetWs ? targetWs.sessions[removedIndex] : null;
+      const nextRemainingSid =
+        targetWs?.sessions.filter((s) => s.id !== sessionId)[0]?.id ?? "";
+
+      const dKey = disposedSessionKey(cur.harness, sessionId);
+      const untilMs = Date.now() + 4500;
+      const nextDisposed = { ...disposedSessionsRef.current, [dKey]: untilMs };
+      disposedSessionsRef.current = nextDisposed;
+      setDisposedSessions(nextDisposed);
+      window.setTimeout(() => {
+        const now = Date.now();
+        const curMap = disposedSessionsRef.current;
+        if (dKey in curMap && (curMap[dKey] ?? 0) <= now) {
+          const pruned = { ...curMap };
+          delete pruned[dKey];
+          disposedSessionsRef.current = pruned;
+          setDisposedSessions(pruned);
+        }
+      }, 4600);
+
+      setLiveCatalog((prev) => {
+        const target = prev[cur.harness];
+        if (!target) return prev;
+        const nextWorkspaces = target.workspaces.map((w) => {
+          if (w.id !== cur.workspace) return w;
+          return { ...w, sessions: w.sessions.filter((s) => s.id !== sessionId) };
+        });
+        return { ...prev, [cur.harness]: { ...target, workspaces: nextWorkspaces } };
+      });
+
+      if (cur.session === sessionId) {
+        setMessages([]);
+        setSelection((prev) =>
+          prev.harness === cur.harness && prev.session === sessionId
+            ? { ...prev, session: nextRemainingSid }
+            : prev,
+        );
+      }
+
+      if (!tauriMode) {
+        setSyncStatusText(action === "delete" ? "预览：已删除对话" : "预览：已归档对话");
+        return;
+      }
+
+      setSyncing(true);
+      const res = await disposeHarnessSession(cur.harness, sessionId, action);
+      setSyncing(false);
+      if (res.ok) {
+        setSyncStatusText(action === "delete" ? "已删除对话" : "已归档对话");
+        await new Promise((r) => setTimeout(r, 180));
         await refreshActiveHarness(cur.harness);
       } else {
-        setSyncStatusText("已就绪：发送首条消息时自动创建会话");
+        const restoredDisposed = { ...disposedSessionsRef.current };
+        delete restoredDisposed[dKey];
+        disposedSessionsRef.current = restoredDisposed;
+        setDisposedSessions(restoredDisposed);
+        if (removedSession) {
+          setLiveCatalog((prev) => {
+            const target = prev[cur.harness];
+            if (!target) return prev;
+            const nextWorkspaces = target.workspaces.map((w) => {
+              if (w.id !== cur.workspace || w.sessions.some((s) => s.id === removedSession.id)) {
+                return w;
+              }
+              const copy = [...w.sessions];
+              const insertAt = Math.min(Math.max(removedIndex, 0), copy.length);
+              copy.splice(insertAt, 0, removedSession);
+              return { ...w, sessions: copy };
+            });
+            return { ...prev, [cur.harness]: { ...target, workspaces: nextWorkspaces } };
+          });
+        }
+        setSyncStatusText(
+          `${action === "delete" ? "删除" : "归档"}失败: ${res.error || "未知错误"}`,
+        );
+        await refreshActiveHarness(cur.harness);
       }
-    } else {
+    },
+    [refreshActiveHarness, tauriMode],
+  );
+
+  const handleCreateSession = useCallback(
+    async (opts?: { inlineRename?: boolean }) => {
+      if (activeTurnIdRef.current) {
+        void cancelHarnessTurn(activeTurnIdRef.current);
+        activeTurnIdRef.current = null;
+      }
+      activeAssistantMsgIdRef.current = null;
+      setIsRunning(false);
+      setMessages([]);
+      sessionChosenRef.current = true;
+
+      const cur = selectionRef.current;
+      const inlineRename = opts?.inlineRename ?? true;
+      if (!inlineRename) {
+        editingSessionIdRef.current = null;
+        editingSessionDraftRef.current = "";
+        setEditingSessionId(null);
+        setEditingSessionDraft("");
+        await commitNewSessionWithTitle("", cur);
+        return;
+      }
+
+      const wsKey = pendingSessionKey(cur.harness, cur.workspace);
+      const initialEntry: PendingSessionEntry = {
+        id: "__new__",
+        label: "新对话",
+        time: "新对话",
+        customTitle: "",
+      };
+      pendingSessionsRef.current = {
+        ...pendingSessionsRef.current,
+        [wsKey]: initialEntry,
+      };
+      setPendingSessions(pendingSessionsRef.current);
       setSelection((prev) => ({ ...prev, session: "__new__" }));
-      setSyncStatusText(
-        res.error ? `新建对话提示: ${res.error}` : "已切换至新对话",
-      );
-    }
-  }, [refreshActiveHarness, tauriMode]);
+      editingSessionIdRef.current = "__new__";
+      editingSessionDraftRef.current = "";
+      setEditingSessionId("__new__");
+      setEditingSessionDraft("");
+      setSyncStatusText("请在对话列表输入名称（留空默认「新对话」）");
+    },
+    [commitNewSessionWithTitle],
+  );
+
+  const handleCommitSessionName = useCallback(
+    (rawTitle: string) => {
+      if (editingSessionIdRef.current == null) return;
+      editingSessionIdRef.current = null;
+      editingSessionDraftRef.current = "";
+      setEditingSessionId(null);
+      setEditingSessionDraft("");
+      void commitNewSessionWithTitle(rawTitle, selectionRef.current);
+    },
+    [commitNewSessionWithTitle],
+  );
+
+  const handleStartRenameSession = useCallback(
+    (sessionId: string, currentLabel: string) => {
+      editingSessionIdRef.current = sessionId;
+      editingSessionDraftRef.current = currentLabel;
+      setEditingSessionId(sessionId);
+      setEditingSessionDraft(currentLabel);
+    },
+    [],
+  );
 
   const handleClearThread = useCallback(() => {
-    void handleCreateSession();
+    void handleCreateSession({ inlineRename: false });
   }, [handleCreateSession]);
 
   const handleCancelReply = useCallback(() => {
@@ -1615,6 +1959,30 @@ export function DesktopBarApp() {
 
       const cwd =
         workspacePathsRef.current[selection.harness]?.[selection.workspace];
+      const wsKey = pendingSessionKey(selection.harness, selection.workspace);
+      let resolvedSessionTitle =
+        pendingSessionsRef.current[wsKey]?.customTitle?.trim() || "";
+      if (editingSessionIdRef.current === "__new__") {
+        const { customTitle, displayLabel } = normalizeNewSessionTitle(
+          editingSessionDraftRef.current,
+        );
+        editingSessionIdRef.current = null;
+        editingSessionDraftRef.current = "";
+        setEditingSessionId(null);
+        setEditingSessionDraft("");
+        resolvedSessionTitle = customTitle;
+        const committedEntry: PendingSessionEntry = {
+          id: "__new__",
+          label: displayLabel,
+          time: "新对话",
+          customTitle,
+        };
+        pendingSessionsRef.current = {
+          ...pendingSessionsRef.current,
+          [wsKey]: committedEntry,
+        };
+        setPendingSessions(pendingSessionsRef.current);
+      }
 
       const res = await sendHarnessPrompt({
         harness: selection.harness,
@@ -1622,6 +1990,7 @@ export function DesktopBarApp() {
         cwd,
         projectId: selection.workspace,
         sessionId: selection.session,
+        sessionTitle: resolvedSessionTitle || undefined,
         model: selection.model,
         effort: selection.effort,
         permissionMode: selection.permission,
@@ -1754,24 +2123,27 @@ export function DesktopBarApp() {
               polarity={effectivePolarity}
               themePreference={themePreference}
               selection={selection}
-              catalogOverride={liveCatalog}
+              catalogOverride={displayCatalog}
               availability={availability}
               syncStatusText={syncStatusText}
               syncing={syncing}
               onRefreshCatalog={() => void refreshActiveHarness(selection.harness)}
               onAddWorkspace={() => void handleAddWorkspace()}
-              onCreateSession={() => void handleCreateSession()}
-              profiles={profiles}
-              detectedEnv={detectedEnv}
-              onDetectEnv={handleDetectEnv}
-              onSaveProfile={handleSaveProfile}
-              onPickFolder={tauriMode ? pickFolderGuarded : undefined}
+              onCreateSession={() => void handleCreateSession({ inlineRename: true })}
+              editingSessionId={editingSessionId}
+              editingSessionDraft={editingSessionDraft}
+              onEditingSessionDraftChange={setEditingSessionDraft}
+              onCommitSessionName={handleCommitSessionName}
+              onStartRenameSession={handleStartRenameSession}
+              onDisposeSession={(sid, act) => void handleDisposeSession(sid, act)}
               picks={picks}
               pinned={pinned}
               panelOpen={panelOpen}
               onPanelOpenChange={setPanelOpen}
               hideBarDuringPick={hideBarDuringPick}
               onToggleHideBarDuringPick={handleToggleHideBarDuringPick}
+              allowSelfPick={allowSelfPick}
+              onAllowSelfPickChange={handleAllowSelfPickChange}
               liquidGlassLowSpec={liquidGlassLowSpec}
               onLiquidGlassLowSpecChange={setLiquidGlassLowSpec}
               nativePickerOpen={nativePickerOpen}
@@ -1801,24 +2173,27 @@ export function DesktopBarApp() {
               polarity={effectivePolarity}
               themePreference={themePreference}
               selection={selection}
-              catalogOverride={liveCatalog}
+              catalogOverride={displayCatalog}
               availability={availability}
               syncStatusText={syncStatusText}
               syncing={syncing}
               onRefreshCatalog={() => void refreshActiveHarness(selection.harness)}
               onAddWorkspace={() => void handleAddWorkspace()}
-              onCreateSession={() => void handleCreateSession()}
-              profiles={profiles}
-              detectedEnv={detectedEnv}
-              onDetectEnv={handleDetectEnv}
-              onSaveProfile={handleSaveProfile}
-              onPickFolder={tauriMode ? pickFolderGuarded : undefined}
+              onCreateSession={() => void handleCreateSession({ inlineRename: true })}
+              editingSessionId={editingSessionId}
+              editingSessionDraft={editingSessionDraft}
+              onEditingSessionDraftChange={setEditingSessionDraft}
+              onCommitSessionName={handleCommitSessionName}
+              onStartRenameSession={handleStartRenameSession}
+              onDisposeSession={(sid, act) => void handleDisposeSession(sid, act)}
               picks={picks}
               pinned={pinned}
               panelOpen={panelOpen}
               onPanelOpenChange={setPanelOpen}
               hideBarDuringPick={hideBarDuringPick}
               onToggleHideBarDuringPick={handleToggleHideBarDuringPick}
+              allowSelfPick={allowSelfPick}
+              onAllowSelfPickChange={handleAllowSelfPickChange}
               liquidGlassLowSpec={liquidGlassLowSpec}
               onLiquidGlassLowSpecChange={setLiquidGlassLowSpec}
               nativePickerOpen={nativePickerOpen}

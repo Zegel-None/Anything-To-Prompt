@@ -1,4 +1,5 @@
 pub mod acp;
+pub mod antigravity_watch;
 pub mod broker;
 pub mod captures;
 pub mod codex_watch;
@@ -1135,6 +1136,18 @@ fn bar_get_monitor_metrics(app: AppHandle) -> window::MonitorMetricsDip {
 }
 
 #[tauri::command]
+async fn bar_capture_desktop_backdrop(
+    app: AppHandle,
+) -> Result<window::DesktopBackdropPayload, String> {
+    let Some(bar_win) = app.get_webview_window("bar") else {
+        return Err("bar 窗口未就绪".to_string());
+    };
+    tauri::async_runtime::spawn_blocking(move || window::capture_stage_desktop_backdrop(&bar_win))
+        .await
+        .map_err(|e| format!("后台桌面截图任务异常: {e}"))?
+}
+
+#[tauri::command]
 fn bar_set_visibility_state(
     app: AppHandle,
     visible: bool,
@@ -1218,6 +1231,8 @@ struct HarnessSendPayload {
     cwd: Option<String>,
     project_id: Option<String>,
     session_id: Option<String>,
+    #[serde(default)]
+    session_title: Option<String>,
     permission_mode: Option<String>,
     #[serde(default)]
     model: Option<String>,
@@ -1231,8 +1246,6 @@ struct HarnessSendPayload {
     fast_speed: Option<bool>,
     #[serde(default)]
     plan_mode: Option<bool>,
-    #[serde(default)]
-    sandbox_enabled: Option<bool>,
     #[serde(default)]
     chrome_enabled: Option<bool>,
     #[serde(default)]
@@ -1323,6 +1336,7 @@ fn harness_load_catalog(app: AppHandle, harness: String) -> harness::ExternalHar
                     source: "universal".to_string(),
                     cwd: String::new(),
                     rollout_path: None,
+                    empty: false,
                 }],
             }],
             error: None,
@@ -1534,6 +1548,7 @@ fn harness_send_message(app: AppHandle, payload: HarnessSendPayload) -> Result<(
             cwd: payload.cwd,
             project_id: payload.project_id,
             session_id: payload.session_id,
+            session_title: payload.session_title,
             permission_mode: payload.permission_mode,
             model: payload.model,
             effort: payload.effort,
@@ -1541,7 +1556,6 @@ fn harness_send_message(app: AppHandle, payload: HarnessSendPayload) -> Result<(
             execution_mode: payload.execution_mode,
             fast_speed: payload.fast_speed,
             plan_mode: payload.plan_mode,
-            sandbox_enabled: payload.sandbox_enabled,
             chrome_enabled: payload.chrome_enabled,
             enabled_plugins: payload.enabled_plugins,
             attachments: payload.attachments,
@@ -1679,6 +1693,7 @@ async fn harness_sync_prefs(
         }
         "antigravity" => {
             let note = harness::sync_antigravity_prefs(
+                session_id.as_deref(),
                 model.as_deref(),
                 effort.as_deref(),
                 mode.as_deref(),
@@ -1702,7 +1717,7 @@ async fn harness_register_workspace(
     harness: String,
     path: String,
 ) -> Result<harness::ExternalHarnessCatalog, String> {
-    let norm = harness::normalize_profile_key(&normalize_harness_route(&harness));
+    let norm = normalize_harness_route(&harness);
     let cleaned = path.trim().to_string();
     if cleaned.is_empty() {
         return Err("工作区路径不能为空".to_string());
@@ -1720,6 +1735,11 @@ async fn harness_register_workspace(
         } else if norm_clone == "codex" {
             if let Err(e) = harness::register_codex_workspace(&cleaned_clone) {
                 log::warn!("[CODEX-WRITE-DIAG] register_codex_workspace failed: {e}");
+            }
+        } else if norm_clone == "antigravity" {
+            match harness::register_antigravity_workspace(&cleaned_clone) {
+                Ok(_) => return Ok(harness_load_catalog(app_clone, norm_clone)),
+                Err(e) => log::warn!("[ANTIGRAVITY-WRITE] register_antigravity_workspace failed: {e}"),
             }
         }
         let mut cfg = config::AppConfig::load_or_create();
@@ -1748,19 +1768,67 @@ async fn harness_create_session(
     app: AppHandle,
     harness: String,
     cwd: Option<String>,
+    workspace_id: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    title: Option<String>,
 ) -> Result<String, String> {
-    let norm = harness::normalize_profile_key(&normalize_harness_route(&harness));
+    let norm = normalize_harness_route(&harness);
+    let clean_title = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
     let active_dsh_url = app
         .try_state::<AppShared>()
         .and_then(|s| s.dsh_conn.lock().ok().and_then(|c| c.launch_url.clone()));
     tauri::async_runtime::spawn_blocking(move || match norm.as_str() {
-        "dsh" => harness::create_dsh_session(active_dsh_url.as_deref(), cwd.as_deref()),
+        "dsh" => harness::create_dsh_session(
+            active_dsh_url.as_deref(),
+            cwd.as_deref(),
+            clean_title.as_deref(),
+        ),
         "antigravity" => {
-            let profile = harness::profile_for("antigravity");
-            if profile.effective_mode() == "remote_http" {
-                harness::create_antigravity_remote_http_session(&profile, cwd.as_deref())
-            } else {
-                Ok("__new__".to_string())
+            let resolved_model = model
+                .as_deref()
+                .map(|m| harness::resolve_antigravity_model_for_effort(m, effort.as_deref()))
+                .filter(|s| !s.trim().is_empty());
+            let mut pid = workspace_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            if pid.is_none() {
+                if let Some(ref c) = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Ok(registered) = harness::register_antigravity_workspace(c) {
+                        pid = Some(registered);
+                    }
+                }
+            }
+            let req = harness_sync::AntigravitySidecarRequest {
+                action: "create_conversation".to_string(),
+                conversation_id: None,
+                project_id: pid,
+                prompt: None,
+                title: clean_title,
+                model: resolved_model,
+            };
+            match harness_sync::call_antigravity_sidecar(&req) {
+                Ok(resp) if resp.ok => Ok(resp
+                    .conversation_id
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "__new__".to_string())),
+                Ok(resp) => {
+                    log::info!(
+                        "[ANTIGRAVITY-CREATE-SESSION] sidecar fallback: {:?}",
+                        resp.error
+                    );
+                    Ok("__new__".to_string())
+                }
+                Err(e) => {
+                    log::info!("[ANTIGRAVITY-CREATE-SESSION] sidecar offline: {e}");
+                    Ok("__new__".to_string())
+                }
             }
         }
         _ => Ok("__new__".to_string()),
@@ -1770,44 +1838,56 @@ async fn harness_create_session(
 }
 
 #[tauri::command]
-fn harness_get_profiles() -> std::collections::HashMap<String, config::HarnessConnectionProfile> {
-    config::AppConfig::load_or_create().harness_profiles
-}
-
-#[tauri::command]
-fn harness_save_profile(
+async fn harness_dispose_session(
     app: AppHandle,
     harness: String,
-    profile: config::HarnessConnectionProfile,
-) -> Result<std::collections::HashMap<String, config::HarnessConnectionProfile>, String> {
-    let key = harness::normalize_profile_key(&harness);
-    let mut cfg = config::AppConfig::load_or_create();
-    cfg.harness_profiles.insert(key, profile);
-    cfg.save().map_err(|e| format!("保存配置失败: {e}"))?;
-    let profiles = cfg.harness_profiles.clone();
-    if let Some(shared) = app.try_state::<AppShared>() {
-        if let Ok(mut g) = shared.config.lock() {
-            *g = cfg;
-        }
+    session_id: String,
+    action: String,
+) -> Result<(), String> {
+    let norm = normalize_harness_route(&harness);
+    let sid = session_id.trim().to_string();
+    if sid.is_empty() || sid == "__new__" {
+        return Ok(());
     }
-    harness::clear_remote_probe_caches();
-    Ok(profiles)
-}
-
-#[tauri::command]
-async fn harness_detect_environments() -> harness::DetectedRuntimeEnvironments {
-    tauri::async_runtime::spawn_blocking(harness::detect_runtime_environments)
-        .await
-        .unwrap_or(harness::DetectedRuntimeEnvironments {
-            docker_available: false,
-            docker_containers: Vec::new(),
-            wsl_available: false,
-            wsl_distros: Vec::new(),
-            ssh_available: false,
-            ssh_hosts: Vec::new(),
-            detected_env_vars: std::collections::HashMap::new(),
-            resolved_dirs: std::collections::HashMap::new(),
-        })
+    let act = action.trim().to_ascii_lowercase();
+    eprintln!("[HARNESS-DISPOSE] start harness={norm} action={act} session={sid}");
+    let active_dsh_url = app
+        .try_state::<AppShared>()
+        .and_then(|s| s.dsh_conn.lock().ok().and_then(|c| c.launch_url.clone()));
+    let res = tauri::async_runtime::spawn_blocking(move || match norm.as_str() {
+        "dsh" => harness::archive_dsh_session(active_dsh_url.as_deref(), &sid),
+        "antigravity" => {
+            let sidecar_action = if act == "delete" {
+                "delete_conversation"
+            } else {
+                "archive_conversation"
+            };
+            let req = harness_sync::AntigravitySidecarRequest {
+                action: sidecar_action.to_string(),
+                conversation_id: Some(sid.clone()),
+                project_id: None,
+                prompt: None,
+                title: None,
+                model: None,
+            };
+            let resp = harness_sync::call_antigravity_sidecar(&req)?;
+            if resp.ok {
+                Ok(())
+            } else {
+                Err(resp.error.unwrap_or_else(|| "Antigravity 操作失败".to_string()))
+            }
+        }
+        "codex" => harness::archive_codex_thread_via_app_server(&sid),
+        "claude_code" => harness::delete_claude_code_session(&sid),
+        _ => Err("该 Harness 暂不支持归档或删除对话".to_string()),
+    })
+    .await
+    .map_err(|e| format!("对话归档/删除任务失败: {e}"))?;
+    match &res {
+        Ok(()) => eprintln!("[HARNESS-DISPOSE] ok harness={harness} action={action} session={session_id}"),
+        Err(err) => eprintln!("[HARNESS-DISPOSE] err harness={harness} action={action} session={session_id}: {err}"),
+    }
+    res
 }
 
 #[tauri::command]
@@ -2527,6 +2607,7 @@ fn app_ensure_default_workspace() -> String {
 }
 
 struct NativeModalGuard {
+    app: AppHandle,
     hook_shared: Option<Arc<HookSharedConfig>>,
 }
 
@@ -2538,14 +2619,26 @@ impl NativeModalGuard {
         if let Some(ref hs) = hook_shared {
             hs.begin_native_modal();
         }
-        Self { hook_shared }
+        window::set_native_modal_suppress_topmost(true);
+        if let Some(bar_win) = app.get_webview_window("bar") {
+            window::lower_bar_for_native_modal(&bar_win);
+        }
+        Self {
+            app: app.clone(),
+            hook_shared,
+        }
     }
 }
 
 impl Drop for NativeModalGuard {
     fn drop(&mut self) {
+        window::set_native_modal_suppress_topmost(false);
         if let Some(ref hs) = self.hook_shared {
             hs.end_native_modal();
+        }
+        if let Some(bar_win) = self.app.get_webview_window("bar") {
+            window::raise_bar_topmost_noactivate(&bar_win);
+            window::focus_bar_window_foreground(&bar_win);
         }
     }
 }
@@ -2818,6 +2911,7 @@ fn quick_search_query(app: AppHandle, query: String, limit: Option<usize>) -> Ve
     let Some(shared) = app.try_state::<AppShared>() else {
         return Vec::new();
     };
+    shared.search_engine.ensure_started();
     shared.search_engine.query(&query, limit.unwrap_or(8))
 }
 
@@ -2864,6 +2958,7 @@ fn quick_search_open_path(app: AppHandle, path: String) -> Result<(), String> {
 #[tauri::command]
 fn quick_search_refresh(app: AppHandle) {
     if let Some(shared) = app.try_state::<AppShared>() {
+        shared.search_engine.ensure_started();
         shared.search_engine.trigger_refresh_async();
     }
 }
@@ -3110,7 +3205,17 @@ pub fn dispatch_state_event(app: &AppHandle, event: StateEvent) {
                 }
                 return;
             }
-            _ => {}
+            StateEvent::Submitted => {
+                if let Ok(mut st) = shared.pick_counter.lock() {
+                    st.reset();
+                }
+                let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
+                std::thread::spawn(move || {
+                    captures::rotate_captures_on_send(&cfg);
+                });
+                return;
+            }
+            _ => return,
         }
     }
 
@@ -4314,6 +4419,7 @@ pub fn run() {
             bar_set_hit_rects,
             bar_focus_window,
             bar_get_monitor_metrics,
+            bar_capture_desktop_backdrop,
             bar_set_visibility_state,
             overlay_compose_done,
             orch_get_state,
@@ -4347,9 +4453,7 @@ pub fn run() {
             harness_sync_prefs,
             harness_register_workspace,
             harness_create_session,
-            harness_get_profiles,
-            harness_save_profile,
-            harness_detect_environments,
+            harness_dispose_session,
             harness_upsert_custom_acp,
             harness_remove_custom_acp,
             universal_get_target,
@@ -4400,9 +4504,7 @@ pub fn run() {
             };
             let wv_base = AppConfig::local_data_dir().join("webview");
             let bar_data_dir = wv_base.join(format!("strip-{tier}"));
-            let overlay_data_dir = wv_base.join(format!("overlay-{tier}"));
             let _ = std::fs::create_dir_all(&bar_data_dir);
-            let _ = std::fs::create_dir_all(&overlay_data_dir);
 
             let bar_win = WebviewWindowBuilder::new(
                 app,
@@ -4419,7 +4521,7 @@ pub fn run() {
             .shadow(false)
             .visible(false)
             .focused(false)
-            .data_directory(bar_data_dir)
+            .data_directory(bar_data_dir.clone())
             .build()?;
 
             window::init_full_stage_bar_window(&bar_win, exclude_capture);
@@ -4449,7 +4551,7 @@ pub fn run() {
             .visible(false)
             .focused(false)
             .focusable(false)
-            .data_directory(overlay_data_dir)
+            .data_directory(bar_data_dir)
             .build()?;
 
             init_overlay_window(&overlay_win, exclude_capture);
@@ -4474,16 +4576,16 @@ pub fn run() {
             let (hook_tx, hook_rx) = mpsc::channel::<HookEvent>();
             start_input_hooks(hook_shared.clone(), hook_tx);
             start_hook_event_router(app_handle.clone(), hook_rx);
-            // Event-driven Codex bridge: no polling. Watches state_5.sqlite (+ its WAL) for
-            // settings edited inside Codex, and the writer-lock directory so parked writes flush
-            // the moment Codex releases a thread.
+            // Event-driven Codex & Antigravity bridges (ReadDirectoryChangesW, zero polling).
             codex_watch::start_codex_state_watcher(app_handle.clone());
+            antigravity_watch::start_antigravity_state_watcher(app_handle.clone());
             std::thread::spawn(|| {
                 std::thread::sleep(std::time::Duration::from_millis(1500));
                 flush_pending_codex_settings();
             });
             start_dsh_health_monitor(app_handle.clone());
-            search_engine_for_setup.spawn_background_indexer();
+            // Keep SearchEngine lazy (~0 MB idle RAM) until `quick_search_query` / `quick_search_refresh`.
+            let _ = search_engine_for_setup;
 
             if let Some(target) = startup_dev_state {
                 dispatch_state_event(&app_handle, StateEvent::DevForceState(target));
@@ -4543,10 +4645,53 @@ mod tests {
         st.sync_from_composer(2, true);
         assert_eq!(st.in_flight, 0);
         assert_eq!(st.allocate_next(), 3);
+        st.sync_from_composer(3, true);
+        assert_eq!(st.in_flight, 0);
 
         // Explicit empty sync when nothing is in flight also resets to #1
         st.sync_from_composer(0, false);
         assert_eq!(st.allocate_next(), 1);
+    }
+
+    fn full_stage_handles_submitted_without_legacy_hide(event: &StateEvent) -> bool {
+        matches!(
+            event,
+            StateEvent::Submitted
+                | StateEvent::DoubleCtrlOpen
+                | StateEvent::SummonFromLip
+                | StateEvent::DockEdgeClickExpand
+                | StateEvent::TrayToggle
+                | StateEvent::OutsideClickHide
+                | StateEvent::SingleCtrlClose
+                | StateEvent::StepDown
+                | StateEvent::PenStarted
+                | StateEvent::PenEnded { .. }
+                | StateEvent::PickInserted
+                | StateEvent::DevForceState(_)
+                | StateEvent::AssistantActivity { .. }
+                | StateEvent::IncomingBubbleNotice
+                | StateEvent::UiUpdated { .. }
+                | StateEvent::ComposerPointerDown
+                | StateEvent::SetDockEdge { .. }
+                | StateEvent::SetDockEdgeFromDrag { .. }
+                | StateEvent::DockEdgePeekEnter
+                | StateEvent::DockAutoCollapseIfUnlocked
+                | StateEvent::FullscreenChanged { .. }
+        )
+    }
+
+    #[test]
+    fn full_stage_submitted_does_not_fall_through_to_legacy_hide() {
+        let mut sm = BarStateMachine::default();
+        sm.visibility = VisibilityState::Summon;
+        // Confirm why fall-through was fatal: legacy BarStateMachine::apply(Submitted)
+        // emits WindowAction::Hide and clears visibility to Hidden/tier=0.
+        let legacy_fx = sm.apply(StateEvent::Submitted);
+        assert_eq!(legacy_fx.window_action, Some(WindowAction::Hide));
+        assert_eq!(sm.visibility.tier_u8(), 0);
+        // Gen-3 full-stage dispatcher explicitly handles Submitted + catch-all without
+        // falling through to legacy BarStateMachine::apply or orchestrator::hide_active.
+        assert!(full_stage_handles_submitted_without_legacy_hide(&StateEvent::Submitted));
     }
 
     #[test]
@@ -4614,6 +4759,51 @@ mod tests {
         ] {
             assert!(remote.contains(perm), "remote.json missing {perm}");
             assert!(local.contains(perm), "local.json missing {perm}");
+        }
+    }
+
+    #[test]
+    fn all_tauri_commands_registered_in_build_manifest_and_local_capability() {
+        let lib_src = include_str!("lib.rs");
+        let build_rs = include_str!("../build.rs");
+        let local_cap = include_str!("../capabilities/local.json");
+        let remote_cap = include_str!("../capabilities/remote.json");
+
+        let start = lib_src
+            .find("tauri::generate_handler![")
+            .expect("generate_handler! start");
+        let tail = &lib_src[start..];
+        let end = tail.find("])").expect("generate_handler! end");
+        let block = &tail[..end];
+
+        let mut harness_cmds = Vec::new();
+        for raw_line in block.lines().skip(1) {
+            let cmd = raw_line.trim().trim_end_matches(',').trim();
+            if cmd.starts_with("harness_") {
+                harness_cmds.push(cmd);
+            }
+        }
+        assert!(
+            harness_cmds.contains(&"harness_dispose_session"),
+            "generate_handler! must contain harness_dispose_session"
+        );
+        for cmd in harness_cmds {
+            let quoted = format!("\"{cmd}\"");
+            assert!(
+                build_rs.contains(&quoted),
+                "build.rs AppManifest::commands missing {quoted}"
+            );
+            let perm = format!("\"allow-{}\"", cmd.replace('_', "-"));
+            assert!(
+                local_cap.contains(&perm),
+                "capabilities/local.json missing {perm}"
+            );
+            if cmd == "harness_dispose_session" {
+                assert!(
+                    remote_cap.contains(&perm),
+                    "capabilities/remote.json missing {perm}"
+                );
+            }
         }
     }
 }

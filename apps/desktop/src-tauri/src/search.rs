@@ -13,11 +13,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, UNIX_EPOCH};
 
-const MAX_TIER1_ENTRIES: usize = 60_000;
-const MAX_TOTAL_ENTRIES: usize = 360_000;
+const MAX_TIER1_ENTRIES: usize = 20_000;
+const MAX_TOTAL_ENTRIES: usize = 100_000;
 
 const SKIP_DIR_NAMES: &[&str] = &[
     "node_modules",
@@ -121,6 +122,7 @@ pub struct SearchEngine {
     status: Mutex<SearchIndexStatus>,
     extra_roots: Mutex<Vec<String>>,
     ntfs_volumes: Mutex<Vec<NtfsVolumeState>>,
+    started: AtomicBool,
 }
 
 impl Default for SearchEngine {
@@ -145,10 +147,24 @@ impl SearchEngine {
             }),
             extra_roots: Mutex::new(extra_roots),
             ntfs_volumes: Mutex::new(Vec::new()),
+            started: AtomicBool::new(false),
+        }
+    }
+
+    pub fn is_started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+    }
+
+    /// Lazily starts background Tier 1 + Tier 2 NTFS indexing on first quick-search use
+    /// so ATP keeps minimal idle RAM until quick search is actually invoked.
+    pub fn ensure_started(self: &Arc<Self>) {
+        if !self.started.swap(true, Ordering::AcqRel) {
+            self.spawn_background_indexer();
         }
     }
 
     pub fn spawn_background_indexer(self: &Arc<Self>) {
+        self.started.store(true, Ordering::Release);
         let engine = Arc::clone(self);
         let _ = std::thread::Builder::new()
             .name("atp-quick-search-indexer".to_string())
@@ -273,6 +289,7 @@ impl SearchEngine {
         let count = built.len();
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
+        built.shrink_to_fit();
         if let Ok(mut guard) = self.entries.write() {
             *guard = built;
         }
@@ -358,6 +375,7 @@ impl SearchEngine {
         let added_count = merged_extra.len();
         let total_count = if let Ok(mut guard) = self.entries.write() {
             guard.extend(merged_extra);
+            guard.shrink_to_fit();
             guard.len()
         } else {
             added_count
@@ -534,6 +552,7 @@ impl SearchEngine {
             }),
             extra_roots: Mutex::new(Vec::new()),
             ntfs_volumes: Mutex::new(Vec::new()),
+            started: AtomicBool::new(true),
         }
     }
 }
@@ -1320,5 +1339,15 @@ mod tests {
                 .is_empty(),
             "AI sentence must yield 0 matches"
         );
+    }
+
+    #[test]
+    fn search_engine_starts_lazy_with_zero_entries() {
+        let engine = SearchEngine::new(Vec::new());
+        let st = engine.status();
+        assert!(!engine.is_started());
+        assert!(!st.ready);
+        assert_eq!(st.entry_count, 0);
+        assert!(engine.query("anything", 8).is_empty());
     }
 }

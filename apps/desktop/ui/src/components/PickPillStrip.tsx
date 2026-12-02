@@ -1,26 +1,67 @@
-import { useState, type FC } from "react";
-import { MousePointerClick, Scan, Table2, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type FC } from "react";
+import { createPortal } from "react-dom";
+import {
+  AppWindow,
+  Code2,
+  FileWarning,
+  Image as ImageIcon,
+  Layers,
+  MousePointerClick,
+  Scan,
+  Sparkles,
+  Table2,
+  Type,
+  X,
+} from "lucide-react";
+import {
+  computeHoverCardPosition,
+  formatCapsulePresentation,
+  type FormattedCapsule,
+  type HoverCardPlacement,
+} from "../capsuleFormat";
 import type { SchemeId, ThemePolarity } from "../commandMatrix";
-import type { PickAttachment } from "../harnesses";
+import type { PickAttachment, PickCapsuleCategory } from "../harnesses";
 
-const KindMicroIcon: FC<{ kind: PickAttachment["kind"]; color: string }> = ({
-  kind,
+const CategoryMicroIcon: FC<{ category: PickCapsuleCategory; color: string }> = ({
+  category,
   color,
 }) => {
-  if (kind === "button") {
-    return <MousePointerClick className="size-3 shrink-0" style={{ color }} />;
+  const cls = "size-3.5 shrink-0";
+  switch (category) {
+    case "text":
+      return <Type className={cls} style={{ color }} />;
+    case "button":
+      return <MousePointerClick className={cls} style={{ color }} />;
+    case "background":
+      return <Layers className={cls} style={{ color }} />;
+    case "table":
+      return <Table2 className={cls} style={{ color }} />;
+    case "image":
+      return <ImageIcon className={cls} style={{ color }} />;
+    case "icon":
+      return <Sparkles className={cls} style={{ color }} />;
+    case "window":
+      return <AppWindow className={cls} style={{ color }} />;
+    case "log":
+      return <FileWarning className={cls} style={{ color }} />;
+    case "code":
+      return <Code2 className={cls} style={{ color }} />;
+    default:
+      return <Scan className={cls} style={{ color }} />;
   }
-  if (kind === "table") {
-    return <Table2 className="size-3 shrink-0" style={{ color }} />;
-  }
-  return <Scan className="size-3 shrink-0" style={{ color }} />;
 };
 
-interface HoverPreviewState {
-  item: PickAttachment;
-  x: number;
-  y: number;
+interface HoverDetailState {
+  itemId: string;
+  formatted: FormattedCapsule;
+  placement: HoverCardPlacement;
+  anchorTop: number;
+  anchorBottom: number;
+  cardWidth: number;
 }
+
+const HOVER_CARD_WIDTH = 300;
+const HOVER_CARD_EST_HEIGHT = 116;
 
 export const PickPillStrip: FC<{
   items: PickAttachment[];
@@ -40,7 +81,32 @@ export const PickPillStrip: FC<{
   onClearAll,
 }) => {
   const [expanded, setExpanded] = useState(false);
-  const [hoverPreview, setHoverPreview] = useState<HoverPreviewState | null>(null);
+  const [hoverDetail, setHoverDetail] = useState<HoverDetailState | null>(null);
+  const closeTimerRef = useRef<number | undefined>(undefined);
+
+  const cancelCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== undefined) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = undefined;
+    }
+  }, []);
+
+  const scheduleClose = useCallback(() => {
+    cancelCloseTimer();
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = undefined;
+      setHoverDetail(null);
+    }, 140);
+  }, [cancelCloseTimer]);
+
+  useEffect(() => cancelCloseTimer, [cancelCloseTimer]);
+
+  // Clear hover card if its item was removed
+  useEffect(() => {
+    if (hoverDetail && !items.some((i) => i.id === hoverDetail.itemId)) {
+      setHoverDetail(null);
+    }
+  }, [items, hoverDetail]);
 
   if (items.length === 0) return null;
 
@@ -94,60 +160,101 @@ export const PickPillStrip: FC<{
             ? "border-black/[0.08] bg-black/[0.04] text-[#475569] hover:bg-black/[0.08] hover:text-[#0F172A]"
             : "border-white/[0.10] bg-white/[0.06] text-[#9BA4B5] hover:bg-white/[0.12] hover:text-white";
 
+  const hoverCardCls =
+    scheme === "terminal"
+      ? isLight
+        ? "terminal-panel-light rounded-[4px]"
+        : "terminal-panel-dark rounded-[4px]"
+      : scheme === "neumorphism"
+        ? isLight
+          ? "neumorph-panel-light rounded-2xl"
+          : "neumorph-panel-dark rounded-2xl"
+        : isLight
+          ? "rounded-xl border border-black/12 bg-white/96 text-[#0F172A] shadow-[0_14px_34px_rgba(15,23,42,0.20)] backdrop-blur-md"
+          : "rounded-xl border border-white/16 bg-[#141822]/96 text-[#F1F5F9] shadow-[0_16px_38px_rgba(0,0,0,0.74)] backdrop-blur-md";
+
   return (
     <>
       <div
         className={`flex flex-wrap items-center gap-1.5 ${
           expanded && items.length > 7
-            ? `max-h-[86px] overflow-y-auto pr-1 ${
+            ? `max-h-[96px] overflow-y-auto pr-1 ${
                 isLight ? "atp-scroll-light" : "atp-scroll-dark"
               }`
             : ""
         }`}
       >
-        {visibleItems.map((item) => (
-          <span
-            key={item.id}
-            onMouseEnter={(e) => {
-              const rect = e.currentTarget.getBoundingClientRect();
-              setHoverPreview({
-                item,
-                x: Math.max(12, Math.min(rect.left, window.innerWidth - 200)),
-                y: Math.max(12, rect.top - 56),
-              });
-            }}
-            onMouseLeave={() => setHoverPreview(null)}
-            className={`inline-flex h-6 max-w-[126px] items-center gap-1 border pr-1.5 pl-2 text-[11.5px] leading-none transition-colors ${radiusCls} ${pillCls}`}
-          >
-            <KindMicroIcon kind={item.kind} color={item.accentColor} />
-            <span className="truncate font-medium">{item.title}</span>
+        {visibleItems.map((item, idx) => {
+          const formatted = formatCapsulePresentation(item, idx);
+          const accent = isLight ? formatted.accentLight : formatted.accentDark;
 
-            {!readonly && onRemove && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setHoverPreview(null);
-                  onRemove(item.id);
-                }}
-                aria-label={`移除 ${item.title}`}
-                className={`ml-0.5 flex size-3.5 shrink-0 items-center justify-center rounded-full transition-colors ${
-                  isLight
-                    ? "text-[#64748B] hover:bg-black/10 hover:text-[#0F172A]"
-                    : "text-[#8C96A8] hover:bg-white/15 hover:text-white"
-                }`}
+          return (
+            <span
+              key={item.id}
+              data-testid={`pick-capsule-${formatted.seqNumber}`}
+              data-capsule-badge={formatted.category}
+              onMouseEnter={(e) => {
+                cancelCloseTimer();
+                const rect = e.currentTarget.getBoundingClientRect();
+                const cardW = Math.min(HOVER_CARD_WIDTH, Math.max(220, window.innerWidth - 24));
+                const placement = computeHoverCardPosition(
+                  rect,
+                  window.innerWidth,
+                  window.innerHeight,
+                  cardW,
+                  HOVER_CARD_EST_HEIGHT,
+                );
+                setHoverDetail({
+                  itemId: item.id,
+                  formatted,
+                  placement,
+                  anchorTop: rect.top,
+                  anchorBottom: rect.bottom,
+                  cardWidth: cardW,
+                });
+              }}
+              onMouseLeave={scheduleClose}
+              className={`inline-flex min-h-[28px] shrink-0 items-center gap-1.5 border py-1 pr-2 pl-2.5 text-[12px] leading-none whitespace-nowrap transition-colors ${radiusCls} ${pillCls}`}
+            >
+              <CategoryMicroIcon category={formatted.category} color={accent} />
+              <span className="font-semibold tracking-tight">
+                {formatted.categoryLabel}
+              </span>
+              <span
+                style={{ color: accent }}
+                className="font-mono text-[11px] font-semibold opacity-90"
               >
-                <X className="size-2.5" />
-              </button>
-            )}
-          </span>
-        ))}
+                {formatted.seqText}
+              </span>
+
+              {!readonly && onRemove && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    cancelCloseTimer();
+                    setHoverDetail(null);
+                    onRemove(item.id);
+                  }}
+                  aria-label={`移除 ${formatted.badgeText}`}
+                  className={`ml-0.5 flex size-4 shrink-0 items-center justify-center rounded-full transition-colors ${
+                    isLight
+                      ? "text-[#64748B] hover:bg-black/10 hover:text-[#0F172A]"
+                      : "text-[#8C96A8] hover:bg-white/15 hover:text-white"
+                  }`}
+                >
+                  <X className="size-2.5" />
+                </button>
+              )}
+            </span>
+          );
+        })}
 
         {overflowCount > 0 && (
           <button
             type="button"
             onClick={() => setExpanded((e) => !e)}
-            className={`inline-flex h-6 shrink-0 items-center border px-2 text-[11px] font-medium transition-colors ${radiusCls} ${metaBtnCls}`}
+            className={`inline-flex min-h-[28px] shrink-0 items-center border px-2.5 text-[11.5px] font-medium transition-colors ${radiusCls} ${metaBtnCls}`}
           >
             {expanded ? `收起 (${items.length})` : `+${overflowCount}`}
           </button>
@@ -158,10 +265,11 @@ export const PickPillStrip: FC<{
             type="button"
             onClick={() => {
               setExpanded(false);
-              setHoverPreview(null);
+              cancelCloseTimer();
+              setHoverDetail(null);
               onClearAll();
             }}
-            className={`inline-flex h-6 shrink-0 items-center px-1.5 text-[11px] transition-colors ${
+            className={`inline-flex min-h-[28px] shrink-0 items-center px-1.5 text-[11.5px] transition-colors ${
               isLight
                 ? "text-[#64748B] hover:text-[#0F172A]"
                 : "text-[#8A94A6] hover:text-white"
@@ -172,43 +280,80 @@ export const PickPillStrip: FC<{
         )}
       </div>
 
-      {/* Fixed-position preview — never clipped by overflow scroll */}
-      {hoverPreview && (
-        <div
-          style={{ left: hoverPreview.x, top: hoverPreview.y }}
-          className={`pointer-events-none fixed z-[90] flex w-48 items-center gap-2 rounded-xl border p-1.5 ${
-            isLight
-              ? "border-black/12 bg-white/96 text-[#0F172A] shadow-[0_12px_30px_rgba(15,23,42,0.18)] backdrop-blur-md"
-              : "border-white/16 bg-[#141822]/96 text-[#F1F5F9] shadow-[0_14px_34px_rgba(0,0,0,0.72)] backdrop-blur-md"
-          }`}
-        >
-          <div className="h-8 w-11 shrink-0 overflow-hidden rounded-md bg-[#0E131F]">
-            <svg viewBox="0 0 60 42" className="h-full w-full">
-              <rect x="0" y="0" width="60" height="8" fill="#1E293B" />
-              <rect
-                x="6"
-                y="13"
-                width="26"
-                height="11"
-                rx="2"
-                fill="rgba(59,130,246,0.22)"
-                stroke={hoverPreview.item.accentColor}
-                strokeWidth="1.6"
-              />
-              <rect x="36" y="13" width="18" height="11" rx="2" fill="#273244" />
-              <rect x="6" y="28" width="48" height="8" rx="2" fill="#172030" />
-            </svg>
-          </div>
-          <div className="flex min-w-0 flex-col leading-tight">
-            <span className="truncate text-[11.5px] font-medium">
-              {hoverPreview.item.title}
-            </span>
-            <span className="truncate text-[10px] opacity-65">
-              {hoverPreview.item.appName} {hoverPreview.item.resolution}
-            </span>
-          </div>
-        </div>
-      )}
+      {/* Portal to document.body so ancestor `transform`/`backdrop-filter`/`overflow: hidden`
+          never traps `position: fixed` coordinates or clips the hover detail card!
+          BOTH bridge and card carry `data-atp-hit="popup"` so `bar_set_hit_rects` tracks them. */}
+      {hoverDetail &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <>
+            <div
+              data-atp-hit="popup"
+              aria-hidden="true"
+              onMouseEnter={cancelCloseTimer}
+              onMouseLeave={scheduleClose}
+              style={{
+                left: hoverDetail.placement.left,
+                top:
+                  hoverDetail.placement.placement === "above"
+                    ? Math.max(0, Math.floor(hoverDetail.anchorTop) - 10)
+                    : Math.floor(hoverDetail.anchorBottom) - 2,
+                width: hoverDetail.cardWidth,
+                height: 12,
+              }}
+              className="fixed z-[89] bg-transparent"
+            />
+            <div
+              data-atp-hit="popup"
+              data-capsule-detail="true"
+              data-testid="pick-capsule-hover-detail"
+              role="tooltip"
+              onMouseEnter={cancelCloseTimer}
+              onMouseLeave={scheduleClose}
+              style={{
+                left: hoverDetail.placement.left,
+                ...(hoverDetail.placement.placement === "above"
+                  ? {
+                      bottom: Math.max(
+                        12,
+                        Math.round(window.innerHeight - hoverDetail.anchorTop + 6),
+                      ),
+                    }
+                  : {
+                      top: Math.max(12, Math.round(hoverDetail.anchorBottom + 6)),
+                    }),
+                width: hoverDetail.cardWidth,
+              }}
+              className={`fixed z-[90] flex flex-col gap-1.5 p-3 text-xs leading-relaxed ${hoverCardCls}`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <CategoryMicroIcon
+                    category={hoverDetail.formatted.category}
+                    color={
+                      isLight
+                        ? hoverDetail.formatted.accentLight
+                        : hoverDetail.formatted.accentDark
+                    }
+                  />
+                  <span className="font-semibold">
+                    {hoverDetail.formatted.badgeText}
+                  </span>
+                </div>
+                <span className="truncate text-[10.5px] opacity-65">
+                  {hoverDetail.formatted.appLabel}
+                  {hoverDetail.formatted.resolutionLabel
+                    ? ` · ${hoverDetail.formatted.resolutionLabel}`
+                    : ""}
+                </span>
+              </div>
+              <div className="max-h-40 overflow-y-auto text-[12px] leading-snug break-words whitespace-pre-wrap select-text">
+                {hoverDetail.formatted.fullSummary}
+              </div>
+            </div>
+          </>,
+          document.body,
+        )}
     </>
   );
 };

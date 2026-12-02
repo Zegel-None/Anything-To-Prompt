@@ -1,0 +1,376 @@
+//! Event-driven bridge to local Antigravity Desktop & CLI on-disk state.
+//!
+//! Watches four directories under `~/.gemini` using Win32 `ReadDirectoryChangesW` (zero polling):
+//! - `~/.gemini/antigravity`: `conversation_summaries.db*` (catalog) & `antigravity_state.pbtxt` (settings)
+//! - `~/.gemini/antigravity/annotations`: `<convId>.pbtxt` (per-conversation permission_preset / plan_execute)
+//! - `~/.gemini/config/projects`: `*.json` (workspace creation / deletion / edits)
+//! - `~/.gemini/antigravity-cli`: `settings.json` (model / reasoningEffort / approvalMode defaults)
+//!
+//! Changes are debounced in 220ms bursts and pushed via `antigravity-state-changed` lifecycle events
+//! with self-writeback echo suppression so ATP edits never trigger redundant reload loops.
+
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tauri::Manager;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
+    FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgChange {
+    Catalog,
+    Settings,
+    Annotations(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgWatchDir {
+    AntigravityRoot,
+    Annotations,
+    ConfigProjects,
+    CliDir,
+}
+
+static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn start_antigravity_state_watcher(app: tauri::AppHandle) {
+    if WATCHER_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = APP_HANDLE.set(app);
+    let Some(gemini_dir) = crate::harness::resolve_antigravity_gemini_dir() else {
+        log::info!("[AG-WATCH] .gemini home not found; watcher disabled");
+        return;
+    };
+
+    let (tx, rx) = channel::<AgChange>();
+    let targets = [
+        (gemini_dir.join("antigravity"), AgWatchDir::AntigravityRoot),
+        (
+            gemini_dir.join("antigravity").join("annotations"),
+            AgWatchDir::Annotations,
+        ),
+        (
+            gemini_dir.join("config").join("projects"),
+            AgWatchDir::ConfigProjects,
+        ),
+        (gemini_dir.join("antigravity-cli"), AgWatchDir::CliDir),
+    ];
+
+    for (dir, kind) in targets {
+        if dir.is_dir() {
+            log::info!("[AG-WATCH] watching {}", dir.display());
+        } else {
+            log::info!("[AG-WATCH] waiting for {}", dir.display());
+        }
+        spawn_dir_watcher(dir, tx.clone(), kind);
+    }
+
+    std::thread::spawn(move || {
+        const QUIET: Duration = Duration::from_millis(220);
+        const CATALOG_COOLDOWN: Duration = Duration::from_millis(2000);
+        let mut last_catalog_emit: Option<Instant> = None;
+        let mut pending_catalog: Option<Instant> = None;
+        let mut pending_state: Option<(AgChange, Instant)> = None;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(120)) {
+                Ok(change) => {
+                    let now = Instant::now();
+                    match change {
+                        AgChange::Catalog => {
+                            pending_catalog = Some(now);
+                        }
+                        AgChange::Settings => {
+                            // Preserve a more specific pending Annotations change if one is waiting
+                            if !matches!(pending_state, Some((AgChange::Annotations(_), _))) {
+                                pending_state = Some((AgChange::Settings, now));
+                            } else if let Some((AgChange::Annotations(sid), _)) = pending_state.take() {
+                                pending_state = Some((AgChange::Annotations(sid), now));
+                            }
+                        }
+                        AgChange::Annotations(sid) => {
+                            pending_state = Some((AgChange::Annotations(sid), now));
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // Always emit Settings / Annotations promptly (~220ms), never blocked by Catalog cooldown
+                    if let Some((change, at)) = pending_state.take() {
+                        if at.elapsed() >= QUIET {
+                            emit_change(change);
+                        } else {
+                            pending_state = Some((change, at));
+                        }
+                    }
+                    if let Some(at) = pending_catalog {
+                        let cooldown_ready = last_catalog_emit
+                            .is_none_or(|last| last.elapsed() >= CATALOG_COOLDOWN);
+                        if at.elapsed() >= QUIET && cooldown_ready {
+                            pending_catalog = None;
+                            last_catalog_emit = Some(Instant::now());
+                            emit_change(AgChange::Catalog);
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    });
+}
+
+fn emit_change(change: AgChange) {
+    let (reason, session_id): (&str, Option<String>) = match change {
+        AgChange::Catalog => ("catalog", None),
+        AgChange::Settings => ("settings", None),
+        AgChange::Annotations(sid) => ("annotations", Some(sid)),
+    };
+    log::info!(
+        "[AG-WATCH] change reason={reason} session_id={:?}",
+        session_id
+    );
+    if let Some(app) = APP_HANDLE.get() {
+        if let Some(bar) = app.get_webview_window("bar") {
+            crate::window::push_bar_lifecycle(
+                &bar,
+                "antigravity-state-changed",
+                serde_json::json!({
+                    "reason": reason,
+                    "sessionId": session_id,
+                }),
+            );
+        }
+    }
+}
+
+fn spawn_dir_watcher(dir: PathBuf, tx: Sender<AgChange>, kind: AgWatchDir) {
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 16 * 1024];
+        loop {
+            let Some(handle) = open_dir_handle(&dir) else {
+                std::thread::sleep(Duration::from_secs(20));
+                continue;
+            };
+            loop {
+                let mut returned = 0u32;
+                let ok = unsafe {
+                    ReadDirectoryChangesW(
+                        handle,
+                        buf.as_mut_ptr() as *mut _,
+                        buf.len() as u32,
+                        false,
+                        FILE_NOTIFY_CHANGE_FILE_NAME
+                            | FILE_NOTIFY_CHANGE_LAST_WRITE
+                            | FILE_NOTIFY_CHANGE_SIZE,
+                        Some(&mut returned),
+                        None,
+                        None,
+                    )
+                };
+                if ok.is_err() || returned == 0 {
+                    break;
+                }
+                let recent_writeback =
+                    now_ms().saturating_sub(crate::harness::last_antigravity_writeback_ms()) < 900;
+                for change in classify_notifications(&buf[..returned as usize], kind, recent_writeback) {
+                    let _ = tx.send(change);
+                }
+            }
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
+fn open_dir_handle(dir: &Path) -> Option<HANDLE> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let wide: Vec<u16> = OsString::from(dir.as_os_str())
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_LIST_DIRECTORY.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    };
+    match handle {
+        Ok(h) if h != INVALID_HANDLE_VALUE => Some(h),
+        _ => None,
+    }
+}
+
+fn classify_file_event(name: &str, kind: AgWatchDir, recent_writeback: bool) -> Option<AgChange> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.ends_with(".tmp") {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match kind {
+        AgWatchDir::AntigravityRoot => {
+            if lower.starts_with("conversation_summaries.db") {
+                Some(AgChange::Catalog)
+            } else if lower == "antigravity_state.pbtxt" {
+                Some(AgChange::Settings)
+            } else {
+                None
+            }
+        }
+        AgWatchDir::Annotations => {
+            if let Some(stem) = lower.strip_suffix(".pbtxt") {
+                if !stem.is_empty() {
+                    return Some(AgChange::Annotations(trimmed[..trimmed.len() - 6].to_string()));
+                }
+            }
+            None
+        }
+        AgWatchDir::ConfigProjects => {
+            if lower.ends_with(".json") {
+                Some(AgChange::Catalog)
+            } else {
+                None
+            }
+        }
+        AgWatchDir::CliDir => {
+            if lower == "settings.json" && !recent_writeback {
+                Some(AgChange::Settings)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn classify_notifications(
+    buf: &[u8],
+    kind: AgWatchDir,
+    recent_writeback: bool,
+) -> Vec<AgChange> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while offset + 12 <= buf.len() {
+        let next = u32::from_le_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ]) as usize;
+        let action = u32::from_le_bytes([
+            buf[offset + 4],
+            buf[offset + 5],
+            buf[offset + 6],
+            buf[offset + 7],
+        ]);
+        let name_len = u32::from_le_bytes([
+            buf[offset + 8],
+            buf[offset + 9],
+            buf[offset + 10],
+            buf[offset + 11],
+        ]) as usize;
+        let name_start = offset + 12;
+        let name_end = (name_start + name_len).min(buf.len());
+        if name_end > name_start {
+            let units: Vec<u16> = buf[name_start..name_end]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let name = String::from_utf16_lossy(&units);
+            if matches!(
+                action,
+                a if a == FILE_ACTION_ADDED.0
+                    || a == FILE_ACTION_MODIFIED.0
+                    || a == FILE_ACTION_REMOVED.0
+                    || a == FILE_ACTION_RENAMED_NEW_NAME.0
+                    || a == FILE_ACTION_RENAMED_OLD_NAME.0
+            ) {
+                if let Some(ch) = classify_file_event(&name, kind, recent_writeback) {
+                    if !out.contains(&ch) {
+                        out.push(ch);
+                    }
+                }
+            }
+        }
+        if next == 0 {
+            break;
+        }
+        offset += next;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_notify_record(action: u32, file_name: &str) -> Vec<u8> {
+        let units: Vec<u16> = file_name.encode_utf16().collect();
+        let name_len = (units.len() * 2) as u32;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0u32.to_le_bytes()); // NextEntryOffset
+        buf.extend_from_slice(&action.to_le_bytes());
+        buf.extend_from_slice(&name_len.to_le_bytes());
+        for u in units {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn classifies_antigravity_watch_events_and_suppresses_cli_echo() {
+        let db_buf = encode_notify_record(FILE_ACTION_MODIFIED.0, "conversation_summaries.db-wal");
+        assert_eq!(
+            classify_notifications(&db_buf, AgWatchDir::AntigravityRoot, false),
+            vec![AgChange::Catalog]
+        );
+
+        let anno_buf = encode_notify_record(FILE_ACTION_MODIFIED.0, "b4f2f79a-test.pbtxt");
+        assert_eq!(
+            classify_notifications(&anno_buf, AgWatchDir::Annotations, false),
+            vec![AgChange::Annotations("b4f2f79a-test".to_string())]
+        );
+
+        let proj_buf = encode_notify_record(FILE_ACTION_ADDED.0, "4a1ef3c5.json");
+        assert_eq!(
+            classify_notifications(&proj_buf, AgWatchDir::ConfigProjects, false),
+            vec![AgChange::Catalog]
+        );
+
+        let cli_buf = encode_notify_record(FILE_ACTION_MODIFIED.0, "settings.json");
+        assert_eq!(
+            classify_notifications(&cli_buf, AgWatchDir::CliDir, false),
+            vec![AgChange::Settings]
+        );
+        assert!(
+            classify_notifications(&cli_buf, AgWatchDir::CliDir, true).is_empty(),
+            "self-writeback within echo window must be suppressed"
+        );
+    }
+}

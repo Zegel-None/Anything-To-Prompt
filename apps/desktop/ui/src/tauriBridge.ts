@@ -35,10 +35,30 @@ export interface BarLifecycleMessage {
   payload?: unknown;
 }
 
+export interface HarnessSyncPushPayload {
+  harness: string;
+  workspaceId: string;
+  workspacePath: string;
+  workspaceLabel: string;
+  sessionId: string;
+  title: string;
+  titleAuthoritative?: boolean;
+  messages: {
+    id: string;
+    role: string;
+    text: string;
+    streaming: boolean;
+  }[];
+  running: boolean;
+  source: string;
+  updatedAtMs: number;
+}
+
 declare global {
   interface Window {
     __TAURI__?: TauriGlobal;
     __DSB_HARNESS_EVENT__?: (evt: HarnessStreamEventPayload) => void;
+    __DSB_HARNESS_SYNC__?: (payload: HarnessSyncPushPayload) => void;
     __DSB_DOCK_STATE__?: (edge: string, collapsed: boolean, vertical: boolean, unread: boolean) => void;
     __ATP_LIFECYCLE__?: (msg: BarLifecycleMessage) => void;
     __ATP_PENDING_LIFECYCLE__?: BarLifecycleMessage[];
@@ -98,6 +118,7 @@ interface ExternalConversationDto {
   updatedAt: number;
   source: string;
   cwd: string;
+  empty?: boolean;
 }
 
 interface ExternalWorkspaceGroupDto {
@@ -165,47 +186,6 @@ export interface HarnessSessionStateDto {
   planMode?: boolean | null;
   readOnlyInDesktop?: boolean;
   sourceNote?: string;
-}
-
-export type HarnessTransportMode =
-  | "auto"
-  | "local"
-  | "docker"
-  | "wsl"
-  | "ssh"
-  | "remote_http";
-
-export interface HarnessConnectionProfileDto {
-  mode: HarnessTransportMode | string;
-  configDir?: string | null;
-  binaryPath?: string | null;
-  dockerContainer?: string | null;
-  containerWorkdir?: string | null;
-  hostMountPrefix?: string | null;
-  wslDistro?: string | null;
-  sshHost?: string | null;
-  sshPort?: number | null;
-  sshKeyPath?: string | null;
-  endpointUrl?: string | null;
-  authToken?: string | null;
-}
-
-export interface DetectedDockerContainerDto {
-  id: string;
-  name: string;
-  image: string;
-  status: string;
-}
-
-export interface DetectedRuntimeEnvironmentsDto {
-  dockerAvailable: boolean;
-  dockerContainers: DetectedDockerContainerDto[];
-  wslAvailable: boolean;
-  wslDistros: string[];
-  sshAvailable: boolean;
-  sshHosts: string[];
-  detectedEnvVars: Record<string, string>;
-  resolvedDirs: Record<string, string>;
 }
 
 interface ExternalChatMessageDto {
@@ -359,6 +339,7 @@ export async function loadHarnessLiveMatrix(
               id: c.id,
               label: c.title || "未命名对话",
               time: formatRelativeTime(c.updatedAt),
+              empty: Boolean(c.empty),
             };
           });
           return {
@@ -542,6 +523,7 @@ export async function registerHarnessWorkspace(
 export async function createHarnessSession(
   id: CompanyHarnessId,
   cwd?: string,
+  opts?: { workspaceId?: string; model?: string; effort?: string; title?: string },
 ): Promise<{ ok: boolean; sessionId?: string; error?: string }> {
   const fn = window.__TAURI__?.core?.invoke;
   if (typeof fn !== "function") return { ok: false, error: "not-tauri" };
@@ -549,6 +531,10 @@ export async function createHarnessSession(
     const sessionId = await fn<string>("harness_create_session", {
       harness: toBackendHarness(id),
       cwd: cwd || null,
+      workspaceId: opts?.workspaceId || null,
+      model: opts?.model || null,
+      effort: opts?.effort || null,
+      title: opts?.title?.trim() || null,
     });
     return { ok: true, sessionId };
   } catch (err) {
@@ -556,42 +542,23 @@ export async function createHarnessSession(
   }
 }
 
-export async function getHarnessProfiles(): Promise<
-  Partial<Record<CompanyHarnessId, HarnessConnectionProfileDto>>
-> {
-  const raw = await invokeTauri<Record<string, HarnessConnectionProfileDto>>(
-    "harness_get_profiles",
-  );
-  const out: Partial<Record<CompanyHarnessId, HarnessConnectionProfileDto>> =
-    {};
-  if (!raw) return out;
-  for (const [k, v] of Object.entries(raw)) {
-    out[fromBackendHarness(k)] = v;
-  }
-  return out;
-}
-
-export async function saveHarnessProfile(
+export async function disposeHarnessSession(
   id: CompanyHarnessId,
-  profile: HarnessConnectionProfileDto,
+  sessionId: string,
+  action: "archive" | "delete",
 ): Promise<{ ok: boolean; error?: string }> {
   const fn = window.__TAURI__?.core?.invoke;
   if (typeof fn !== "function") return { ok: false, error: "not-tauri" };
   try {
-    await fn("harness_save_profile", {
+    await fn("harness_dispose_session", {
       harness: toBackendHarness(id),
-      profile,
+      sessionId,
+      action,
     });
     return { ok: true };
   } catch (err) {
     return { ok: false, error: String(err) };
   }
-}
-
-export async function detectRuntimeEnvironments(): Promise<DetectedRuntimeEnvironmentsDto | null> {
-  return invokeTauri<DetectedRuntimeEnvironmentsDto>(
-    "harness_detect_environments",
-  );
 }
 
 export async function loadHarnessMessages(
@@ -620,6 +587,7 @@ export async function sendHarnessPrompt(params: {
   cwd?: string;
   projectId?: string;
   sessionId?: string;
+  sessionTitle?: string;
   model?: string;
   effort?: string;
   permissionMode?: string;
@@ -641,6 +609,7 @@ export async function sendHarnessPrompt(params: {
           params.sessionId && params.sessionId !== "__new__"
             ? params.sessionId
             : null,
+        sessionTitle: params.sessionTitle?.trim() || null,
         permissionMode: params.permissionMode || null,
         model: params.model || null,
         effort: params.effort || null,
@@ -730,8 +699,15 @@ export interface AppSettingsSnapshotDto {
   version: string;
   config: {
     hideBarDuringPick?: boolean;
+    allowSelfPick?: boolean;
     verticalHeight?: number;
   };
+}
+
+export interface DesktopBackdropDto {
+  dataUrl: string;
+  stageWidthDip: number;
+  stageHeightDip: number;
 }
 
 export async function getAppSettings(): Promise<AppSettingsSnapshotDto | null> {
@@ -740,6 +716,7 @@ export async function getAppSettings(): Promise<AppSettingsSnapshotDto | null> {
 
 export async function updateAppSettings(patch: {
   hideBarDuringPick?: boolean;
+  allowSelfPick?: boolean;
   verticalHeight?: number;
 }): Promise<AppSettingsSnapshotDto | null> {
   return invokeTauri<AppSettingsSnapshotDto>("app_update_settings", {
@@ -749,4 +726,8 @@ export async function updateAppSettings(patch: {
 
 export async function getMonitorMetrics(): Promise<MonitorMetricsDip | null> {
   return invokeTauri<MonitorMetricsDip>("bar_get_monitor_metrics");
+}
+
+export async function captureDesktopBackdrop(): Promise<DesktopBackdropDto | null> {
+  return invokeTauri<DesktopBackdropDto>("bar_capture_desktop_backdrop");
 }

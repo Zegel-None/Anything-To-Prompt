@@ -3,8 +3,8 @@ use crate::harness::{
     basename_of_path, build_prompt_with_file_attachments, clean_windows_path,
     ensure_default_workspace_dir, find_in_path, register_turn_pid, resolve_effective_workspace_dir,
     sanitize_title, ExternalChatMessage, ExternalConversation, ExternalHarnessCatalog,
-    ExternalWorkspaceGroup, HarnessAvailability, HarnessComposerOptions, HarnessOptionItem,
-    HarnessSessionState, HarnessStreamEvent, TurnAttachment,
+    ExternalWorkspaceGroup, HarnessAvailability, HarnessComposerOptions, HarnessModelMeta,
+    HarnessOptionItem, HarnessSessionState, HarnessStreamEvent, TurnAttachment,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -49,6 +49,7 @@ pub struct AcpProbedCapabilities {
     pub default_model: String,
     pub default_effort: String,
     pub default_mode: String,
+    pub model_efforts: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -500,6 +501,7 @@ pub fn load_acp_catalog(harness_id: &str, custom_list: &[CustomAcpHarness]) -> E
             source: "acp".to_string(),
             cwd,
             rollout_path: None,
+            empty: false,
         });
     }
     if by_cwd.is_empty() {
@@ -593,7 +595,7 @@ fn spawn_acp_command(exe: &str, args: &[String], cwd: Option<&str>) -> std::io::
         }
         c
     };
-    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('/') && !s.starts_with('~')) {
+    if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(local_dir) = resolve_effective_workspace_dir(Some(dir)) {
             cmd.current_dir(local_dir);
         }
@@ -747,6 +749,38 @@ pub fn parse_acp_session_options_from_result(result: &serde_json::Value) -> AcpP
         }
     }
 
+    // 4. Cross-reference `models.availableModels` with base `caps.models` to determine per-model efforts
+    if !caps.models.is_empty() {
+        if let Some(avail) = result
+            .pointer("/models/availableModels")
+            .and_then(|v| v.as_array())
+        {
+            let concrete_ids: Vec<String> = avail
+                .iter()
+                .filter_map(|m| {
+                    m.get("modelId")
+                        .or_else(|| m.get("id"))
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                })
+                .collect();
+            if !concrete_ids.is_empty() {
+                for m in &caps.models {
+                    let base_low = m.id.to_ascii_lowercase();
+                    let mut supported = Vec::new();
+                    for eff in ["low", "medium", "high", "xhigh", "max"] {
+                        let target = format!("{base_low}-{eff}");
+                        if concrete_ids.iter().any(|c| c == &target) {
+                            supported.push(eff.to_string());
+                        }
+                    }
+                    caps.model_efforts.insert(m.id.clone(), supported);
+                }
+            }
+        }
+    }
+
     if caps.default_model.is_empty() {
         if let Some(first) = caps.models.first() {
             caps.default_model = first.id.clone();
@@ -763,6 +797,33 @@ pub fn parse_acp_session_options_from_result(result: &serde_json::Value) -> AcpP
         }
     }
     caps
+}
+
+fn build_acp_model_meta(caps: &AcpProbedCapabilities) -> HashMap<String, HarnessModelMeta> {
+    let mut meta = HashMap::new();
+    if caps.model_efforts.is_empty() {
+        return meta;
+    }
+    for m in &caps.models {
+        if let Some(effs) = caps.model_efforts.get(&m.id) {
+            let def_eff = if effs.iter().any(|e| e == &caps.default_effort) {
+                Some(caps.default_effort.clone())
+            } else {
+                effs.first().cloned()
+            };
+            meta.insert(
+                m.id.clone(),
+                HarnessModelMeta {
+                    provider_id: None,
+                    provider_name: None,
+                    efforts: effs.clone(),
+                    default_effort: def_eff,
+                    badge: None,
+                },
+            );
+        }
+    }
+    meta
 }
 
 /// Probes an ACP agent via `initialize` + `session/new` (with 5-min in-memory cache and 4.5s timeout)
@@ -1026,7 +1087,7 @@ pub fn clear_acp_caps_cache() {
     }
 }
 
-/// Probes any pre-built `Command` (local, Docker `docker exec -i`, WSL, or SSH) speaking ACP v1
+/// Probes a pre-built local ACP v1 `Command`
 /// via `initialize` + `session/new` to discover live models, reasoning efforts, and modes.
 pub fn probe_acp_options_via_command(
     cache_key: &str,
@@ -1048,7 +1109,7 @@ pub fn probe_acp_options_via_command(
                     default_model: caps.default_model.clone(),
                     default_effort: caps.default_effort.clone(),
                     default_mode: caps.default_mode.clone(),
-                    model_meta: HashMap::new(),
+                    model_meta: build_acp_model_meta(caps),
                     connected: true,
                     source_note: if caps.agent_name.is_empty() {
                         "ACP 实时探测（已缓存）".to_string()
@@ -1164,6 +1225,7 @@ pub fn probe_acp_options_via_command(
                 probed.default_model = parsed.default_model;
                 probed.default_effort = parsed.default_effort;
                 probed.default_mode = parsed.default_mode;
+                probed.model_efforts = parsed.model_efforts;
             }
             break;
         }
@@ -1176,6 +1238,8 @@ pub fn probe_acp_options_via_command(
     if probed.models.is_empty() && probed.agent_name.is_empty() {
         return None;
     }
+
+    let model_meta = build_acp_model_meta(&probed);
 
     // Only cache when non-empty models were discovered so transient/partial probes never poison the 5-min cache
     if !probed.models.is_empty() {
@@ -1194,7 +1258,7 @@ pub fn probe_acp_options_via_command(
         default_model: probed.default_model,
         default_effort: probed.default_effort,
         default_mode: probed.default_mode,
-        model_meta: HashMap::new(),
+        model_meta,
         connected: true,
         source_note: if probed.agent_name.is_empty() {
             "ACP 实时探测".to_string()
@@ -1230,18 +1294,10 @@ pub fn run_acp_turn_in_medium(
     pipe_writer: &mut impl Write,
     emit_pre_prompt_errors: bool,
 ) -> bool {
-    let effective_cwd = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) if p.starts_with('/') || p.starts_with('~') => p.to_string(),
-        other => resolve_effective_workspace_dir(other)
-            .unwrap_or_else(|| ensure_default_workspace_dir().to_string_lossy().to_string()),
-    };
+    let effective_cwd = resolve_effective_workspace_dir(cwd.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| ensure_default_workspace_dir().to_string_lossy().to_string());
 
-    let spawn_local_cwd = if effective_cwd.starts_with('/') || effective_cwd.starts_with('~') {
-        None
-    } else {
-        Some(effective_cwd.as_str())
-    };
-    let mut child = match spawn_acp_command(exe, acp_args, spawn_local_cwd) {
+    let mut child = match spawn_acp_command(exe, acp_args, Some(effective_cwd.as_str())) {
         Ok(c) => c,
         Err(e) => {
             if emit_pre_prompt_errors {

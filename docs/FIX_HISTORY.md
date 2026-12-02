@@ -6,6 +6,250 @@
 
 ---
 
+## v0.12.9++++++++++ — 修复 Tauri ACL 遗漏导致删除/归档未下发宿主、Antigravity IPv6 2s 延迟及 `[AG-WATCH]` 竞争回写
+
+### 症状
+
+1. 在 ATP 中点击删除/归档对话时条目立即消失，但随即又从 Antigravity 同步回来，宿主侧对话并未真正删除或归档。
+
+### 根因
+
+1. **主因（Tauri v2 ACL 静默拦截）**：`harness_dispose_session` 仅加入 `lib.rs` `tauri::generate_handler![]`，却漏登在 `apps/desktop/src-tauri/build.rs`（`AppManifest::commands`）与 `capabilities/local.json`、`capabilities/remote.json`，导致前端 `invoke("harness_dispose_session")` 被 Tauri ACL 拒绝而从未进入 Rust 执行宿主删除，`setLiveCatalog` 乐观移除后被下一次 `[AG-WATCH]` 刷回。
+2. **次因（IPv6 回退延迟 & watcher 竞争）**：`ANTIGRAVITY_LS_ADDRESS` 为 `localhost:<port>`，`ureq` 在 Windows 上先连 `[::1]` 超时约 2.02s 才回退 IPv4；且删除/归档与 SQLite 落盘期间 `[AG-WATCH]` 若触发 `refreshActiveHarness` 会把旧快照重写回 `liveCatalog`。另外 `DesktopBarApp.tsx` 在 `setLiveCatalog` updater 内异步写入 `nextRemainingSid` 给 `setSelection`，并发批处理下可能导致删除选中对话后不切换高亮。
+
+### 改动位置
+
+- **Tauri 命令与权限同步**：`apps/desktop/src-tauri/build.rs`（`AppManifest::commands` 加入 `harness_dispose_session`）、`capabilities/local.json` 与 `capabilities/remote.json`（加入 `allow-harness-dispose-session`）、`lib.rs`（`harness_dispose_session` 增加 `[HARNESS-DISPOSE]` 日志及单测 `all_tauri_commands_registered_in_build_manifest_and_local_capability`）。
+- **Antigravity Connect-JSON 加速与空响应兼容**：`apps/desktop/src-tauri/src/harness_sync.rs`（`normalize_antigravity_ls_base` 将 `localhost:` 规范化为 `127.0.0.1:`，兼容 HTTP 200 空体响应并新增单测）。
+- **前端删除隔离 TTL 与回滚**：`apps/desktop/ui/src/commandMatrix.ts`（`disposedSessionKey`、`filterDisposedSessionsFromCatalog`）、`DesktopBarApp.tsx`（`disposedSessions` 4.5s TTL、`liveCatalogRef` 同步计算 `nextRemainingSid`、失败恢复原条目、成功后等待 180ms 再 `refreshActiveHarness`）、`harnessSyncPolicy.test.ts`、`apps/desktop/src/bar-ui.html`、`docs/ADR.md`、`docs/CODEBASE_INDEX.md`。
+
+### 回滚方法
+
+```bash
+git checkout -- apps/desktop/src-tauri/build.rs apps/desktop/src-tauri/capabilities/local.json apps/desktop/src-tauri/capabilities/remote.json apps/desktop/src-tauri/src/lib.rs apps/desktop/src-tauri/src/harness_sync.rs apps/desktop/ui/src/commandMatrix.ts apps/desktop/ui/src/DesktopBarApp.tsx apps/desktop/ui/src/harnessSyncPolicy.test.ts apps/desktop/src/bar-ui.html docs/ADR.md docs/CODEBASE_INDEX.md docs/FIX_HISTORY.md
+```
+
+---
+
+## v0.12.9+++++++++ — 修复 Antigravity 空对话堆积与隐身问题，落地全 Harness 对话归档/删除及草稿延迟创建
+
+### 症状
+
+1. 在 ATP 中点击 `+ 新建对话` 创建 1 个新对话，切换到 Antigravity 桌面端却看到大量（8 个）`Untitled Conversation`：ATP 列表只显示 1 个而桌面端显示 8 个；且未发消息前就已在宿主建好空会话。
+2. 对话列表缺少单行退场操作（按 Harness 能力执行归档或删除；未发送消息的新对话只能直接删除取消）。
+
+### 根因
+
+1. `harness/catalog.rs` 查询 `conversation_summaries` 时按 `last_modified_time DESC LIMIT 120`，零步数空对话时间为 `'0001-01-01'` 全部跌出 `LIMIT 120` 被 ATP 隐藏，导致历史 7 个与新增 1 个空白对话全堆在 AGY 里却不显示于 ATP；且 `DesktopBarApp.tsx` 点击 `+ 新建对话` 确认名称后就预调 `harness_create_session`。
+2. 缺少按 Harness 能力的会话退场链路（DSH `workspace/archiveSession`、Antigravity `DeleteConversation`/`UpdateConversation`、Codex `thread/archive`、Claude Code `.jsonl` 删除）及前端行级操作按钮。
+
+### 改动位置
+
+- **AGY 空对话全同步与草稿延迟创建**：`apps/desktop/src-tauri/src/harness/mod.rs`（`ExternalConversation.empty`）、`harness/catalog.rs`（纳入 `step_count` 与 `'0001-01-01%'` 前列排序、`brain` 目录 mtime 回退、`delete_claude_code_session`）、`DesktopBarApp.tsx`（`commitNewSessionWithTitle` 保留本地 `__new__` 草稿，首条消息发送时再建宿主会话）及 `commandMatrix.ts`。
+- **全 Harness 归档/删除与 DSH 命名修正**：`harness/dsh_api.rs`（`create_dsh_session` 改在建后调用 `session/rename`，新增 `archive_dsh_session`）、`harness_sync.rs`（`delete_conversation` / `archive_conversation` Connect-JSON 接口）、`harness/executors.rs`（`archive_codex_thread_via_app_server`）、`lib.rs`（`harness_dispose_session`）、`tauriBridge.ts`、`harnessSyncPolicy.ts`（`getSessionDisposePolicy`）、`components/SixColumnPanel.tsx` 与 `FourSchemes.tsx`。
+- **测试与活文档**：`harnessSyncPolicy.test.ts`、`docs/HARNESS_SYNC_MATRIX.md`、`docs/ADR.md`（`ADR-011`）、`apps/desktop/src/bar-ui.html`。
+
+### 回滚方法
+
+```bash
+git checkout -- apps/desktop/src-tauri/src/acp.rs apps/desktop/src-tauri/src/lib.rs apps/desktop/src-tauri/src/harness_sync.rs apps/desktop/src-tauri/src/harness/mod.rs apps/desktop/src-tauri/src/harness/catalog.rs apps/desktop/src-tauri/src/harness/dsh_api.rs apps/desktop/src-tauri/src/harness/executors.rs apps/desktop/ui/src/commandMatrix.ts apps/desktop/ui/src/tauriBridge.ts apps/desktop/ui/src/harnessSyncPolicy.ts apps/desktop/ui/src/harnessSyncPolicy.test.ts apps/desktop/ui/src/components/SixColumnPanel.tsx apps/desktop/ui/src/components/FourSchemes.tsx apps/desktop/ui/src/DesktopBarApp.tsx docs/HARNESS_SYNC_MATRIX.md docs/ADR.md apps/desktop/src/bar-ui.html
+```
+
+---
+
+## v0.12.9++++++++ — 修复新增工作区弹窗被悬浮条压底，并实现新建对话即时列表条目与内联自定义命名
+
+### 症状
+
+1. 点击「添加工作区」弹出的 Windows 原生「选择或新建工作区文件夹」（`#32770`）对话框被常驻置顶（`HWND_TOPMOST`）的 ATP 悬浮条压在下方，右下角「选择文件夹 / 取消」按钮被遮挡无法点击。
+2. 点击「+ 新建对话」时对话列（第 3 列）不会立即显示新建条目，无法在菜单中直接输入自定义对话名。
+
+### 根因
+
+1. `NativeModalGuard` 仅在 `hook_shared` 中拦截外部点击收起，未在弹出 `IFileOpenDialog::Show(None)` 前降低 `bar`/`overlay` 的 `HWND_TOPMOST` 层级，且 `WM_WINDOWPOSCHANGING` 与热区轮询仍保持全舞台置顶及捕获状态。
+2. `DesktopBarApp.tsx` 与 `SixColumnPanel.tsx` 将新对话仅存为隐式状态 `selection.session = "__new__"`，且后台 `harness_create_session` / `harness_send_message` 未接收前端自定义 `title`。
+
+### 改动位置
+
+- **原生弹窗置顶回避**：`apps/desktop/src-tauri/src/window.rs`（`NATIVE_MODAL_SUPPRESS_TOPMOST`、`lower_bar_for_native_modal`、`WM_WINDOWPOSCHANGING` 与热区/置顶函数守卫）及 `apps/desktop/src-tauri/src/lib.rs`（`NativeModalGuard::acquire`/`Drop`）。
+- **新对话自定义命名透传**：`apps/desktop/src-tauri/src/lib.rs`（`harness_create_session`、`HarnessSendPayload.session_title`）、`harness/dsh_api.rs`（`create_dsh_session` 支持 `title`）、`broker.rs`、`harness/transcript.rs`、`harness/executors.rs`、`apps/desktop/ui/src/tauriBridge.ts`。
+- **即时条目与内联编辑 UI**：`apps/desktop/ui/src/commandMatrix.ts`（`mergePendingSessionsIntoCatalog`、`normalizeNewSessionTitle`、`upsertOptimisticWorkspace`）、`components/SixColumnPanel.tsx`、`components/FourSchemes.tsx`、`DesktopBarApp.tsx` 及 `harnessSyncPolicy.test.ts`；同步更新 `docs/ADR.md`（新增 `ADR-010`）与 `apps/desktop/src/bar-ui.html`。
+
+### 回滚方法
+
+```bash
+git checkout -- apps/desktop/src-tauri/src/window.rs apps/desktop/src-tauri/src/lib.rs apps/desktop/src-tauri/src/broker.rs apps/desktop/src-tauri/src/harness/dsh_api.rs apps/desktop/src-tauri/src/harness/transcript.rs apps/desktop/src-tauri/src/harness/executors.rs apps/desktop/ui/src/commandMatrix.ts apps/desktop/ui/src/tauriBridge.ts apps/desktop/ui/src/components/SixColumnPanel.tsx apps/desktop/ui/src/components/FourSchemes.tsx apps/desktop/ui/src/DesktopBarApp.tsx apps/desktop/ui/src/harnessSyncPolicy.test.ts docs/ADR.md apps/desktop/src/bar-ui.html
+```
+
+---
+
+## v0.12.9+++++++ — 收紧三段把手接近唤出感应区并重构为 16px 扁平极简风
+
+### 症状
+
+顶部接近唤出的三段式把手（切换横竖版 / 拖拽停靠 / 一键回中）触发感应范围过宽过高（`[-42px, +28px]`、横向半宽最大 `160px`），容易在输入区上半部或远离顶部边缘时误唤出；且把手本体高度偏厚（`28px` / `h-7` + `36px` 外框），视觉体量过大。
+
+### 根因
+
+`dockStateLogic.ts` 中 `isPointerInTopHandleProximity` 纵向与横向阈值偏宽松，且 `DockMotionShell.tsx` 中 `drag-handle-strip`（`-top-9 h-9`）与 `drag-handle-bar`（`h-7`）使用了常规工具条高度与 `16px` 图标尺寸。
+
+### 改动位置
+
+- `apps/desktop/ui/src/dockStateLogic.ts`（`isPointerInTopHandleProximity`）：将横向半宽收紧至 `min(max(72, winW * 0.14), 88)`，纵向感应带收紧至 `[winRect.top - 22, winRect.top + 8]`，避免误触输入正文与过远区域。
+- `apps/desktop/ui/src/dockStateLogic.test.ts`：同步收紧边界断言并验证 `±88px` 外及 `top + 14` / `top - 28` 处保持隐藏。
+- `apps/desktop/ui/src/components/DockMotionShell.tsx`：
+  - 外层热区 `drag-handle-strip` 压扁为 `-top-[22px] h-[22px] w-[min(148px,70%)] pb-[3px]`，`edge === "top"` 顶部安全留白收紧至 `max(gap, 28)`；
+  - 把手本体 `drag-handle-bar` 重构为 `16px`（`h-4`）扁平极简玻璃胶囊，保留三区清晰功能视觉区分：左侧 `PanelRight`/`PanelBottom`（`11px`）切换横竖版、中段独立细条胶囊抓手（悬停/拖拽/贴边预览切换 `12px` 方向图标）、右侧 `LocateFixed`（`11px`，偏离中心高亮）一键回中；同步更新 `docs/ADR.md`（`ADR-008`）与 `apps/desktop/src/bar-ui.html`。
+
+### 回滚方法
+
+```bash
+git checkout -- apps/desktop/ui/src/dockStateLogic.ts apps/desktop/ui/src/dockStateLogic.test.ts apps/desktop/ui/src/components/DockMotionShell.tsx docs/ADR.md apps/desktop/src/bar-ui.html
+```
+
+---
+
+## v0.12.9++++++ — 大幅降低闲置内存占用（惰性索引 + WebView2 共享环境）并统一四大 Harness 六列同步矩阵与列头紧凑徽标
+
+### 症状
+
+1. **进程总内存过高（实测基准合计 ~1.51 GB，单主进程 `anything-to-prompt.exe` ~599 MB WS / ~615 MB Private）**：即使未触发全盘搜索且悬浮条处于轻度使用状态，Rust 主进程仍长期占用近 600 MB，并并发挂着两套 `msedgewebview2.exe` 进程树（`strip-*` 与 `overlay-*` 共 ~884 MB）。
+2. **Antigravity 与 Codex 在 ATP 六列设置里的禁用/提示体验不统一，且缺少 4 家 Harness 六列同步权威文档**。
+
+### 根因
+
+1. **`lib.rs` 启动期无条件全盘 NTFS 扫描 + 双 WebView2 `data_directory`**：`setup` 立刻调用 `search_engine_for_setup.spawn_background_indexer()`（构建 186,326 条多字符串 `SearchEntry` 与 MFT `dirs` 索引），且第三代 UI 当前未使用该索引；`overlay`（无 `localStorage` 需求）单独分配 `overlay-{tier}` 目录导致 WebView2 多起一套 Chromium Browser + GPU + Utility 进程树。
+2. **`SixColumnPanel.tsx` 同步边界与提示分散、未集中建模**：缺少独立 4×6 矩阵规范与统一策略纯函数。
+
+### 改动位置
+
+- **内存瘦身**
+  - `apps/desktop/src-tauri/src/search.rs`：新增 `started: AtomicBool` 与 `ensure_started()`，下调 `MAX_TIER1_ENTRIES=20_000` / `MAX_TOTAL_ENTRIES=100_000` 并 `shrink_to_fit()`，新增单测 `search_engine_starts_lazy_with_zero_entries`。
+  - `apps/desktop/src-tauri/src/lib.rs`：移除 `setup` 中的主动全盘索引（改在 `quick_search_query` / `quick_search_refresh` 按需调用 `ensure_started()`）；让 `overlay_win` 复用 `bar_data_dir`（`strip-{tier}`）以消除整套重复 `msedgewebview2.exe` 进程树。
+- **4×6 同步权威矩阵与前端统一徽标**
+  - 新增 `docs/HARNESS_SYNC_MATRIX.md` 固化 DSH / Antigravity / Codex / Claude Code 六列真实同步规则与一致 UI 约定。
+  - 新增 `apps/desktop/ui/src/harnessSyncPolicy.ts` 与 `harnessSyncPolicy.test.ts`（`getColumnSyncPolicy`、`getHarnessFooterSyncHint`），统一 Antigravity 与 Codex 已有会话 `只读` / 新对话 `新对话` / 双向 `双向` 判定。
+  - `apps/desktop/ui/src/components/SixColumnPanel.tsx` 与 `harness/transcript.rs`：改用每列标题右侧单行紧凑胶囊徽标（悬停详情 + 禁用态度一致），彻底移除窄列内多行虚线警示框，并对齐 `source_note`。
+- **门禁与活文档**：更新 `package.json`、`scripts/verify-completion-gate.mjs`（`G1` 纳入 `HARNESS_SYNC_MATRIX.md`）、`docs/CODEBASE_INDEX.md`、`docs/ADR.md`（新增 `ADR-009`）与 `apps/desktop/src/bar-ui.html`。
+
+### 回滚方法
+
+```bash
+git checkout -- apps/desktop/src-tauri/src/search.rs apps/desktop/src-tauri/src/lib.rs apps/desktop/src-tauri/src/harness/transcript.rs apps/desktop/ui/src/components/SixColumnPanel.tsx package.json scripts/verify-completion-gate.mjs
+```
+
+- 按需删除 `docs/HARNESS_SYNC_MATRIX.md`、`apps/desktop/ui/src/harnessSyncPolicy.ts`、`apps/desktop/ui/src/harnessSyncPolicy.test.ts` 后重跑 `npm run build && npm run gate`。
+
+---
+
+## v0.12.9+++++ — 修复停靠发送后点别处不收起、三段式把手改为接近显现、打通 Antigravity 桌面 → ATP 实时同步
+
+### 症状
+
+1. **停靠边缘后点击桌面/其他窗口不会收起**：在发送过一条消息并将悬浮条停靠在边缘后，点击外部区域不再触发收起。
+2. **三段式顶部把手常驻遮挡画面**：即便鼠标未靠近悬浮条顶部中央，三段把手也一直显示。
+3. **Antigravity Desktop 切换模型/权限未能实时同步至 ATP**：Antigravity 主窗口切换为 `Orchestrator Gemini 4 Neon High` 等模型时 ATP 仍显示旧轮次模型 `Gemini 4 Hydrogen`，且之前在设置列误加只读横幅影响观感。
+
+### 根因
+
+1. **`StateEvent::Submitted` 穿透落入旧版隐藏状态机（证据：`bar.log` `02:19:12 [ORCH] Hid active host=antigravity`、`lib.rs:dispatch_state_event`）**：全舞台模式分支未拦截 `StateEvent::Submitted`，穿透执行 `BarStateMachine::apply` 与 `orchestrator::hide_active` 把 `bar_visible` 置为 `false`，导致鼠标钩子不再发出 `OutsideClick`。
+2. **三段把手容器无接近态显隐控制（证据：`DockMotionShell.tsx:drag-handle-strip`）**：未判定指针是否靠近顶部中央把手热区。
+3. **未解析 `antigravity_state.pbtxt` 的 `MODEL_PLACEHOLDER_M*` 枚举且监听未解耦（证据：`antigravity_state.pbtxt`、`GetAvailableModels`）**：Antigravity Desktop 实时把所选模型写入 `~/.gemini/antigravity/antigravity_state.pbtxt`（`last_selected_agent_model: MODEL_PLACEHOLDER_M537`），此前仅读旧 `transcript.jsonl`；而外部进程 `JetboxWriteState` 受官方限制，且面板加只读框既不美观也无必要。
+
+### 改动位置
+
+- **停靠点别处收起修复**：`lib.rs`（显式拦截 `StateEvent::Submitted` 并 `_ => return`，单测 `full_stage_submitted_does_not_fall_through_to_legacy_hide`）；`DesktopBarApp.tsx:handleDockEdgeChange` 主动重报可见状态。
+- **三段式把手接近显现**：`dockStateLogic.ts:isPointerInTopHandleProximity`、`dockStateLogic.test.ts`、`DockMotionShell.tsx:drag-handle-strip`（默认透明隐藏，靠近顶部中央感应区/悬停/拖拽/聚焦时 150ms 显现）。
+- **Antigravity Desktop → ATP 实时同步与界面还原**：
+  - `harness/transcript.rs`：新增 `map_antigravity_model_placeholder`、`parse_antigravity_state_last_model`、`read_antigravity_desktop_selected_model`，桌面对话优先读取 `antigravity_state.pbtxt` 与 `annotations/<sid>.pbtxt`（并更新 `harness/local_options.rs` 与 `harness/mod.rs` 单测）。
+  - `antigravity_watch.rs`：分离 `pending_state`（220ms 立即推送 `Settings`/`Annotations`）与 `pending_catalog`（2000ms WAL 冷却），避免被数据库日志刷屏或阻塞模型切换。
+  - `dockStateLogic.ts:matchSessionModelAndEffort` + `dockStateLogic.test.ts`：切换到无独立等级的模型（如 `Orchestrator`）时清空旧思考等级。
+  - `SixColumnPanel.tsx` / `FourSchemes.tsx` / `DesktopBarApp.tsx`：移除 Antigravity 只读警示框并恢复干净可点布局。
+- **活文档**：同步更新 `docs/ADR.md`（修正 `ADR-004`、新增 `ADR-008`）、`docs/CODEBASE_INDEX.md` 与 `apps/desktop/src/bar-ui.html`。
+
+### 回滚方法
+
+```bash
+git checkout -- apps/desktop/src-tauri/src/lib.rs apps/desktop/src-tauri/src/antigravity_watch.rs apps/desktop/src-tauri/src/harness/transcript.rs apps/desktop/src-tauri/src/harness/local_options.rs apps/desktop/src-tauri/src/harness/mod.rs apps/desktop/ui/src/dockStateLogic.ts apps/desktop/ui/src/dockStateLogic.test.ts apps/desktop/ui/src/components/DockMotionShell.tsx apps/desktop/ui/src/components/FourSchemes.tsx apps/desktop/ui/src/components/SixColumnPanel.tsx apps/desktop/ui/src/DesktopBarApp.tsx
+```
+
+- 回滚上述改动后执行 `npm run build && npm run gate` 重建并验证 `bar-ui.html` 与全部单测。
+
+---
+
+## v0.12.9++++ — 修复液态玻璃拖拽把手自捕获折射畸变、移除远端/沙盒实现 Antigravity 本机双向同步、补齐 ADR 与完工脚本门禁
+
+### 症状
+
+1. **液态玻璃点击拖拽把手 `⋮⋮` 后折射异常且拖动无法复原**：处于 Scheme B 液态玻璃暗色模式时，点击悬浮条上方居中 `⋮⋮` 拖拽把手瞬间导致背景折射畸变；继续拖动悬浮条折射仍停留在异常画面，仅点击 `◎`（回中）后才连同位置与折射一并恢复。
+2. **远端/沙盒冗余路径与 Antigravity 设置未双向同步**：ATP 内残留 Docker/WSL/SSH/remote HTTP 沙盒连接模式与配置弹窗，且 Antigravity 的模型/推理/权限档位、新建工作区与对话尚未在本机完成双向同步。
+3. **缺少架构决策记录（ADR）与自动完工门禁**：改动代码后全靠人工记忆更新 `CODEBASE_INDEX.md` / `FIX_HISTORY.md` 与核验单测/单文件包，容易遗漏或产生死链。
+
+### 根因
+
+1. **透明舞台截图未临时排除自身句柄（证据：`window.rs:capture_stage_desktop_backdrop`、`config.rs:hide_from_screen_capture`、`DesktopBarApp.tsx:handleDragStateChange`）**：`hide_from_screen_capture` 默认为 `false` 以兼容 OBS/远程桌面，导致 Bar 窗口处于 `WDA_NONE`。点击 `⋮⋮` 立刻触发 `onDragStateChange(true)` → `setBackdropRefreshTick` → `capture_stage_desktop_backdrop()` 执行全屏 `BitBlt(GetDC(None))`，**把处于当前位置的 Bar 自身玻璃画面直接拍进 `--atp-backdrop-url`** 并在拖拽时沿用；点击「回中」仅重置 `anchorOffset = {x:0, y:0}` 移回原居中区域，凑巧避开了刚拍进底图里原本Bar所在位置的伪影。
+2. **远端沙盒分支分散且 Antigravity ID/监听未闭合（证据：`harness/env.rs`、`harness/remote.rs`、`HarnessEnvModal.tsx`）**：存在未对齐的模型/推理别名与缺少 `~/.gemini` 零轮询监听及 Sidecar 会话创建通路。
+3. **活文档与验收流程缺少自动化脚本约束**：无统一脚本对活文档章节、索引死链、Git 变更集对应更新要求及前后端构建单测执行硬拦截。
+
+### 改动位置
+
+- **液态玻璃自捕获折射修复**
+  - `apps/desktop/src-tauri/src/window.rs`：新增 `needs_temporary_capture_exclusion` 与 RAII `TemporaryExcludeFromCaptureGuard`；在 `capture_stage_desktop_backdrop` 调用 `capture_screen_rect_rgba` 前检测若窗口非 `WDA_EXCLUDEFROMCAPTURE`，则临时置为 `WDA_EXCLUDEFROMCAPTURE` 并执行两次 `DwmFlush()`（失败回退 16ms 休眠），截屏完成后立即 `drop` 恢复原 affinity（既不拍进自身，也不破坏 OBS/远程桌面可见性）；新增 Rust 单测 `temporary_capture_exclusion_only_toggles_when_not_already_excluded`。
+  - `apps/desktop/ui/src/DesktopBarApp.tsx`：新增 `lastBackdropCaptureAtRef`，在 `captureDesktopBackdrop()` 触发时记时，并在 `handleDragStateChange(true)` 中加 400ms 节流，避免连续轻点把手频繁重截屏。
+- **彻底删除远端/沙盒并打通 Antigravity 本机双向同步**
+  - 删除 `apps/desktop/src-tauri/src/harness/env.rs`、`remote.rs`、`apps/desktop/ui/src/components/HarnessEnvModal.tsx` 及对应远端环境权限文件；更新 `config.rs`、`broker.rs`、`build.rs`、`capabilities/local.json`、`tauriBridge.ts`、`FourSchemes.tsx`、`SixColumnPanel.tsx`。
+  - 新增 `apps/desktop/src-tauri/src/harness/local_options.rs`、`antigravity_watch.rs`，并更新 `acp.rs`、`harness/{mod,catalog,transcript,executors,dsh_api}.rs`、`codex_watch.rs`、`harness_sync.rs`、`lib.rs`、`DesktopBarApp.tsx`，统一规范 ID、`~/.gemini` `ReadDirectoryChangesW` 零轮询监听（含写回回声抑制）与 `--antigravity-sidecar` 会话创建。
+- **ADR 文档与每次完工脚本门禁**
+  - 新增 `docs/ADR.md`（记录 `ADR-001` ~ `ADR-007` 关键决策）。
+  - 新增 `scripts/verify-completion-gate.mjs`，更新 `package.json`（Windows 兼容 `lint` + 新增 `gate` / `gate:docs`）、`AGENTS.md`、`docs/CODEBASE_INDEX.md` 与 `apps/desktop/src/bar-ui.html`。
+
+### 回滚方法
+
+```bash
+git checkout -- apps/desktop/src-tauri/src/window.rs apps/desktop/ui/src/DesktopBarApp.tsx
+```
+
+- 若仅需回滚本次液态玻璃自捕获守卫，恢复 `window.rs` 中 `capture_stage_desktop_backdrop` 并移除 `lastBackdropCaptureAtRef` 后重跑 `npm run build && npm run gate` 即可。
+
+---
+
+## v0.12.9+++ — 修复透明窗皮肤渲染断层、接线胶囊两级展示、收口 Codex/自拾取边界、清理废弃代码并新增代码索引与产物防漂移校验
+
+### 症状
+
+1. **透明窗皮肤渲染断层**（`docs/BUG_REPORT_v0.12.9_skin_render_gap.md`）：真实透明桌面窗下液态玻璃变成均匀灰块、看不到背景折射；`LiquidGlassSvgDefs.tsx` 把 `url(#atp-lg-N_filter)` 置入 `backdrop-filter` 首位可能导致 WebView2 整链丢弃；终端风浅色近乎纯白底、新拟物派外阴影悬空失去浮雕感。
+2. **胶囊分类与悬停详情未接线**（`docs/BUG_REPORT_v0.12.9_handle_and_capsule_not_wired.md`）：`capsuleFormat.ts` 为死代码；`DesktopBarApp.tsx` 丢弃了后端 `pick-captured` 携带的 `category`/`categoryLabel`/`summary`；`PickPillStrip.tsx` 仍截断 `item.title` 且悬停卡片未标 `data-atp-hit="popup"`；`capsuleFormat.test.ts` 未纳入根 `npm run test`。
+3. **边界与工程整洁度缺口**：`allow_self_pick` 缺少前端开关；Codex 工作区仍展示必报错的「添加工作区」按钮且对已有 Codex 会话未禁用不可生效的模型/等级/权限项；`apps/desktop/ui/src/` 残留 8 个零引用旧版 v1 原型文件与 `harnesses.ts` 中 300+ 行死 mock；缺少 `bar-ui.html` 与源码一致性校验及代码索引文档。
+
+### 根因
+
+1. WebView2 `backdrop-filter` 仅采样同页 DOM，全屏透明舞台背后为空白，且 `backdrop-filter: url(#...)` 在 Chromium 中支持不稳定。
+2. `PickPillStrip.tsx` 与 `DesktopBarApp.tsx` 未接入已写好的 `capsuleFormat.ts` 及后端结构化字段。
+3. 历史多轮迭代遗留的原型组件未清理，且缺乏自动化标记/时间戳守卫导致 `bar-ui.html` 多次与源码漂移。
+
+### 改动位置
+
+- **透明窗桌面背景快照 + 安全滤镜链 + 终端/新拟物基底强化**
+  - `apps/desktop/src-tauri/src/window.rs`：`DesktopBackdropPayload`、`capture_stage_desktop_backdrop`（基于 `WDA_EXCLUDEFROMCAPTURE` + `captures::capture_screen_rect_rgba` 异步截屏缩放为轻量 JPEG）。
+  - `apps/desktop/src-tauri/src/lib.rs`、`build.rs`、`capabilities/local.json`、`capabilities/remote.json`：注册并授权 `bar_capture_desktop_backdrop` 命令。
+  - `apps/desktop/ui/src/liquidGlassEngine.ts`、`liquidGlassEngine.test.ts`：`buildBackdropFilterCss` 仅输出标准安全 `backdrop-filter`（移除 `url(#...)`）；新增 `buildRefractionLayerFilterCss` 专供独立背景层 `filter:` 使用。
+  - `apps/desktop/ui/src/components/LiquidGlassSvgDefs.tsx`、`apps/desktop/ui/src/index.css`、`apps/desktop/ui/src/DesktopBarApp.tsx`：在每个玻璃表面 `z-index: -1`（`isolation: isolate` 内）注入 `.liquid-refract-backdrop` / `.liquid-refract-slice`，通过 60fps `rAF` 同步 `-rect.left / -rect.top` 实现拖动时背景实时平移折射；强化 `.terminal-shell-light` / `.neumorph-shell-*` 透明窗基底与内浮雕高光。
+- **拾取胶囊两级展示接线**
+  - `apps/desktop/ui/src/DesktopBarApp.tsx`：`pick-captured` 保留 `seq`、`category`、`categoryLabel`、`summary`。
+  - `apps/desktop/ui/src/components/PickPillStrip.tsx`：接入 `formatCapsulePresentation` 与 `computeHoverCardPosition`，默认仅显示宽敞无省略号的「分类 #N」徽标，悬停弹出带 `data-atp-hit="popup"` 与悬停桥的完整不截断详情卡。
+- **Codex UI 边界收口与 `allow_self_pick` 开关**
+  - `apps/desktop/ui/src/tauriBridge.ts`、`DesktopBarApp.tsx`、`FourSchemes.tsx`、`SixColumnPanel.tsx`：新增 `allow-self-pick-toggle` 开关持久化到 `app_update_settings`；Codex 下隐藏「添加工作区」改示只读提示，对已有 Codex 会话禁用模型/等级/权限按钮并说明边界。
+- **死代码清理、防漂移校验与代码索引**
+  - 删除 8 个零引用 v1 文件（`antigravityData.ts`、`AntigravityControls.tsx`、`AntigravityProposals.tsx`、`FloatingBar.tsx`、`VerticalDock.tsx`、`HarnessControls.tsx`、`HarnessIcons.tsx`、`PickAttachments.tsx`）并精简 `harnesses.ts`。
+  - 新增 `scripts/verify-ui-bundle.mjs` 与 `docs/CODEBASE_INDEX.md`；更新 `package.json`（纳入 `capsuleFormat.test.ts`、`verify:bundle`、`check`）与 `AGENTS.md`、`apps/desktop/src/bar-ui.html`。
+
+### 回滚方法
+
+- 整批回滚：`git revert <本次提交哈希>`（同时恢复 `apps/desktop/src/bar-ui.html`）。
+- 仅关闭桌面背景快照层：移除 `DesktopBarApp.tsx` 中 `captureDesktopBackdrop()` 副作用即可自动回退至 `html[data-atp-desktop="1"]:not([data-atp-has-backdrop="1"])` 兜底样式。
+
+---
+
 ## v0.12.9++ — 修复 `bar-ui.html` 未刷新、液态玻璃预览与透明桌面窗光学表现，并新增 2 套皮肤（终端风 / 新拟物派）
 
 ### 症状
@@ -436,3 +680,37 @@ git revert b136052
 - 只回滚会话归属 → 还原 `create_dsh_session` 为直接传 `cwd`。
 - 只回滚凭据策略 → 把 `forget_in_memory_cookie` 恢复为删除磁盘记录（不建议，会复发永久失联）。
 
+
+---
+
+## 2026-12-02 · 移除全部远端/沙盒环境逻辑 + 实现 Antigravity 本机双向同步
+
+### 症状
+
+1. 设置菜单与后端仍保留大量 Docker / WSL / SSH / Remote HTTP 连接配置弹窗与传输包装（用户明确要求以后仅使用本机默认环境，删除远端与沙盒代码/界面）。
+2. Antigravity 与 ATP 设置菜单未实现双向同步：
+   - 空白对话（`__new__`）下 `load_session_state` 直接早退返回全空，未回读本机默认模型/思考等级/授权预设。
+   - `parse_antigravity_model_and_effort` 返回带后缀的旧模型 ID（如 `gemini-4-neon-high`），与 `agy acp configOptions` 返回的基模型族 ID（`gemini-4-neon`）不一致；模式预设缺少 `turbo` / `accept-edits` 映射。
+   - 目录加载未读取 `~/.gemini/config/projects/*.json`（含 `sidecar` 过滤与 `projectsOrder` 排序），导致主程序注册的工作区（含空工作区）不同步；在 ATP 新建工作区未写入 `~/.gemini/config/projects/<uuid>.json`；新建对话未通过官方 `--antigravity-sidecar` 调用 `ConversationService/CreateConversation` 落在对应 `projectId` 中。
+   - 缺少对 `~/.gemini` 目录的事件驱动文件监听，且前端 `DesktopBarApp.tsx` 未注册 `window.__DSB_HARNESS_SYNC__`。
+
+### 根因
+
+1. 早期多环境兼容在 `env.rs`、`remote.rs`、`HarnessEnvModal.tsx` 等多处引入了 Docker/WSL/SSH/Remote HTTP 与 `sandbox_enabled` 分支，污染本机路径与 UI。
+2. Antigravity 同步缺少：统一基模型 ID 契约、本机工作区/对话双向写入路径（`~/.gemini/config/projects/*.json` + `ConversationService/CreateConversation`），以及 `ReadDirectoryChangesW` 零轮询监听。
+
+### 改动位置
+
+- **删除远端/沙盒文件**：删除 `apps/desktop/src-tauri/src/harness/env.rs`、`apps/desktop/src-tauri/src/harness/remote.rs`、`apps/desktop/ui/src/components/HarnessEnvModal.tsx`，以及 `permissions/autogenerated/harness_{get_profiles,save_profile,detect_environments}.toml`。
+- **新增 `apps/desktop/src-tauri/src/harness/local_options.rs`**：仅保留本机目录解析、`.cmd` 本地命令封装、`merge_custom_workspaces`，以及 Codex / Claude / Antigravity 本机配置读写与双向写回（含 `sync_antigravity_prefs` 回声抑制时间戳标记）。
+- **清理远端/沙盒符号**：精简 `config.rs`、`broker.rs`、`build.rs`、`capabilities/local.json`、`codex_watch.rs`、`harness/dsh_api.rs`、`harness/executors.rs`、`harness/mod.rs`、`acp.rs`、`lib.rs`、`tauriBridge.ts`、`FourSchemes.tsx`、`SixColumnPanel.tsx`、`DesktopBarApp.tsx`。
+- **`apps/desktop/src-tauri/src/acp.rs`、`harness/transcript.rs`、`harness/mod.rs`**：统一 Antigravity 基模型族 ID 与 per-model `efforts` 映射、补齐 `turbo`/`accept-edits`/`plan` 预设及 `plan_execute` 解析、移除 `__new__` 早退并回退读取 `antigravity-cli/settings.json`，同步实时 `list_harness_availability` 标签。
+- **`apps/desktop/src-tauri/src/harness/catalog.rs` & `lib.rs`**：读取 `~/.gemini/config/projects/*.json`（自动剔除 `sidecar` 内部项目）并按 `%APPDATA%/Antigravity/app_storage.json` `projectsOrder` 排序；新增 `register_antigravity_workspace` 在添加工作区时原生生成规范项目 JSON。
+- **`apps/desktop/src-tauri/src/harness_sync.rs` & `executors.rs` & `lib.rs`**：`--antigravity-sidecar` 支持通过官方 `ConversationService/CreateConversation`（`ANTIGRAVITY_LS_ADDRESS` + `ANTIGRAVITY_CSRF_TOKEN`）按指定 `projectId` / `model` 建空对话或首条消息建对话；前端 `createHarnessSession` 透传 `workspaceId` / `model` / `effort`。
+- **新增 `apps/desktop/src-tauri/src/antigravity_watch.rs`**：Win32 `ReadDirectoryChangesW` 零轮询监听 `~/.gemini/{antigravity,antigravity/annotations,config/projects,antigravity-cli}` 变更，220ms 去抖后推送 `antigravity-state-changed` 至 `DesktopBarApp.tsx`，并注册 `window.__DSB_HARNESS_SYNC__`。
+- **`apps/desktop/src/bar-ui.html`**：重新构建嵌入的单文件 UI 产物。
+
+### 回滚方法
+
+1. 从上一提交恢复已删除的 6 个远端/沙盒文件及被改动源码：`git checkout HEAD -- apps/desktop/ docs/`；删除新增的 `apps/desktop/src-tauri/src/antigravity_watch.rs` 与 `apps/desktop/src-tauri/src/harness/local_options.rs`。
+2. 重新执行 `npm --prefix apps/desktop/ui run build`、`npm run verify:bundle` 与 `cargo build --release` 即可恢复原状态。

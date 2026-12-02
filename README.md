@@ -4,139 +4,114 @@
   <b>简体中文</b> | <a href="./README_EN.md">English</a>
 </p>
 
-> **桌面万物直通 AI Prompt —— 面向 Windows 11 的极简无打扰悬浮条、多 Harness 1:1 原生复刻输入框、全局蓝/红双笔拾取与 Listary 级全盘瞬时搜索。**  
+> **桌面万物直通 AI Prompt —— 面向 Windows 11 的全屏透明舞台悬浮工作台、四大纯本地 Harness 统一控制面板、5 套皮肤（含真实桌面折射液态玻璃）、纯 `Ctrl` 蓝红双笔拾取与按需全盘瞬时搜索。**  
 > **Pick anything on your Windows desktop, straight into your AI prompt.**
 
-**Anything-to-Prompt** 基于 Tauri v2 + Rust（Win32 / UI Automation / NTFS USN MFT / 中完整性 Broker）构建。它以极简圆角悬浮条常驻桌面，默认不侵入你正在使用的任何软件，只需一个 `Ctrl` 键即可完成 **唤出 → 指哪选哪 / 框圈选 / 红线涂鸦 / 瞬时搜文件 → 编号胶囊入框 → 发送到 DeepSeek Harness / Antigravity / Codex / Claude Code** 的完整闭环。
+**Anything-to-Prompt** 基于 **Tauri v2 + Rust + React 19** 构建（Win32 / UI Automation / NTFS USN MFT / 中完整性 Broker）。它以无闪烁全屏透明舞台常驻 Windows 桌面，闲时 60Hz 热区点击穿透零打扰，按一下键盘 `Ctrl` 节奏即可完成 **唤出 → 点选 / 蓝线框圈选 / 红线涂鸦双图 / 瞬时搜文件 → 两级胶囊入框 → 发送到 DeepSeek Harness / Antigravity / Codex / Claude Code** 的完整工作流。
 
 ---
 
-## 核心特性
+## 核心特性（v0.12.9）
 
-### 1. 插件即依赖 · 随四家 Harness 自动启动 · 实时对话同步 · 1:1 原生桌面输入框复刻
-`anything-to-prompt.exe` 自动部署为统一本地依赖（`%LOCALAPPDATA%\AnythingToPrompt\bin\anything-to-prompt.exe`），由四家插件随 Harness 自动伴随启动（全局唯一单实例，启动就绪时鼠标柔和呼吸亮起 1 秒蓝光后熄灭）；**默认移除桌面右下角系统托盘图标**，所有设置统一收进悬浮条弹窗右上角 **`⚙`** 面板中，四家风格自适应：
+### 1. 四大纯本地 Harness 统一控制台与 6 列一致同步矩阵
+已在架构层彻底移除远端与沙盒连接代码，所有 Harness 均**仅直连本机环境**。点击左下角配置入口即可展开 **7 列横向 / 2 级竖向**面板，统一管理 **Harness、工作区、对话、模型、模型等级、授权等级** 与第 7 列**皮肤**：
 
-| Harness | 插件形态 & 伴随启动 | 视觉与输入框形态 | 对话历史与实时同步 |
-| :--- | :--- | :--- | :--- |
-| **DeepSeek Harness (`dsh`)** | `@local/anything-to-prompt`（随 DSH 启动自动拉起单实例） | 原生 DSH 浮条输入卡 | 本地 WebUI 毫秒级双向实时孪生（零侵入浏览器正常页面） |
-| **Antigravity (`agy.exe`)** | `~/.gemini/config/plugins/anything-to-prompt-sync/`（`plugin.json` + `hooks.json` + `mcp_config.json` 伴随启动） | **1:1 复刻 Antigravity 桌面版输入框**（双层暗黑圆角、`Gemini 4 Neon High`、盾牌 `极速`、银白圆形发送键 / 红方块停止键） | **原生 Hook 毫秒级推送 + 只读 JSONL 实时 Tail**；发消息经 `agy --print --output-format stream-json` **原生同步到 Antigravity 桌面端 `CLI Project`** |
-| **Codex (`codex.exe`)** | `~/.codex/plugins/anything-to-prompt-sync/`（`.codex-plugin/plugin.json` + `.mcp.json` 伴随启动） | **1:1 复刻 Codex 桌面版堆叠输入框**（内缩 `#1f1f1f`「此计算机 / 工作区」卡槽、`20px` 大圆角石墨灰输入卡、橙红 `完全访问`、自动读取 `~/.codex/config.toml` 模型/推理档位、钴蓝圆形发送键） | **零侵入只读 `rollout-*.jsonl` 实时 Tail 同步**（绝不修改 `config.toml`）；发消息经由 `codex app-server` JSON-RPC 2.0 写入同库共享历史 |
-| **Claude Code (`claude.exe`)** | `~/.claude/skills/anything-to-prompt-sync/`（`.claude-plugin/plugin.json` + `hooks/hooks.json` + `.mcp.json` 伴随启动） | **1:1 复刻 Claude Desktop（Code 模式）暗色输入框**（暖炭灰 `#30302E` 圆角卡、Anthropic 星芒工作区胶囊、一键切换 `自动 / 自动编辑 / 仅规划 / 免询问` 权限模式、自动读取 `~/.claude/settings.json` 模型/档位、陶土橙 `#D97757` 圆角矩形发送键） | **原生 Hook 毫秒级推送 + 只读 `~/.claude/projects/*/*.jsonl` 实时 Tail**；发消息经由 `claude -p --output-format stream-json --include-partial-messages --resume <id>` 实时流式执行，与终端 `claude --resume` 同库互通 |
+| Harness | 本机同步与实时监听机制 | 6 列能力边界（详见 [同步矩阵规范](./docs/HARNESS_SYNC_MATRIX.md)） |
+| :--- | :--- | :--- |
+| **DeepSeek Harness (`dsh`)** | `@local/anything-to-prompt` 伴随插件 + 本机 HTTP RPC / Cookie 鉴权 | **全 6 列 `双向`**：`+ 新建对话` 支持内联命名、延迟至首条发送创建；已建对话支持行级**归档** |
+| **Antigravity (`agy.exe`)** | `ReadDirectoryChangesW` 零轮询监听 `~/.gemini` + 命名管道 Sidecar + Connect-JSON（`127.0.0.1` 直连） | **Harness / 工作区 / 对话 `双向`**（含零步数空对话同步、首条发送落盘、空对话**删除**与已有对话**归档**）；已有桌面对话的**模型 / 等级 / 授权**为 `只读`（桌面 → ATP ~220ms 实时同步），切至 `+ 新建对话` 为 `新对话` |
+| **Codex (`codex.exe`)** | `ReadDirectoryChangesW` 零轮询监听 `~/.codex` + 只读 `state_5.sqlite` + `codex app-server`（遇写锁自动降级 `codex queue`） | **Harness / 对话 `双向`**（支持行级**归档**）、**工作区 `只读`**；已有对话的**模型 / 等级 / 授权**为 `只读`（客户端 → ATP 同步），切至 `+ 新建对话` 写入 `config.toml` |
+| **Claude Code (`claude.exe`)** | 原生 Hook 推送 + 只读 `~/.claude/projects/*.jsonl` + `settings.json` 原子读写 + `claude -p --resume` 流式执行 | **全 6 列 `双向`**：模型/推理档位/权限策略直接互通，行级支持直接**删除**本地 `.jsonl` 或取消未发送草稿 |
 
-### 2. 纯 `Ctrl` 单键闭环 + 蓝/红双键画笔（CAD 级框选↔圈选无缝切换）
-- **纯 `Ctrl` 键态控制（8ms OS 物理键态驱动，零 Alt / 组合键冲突）**：
-  - 未唤起时 **双击 `Ctrl`** 立即唤出并聚焦输入框；任意状态下 **双击 `Ctrl` 不松手（一短一长，首拍 `< 300ms`）** 直接进入选择模式（单独长按 `Ctrl` 绝不误触画笔）；
-  - 已激活时 **单击 `Ctrl`（`< 300ms`）** 或点击外部立即隐藏/收起；
-  - `Ctrl+C / V / A / Z / X / Backspace / Space / .`、`Ctrl+Click`、`Ctrl+Alt` 原样放行。
-- **左键短按（单元素拾取）**：底层钩子无损吞掉目标窗口点击，提取精确 UIA 控件、路径、URL、代码工作区、Office/WPS 内容或 SolidWorks 特征。
-- **左键拖拽（蓝线 · CAD 级框选 ↔ 自由圈选自动切换 + 文本框选专项优化）**：
-  - **对角直线拖拽（如左上 → 右下）** → 实时预览**蓝色半透明框选方框**；
-  - **途中弯曲、折返、画圆或不规则轨迹** → 以 **160ms 平滑淡出/绽放动效** 无缝切换为**蓝色自由圈选套索**，蓝线**接触到或围住的全部前景元素**一网打尽；
-  - **斜划文本精准选字**：从文本开头第一个字斜划到结尾最后一个字，优先通过 UIA `TextPattern::RangeFromPoint`（及 Win32 `Edit` / 同容器多行 `Text` 兜底）直接提取首尾字符间的整段文字，生成 **`① 选字 · 开头预览…`** 胶囊；
-  - **前景元素组（严格排除背景）**：框/圈中多个非纯文本前景元素自动打包为 **`① 元素组 (N项)`** 胶囊，自动屏蔽桌面壁纸与大块背景容器，绝不误选背景。
-- **右键拖拽（红线 · 双图涂鸦截图 + 彻底屏蔽右键菜单）**：
-  - `Ctrl` 选择模式下底层钩子同时吞掉 `WM_RBUTTONDOWN` 与 `WM_RBUTTONUP`，彻底杜绝右键菜单弹出；
-  - 始终绘制**红色自由涂鸦**，松手生成 **`① 红线截图`** 胶囊，并自动保存**两张同一时刻的截图**：
-    1. `screenshot_annotated_path`：带红线涂鸦与编号，给视觉模型精准定位关注区域；
-    2. `screenshot_clean_path`：无红线遮挡的原始高清参考图，避免粗线条挡住小字或图标细节。
-
-### 3. Listary 级全盘瞬时搜索（纯文字即搜即得 · 0 匹配自动隐藏）
-在空输入框（无胶囊、非 `/` 命令、单行纯文本）中**从第 1 个字符起**实时触发，若继续输入正常 AI 句子导致 0 匹配则瞬间自动隐藏，绝不打扰正常聊天：
-- **三层混合高速引擎**：
-  - **Layer 0**：自动探测本机运行中的 `voidtools Everything`（零 DLL 原生 `WM_COPYDATA` IPC）；
-  - **Tier 1（~300ms 冷启动就绪）**：基于 `ignore` 遍历开始菜单应用 + 桌面/文档/下载/工作区高频目录；
-  - **Tier 2（后台并发全盘索引）**：原生 Win32 `FSCTL_ENUM_USN_DATA`（1 MiB 缓冲并发扫描所有固定 NTFS 盘符，过滤系统/依赖噪音）+ `FSCTL_READ_USN_JOURNAL` 2 秒增量监听；
-  - 统一融合 Helix **`nucleo-matcher`** 模糊打分、**中文全拼/首字母匹配**（如输入 `wx` 首位命中「微信」）与本地 Frecency 频次加权，18 万+ 全盘索引下平均检索耗时 **< 10 ms**。
-- **键盘无感工作流**：`Tab` / `Shift+Tab`（选中后可用 `↑/↓`）选择结果 → `Enter` 将文件/文件夹/应用插入为**蓝色胶囊**并清空搜索词；`Ctrl+Enter` 或双击通过中完整性 Broker 直接打开；未按 `Tab` 直接 `Enter` 原样发送给 AI。
-
-### 4. SolidWorks 3D 特征拾取 + Zegel-SWE 生态协同
-- 在 SolidWorks 中按住 `Ctrl` 点击即可直接拾取 FeatureManager 特征树节点或 3D 视口实体（三层 COM/UIA 管线：特征树标签匹配 → 数学求逆 `IModelView.Transform` + `Extension.SelectByRay` 射线拾取 → `ISelectionMgr` 预选回读），输出结构化 `[SW-TARGET]` 尺寸、父子特征与 Zegel-SWE 语义选择器（`__current_selection__` / `+z/-z/+x/-x/+y/-y` / `point_mm`）。
-- 提供一键脚本挂载 [`zegel-solidworks-engineering-delivery`](https://github.com/q862877400-ux/zegel-solidworks-engineering-delivery) 工程交付 MCP 生态（544 工具 + 66 机器门禁）：
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File .\scripts\install-solidworks-mcp.ps1 -ConfigureDsh
-  ```
-
-### 5. Office / WPS 原生选择 & Computer Use 四坐标系锚定
-- **Office 2016–2026 / WPS 最新版**：左键在 Word/WPS 中自动切换发光 I-beam 划选文字、在 Excel/WPS 中显示绿色单元格框选、在 PPT 中精确定位形状与幻灯片；右键红线在三件套内仍可随时涂鸦双图截图。支持一键挂载开源 MIT 实时编辑 MCP（`scripts/install-office-mcp.ps1`）。
-- **Computer Use 四坐标系机械锚定**：每个拾取胶囊自动附带 `px`（物理像素）、`dip`（逻辑像素）、`norm1000`（`0~1000` 归一化）与 `win_rel / win_ratio`（窗口相对坐标）以及 UIA 交互能力画像，直喂 DSH / Antigravity / Codex / Claude Code / Windows-MCP。
-- **零隐形点击遮挡**：Win32 `SetWindowRgn` 动态圆角裁剪，收起后原展开区 100% 鼠标穿透。
+> 注：前端通过 `disposedSessions`（4.5 秒隔离 TTL）防止归档/删除尚未落盘时被文件监听回写复现；失败时自动回滚条目。
 
 ---
 
-## 目录结构
+### 2. 5 套视觉皮肤、液态玻璃真实桌面折射与紧凑停靠舞台
+- **5 套高辨识度皮肤**（各配独立浅色 / 深色极性）：`Daylight`、`Liquid Glass`、`Linear`、`Terminal`、`Neumorphism`。
+- **真实桌面折射液态玻璃**：`Liquid Glass` 展开时采集底层真实桌面快照（`BitBlt` + `DwmFlush`），经 SVG `feDisplacementMap` 与 `60fps` 屏幕坐标反向对齐切片渲染真实背景透视；拖拽面板时以节流采样实时刷新背后画面。
+- **全屏透明舞台 & 紧凑三段式把手**：
+  - 支持自由悬浮或**上 / 下 / 左 / 右四边 QQ 式停靠**，实测各边真实任务栏几何避让（防多屏与高 DPI 偏移）；支持**横版悬浮条 / 竖版侧栏**切换及四边拖拽调尺寸。
+  - **三段式药丸把手平时完全隐藏**，仅当鼠标靠近条边顶部附近窄带（或展开交互期间）柔和渐显，展开态鼠标移出或点击外部即自动收起。
+  - 点击「添加工作区」等原生 `#32770` 对话框时，`NativeModalGuard` 自动将悬浮条暂降非置顶并启用穿透，彻底告别弹窗被压底。
 
-```text
-anything-to-prompt/
-├── apps/
-│   └── desktop/                      # Tauri v2 + Rust (Win32 / UIA / NTFS USN / Broker) 桌面端源码
-├── packages/
-│   └── anything-to-prompt/           # 内置 DSH 配套插件 (@local/anything-to-prompt) 源码
-├── scripts/
-│   ├── install-plugin.ps1            # 手动安装/修复 @local/anything-to-prompt 插件
-│   ├── install-office-mcp.ps1        # 一键安装 Office 2016–2026 / WPS 实时编辑 MCP 生态依赖
-│   └── install-solidworks-mcp.ps1    # 一键挂载 SolidWorks (Zegel-SWE) 工程交付 MCP 生态
-├── LICENSE                           # MIT License
-├── README.md                         # 简体中文文档（默认）
-└── README_EN.md                      # English Documentation
-```
+---
+
+### 3. 纯 `Ctrl` 单键闭环 · 蓝红双笔拾取 · 两级胶囊
+- **8ms OS 物理 `Ctrl` 键态机（零快捷键冲突）**：
+  - **双击 `Ctrl`**：立即唤出并聚焦悬浮条；
+  - **双击 `Ctrl` 不松手（首拍 `< 300ms`）**：进入全局拾取模式（单独长按 `Ctrl`、`Ctrl+C/V/A/Z/X`、`Ctrl+Click` 原样放行）；
+  - **单击 `Ctrl` 或点击条外区域**：立即收起。
+- **窗口归属防自抢**：默认 `allowSelfPick = false`，拾取全过程自动跳过 ATP 自身全屏透明舞台，直达底层目标窗口；可开启 `hideBarDuringPick` 拾取时隐身。
+- **左键点选 / 蓝线框圈选 / 斜划选字**：单点拾取 UIA 控件、路径、URL 或 SolidWorks 3D 特征；对角拖拽呈蓝色矩形框选，途中拐弯/画圆 160ms 无缝切换为自由套索圈选；斜划段落通过 `TextPattern::RangeFromPoint` 直接提取选字区间。
+- **右键红线涂鸦双图**：屏蔽系统右键菜单，同步保存「红线标注图 + 无遮挡原图」供多模态视觉模型对照读字。
+- **10 类两级胶囊**：默认紧凑显示 **`分类 #N`**（如 `红线 #1`、`选字 #2`、`控件 #3`、`三维模型 #4`），悬停展开完整定位摘要、截图预览与路径卡，且附带 **4 坐标系锚定**（`px` / `dip` / `norm1000` / `win_ratio`）。
+- **行业生态适配**：内置 SolidWorks 3D 特征树与射线拾取（配套 [`scripts/install-solidworks-mcp.ps1`](./scripts/install-solidworks-mcp.ps1)）及 MS Office 2016–2026 / WPS 单元格/划字专项增强（[`scripts/install-office-mcp.ps1`](./scripts/install-office-mcp.ps1)）。
+
+---
+
+### 4. 低内存常驻与按需全盘瞬时搜索
+- **按需惰性索引**：`search.rs` 启动期**不执行主动全盘扫描**，仅在首次输入检索时按需激活 **Everything IPC → 高频目录 Tier 1 → NTFS USN MFT 增量索引**（结合 `nucleo-matcher` 与中文全拼/首字母匹配）。
+- **WebView2 目录合并**：主悬浮条与拾取遮罩共享单一 `strip-{tier}` WebView2 数据目录，显著压降空载内存与子进程树开销。
 
 ---
 
 ## 快速开始
 
-### 直接下载使用（推荐）
+### 方式一：下载 GitHub Releases 预编译版（推荐）
+前往 [GitHub Releases](https://github.com/Zegel-None/Anything-To-Prompt/releases) 下载最新版本（如 `v0.12.9`）的 **`anything-to-prompt.exe`**：
+1. 绿色单文件便携版，运行后自动镜像部署到 `%LOCALAPPDATA%\AnythingToPrompt\bin\anything-to-prompt.exe`，并为已安装的 DSH / Antigravity / Codex / Claude Code 注册伴随同步插件（也可单独运行 [`scripts/install-plugins.ps1`](./scripts/install-plugins.ps1)）。
+2. 就绪后鼠标光晕会温和呼吸闪烁一次；**双击 `Ctrl`** 即可唤出悬浮条。
 
-前往 GitHub **Releases** 下载最新版本（如 `v0.3.0`）：
-- `anything-to-prompt.exe`（免安装绿色便携版，运行后自动镜像到 `%LOCALAPPDATA%\AnythingToPrompt\bin\` 并为四家注册插件）
-- `Anything-to-Prompt_<version>_x64-setup.exe`（Windows NSIS 安装包）
-- `Anything-to-Prompt_<version>_x64_en-US.msi`（Windows MSI 安装包）
-
-也可执行一键插件安装脚本（自动部署统一依赖 EXE + 注册 DSH / Antigravity / Claude Code / Codex 四家插件并静默启动）：
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\install-plugins.ps1
-```
-
-启动生效后鼠标会柔和地**呼吸亮起 1 秒电光蓝光晕后熄灭**，无右下角托盘打扰；双击 `Ctrl` 唤出输入框，点左下角胶囊顶部右侧 **`⚙`** 即可打开四家统一的插件设置面板。
-
-### 从源码自行构建
-
-1. 环境要求：Windows 11（内置 WebView2）、Node.js >= 20、Rust / Cargo（`x86_64-pc-windows-msvc`）。
-2. 构建命令：
+### 方式二：从源码构建与运行完工门禁
+**环境要求**：Windows 11（含 Edge WebView2 运行时）、Node.js ≥ 20、Rust 工具链（`x86_64-pc-windows-msvc`）。
 
 ```powershell
-# 安装前端依赖（首次）
-npm --prefix .\apps\desktop ci
+# 1. 安装前端依赖
+npm ci
 
-# 构建 Release 便携版与 NSIS/MSI 安装包
-npm --prefix .\apps\desktop run build
+# 2. 编译单文件前端产物 (apps/desktop/src/bar-ui.html)
+npm run build
+
+# 3. 运行每次完工强制门禁 (活文档校验 + 无死链 + TS + 前后端全部单测)
+npm run gate
+
+# 4. 编译 Windows Release 可执行文件
+cargo build --manifest-path .\apps\desktop\src-tauri\Cargo.toml --release
 ```
 
-构建产物位于 `apps/desktop/src-tauri/target/release/anything-to-prompt.exe` 以及 `target/release/bundle/{nsis,msi}/`。
+发布产物位于 `apps/desktop/src-tauri/target/release/anything-to-prompt.exe`。
 
 ---
 
-## 配置文件说明
+## 核心配置说明
 
-配置文件位于 `%APPDATA%\AnythingToPrompt\config.json`（可通过系统托盘菜单「打开配置文件」编辑）：
+配置文件位于 `%APPDATA%\AnythingToPrompt\config.json`（绝大多数参数可直接在悬浮条配置面板调整）：
 
-| 字段 | 默认值 | 说明 |
+| 字段 (`camelCase`) | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `activeHarness` | `"dsh"` | 当前激活的 Harness：`dsh` / `antigravity` / `codex` / `claude_code` |
-| `preferredPort` | `3080` | 优先连接的 DSH 端口 |
-| `dshUrl` | `null` | 自定义 DSH 地址（留空自动探测） |
-| `preferAdmin` | `true` | 启动时优先请求管理员权限（支持全盘 NTFS MFT 枚举与高权限窗口拾取；所有外部 CLI 与 COM 严格通过中完整性 Broker 非提权运行） |
-| `autostart` | `false` | 是否开机自启 |
-| `barWidth` | `760` | 悬浮条默认宽度（`480–1200`，支持左右边缘拖拽调节） |
-| `doubleTapMs` | `400` | 双击 `Ctrl` 判定时间窗（毫秒） |
-| `ctrlHoldMs` | `220` | 长按 `Ctrl` 进入选择模式阈值（毫秒） |
-| `searchRoots` | `[]` | Listary 瞬时搜索额外自定义高优根目录列表 |
-| `captureKeepMessages` | `20` | 截图保留的后续已发送消息条数 |
-| `captureOrphanTtlMinutes` | `60` | 未发送孤儿截图自动清理分钟数 |
-| `excludeFromCapture` | `true` | 常规截屏时隐藏悬浮条自身窗口 |
+| `activeHarness` | `"dsh"` | 当前激活的本机 Harness：`dsh` / `antigravity` / `codex` / `claude_code` |
+| `dockEdge` | `"none"` | 停靠边缘：`none` / `top` / `bottom` / `left` / `right` |
+| `verticalMode` | `false` | 是否启用竖版侧栏形态 |
+| `barWidth` / `sideWidth` / `verticalHeight` | `760` / `420` / `540` | 横版宽度及竖版独立宽高（DIP） |
+| `doubleTapMs` / `ctrlHoldMs` | `400` / `220` | 双击 `Ctrl` 判定时间窗与长按进入拾取阈值（ms） |
+| `allowSelfPick` / `hideBarDuringPick` | `false` / `false` | 是否允许拾取悬浮条自身 / 拾取期间自动隐身悬浮条 |
+| `hideFromScreenCapture` | `false` | 隐私防截屏开关（默认关闭以兼容远程桌面与录屏工具） |
+| `preferAdmin` | `true` | 优先提权运行以支持 NTFS MFT 枚举与高权限窗口拾取（外部 CLI 经 Broker 降权运行） |
+| `showTrayIcon` / `autostart` | `true` / `false` | 是否显示系统托盘图标 / 开机自启 |
 | `outputTarget` | `"dsh"` | 胶囊投递目标：`dsh` / `dsh_and_clipboard` / `clipboard_only` |
-| `appSourceMap` | `{}` | 可执行文件到本地源码目录的自定义映射表 |
+| `searchRoots` | `[]` | 全盘瞬时搜索额外高优目录列表 |
 
 ---
+
+## 文档与工程地图
+
+- [CODEBASE_INDEX.md](./docs/CODEBASE_INDEX.md) — 30 秒按任务定位索引、目录地图、核心数据流与 IPC 契约
+- [HARNESS_SYNC_MATRIX.md](./docs/HARNESS_SYNC_MATRIX.md) — 四大 Harness × 6 列同步策略权威矩阵与一致前端规范
+- [ADR.md](./docs/ADR.md) — 核心架构决策记录（`ADR-001` ~ `ADR-011`）
+- [FIX_HISTORY.md](./docs/FIX_HISTORY.md) — 版本级缺陷根因、修复符号与一键回滚命令
+- [CODEX_INTEGRATION_BOUNDARY.md](./docs/CODEX_INTEGRATION_BOUNDARY.md) — Codex 集成实测能力边界说明
+- [AGENTS.md](./AGENTS.md) — 工程交付、活文档与 Git 协作规范
 
 ## License
 

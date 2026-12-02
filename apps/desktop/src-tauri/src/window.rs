@@ -6,7 +6,7 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 use windows::core::{BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
+    DwmFlush, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
 };
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
@@ -21,10 +21,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow,
-    EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    IsWindowVisible,
+    GetWindowDisplayAffinity, EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindowVisible,
     SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SC_KEYMENU, STYLESTRUCT,
+    WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SC_KEYMENU, STYLESTRUCT,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
     SW_SHOW,
     SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS, WINDOW_DISPLAY_AFFINITY,
@@ -1474,6 +1474,48 @@ pub fn get_hwnd_class_name(hwnd: HWND) -> String {
 
 const BAR_SUBCLASS_ID: usize = 0xD5B0_0001;
 static OVERLAY_HWND_RAW: AtomicU64 = AtomicU64::new(0);
+static NATIVE_MODAL_SUPPRESS_TOPMOST: AtomicBool = AtomicBool::new(false);
+
+pub fn is_native_modal_suppress_topmost() -> bool {
+    NATIVE_MODAL_SUPPRESS_TOPMOST.load(Ordering::Acquire)
+}
+
+pub fn set_native_modal_suppress_topmost(active: bool) {
+    NATIVE_MODAL_SUPPRESS_TOPMOST.store(active, Ordering::Release);
+}
+
+/// Drops Bar (and visible Overlay) out of `HWND_TOPMOST` and turns on `WS_EX_TRANSPARENT`
+/// click-through so Windows `#32770` Explorer dialogs ("选择或新建工作区文件夹" / attachments)
+/// always paint cleanly above ATP instead of having their bottom Confirm/Cancel buttons buried.
+pub fn lower_bar_for_native_modal(bar_win: &WebviewWindow) {
+    set_stage_ignore_cursor(bar_win, true);
+    if let Some(hwnd) = hwnd_of(bar_win) {
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+    unsafe {
+        if let Some(ov_hwnd) = visible_overlay_hwnd() {
+            let _ = SetWindowPos(
+                ov_hwnd,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
 
 unsafe fn visible_overlay_hwnd() -> Option<HWND> {
     let raw = OVERLAY_HWND_RAW.load(Ordering::Acquire);
@@ -1488,10 +1530,12 @@ unsafe fn visible_overlay_hwnd() -> Option<HWND> {
     }
 }
 
-/// Returns `overlay_hwnd` while Selection Overlay is visible so Bar always sits strictly
-/// underneath the click-through Overlay (allowing blue highlight boxes & tooltips to draw ON TOP
-/// of Bar's own elements!), otherwise returns `HWND_TOPMOST`.
+/// Returns `HWND_NOTOPMOST` while a native Win32 modal picker is active, `overlay_hwnd` while
+/// Selection Overlay is visible so Bar stays underneath highlights, otherwise `HWND_TOPMOST`.
 unsafe fn bar_z_insert_after() -> HWND {
+    if is_native_modal_suppress_topmost() {
+        return HWND_NOTOPMOST;
+    }
     visible_overlay_hwnd().unwrap_or(HWND_TOPMOST)
 }
 
@@ -1572,8 +1616,12 @@ unsafe extern "system" fn bar_borderless_subclass_proc(
         WM_SYSCOMMAND if (wparam.0 & 0xFFF0) == (SC_KEYMENU as usize) => LRESULT(0),
         WM_WINDOWPOSCHANGING => {
             if lparam.0 != 0 {
-                if let Some(ov_hwnd) = visible_overlay_hwnd() {
-                    let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                if is_native_modal_suppress_topmost() {
+                    if (wp.flags.0 & SWP_NOZORDER.0) == 0 && wp.hwndInsertAfter != HWND_NOTOPMOST {
+                        wp.hwndInsertAfter = HWND_NOTOPMOST;
+                    }
+                } else if let Some(ov_hwnd) = visible_overlay_hwnd() {
                     if (wp.flags.0 & SWP_NOZORDER.0) == 0 && wp.hwndInsertAfter != ov_hwnd {
                         wp.hwndInsertAfter = ov_hwnd;
                     }
@@ -1977,6 +2025,123 @@ pub fn query_stage_monitor_metrics(bar_win: &WebviewWindow) -> MonitorMetricsDip
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopBackdropPayload {
+    pub data_url: String,
+    pub stage_width_dip: i32,
+    pub stage_height_dip: i32,
+}
+
+#[inline]
+fn needs_temporary_capture_exclusion(current_affinity: u32) -> bool {
+    current_affinity != WDA_EXCLUDEFROMCAPTURE.0
+}
+
+struct TemporaryExcludeFromCaptureGuard {
+    hwnd: HWND,
+    prev_affinity: WINDOW_DISPLAY_AFFINITY,
+}
+
+impl Drop for TemporaryExcludeFromCaptureGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SetWindowDisplayAffinity(self.hwnd, self.prev_affinity);
+        }
+    }
+}
+
+/// Captures the live desktop behind the full-stage Bar window (temporarily applying
+/// `WDA_EXCLUDEFROMCAPTURE` when `hide_from_screen_capture` is `false` so the Bar never captures
+/// itself into `--atp-backdrop-url`, while preserving screen-share visibility right afterwards),
+/// downscales to <=1280px wide, and encodes as compact JPEG data URL for true screen-aligned
+/// Liquid Glass refraction & blur inside the transparent WebView2 stage.
+pub fn capture_stage_desktop_backdrop(
+    bar_win: &WebviewWindow,
+) -> Result<DesktopBackdropPayload, String> {
+    let hwnd = hwnd_of(bar_win);
+    let scale = hwnd.map(dpi_scale_for_hwnd).unwrap_or(1.0).max(0.5);
+    let (left, top, phys_w, phys_h) = if let Some(h) = hwnd {
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(h, &mut rc).is_ok() }
+            && rc.right > rc.left
+            && rc.bottom > rc.top
+        {
+            (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
+        } else {
+            let mon = query_cursor_monitor_geometry(Some(h));
+            (
+                mon.monitor_left,
+                mon.monitor_top,
+                (mon.monitor_right - mon.monitor_left).max(640),
+                (mon.monitor_bottom - mon.monitor_top).max(480),
+            )
+        }
+    } else {
+        let mon = query_cursor_monitor_geometry(None);
+        (
+            mon.monitor_left,
+            mon.monitor_top,
+            (mon.monitor_right - mon.monitor_left).max(640),
+            (mon.monitor_bottom - mon.monitor_top).max(480),
+        )
+    };
+
+    let stage_width_dip = ((phys_w as f64) / scale).round().max(640.0) as i32;
+    let stage_height_dip = ((phys_h as f64) / scale).round().max(480.0) as i32;
+
+    // When `hide_from_screen_capture` is `false` (default so OBS/GameViewer/remote desktop can see ATP),
+    // the full-stage Bar HWND has `WDA_NONE`. Temporarily apply `WDA_EXCLUDEFROMCAPTURE` ONLY for the
+    // BitBlt desktop capture window and flush two DWM composition frames so desktop pixels underneath
+    // are clean without any visible flicker on the user's physical display.
+    let capture_exclusion_guard = hwnd.and_then(|h| unsafe {
+        let mut cur_aff: u32 = WDA_NONE.0;
+        let _ = GetWindowDisplayAffinity(h, &mut cur_aff);
+        if needs_temporary_capture_exclusion(cur_aff)
+            && SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE).is_ok()
+        {
+            if DwmFlush().is_err() || DwmFlush().is_err() {
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+            Some(TemporaryExcludeFromCaptureGuard {
+                hwnd: h,
+                prev_affinity: WINDOW_DISPLAY_AFFINITY(cur_aff),
+            })
+        } else {
+            None
+        }
+    });
+
+    let raw = crate::captures::capture_screen_rect_rgba(left, top, phys_w, phys_h)
+        .map_err(|e| format!("桌面背景截图失败: {e}"))?;
+    drop(capture_exclusion_guard);
+
+    let dyn_img = image::DynamicImage::ImageRgba8(raw.image);
+    let max_w = 1280u32;
+    let resized = if dyn_img.width() > max_w {
+        let target_h = ((dyn_img.height() as f64) * (max_w as f64) / (dyn_img.width() as f64))
+            .round()
+            .max(1.0) as u32;
+        dyn_img.resize(max_w, target_h, image::imageops::FilterType::Triangle)
+    } else {
+        dyn_img
+    };
+
+    let rgb = resized.to_rgb8();
+    let mut jpeg_buf: Vec<u8> = Vec::with_capacity(48 * 1024);
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_buf, 74);
+    enc.encode_image(&rgb)
+        .map_err(|e| format!("桌面背景 JPEG 编码失败: {e}"))?;
+
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_buf);
+    Ok(DesktopBackdropPayload {
+        data_url: format!("data:image/jpeg;base64,{b64}"),
+        stage_width_dip,
+        stage_height_dip,
+    })
+}
+
 static BAR_LIFECYCLE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Synchronous, zero-race lifecycle bridge into `bar-ui.html`.
@@ -2000,6 +2165,9 @@ pub fn push_bar_lifecycle(bar_win: &WebviewWindow, action: &str, payload: serde_
 /// Re-asserts `HWND_TOPMOST` on the full-stage Bar window without stealing foreground focus
 /// (prevents topmost apps like `mstsc.exe` / Rail windows from burying a pinned Bar).
 pub fn raise_bar_topmost_noactivate(bar_win: &WebviewWindow) {
+    if is_native_modal_suppress_topmost() {
+        return;
+    }
     let Some(hwnd) = hwnd_of(bar_win) else {
         return;
     };
@@ -2019,6 +2187,9 @@ pub fn raise_bar_topmost_noactivate(bar_win: &WebviewWindow) {
 }
 
 pub fn focus_bar_window_foreground(bar_win: &WebviewWindow) {
+    if is_native_modal_suppress_topmost() {
+        return;
+    }
     let Some(hwnd) = hwnd_of(bar_win) else {
         return;
     };
@@ -2066,6 +2237,14 @@ pub fn start_stage_hit_poller(app: AppHandle) {
                 let Some(hwnd) = hwnd_of(&bar_win) else {
                     continue;
                 };
+                if is_native_modal_suppress_topmost() {
+                    if !STAGE_IGNORING_CURSOR.load(Ordering::Acquire) {
+                        set_stage_ignore_cursor(&bar_win, true);
+                    }
+                    leave_tracker.reset();
+                    was_inside = false;
+                    continue;
+                }
                 let mut pt = POINT::default();
                 if unsafe { GetCursorPos(&mut pt).is_err() } {
                     continue;
@@ -2878,6 +3057,9 @@ pub fn focus_hwnd_without_sendinput(hwnd: HWND) {
 static LOGGED_FIRST_ACTIVATE: AtomicBool = AtomicBool::new(false);
 
 pub fn activate_and_focus_bar(bar_win: &WebviewWindow) {
+    if is_native_modal_suppress_topmost() {
+        return;
+    }
     let Some(hwnd) = hwnd_of(bar_win) else {
         return;
     };
@@ -3554,5 +3736,21 @@ mod tests {
             tracker.step(true, false, 1650, STAGE_CURSOR_LEAVE_CONFIRM_MS),
             StageLeaveEvent::CursorEntered
         );
+    }
+
+    #[test]
+    fn temporary_capture_exclusion_only_toggles_when_not_already_excluded() {
+        assert!(needs_temporary_capture_exclusion(WDA_NONE.0));
+        assert!(!needs_temporary_capture_exclusion(WDA_EXCLUDEFROMCAPTURE.0));
+    }
+
+    #[test]
+    fn native_modal_suppress_topmost_toggles_cleanly() {
+        set_native_modal_suppress_topmost(false);
+        assert!(!is_native_modal_suppress_topmost());
+        set_native_modal_suppress_topmost(true);
+        assert!(is_native_modal_suppress_topmost());
+        set_native_modal_suppress_topmost(false);
+        assert!(!is_native_modal_suppress_topmost());
     }
 }

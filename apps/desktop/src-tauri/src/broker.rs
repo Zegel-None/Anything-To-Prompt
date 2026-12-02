@@ -68,6 +68,8 @@ pub enum BrokerRequest {
         project_id: Option<String>,
         session_id: Option<String>,
         #[serde(default)]
+        session_title: Option<String>,
+        #[serde(default)]
         permission_mode: Option<String>,
         #[serde(default)]
         model: Option<String>,
@@ -81,8 +83,6 @@ pub enum BrokerRequest {
         fast_speed: Option<bool>,
         #[serde(default)]
         plan_mode: Option<bool>,
-        #[serde(default)]
-        sandbox_enabled: Option<bool>,
         #[serde(default)]
         chrome_enabled: Option<bool>,
         #[serde(default)]
@@ -352,6 +352,7 @@ foreach ($w in $sh.Windows()) {{
             cwd,
             project_id,
             session_id,
+            session_title,
             permission_mode,
             model,
             effort,
@@ -359,7 +360,6 @@ foreach ($w in $sh.Windows()) {{
             execution_mode,
             fast_speed,
             plan_mode,
-            sandbox_enabled,
             chrome_enabled,
             enabled_plugins,
             attachments,
@@ -378,6 +378,7 @@ foreach ($w in $sh.Windows()) {{
                             cwd,
                             project_id,
                             session_id,
+                            session_title,
                             permission_mode,
                             model,
                             effort,
@@ -385,7 +386,6 @@ foreach ($w in $sh.Windows()) {{
                             execution_mode,
                             fast_speed,
                             plan_mode,
-                            sandbox_enabled,
                             chrome_enabled,
                             enabled_plugins,
                             attachments,

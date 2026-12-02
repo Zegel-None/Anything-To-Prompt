@@ -1,17 +1,15 @@
 mod catalog;
 pub mod dsh_api;
-pub mod env;
 mod executors;
 mod focus;
-pub mod remote;
+pub mod local_options;
 mod transcript;
 
 pub use catalog::*;
 pub use dsh_api::*;
-pub use env::*;
 pub use executors::*;
 pub use focus::*;
-pub use remote::*;
+pub use local_options::*;
 pub use transcript::*;
 
 use crate::broker::{BrokerClient, BrokerRequest};
@@ -110,6 +108,8 @@ pub struct ExternalConversation {
     pub source: String,
     pub cwd: String,
     pub rollout_path: Option<String>,
+    #[serde(default)]
+    pub empty: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,6 +246,8 @@ pub struct HarnessSessionState {
 }
 
 static LAST_CODEX_WRITEBACK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_ANTIGRAVITY_WRITEBACK_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 pub fn mark_codex_writeback_now() {
     let ms = std::time::SystemTime::now()
@@ -257,6 +259,18 @@ pub fn mark_codex_writeback_now() {
 
 pub fn last_codex_writeback_ms() -> u64 {
     LAST_CODEX_WRITEBACK_MS.load(Ordering::Acquire)
+}
+
+pub fn mark_antigravity_writeback_now() {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    LAST_ANTIGRAVITY_WRITEBACK_MS.store(ms, Ordering::Release);
+}
+
+pub fn last_antigravity_writeback_ms() -> u64 {
+    LAST_ANTIGRAVITY_WRITEBACK_MS.load(Ordering::Acquire)
 }
 
 static ACTIVE_TURN_PIDS: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
@@ -497,8 +511,7 @@ fn read_claude_code_config_display() -> (String, String, String) {
     let mut effort_raw = String::new();
     let mut perm_raw = String::new();
 
-    let profile = env::profile_for("claude_code");
-    if let Some(claude_dir) = env::resolve_claude_home(Some(&profile)) {
+    if let Some(claude_dir) = resolve_claude_home() {
         for file_name in ["settings.local.json", "settings.json"] {
             let path = claude_dir.join(file_name);
             let Ok(text) = fs::read_to_string(&path) else {
@@ -640,14 +653,6 @@ pub(super) fn parse_codex_config_toml_top_level(text: &str) -> CodexConfigValues
     out
 }
 
-pub(super) fn read_codex_config_values(home: &Path) -> CodexConfigValues {
-    let cfg = home.join(".codex").join("config.toml");
-    let Ok(text) = fs::read_to_string(cfg) else {
-        return CodexConfigValues::default();
-    };
-    parse_codex_config_toml_top_level(&text)
-}
-
 pub(super) fn parse_codex_service_tier_fast(raw: Option<&str>) -> Option<bool> {
     let s = raw?.trim().to_ascii_lowercase();
     if s.is_empty() {
@@ -785,9 +790,8 @@ pub(super) fn read_codex_models_from_cache_in_dir(
 }
 
 fn read_codex_config_display() -> (String, String, String) {
-    let profile = env::profile_for("codex");
-    let cfg = env::resolve_codex_home(Some(&profile))
-        .map(|d| remote::read_codex_config_values_in_dir(&d))
+    let cfg = resolve_codex_home()
+        .map(|d| read_codex_config_values_in_dir(&d))
         .unwrap_or_default();
     let model_raw = cfg.model.unwrap_or_default();
     let effort_raw = cfg.effort.unwrap_or_default();
@@ -822,8 +826,7 @@ fn read_codex_config_display() -> (String, String, String) {
 
 fn read_codex_enabled_plugins() -> Vec<HarnessOptionItem> {
     let mut out = Vec::new();
-    let profile = env::profile_for("codex");
-    let Some(codex_dir) = env::resolve_codex_home(Some(&profile)) else {
+    let Some(codex_dir) = resolve_codex_home() else {
         return out;
     };
     let path = codex_dir.join("config.toml");
@@ -874,29 +877,23 @@ fn read_codex_enabled_plugins() -> Vec<HarnessOptionItem> {
     out
 }
 
-/// Maps an Antigravity model family + chosen reasoning effort onto the exact model ID
-/// advertised by `agy models` (e.g. `gemini-4-neon-high` + `low` -> `gemini-4-neon-low`).
+/// Maps an Antigravity model family (base or suffixed) + chosen reasoning effort onto the exact
+/// concrete model ID advertised by `agy models` / `ConversationService`.
 pub fn resolve_antigravity_model_for_effort(model_id: &str, effort: Option<&str>) -> String {
     let m = model_id.trim();
     if m.is_empty() {
         return String::new();
     }
-    let Some(eff_raw) = effort.map(|s| s.trim().to_ascii_lowercase()) else {
-        return m.to_string();
-    };
-    if eff_raw.is_empty() {
-        return m.to_string();
+    let lower = m.to_ascii_lowercase();
+    if lower.starts_with("gemini-pro-orchestrator") || lower.starts_with("gpt-oss-") {
+        return lower;
     }
-    // Fixed-tier / orchestrator models keep their canonical IDs
-    if m.starts_with("gemini-pro-orchestrator") || m.starts_with("gpt-oss-") {
-        return m.to_string();
-    }
-    let base = m
+    let base = lower
         .strip_suffix("-xhigh")
-        .or_else(|| m.strip_suffix("-high"))
-        .or_else(|| m.strip_suffix("-medium"))
-        .or_else(|| m.strip_suffix("-low"))
-        .unwrap_or(m);
+        .or_else(|| lower.strip_suffix("-high"))
+        .or_else(|| lower.strip_suffix("-medium"))
+        .or_else(|| lower.strip_suffix("-low"))
+        .unwrap_or(&lower);
     let supports_xhigh = base == "gemini-4-neon" || base == "gemini-4-hydrogen";
     let supports_tier_suffix = matches!(
         base,
@@ -911,81 +908,46 @@ pub fn resolve_antigravity_model_for_effort(model_id: &str, effort: Option<&str>
     if !supports_tier_suffix {
         return m.to_string();
     }
-    let mapped_suffix = match eff_raw.as_str() {
-        "low" => "low",
-        "medium" => "medium",
-        "high" => "high",
-        "xhigh" | "max" => {
+    let eff_raw = effort
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let mapped_suffix = match eff_raw.as_deref() {
+        Some("low") => "low",
+        Some("medium") => "medium",
+        Some("high") => "high",
+        Some("xhigh") | Some("max") => {
             if supports_xhigh {
                 "xhigh"
             } else {
                 "high"
             }
         }
-        _ => return m.to_string(),
+        Some(_) => return m.to_string(),
+        None => {
+            if matches!(base, "gemini-4-neon" | "gemini-4-hydrogen") {
+                "high"
+            } else {
+                "medium"
+            }
+        }
     };
     format!("{base}-{mapped_suffix}")
 }
 
 pub fn load_harness_composer_options(kind: HarnessKind) -> HarnessComposerOptions {
     match kind {
-        HarnessKind::Antigravity => {
-            let profile = env::profile_for("antigravity");
-            remote::load_antigravity_options_dynamic(&profile)
-        }
+        HarnessKind::Antigravity => load_antigravity_options_local(),
         HarnessKind::Codex => {
-            let profile = env::profile_for("codex");
-            let mode = profile.effective_mode();
-            let badge = remote::profile_mode_badge(&profile);
-            let local_exe = profile
-                .binary_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .filter(|p| p.is_file())
-                .or_else(resolve_codex_exe);
-
-            // Remote Docker/WSL/SSH: live-probe `codex app-server` first
-            if matches!(mode, "docker" | "wsl" | "ssh") {
-                if let Some(opts) = remote::probe_codex_options_via_app_server(&profile, None) {
-                    return opts;
-                }
-            }
-
-            let codex_dir_opt = env::resolve_codex_home(Some(&profile));
+            let local_exe = resolve_codex_exe();
+            let codex_dir_opt = resolve_codex_home();
             let has_local_dir = codex_dir_opt.as_ref().is_some_and(|d| d.is_dir());
-
-            if matches!(mode, "docker" | "wsl" | "ssh") && !has_local_dir {
-                return HarnessComposerOptions {
-                    harness: "codex".to_string(),
-                    models: Vec::new(),
-                    efforts: remote::codex_standard_efforts(),
-                    modes: remote::codex_standard_modes(),
-                    plugins: Vec::new(),
-                    actions: vec![
-                        HarnessOptionItem { id: "/plan".into(), label: "计划模式".into(), desc: "开启只读计划模式".into() },
-                        HarnessOptionItem { id: "/goal".into(), label: "目标".into(), desc: "设置要持续追求的目标".into() },
-                    ],
-                    default_model: String::new(),
-                    default_effort: "high".to_string(),
-                    default_mode: "danger-full-access".to_string(),
-                    model_meta: HashMap::new(),
-                    connected: false,
-                    source_note: format!(
-                        "未能连上远程 Codex ({})，请检查容器/WSL/SSH 内 codex 命令",
-                        badge.unwrap_or_else(|| mode.to_string())
-                    ),
-                };
-            }
 
             let cfg_text = codex_dir_opt
                 .as_deref()
                 .and_then(|d| fs::read_to_string(d.join("config.toml")).ok())
                 .unwrap_or_default();
             let cfg = parse_codex_config_toml_top_level(&cfg_text);
-            let (active_provider_opt, provider_names) =
-                remote::parse_codex_providers_from_toml(&cfg_text);
+            let (active_provider_opt, provider_names) = parse_codex_providers_from_toml(&cfg_text);
             let provider_id = active_provider_opt.unwrap_or_else(|| "openai".to_string());
             let provider_name = provider_names
                 .get(&provider_id)
@@ -1006,10 +968,7 @@ pub fn load_harness_composer_options(kind: HarnessKind) -> HarnessComposerOption
             // If local `models_cache.json` is absent but `codex` CLI is available, live-probe app-server
             if models.is_empty() {
                 if let Some(ref exe) = local_exe {
-                    if let Some(opts) = remote::probe_codex_options_via_app_server(
-                        &profile,
-                        Some(&exe.to_string_lossy()),
-                    ) {
+                    if let Some(opts) = probe_codex_options_via_app_server(exe) {
                         return opts;
                     }
                 }
@@ -1074,19 +1033,16 @@ pub fn load_harness_composer_options(kind: HarnessKind) -> HarnessComposerOption
                 .unwrap_or_else(|| "danger-full-access".to_string());
 
             let source_note = if !connected {
-                "未检测到本机 Codex；可在「连接/环境」指定自定义 CODEX_HOME 或 Docker/WSL/SSH".to_string()
+                "未检测到本机 Codex 安装".to_string()
             } else {
-                match badge {
-                    Some(b) => format!("已读取 Codex ({b}) · 支持实时双向写回"),
-                    None => "已读取 Codex 配置 · 支持实时双向写回".to_string(),
-                }
+                "已读取本机 Codex 配置 · 支持实时双向写回".to_string()
             };
 
             HarnessComposerOptions {
                 harness: "codex".to_string(),
                 models,
-                efforts: remote::codex_standard_efforts(),
-                modes: remote::codex_standard_modes(),
+                efforts: codex_standard_efforts(),
+                modes: codex_standard_modes(),
                 plugins: read_codex_enabled_plugins(),
                 actions: vec![
                     HarnessOptionItem { id: "/plan".into(), label: "计划模式".into(), desc: "开启只读计划模式".into() },
@@ -1100,10 +1056,7 @@ pub fn load_harness_composer_options(kind: HarnessKind) -> HarnessComposerOption
                 source_note,
             }
         }
-        HarnessKind::ClaudeCode => {
-            let profile = env::profile_for("claude_code");
-            remote::load_claude_code_options_dynamic(&profile)
-        }
+        HarnessKind::ClaudeCode => load_claude_code_options_dynamic(),
         HarnessKind::Dsh => dsh_api::load_dsh_composer_options(None),
     }
 }
@@ -1113,36 +1066,10 @@ pub fn list_harness_availability(
     custom_acp: &[crate::config::CustomAcpHarness],
     target_window_label: Option<&str>,
 ) -> Vec<HarnessAvailability> {
-    let dsh_profile = env::profile_for("dsh");
-    let agy_profile = env::profile_for("antigravity");
-    let codex_profile = env::profile_for("codex");
-    let claude_profile = env::profile_for("claude_code");
-
     let dsh_live = dsh_connected || dsh_api::resolve_live_dsh_launch_url(None).is_some();
-    let agy = agy_profile
-        .binary_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(resolve_agy_exe);
-    let codex = codex_profile
-        .binary_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(resolve_codex_exe);
-    let claude = claude_profile
-        .binary_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(resolve_claude_exe);
+    let agy = resolve_agy_exe();
+    let codex = resolve_codex_exe();
+    let claude = resolve_claude_exe();
 
     let agy_running = find_main_window_for_exe("antigravity.exe").is_some()
         || is_process_name_running("antigravity.exe");
@@ -1150,30 +1077,46 @@ pub fn list_harness_availability(
     let claude_running = find_main_window_for_exe("claude.exe").is_some();
     let (codex_model, codex_effort, codex_access) = read_codex_config_display();
     let (claude_model, claude_effort, claude_access) = read_claude_code_config_display();
-
-    let agy_remote = remote::is_profile_remotely_configured(&agy_profile);
-    let codex_remote = remote::is_profile_remotely_configured(&codex_profile);
-    let claude_remote = remote::is_profile_remotely_configured(&claude_profile);
-
-    let dsh_badge = remote::profile_mode_badge(&dsh_profile);
-    let agy_badge = remote::profile_mode_badge(&agy_profile);
-    let codex_badge = remote::profile_mode_badge(&codex_profile);
-    let claude_badge = remote::profile_mode_badge(&claude_profile);
+    let (agy_m_opt, agy_e_opt, agy_mode_opt) = local_options::read_antigravity_cli_defaults();
+    let agy_model_label = match agy_m_opt.as_deref() {
+        Some("gemini-4-neon") => "Gemini 4 Neon".to_string(),
+        Some("gemini-4-carbon") => "Gemini 4 Carbon".to_string(),
+        Some("gemini-4-hydrogen") => "Gemini 4 Hydrogen".to_string(),
+        Some("claude-opus-5-5") => "Claude Opus 5.5".to_string(),
+        Some("claude-sonnet-5-5") => "Claude Sonnet 5.5".to_string(),
+        Some(other) => other.to_string(),
+        None => "Gemini 4 Neon".to_string(),
+    };
+    let agy_effort_label = match agy_e_opt.as_deref() {
+        Some("xhigh") => "XHigh".to_string(),
+        Some("high") => "High".to_string(),
+        Some("medium") => "Medium".to_string(),
+        Some("low") => "Low".to_string(),
+        Some(other) => other.to_string(),
+        None => "High".to_string(),
+    };
+    let agy_access_label = match agy_mode_opt.as_deref() {
+        Some("turbo") => "Turbo".to_string(),
+        Some("auto") => "Auto".to_string(),
+        Some("accept-edits") => "Accept Edits".to_string(),
+        Some("plan") => "Plan".to_string(),
+        Some("default") => "Default".to_string(),
+        Some(other) => other.to_string(),
+        None => "Turbo".to_string(),
+    };
 
     let mut list = vec![
         HarnessAvailability {
             id: "dsh".to_string(),
             label: "DeepSeek Harness".to_string(),
             subtitle: if dsh_live {
-                dsh_badge
-                    .map(|b| format!("已连接 · {b}"))
-                    .unwrap_or_else(|| "实时 HTTP RPC 双向同步".to_string())
+                "实时 HTTP RPC 双向同步".to_string()
             } else {
-                "未连接 DSH 服务（可启动 dsh web 或配置远程地址）".to_string()
+                "未连接本机 DSH 服务（可先启动 dsh web）".to_string()
             },
             available: dsh_live,
             running: dsh_live,
-            exe_path: dsh_profile.endpoint_url.clone(),
+            exe_path: None,
             sync_note: "实时双向同步主程序".to_string(),
             model_label: String::new(),
             effort_label: String::new(),
@@ -1188,21 +1131,14 @@ pub fn list_harness_availability(
         HarnessAvailability {
             id: "antigravity".to_string(),
             label: "Antigravity".to_string(),
-            subtitle: agy_badge
-                .unwrap_or_else(|| "CLI / ACP 原生同步".to_string()),
-            available: agy_remote
-                || agy.is_some()
-                || resolve_antigravity_desktop_exe().is_some(),
-            running: agy_running || agy_remote,
+            subtitle: "CLI / ACP 原生同步".to_string(),
+            available: agy.is_some() || resolve_antigravity_desktop_exe().is_some(),
+            running: agy_running,
             exe_path: agy.map(|p| p.to_string_lossy().to_string()),
-            sync_note: if agy_remote {
-                "远程 ACP / HTTP 实时执行".to_string()
-            } else {
-                "发消息时同步模型与权限".to_string()
-            },
-            model_label: "Antigravity".to_string(),
-            effort_label: "High".to_string(),
-            access_label: "Turbo".to_string(),
+            sync_note: "实时同步工作区、对话与配置".to_string(),
+            model_label: agy_model_label,
+            effort_label: agy_effort_label,
+            access_label: agy_access_label,
             provider_kind: "native".to_string(),
             accent: "#4285f4".to_string(),
             badge: "AG".to_string(),
@@ -1213,10 +1149,9 @@ pub fn list_harness_availability(
         HarnessAvailability {
             id: "codex".to_string(),
             label: "Codex".to_string(),
-            subtitle: codex_badge
-                .unwrap_or_else(|| "app-server 双向同步".to_string()),
-            available: codex_remote || codex.is_some(),
-            running: codex_running || codex_remote,
+            subtitle: "app-server 双向同步".to_string(),
+            available: codex.is_some(),
+            running: codex_running,
             exe_path: codex.map(|p| p.to_string_lossy().to_string()),
             sync_note: "通过 app-server 实时写回配置与对话".to_string(),
             model_label: codex_model,
@@ -1232,10 +1167,9 @@ pub fn list_harness_availability(
         HarnessAvailability {
             id: "claude_code".to_string(),
             label: "Claude Code".to_string(),
-            subtitle: claude_badge
-                .unwrap_or_else(|| "CLI 流式 & settings.json 同步".to_string()),
-            available: claude_remote || claude.is_some(),
-            running: claude_running || claude_remote,
+            subtitle: "CLI 流式 & settings.json 同步".to_string(),
+            available: claude.is_some(),
+            running: claude_running,
             exe_path: claude.map(|p| p.to_string_lossy().to_string()),
             sync_note: "实时同步 settings.json 并在对话生效".to_string(),
             model_label: claude_model,
@@ -1286,9 +1220,18 @@ pub(crate) fn clean_windows_path(raw: &str) -> String {
     if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
         return rest.to_string();
     }
-    if let Some(rest) = trimmed.strip_prefix("file:///") {
-        let decoded = rest.replace("%20", " ").replace('/', r"\");
-        return decoded;
+    if trimmed.starts_with("file:///") {
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            if let Ok(path_buf) = parsed.to_file_path() {
+                return path_buf.to_string_lossy().to_string();
+            }
+        }
+        let rest = trimmed.trim_start_matches("file:///");
+        return rest
+            .replace("%3A", ":")
+            .replace("%3a", ":")
+            .replace("%20", " ")
+            .replace('/', r"\");
     }
     trimmed.to_string()
 }
@@ -1563,12 +1506,16 @@ mod tests {
     fn resolves_antigravity_model_variants_and_codex_turn_params_and_claude_stats() {
         // 1. Antigravity model + effort resolution against live `agy models` IDs
         assert_eq!(
-            resolve_antigravity_model_for_effort("gemini-4-neon-high", Some("low")),
+            resolve_antigravity_model_for_effort("gemini-4-neon", Some("low")),
             "gemini-4-neon-low"
         );
         assert_eq!(
             resolve_antigravity_model_for_effort("gemini-4-neon-high", Some("xhigh")),
             "gemini-4-neon-xhigh"
+        );
+        assert_eq!(
+            resolve_antigravity_model_for_effort("gemini-4-neon", None),
+            "gemini-4-neon-high"
         );
         assert_eq!(
             resolve_antigravity_model_for_effort("claude-opus-5-5-medium", Some("max")),
@@ -1651,24 +1598,32 @@ mod tests {
 
     #[test]
     fn parses_per_session_model_effort_and_permission_across_harnesses() {
-        // 1. Antigravity model/effort + permission_preset parser
+        // 1. Antigravity canonical base model/effort + permission_preset + plan_execute parser
         assert_eq!(
             parse_antigravity_model_and_effort("claude-opus-5-5-high"),
-            (Some("claude-opus-5-5-medium".to_string()), Some("high".to_string()))
+            (Some("claude-opus-5-5".to_string()), Some("high".to_string()))
         );
         assert_eq!(
             parse_antigravity_model_and_effort("gemini-4-neon-xhigh"),
-            (Some("gemini-4-neon-high".to_string()), Some("xhigh".to_string()))
+            (Some("gemini-4-neon".to_string()), Some("xhigh".to_string()))
+        );
+        assert_eq!(
+            parse_antigravity_model_and_effort("gemini-4-neon"),
+            (Some("gemini-4-neon".to_string()), None)
         );
         assert_eq!(
             parse_antigravity_permission_preset(
-                r#"title:"Debug" permission_preset:AGENT_PERMISSION_PRESET_TURBO"#
+                r#"title:"Debug" permission_preset:AGENT_PERMISSION_PRESET_TURBO plan_execute:true"#
             ),
             Some("turbo".to_string())
         );
         assert_eq!(
             parse_antigravity_permission_preset("permission_preset:AGENT_PERMISSION_PRESET_AUTO"),
             Some("auto".to_string())
+        );
+        assert_eq!(
+            parse_antigravity_plan_execute("permission_preset:AGENT_PERMISSION_PRESET_TURBO plan_execute:true"),
+            Some(true)
         );
         let ag_tail = concat!(
             r#"{"type":"USER_INPUT","content":"hi"}"#,
@@ -1679,6 +1634,20 @@ mod tests {
         assert_eq!(
             parse_antigravity_latest_model_from_transcript(ag_tail),
             Some("gemini-4-carbon-high".to_string())
+        );
+        assert_eq!(
+            parse_antigravity_state_last_model(
+                "agent_onboarding_completed: AGENT_ONBOARDING_STATE_COMPLETED\nlast_selected_agent_model:  MODEL_PLACEHOLDER_M537\n"
+            ),
+            (Some("gemini-pro-orchestrator-neon".to_string()), None)
+        );
+        assert_eq!(
+            parse_antigravity_state_last_model("last_selected_agent_model: MODEL_PLACEHOLDER_M532"),
+            (Some("gemini-4-neon".to_string()), Some("high".to_string()))
+        );
+        assert_eq!(
+            parse_antigravity_state_last_model("last_selected_agent_model: MODEL_PLACEHOLDER_M402"),
+            (Some("claude-opus-5-5".to_string()), Some("high".to_string()))
         );
 
         // 2. Codex turn_context + live SQLite precedence parser

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-bar-capture-desktop-backdrop"
+description = "Enables the bar_capture_desktop_backdrop command without any pre-configured scope."
+commands.allow = ["bar_capture_desktop_backdrop"]
+
+[[permission]]
+identifier = "deny-bar-capture-desktop-backdrop"
+description = "Denies the bar_capture_desktop_backdrop command without any pre-configured scope."
+commands.deny = ["bar_capture_desktop_backdrop"]

@@ -14,7 +14,6 @@ import {
   ArrowLeftToLine,
   ArrowRightToLine,
   ArrowUpToLine,
-  GripHorizontal,
   LocateFixed,
   Move,
   MoveHorizontal,
@@ -41,6 +40,7 @@ import {
   computeVerticalHeightResize,
   computeWidthResize,
   detectFloatingSnapCandidate,
+  isPointerInTopHandleProximity,
   isPointInUnionWithMargin,
   shouldSuppressRehoverAfterRetract,
 } from "../dockStateLogic";
@@ -141,6 +141,8 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   const [handleHovered, setHandleHovered] = useState(false);
   const [retractCountdown, setRetractCountdown] = useState(false);
   const [dragHandleHovered, setDragHandleHovered] = useState(false);
+  const [handleProximityVisible, setHandleProximityVisible] = useState(false);
+  const [dragHandleFocused, setDragHandleFocused] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [snapPreviewEdge, setSnapPreviewEdge] = useState<DockEdge | null>(null);
   const [isResizing, setIsResizing] = useState<
@@ -151,6 +153,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   const windowRef = useRef<HTMLDivElement>(null);
   const hoverTimerRef = useRef<number | undefined>(undefined);
   const leaveTimerRef = useRef<number | undefined>(undefined);
+  const handleHideTimerRef = useRef<number | undefined>(undefined);
   const marginWatchCleanupRef = useRef<(() => void) | null>(null);
   const pointerInsideWindowRef = useRef<boolean>(false);
   const prevEdgeRef = useRef<DockEdge>(edge);
@@ -199,6 +202,21 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     }
   }, []);
 
+  const cancelHandleHideTimer = useCallback(() => {
+    if (handleHideTimerRef.current !== undefined) {
+      window.clearTimeout(handleHideTimerRef.current);
+      handleHideTimerRef.current = undefined;
+    }
+  }, []);
+
+  const scheduleHandleHide = useCallback(() => {
+    cancelHandleHideTimer();
+    handleHideTimerRef.current = window.setTimeout(() => {
+      handleHideTimerRef.current = undefined;
+      setHandleProximityVisible(false);
+    }, 150);
+  }, [cancelHandleHideTimer]);
+
   const clearTimers = useCallback(() => {
     if (hoverTimerRef.current !== undefined) {
       window.clearTimeout(hoverTimerRef.current);
@@ -208,9 +226,10 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
       window.clearTimeout(leaveTimerRef.current);
       leaveTimerRef.current = undefined;
     }
+    cancelHandleHideTimer();
     stopMarginWatch();
     setRetractCountdown(false);
-  }, [stopMarginWatch]);
+  }, [cancelHandleHideTimer, stopMarginWatch]);
 
   useEffect(() => clearTimers, [clearTimers]);
 
@@ -241,6 +260,9 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     if (prevExpandedRef.current && !expanded) {
       lastRetractAtRef.current = performance.now();
       pointerInsideWindowRef.current = false;
+      setHandleProximityVisible(false);
+      setDragHandleHovered(false);
+      setDragHandleFocused(false);
       clearTimers();
     }
     prevExpandedRef.current = expanded;
@@ -399,7 +421,25 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     onWindowEnter?.();
   };
 
+  const handleWindowMouseMove = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (!expanded) return;
+    const winEl = windowRef.current;
+    if (!winEl) return;
+    const inBand = isPointerInTopHandleProximity(
+      e.clientX,
+      e.clientY,
+      winEl.getBoundingClientRect(),
+    );
+    if (inBand) {
+      cancelHandleHideTimer();
+      setHandleProximityVisible(true);
+    } else if (!dragHandleHovered) {
+      scheduleHandleHide();
+    }
+  };
+
   const handleWindowLeave = (e: ReactMouseEvent<HTMLDivElement>) => {
+    scheduleHandleHide();
     if (edge === "floating" || !expanded || pinned || busy) return;
     pointerInsideWindowRef.current = false;
     const union = measureExpandedUnionRect();
@@ -835,14 +875,14 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     expandedTransform = "translate3d(-50%, -50%, 0) scale(1)";
     collapsedTransform = `translate3d(-50%, calc(-50% + ${motion.summonTranslateYPx}px), 0) scale(${motion.summonScaleFrom})`;
   } else if (edge === "top") {
-    // Reserve >=44px top clearance so the widened 36px 3-section handle stays 100% inside the viewport
+    // Reserve >=28px top clearance so the slim 22px 3-section handle strip stays 100% inside the viewport
     anchorStyle = {
       left: `calc(50% + ${centerShiftX + offX}px)`,
-      top: `${taskbarTop + Math.max(gap, 44)}px`,
+      top: `${taskbarTop + Math.max(gap, 28)}px`,
       width: `min(${widthPx}px, calc(100% - 32px))`,
     };
     expandedTransform = "translate3d(-50%, 0, 0) scale(1)";
-    collapsedTransform = "translate3d(-50%, calc(-100% - 54px), 0) scale(0.985)";
+    collapsedTransform = "translate3d(-50%, calc(-100% - 36px), 0) scale(0.985)";
   } else if (edge === "bottom") {
     anchorStyle = {
       left: `calc(50% + ${centerShiftX + offX}px)`,
@@ -1132,6 +1172,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
         ref={windowRef}
         data-atp-hit="window"
         onMouseEnter={handleWindowEnter}
+        onMouseMove={handleWindowMouseMove}
         onMouseLeave={handleWindowLeave}
         onPointerDownCapture={() => onLockOpen?.()}
         onPointerDown={onWindowShellPointerDown}
@@ -1141,29 +1182,47 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
         style={windowMotionStyle}
         className="group/win absolute z-40"
       >
-        {/* Always-Visible Widened 3-Section Top Handle Bar (Requirement B: Left=Orientation, Center=Drag, Right=Recenter) */}
+        {/* Proximity-Reveal 3-Section Top Handle Bar (Left=Orientation, Center=Drag, Right=Recenter) */}
         <div
           data-atp-hit="drag-handle"
           data-testid="drag-handle-strip"
           onMouseEnter={() => {
+            cancelHandleHideTimer();
             setDragHandleHovered(true);
+            setHandleProximityVisible(true);
             handleWindowEnter();
           }}
-          onMouseLeave={() => setDragHandleHovered(false)}
-            className="absolute inset-x-0 -top-8 z-50 flex h-8 items-end justify-center pb-1"
+          onMouseLeave={() => {
+            setDragHandleHovered(false);
+            scheduleHandleHide();
+          }}
+          onFocusCapture={() => setDragHandleFocused(true)}
+          onBlurCapture={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDragHandleFocused(false);
+            }
+          }}
+          className="absolute left-1/2 -top-[22px] z-50 flex h-[22px] w-[min(148px,70%)] -translate-x-1/2 items-end justify-center pb-[3px]"
         >
           <div
             data-testid="drag-handle-bar"
-              className={`flex h-7 w-auto max-w-[min(320px,92%)] items-stretch overflow-hidden border px-0.5 backdrop-blur-xl transition-colors ${
-                scheme === "linear" ? "rounded-md" : "rounded-full"
-              } ${
+            className={`flex h-4 w-auto max-w-[min(180px,92%)] items-stretch overflow-hidden border px-0.5 backdrop-blur-xl transition-[opacity,transform,background-color,border-color,color] duration-150 ease-out ${
+              isDragging ||
+              dragHandleHovered ||
+              handleProximityVisible ||
+              dragHandleFocused
+                ? "pointer-events-auto translate-y-0 scale-100 opacity-100"
+                : "pointer-events-none translate-y-1 scale-[0.97] opacity-0"
+            } ${
+              scheme === "linear" ? "rounded-[4px]" : "rounded-full"
+            } ${
               isLight
                 ? scheme === "liquid"
-                  ? "border-black/12 bg-white/84 text-[#1E293B] shadow-[0_6px_18px_-6px_rgba(15,23,42,0.16)]"
-                  : "border-black/12 bg-white/94 text-[#1E293B] shadow-[0_6px_18px_-6px_rgba(15,23,42,0.14)]"
+                  ? "border-black/10 bg-white/80 text-[#1E293B] shadow-[0_3px_10px_-4px_rgba(15,23,42,0.16)]"
+                  : "border-black/12 bg-white/92 text-[#1E293B] shadow-[0_3px_10px_-4px_rgba(15,23,42,0.14)]"
                 : scheme === "liquid"
-                  ? "border-white/18 bg-[#121723]/82 text-[#E2E8F0] shadow-[0_8px_22px_-6px_rgba(0,0,0,0.52)]"
-                  : "border-white/16 bg-[#131722]/94 text-[#E2E8F0] shadow-[0_8px_22px_-6px_rgba(0,0,0,0.5)]"
+                  ? "border-white/15 bg-[#121723]/76 text-[#E2E8F0] shadow-[0_4px_14px_-4px_rgba(0,0,0,0.48)]"
+                  : "border-white/14 bg-[#131722]/90 text-[#E2E8F0] shadow-[0_4px_14px_-4px_rgba(0,0,0,0.46)]"
             }`}
           >
             {/* Left Section: Toggle Horizontal <-> Vertical Orientation (button, never starts drag) */}
@@ -1187,25 +1246,25 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
                   ? "切换为竖版侧栏"
                   : "切换为横版悬浮条"
               }
-                className={`flex h-full shrink-0 items-center justify-center rounded-full transition-colors disabled:opacity-40 ${
-                  orientation === "vertical" ? "w-7" : "w-8"
-                } ${
+              className={`flex h-full w-7 shrink-0 items-center justify-center transition-colors disabled:opacity-40 ${
+                scheme === "linear" ? "rounded-l-[3px]" : "rounded-l-full"
+              } ${
                 isLight
                   ? "hover:bg-black/[0.06] active:bg-black/[0.10]"
                   : "hover:bg-white/[0.10] active:bg-white/[0.16]"
               }`}
             >
               {orientation === "horizontal" ? (
-                <PanelRight className="size-4 opacity-85" />
+                <PanelRight className="size-[11px] stroke-[1.9] opacity-80" />
               ) : (
-                <PanelBottom className="size-4 opacity-85" />
+                <PanelBottom className="size-[11px] stroke-[1.9] opacity-80" />
               )}
             </button>
 
             <div
               aria-hidden="true"
-              className={`my-1.5 w-px shrink-0 ${
-                isLight ? "bg-black/12" : "bg-white/14"
+              className={`my-[3px] w-px shrink-0 ${
+                isLight ? "bg-black/10" : "bg-white/14"
               }`}
             />
 
@@ -1216,9 +1275,9 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
               onPointerDown={onDragPointerDown}
               title={dragHandleAriaLabel}
               aria-label={dragHandleAriaLabel}
-                className={`flex h-full w-16 shrink-0 items-center justify-center transition-colors ${
-                  isDragging ? "cursor-grabbing" : "cursor-grab"
-                } ${
+              className={`flex h-full w-14 shrink-0 items-center justify-center transition-colors ${
+                isDragging ? "cursor-grabbing" : "cursor-grab"
+              } ${
                 isLight
                   ? "hover:bg-black/[0.04]"
                   : "hover:bg-white/[0.06]"
@@ -1226,60 +1285,65 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
             >
               {snapPreviewEdge === "top" ? (
                 <ArrowUpToLine
-                  className="size-4 animate-bounce"
+                  className="size-3 animate-bounce"
                   style={{ color: tokens.accentColor }}
                 />
               ) : snapPreviewEdge === "bottom" ? (
                 <ArrowDownToLine
-                  className="size-4 animate-bounce"
+                  className="size-3 animate-bounce"
                   style={{ color: tokens.accentColor }}
                 />
               ) : snapPreviewEdge === "left" ? (
                 <ArrowLeftToLine
-                  className="size-4 animate-pulse"
+                  className="size-3 animate-pulse"
                   style={{ color: tokens.accentColor }}
                 />
               ) : snapPreviewEdge === "right" ? (
                 <ArrowRightToLine
-                  className="size-4 animate-pulse"
+                  className="size-3 animate-pulse"
                   style={{ color: tokens.accentColor }}
                 />
               ) : isDragging ? (
                 isFloating ? (
                   <Move
-                    className="size-4 scale-110 transition-transform"
+                    className="size-3 scale-105 transition-transform"
                     style={{ color: tokens.accentColor }}
                   />
                 ) : isHorizontalEdge ? (
                   <MoveHorizontal
-                    className="size-4 scale-110 transition-transform"
+                    className="size-3 scale-105 transition-transform"
                     style={{ color: tokens.accentColor }}
                   />
                 ) : (
                   <MoveVertical
-                    className="size-4 scale-110 transition-transform"
+                    className="size-3 scale-105 transition-transform"
                     style={{ color: tokens.accentColor }}
                   />
                 )
               ) : dragHandleHovered ? (
                 isFloating ? (
-                  <Move className="size-4 opacity-85 transition-transform duration-150" />
+                  <Move className="size-3 opacity-85 transition-transform duration-150" />
                 ) : isHorizontalEdge ? (
-                  <MoveHorizontal className="size-4 opacity-85 transition-transform duration-150" />
+                  <MoveHorizontal className="size-3 opacity-85 transition-transform duration-150" />
                 ) : (
-                  <MoveVertical className="size-4 opacity-85 transition-transform duration-150" />
+                  <MoveVertical className="size-3 opacity-85 transition-transform duration-150" />
                 )
               ) : (
-                <GripHorizontal className="size-4 opacity-70" />
+                <span
+                  aria-hidden="true"
+                  className={`h-[2.5px] w-6 rounded-full transition-all duration-150 ${
+                    isLight ? "bg-[#1E293B]/38" : "bg-white/42"
+                  }`}
+                />
               )}
             </div>
 
             <div
               aria-hidden="true"
-                className={`my-1 w-px shrink-0 ${
-                  isLight ? "bg-black/12" : "bg-white/14"
-                }`}
-              />
+              className={`my-[3px] w-px shrink-0 ${
+                isLight ? "bg-black/10" : "bg-white/14"
+              }`}
+            />
 
             {/* Right Section: Recenter to Screen Center (icon-only button, never starts drag) */}
             <button
@@ -1294,16 +1358,16 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
               aria-label="回到屏幕正中"
               title="一键回到屏幕正中"
               style={isOffCenter ? { color: tokens.accentColor } : undefined}
-                className={`flex h-full shrink-0 items-center justify-center rounded-full transition-colors ${
-                  orientation === "vertical" ? "w-7" : "w-8"
-                } ${
+              className={`flex h-full w-7 shrink-0 items-center justify-center transition-colors ${
+                scheme === "linear" ? "rounded-r-[3px]" : "rounded-r-full"
+              } ${
                 isLight
                   ? "hover:bg-black/[0.06] active:bg-black/[0.10]"
                   : "hover:bg-white/[0.10] active:bg-white/[0.16]"
               }`}
             >
               <LocateFixed
-                className={`size-4 ${isOffCenter ? "opacity-100" : "opacity-75"}`}
+                className={`size-[11px] stroke-[1.9] ${isOffCenter ? "opacity-100" : "opacity-75"}`}
               />
             </button>
           </div>

@@ -92,8 +92,7 @@ pub fn parse_antigravity_transcript_lines(raw: &str) -> Vec<ExternalChatMessage>
 }
 
 pub(super) fn load_antigravity_transcript(session_id: &str) -> Vec<ExternalChatMessage> {
-    let profile = env::profile_for("antigravity");
-    let Some(gemini_dir) = env::resolve_antigravity_gemini_dir(Some(&profile)) else {
+    let Some(gemini_dir) = resolve_antigravity_gemini_dir() else {
         return Vec::new();
     };
     let candidates = [
@@ -176,8 +175,7 @@ pub fn parse_codex_rollout_lines(raw: &str) -> Vec<ExternalChatMessage> {
 }
 
 pub(super) fn load_codex_transcript(session_id: &str) -> Vec<ExternalChatMessage> {
-    let profile = env::profile_for("codex");
-    let Some(codex_dir) = env::resolve_codex_home(Some(&profile)) else {
+    let Some(codex_dir) = resolve_codex_home() else {
         return Vec::new();
     };
     let db_path = codex_dir.join("state_5.sqlite");
@@ -276,16 +274,7 @@ pub fn parse_claude_code_transcript_lines(raw: &str) -> Vec<ExternalChatMessage>
 }
 
 pub(super) fn load_claude_code_transcript(session_id: &str) -> Vec<ExternalChatMessage> {
-    let profile = env::profile_for("claude_code");
-    let claude_dir_opt = env::resolve_claude_home(Some(&profile));
-    if matches!(profile.effective_mode(), "docker" | "wsl" | "ssh")
-        && !claude_dir_opt
-            .as_ref()
-            .is_some_and(|d| d.join("projects").is_dir())
-    {
-        return remote::load_claude_remote_transcript(&profile, session_id);
-    }
-    let Some(claude_dir) = claude_dir_opt else {
+    let Some(claude_dir) = resolve_claude_home() else {
         return Vec::new();
     };
     let projects_root = claude_dir.join("projects");
@@ -410,8 +399,7 @@ pub fn load_session_stats(kind: HarnessKind, session_id: &str) -> HarnessSession
     }
     match kind {
         HarnessKind::ClaudeCode => {
-            let profile = env::profile_for("claude_code");
-            if let Some(claude_dir) = env::resolve_claude_home(Some(&profile)) {
+            if let Some(claude_dir) = resolve_claude_home() {
                 let projects_root = claude_dir.join("projects");
                 let target_name = format!("{sid}.jsonl");
                 if let Ok(proj_dirs) = fs::read_dir(&projects_root) {
@@ -428,8 +416,7 @@ pub fn load_session_stats(kind: HarnessKind, session_id: &str) -> HarnessSession
             empty("claude_code", "未找到该 Claude Code 会话的本地 JSONL 用量日志。")
         }
         HarnessKind::Codex => {
-            let profile = env::profile_for("codex");
-            if let Some(codex_dir) = env::resolve_codex_home(Some(&profile)) {
+            if let Some(codex_dir) = resolve_codex_home() {
                 let db_path = codex_dir.join("state_5.sqlite");
                 if let Some(conn) = open_sqlite_readonly(&db_path) {
                 if let Ok((tokens, provider)) = conn.query_row(
@@ -509,7 +496,7 @@ pub fn parse_antigravity_model_and_effort(raw_model: &str) -> (Option<String>, O
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("gemini-pro-orchestrator") {
-        return (Some(trimmed.to_string()), None);
+        return (Some(lower), None);
     }
     if lower.starts_with("gpt-oss-") {
         let effort = if lower.ends_with("-low") {
@@ -534,18 +521,76 @@ pub fn parse_antigravity_model_and_effort(raw_model: &str) -> (Option<String>, O
         (lower.as_str(), None)
     };
 
-    // Map family base to canonical option ID used in harnesses/antigravity/ui.js
-    let canonical = match base {
-        "gemini-4-neon" => "gemini-4-neon-high".to_string(),
-        "gemini-4-carbon" => "gemini-4-carbon-medium".to_string(),
-        "gemini-4-argon" => "gemini-4-argon-medium".to_string(),
-        "gemini-4-hydrogen" => "gemini-4-hydrogen-medium".to_string(),
-        "gemini-3.8-flash" => "gemini-3.8-flash-medium".to_string(),
-        "claude-opus-5-5" => "claude-opus-5-5-medium".to_string(),
-        "claude-sonnet-5-5" => "claude-sonnet-5-5-medium".to_string(),
-        _ => trimmed.to_string(),
+    (Some(base.to_string()), effort)
+}
+
+pub fn map_antigravity_model_placeholder(raw: &str) -> (Option<String>, Option<String>) {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    match upper.as_str() {
+        "MODEL_PLACEHOLDER_M532" => (Some("gemini-4-neon".to_string()), Some("high".to_string())),
+        "MODEL_PLACEHOLDER_M533" => (Some("gemini-4-neon".to_string()), Some("medium".to_string())),
+        "MODEL_PLACEHOLDER_M534" => (Some("gemini-4-neon".to_string()), Some("low".to_string())),
+        "MODEL_PLACEHOLDER_M535" => (Some("gemini-4-neon".to_string()), Some("xhigh".to_string())),
+        "MODEL_PLACEHOLDER_M427" => (Some("gemini-4-carbon".to_string()), Some("high".to_string())),
+        "MODEL_PLACEHOLDER_M437" => (Some("gemini-4-carbon".to_string()), Some("medium".to_string())),
+        "MODEL_PLACEHOLDER_M438" => (Some("gemini-4-carbon".to_string()), Some("low".to_string())),
+        "MODEL_PLACEHOLDER_M525" | "MODEL_PLACEHOLDER_M530" => {
+            (Some("gemini-4-hydrogen".to_string()), Some("high".to_string()))
+        }
+        "MODEL_PLACEHOLDER_M526" => {
+            (Some("gemini-4-hydrogen".to_string()), Some("medium".to_string()))
+        }
+        "MODEL_PLACEHOLDER_M527" => (Some("gemini-4-hydrogen".to_string()), Some("low".to_string())),
+        "MODEL_PLACEHOLDER_M528" | "MODEL_PLACEHOLDER_M531" => {
+            (Some("gemini-4-hydrogen".to_string()), Some("xhigh".to_string()))
+        }
+        "MODEL_PLACEHOLDER_M537" => (Some("gemini-pro-orchestrator-neon".to_string()), None),
+        "MODEL_PLACEHOLDER_M667" => (Some("gemini-pro-orchestrator".to_string()), None),
+        "MODEL_PLACEHOLDER_M681" => (Some("gemini-pro-orchestrator-argon".to_string()), None),
+        "MODEL_PLACEHOLDER_M400" => (Some("claude-opus-5-5".to_string()), Some("low".to_string())),
+        "MODEL_PLACEHOLDER_M401" => (Some("claude-opus-5-5".to_string()), Some("medium".to_string())),
+        "MODEL_PLACEHOLDER_M402" => (Some("claude-opus-5-5".to_string()), Some("high".to_string())),
+        "MODEL_PLACEHOLDER_M403" => (Some("claude-sonnet-5-5".to_string()), Some("low".to_string())),
+        "MODEL_PLACEHOLDER_M404" => {
+            (Some("claude-sonnet-5-5".to_string()), Some("medium".to_string()))
+        }
+        "MODEL_PLACEHOLDER_M405" => (Some("claude-sonnet-5-5".to_string()), Some("high".to_string())),
+        _ if upper.starts_with("MODEL_PLACEHOLDER_") => (None, None),
+        _ => parse_antigravity_model_and_effort(trimmed),
+    }
+}
+
+pub fn parse_antigravity_state_last_model(pbtxt: &str) -> (Option<String>, Option<String>) {
+    let Some(pos) = pbtxt.find("last_selected_agent_model:") else {
+        return (None, None);
     };
-    (Some(canonical), effort)
+    let rest = pbtxt[pos + "last_selected_agent_model:".len()..].trim_start();
+    let rest = rest.strip_prefix('"').unwrap_or(rest);
+    let token: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if token.is_empty() {
+        return (None, None);
+    }
+    map_antigravity_model_placeholder(&token)
+}
+
+pub(crate) fn read_antigravity_desktop_selected_model() -> (Option<String>, Option<String>) {
+    let Some(gemini_dir) = resolve_antigravity_gemini_dir() else {
+        return (None, None);
+    };
+    let state_path = gemini_dir
+        .join("antigravity")
+        .join("antigravity_state.pbtxt");
+    let Ok(pbtxt) = fs::read_to_string(&state_path) else {
+        return (None, None);
+    };
+    parse_antigravity_state_last_model(&pbtxt)
 }
 
 pub fn parse_antigravity_permission_preset(pbtxt: &str) -> Option<String> {
@@ -563,10 +608,22 @@ pub fn parse_antigravity_permission_preset(pbtxt: &str) -> Option<String> {
         Some("turbo".to_string())
     } else if upper.contains("AUTO") {
         Some("auto".to_string())
+    } else if upper.contains("ACCEPT_EDIT") {
+        Some("accept-edits".to_string())
     } else if upper.contains("REVIEW") || upper.contains("PLAN") {
-        Some("request-review".to_string())
+        Some("plan".to_string())
     } else if upper.contains("DEFAULT") || upper.contains("ASK") {
         Some("default".to_string())
+    } else {
+        None
+    }
+}
+
+pub fn parse_antigravity_plan_execute(pbtxt: &str) -> Option<bool> {
+    if pbtxt.contains("plan_execute:true") || pbtxt.contains("plan_execute: true") {
+        Some(true)
+    } else if pbtxt.contains("plan_execute:false") || pbtxt.contains("plan_execute: false") {
+        Some(false)
     } else {
         None
     }
@@ -852,17 +909,13 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
     if kind == HarnessKind::Dsh {
         return dsh_api::load_dsh_session_state(None, sid);
     }
-    if sid.is_empty() && kind != HarnessKind::Codex {
-        return out;
-    }
 
     match kind {
         HarnessKind::Codex => {
-            let profile = env::profile_for("codex");
-            let Some(codex_dir) = env::resolve_codex_home(Some(&profile)) else {
+            let Some(codex_dir) = resolve_codex_home() else {
                 return out;
             };
-            let cfg = remote::read_codex_config_values_in_dir(&codex_dir);
+            let cfg = read_codex_config_values_in_dir(&codex_dir);
             let mut db_model = None;
             let mut db_effort = None;
             let mut db_approval = None;
@@ -935,29 +988,30 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
             out.plan_mode = plan_mode;
             if out.model.is_some() || out.effort.is_some() || out.mode.is_some() {
                 out.source_note = if sid.is_empty() {
-                    "已与 Codex config.toml 实时双向同步".to_string()
+                    "Codex 新对话参数写回 config.toml；工作区由 Codex 客户端管理".to_string()
                 } else {
-                    "已与 Codex 当前对话及配置实时双向同步".to_string()
+                    "已有 Codex 对话：桌面→ATP 单向同步（模型/等级/授权只读）；切「+ 新建对话」可写默认".to_string()
                 };
             }
         }
         HarnessKind::ClaudeCode => {
-            let profile = env::profile_for("claude_code");
-            let Some(claude_dir) = env::resolve_claude_home(Some(&profile)) else {
+            let Some(claude_dir) = resolve_claude_home() else {
                 return out;
             };
-            let projects_root = claude_dir.join("projects");
-            let target_name = format!("{sid}.jsonl");
-            if let Ok(proj_dirs) = fs::read_dir(&projects_root) {
-                for proj in proj_dirs.flatten() {
-                    let candidate = proj.path().join(&target_name);
-                    if candidate.is_file() {
-                        if let Some(raw_tail) = read_file_tail_utf8(&candidate, 131_072) {
-                            let (model, mode) = parse_claude_session_state_from_jsonl(&raw_tail);
-                            out.model = model;
-                            out.mode = mode;
+            if !sid.is_empty() {
+                let projects_root = claude_dir.join("projects");
+                let target_name = format!("{sid}.jsonl");
+                if let Ok(proj_dirs) = fs::read_dir(&projects_root) {
+                    for proj in proj_dirs.flatten() {
+                        let candidate = proj.path().join(&target_name);
+                        if candidate.is_file() {
+                            if let Some(raw_tail) = read_file_tail_utf8(&candidate, 131_072) {
+                                let (model, mode) = parse_claude_session_state_from_jsonl(&raw_tail);
+                                out.model = model;
+                                out.mode = mode;
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
             }
@@ -1001,44 +1055,73 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
         }
         HarnessKind::Antigravity => {
             out.read_only_in_desktop = false;
-            let profile = env::profile_for("antigravity");
-            if let Some(gemini_dir) = env::resolve_antigravity_gemini_dir(Some(&profile)) {
-                let anno_path = gemini_dir
-                    .join("antigravity")
-                    .join("annotations")
-                    .join(format!("{sid}.pbtxt"));
-                if let Ok(pbtxt) = fs::read_to_string(&anno_path) {
-                    out.mode = parse_antigravity_permission_preset(&pbtxt);
+            let is_cli_session = !sid.is_empty() && super::is_antigravity_cli_conversation(sid);
+            if !is_cli_session {
+                let (desk_model, desk_effort) = read_antigravity_desktop_selected_model();
+                if desk_model.is_some() {
+                    out.model = desk_model;
+                    out.effort = desk_effort;
                 }
-                let transcript_candidates = [
-                    gemini_dir
+            }
+            if !sid.is_empty() {
+                if let Some(gemini_dir) = resolve_antigravity_gemini_dir() {
+                    let anno_path = gemini_dir
                         .join("antigravity")
-                        .join("brain")
-                        .join(sid)
-                        .join(".system_generated")
-                        .join("logs")
-                        .join("transcript.jsonl"),
-                    gemini_dir
-                        .join("antigravity-cli")
-                        .join("brain")
-                        .join(sid)
-                        .join(".system_generated")
-                        .join("logs")
-                        .join("transcript.jsonl"),
-                ];
-                for tp in transcript_candidates {
-                    if let Some(raw_tail) = read_file_tail_utf8(&tp, 131_072) {
-                        if let Some(raw_model) = parse_antigravity_latest_model_from_transcript(&raw_tail) {
-                            let (canon_model, eff) = parse_antigravity_model_and_effort(&raw_model);
-                            out.model = canon_model;
-                            out.effort = eff;
-                            break;
+                        .join("annotations")
+                        .join(format!("{sid}.pbtxt"));
+                    if let Ok(pbtxt) = fs::read_to_string(&anno_path) {
+                        out.mode = parse_antigravity_permission_preset(&pbtxt);
+                        out.plan_mode = parse_antigravity_plan_execute(&pbtxt);
+                    }
+                    if out.model.is_none() {
+                        let transcript_candidates = [
+                            gemini_dir
+                                .join("antigravity")
+                                .join("brain")
+                                .join(sid)
+                                .join(".system_generated")
+                                .join("logs")
+                                .join("transcript.jsonl"),
+                            gemini_dir
+                                .join("antigravity-cli")
+                                .join("brain")
+                                .join(sid)
+                                .join(".system_generated")
+                                .join("logs")
+                                .join("transcript.jsonl"),
+                        ];
+                        for tp in transcript_candidates {
+                            if let Some(raw_tail) = read_file_tail_utf8(&tp, 131_072) {
+                                if let Some(raw_model) =
+                                    parse_antigravity_latest_model_from_transcript(&raw_tail)
+                                {
+                                    let (canon_model, eff) =
+                                        parse_antigravity_model_and_effort(&raw_model);
+                                    out.model = canon_model;
+                                    out.effort = eff;
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
             }
-            out.source_note =
-                "已同步 Antigravity 当前对话（通过官方 agy acp 实时生效）".to_string();
+            let (cfg_model, cfg_effort, cfg_mode) = super::local_options::read_antigravity_cli_defaults();
+            if out.model.is_none() {
+                out.model = cfg_model;
+                if out.effort.is_none() {
+                    out.effort = cfg_effort;
+                }
+            }
+            if out.mode.is_none() {
+                out.mode = cfg_mode;
+            }
+            out.source_note = if is_cli_session || sid.is_empty() {
+                "Antigravity 新对话与工作区支持配置写入（CLI / ConversationService）".to_string()
+            } else {
+                "已有 Antigravity 对话：桌面→ATP 实时单向同步（模型/等级/授权只读）；切「+ 新建对话」可写默认"
+                    .to_string()
+            };
         }
         HarnessKind::Dsh => {}
     }
@@ -1054,6 +1137,7 @@ pub struct MediumTurnParams {
     pub cwd: Option<String>,
     pub project_id: Option<String>,
     pub session_id: Option<String>,
+    pub session_title: Option<String>,
     pub permission_mode: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -1061,7 +1145,6 @@ pub struct MediumTurnParams {
     pub execution_mode: Option<String>,
     pub fast_speed: Option<bool>,
     pub plan_mode: Option<bool>,
-    pub sandbox_enabled: Option<bool>,
     pub chrome_enabled: Option<bool>,
     pub enabled_plugins: Vec<String>,
     pub attachments: Vec<TurnAttachment>,

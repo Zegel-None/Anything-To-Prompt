@@ -46,11 +46,11 @@ pub fn execute_harness_turn_in_medium(params: MediumTurnParams) {
                 params.cwd.as_deref(),
                 params.project_id.as_deref(),
                 params.session_id.as_deref(),
+                params.session_title.as_deref(),
                 params.model.as_deref(),
                 params.effort.as_deref(),
                 params.execution_mode.as_deref(),
                 params.plan_mode,
-                params.sandbox_enabled,
                 &params.attachments,
                 &params.prompt,
                 &mut pipe_writer,
@@ -109,7 +109,9 @@ pub fn execute_harness_turn_in_medium(params: MediumTurnParams) {
 
 pub(super) fn try_run_antigravity_via_desktop_sidecar(
     turn_id: &str,
+    project_id: Option<&str>,
     session_id: Option<&str>,
+    session_title: Option<&str>,
     model: Option<&str>,
     prompt: &str,
     pipe_writer: &mut impl Write,
@@ -145,16 +147,22 @@ pub(super) fn try_run_antigravity_via_desktop_sidecar(
         crate::harness_sync::AntigravitySidecarRequest {
             action: "send_message".to_string(),
             conversation_id: Some(sid.replace('\0', "")),
+            project_id: project_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             prompt: Some(clean_prompt),
             title: Some("Anything-to-Prompt".to_string()),
             model: None,
         }
     } else {
+        let resolved_title = session_title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
         crate::harness_sync::AntigravitySidecarRequest {
             action: "new_conversation".to_string(),
             conversation_id: None,
+            project_id: project_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
             prompt: Some(clean_prompt),
-            title: None,
+            title: resolved_title,
             model: model
                 .map(|s| s.trim().replace('\0', ""))
                 .filter(|s| !s.is_empty()),
@@ -413,11 +421,11 @@ pub(super) fn run_antigravity_turn_in_medium(
     cwd: Option<&str>,
     project_id: Option<&str>,
     session_id: Option<&str>,
+    session_title: Option<&str>,
     model: Option<&str>,
     effort: Option<&str>,
     execution_mode: Option<&str>,
     plan_mode: Option<bool>,
-    sandbox_enabled: Option<bool>,
     attachments: &[TurnAttachment],
     prompt: &str,
     pipe_writer: &mut impl Write,
@@ -441,59 +449,13 @@ pub(super) fn run_antigravity_turn_in_medium(
     } else {
         execution_mode
     };
-    let profile = env::profile_for("antigravity");
-    let eff_mode = profile.effective_mode();
-    let is_remote = matches!(eff_mode, "docker" | "wsl" | "ssh");
-
-    if is_remote {
-        let mapped_cwd = env::map_host_cwd_to_remote(cwd, &profile);
-        match env::build_transport_command(
-            "antigravity",
-            &profile,
-            exe,
-            "agy",
-            &["acp".to_string()],
-            cwd,
-        ) {
-            Ok((program, full_args, _, _)) => {
-                crate::acp::run_acp_turn_in_medium(
-                    turn_id,
-                    "antigravity",
-                    &program,
-                    &full_args,
-                    mapped_cwd.as_deref(),
-                    session_id,
-                    resolved_model.as_deref(),
-                    effort,
-                    effective_mode,
-                    attachments,
-                    prompt,
-                    pipe_writer,
-                    true,
-                );
-            }
-            Err(err) => {
-                emit_stream_event(
-                    pipe_writer,
-                    &HarnessStreamEvent {
-                        turn_id: turn_id.to_string(),
-                        harness: "antigravity".to_string(),
-                        kind: "error".to_string(),
-                        session_id: None,
-                        text: None,
-                        tool_name: None,
-                        error: Some(err),
-                    },
-                );
-            }
-        }
-        return;
-    }
 
     if !is_cli_target
         && try_run_antigravity_via_desktop_sidecar(
             turn_id,
+            project_id,
             session_id,
+            session_title,
             resolved_model.as_deref(),
             &full_prompt,
             pipe_writer,
@@ -513,7 +475,7 @@ pub(super) fn run_antigravity_turn_in_medium(
                 session_id: None,
                 text: None,
                 tool_name: None,
-                error: Some("未找到 Antigravity CLI (agy.exe)，请确认已安装或在「连接/环境」中配置 Docker/WSL/SSH".to_string()),
+                error: Some("未找到本机 Antigravity CLI (agy.exe)，请确认已安装".to_string()),
             },
         );
         return;
@@ -545,7 +507,6 @@ pub(super) fn run_antigravity_turn_in_medium(
     if let Some(e) = effort.map(|s| s.trim()).filter(|s| !s.is_empty()) {
         cmd.args(["--effort", e]);
     }
-    let mut added_sandbox = false;
     if plan_mode == Some(true) {
         cmd.args(["--mode", "plan"]);
     } else if let Some(mode) = execution_mode.map(|s| s.trim()).filter(|s| !s.is_empty()) {
@@ -560,19 +521,11 @@ pub(super) fn run_antigravity_turn_in_medium(
             "default" | "accept-edits" => {
                 cmd.args(["--mode", "accept-edits"]);
             }
-            "request-review" => {
-                cmd.arg("--sandbox");
-                added_sandbox = true;
-                cmd.args(["--mode", "plan"]);
-            }
-            "plan" => {
+            "request-review" | "plan" => {
                 cmd.args(["--mode", "plan"]);
             }
             _ => {}
         }
-    }
-    if sandbox_enabled == Some(true) && !added_sandbox {
-        cmd.arg("--sandbox");
     }
     for att in attachments {
         if att.kind == "folder" && !att.path.trim().is_empty() && Path::new(att.path.trim()).is_dir() {
@@ -1039,39 +992,15 @@ pub fn sync_codex_prefs_via_app_server(
         return Ok(());
     }
 
-    let profile = env::profile_for("codex");
-    let local_exe = profile
-        .binary_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-        .or_else(|| resolve_codex_exe().map(|p| p.to_string_lossy().to_string()))
-        .unwrap_or_default();
-
-    let (program, full_args, local_cwd, env_overrides) = env::build_transport_command(
-        "codex",
-        &profile,
-        &local_exe,
-        "codex",
-        &["app-server".to_string()],
-        None,
-    )?;
+    let local_exe = resolve_codex_exe()
+        .ok_or_else(|| "未检测到本机 Codex 可执行文件".to_string())?;
 
     mark_codex_writeback_now();
 
-    let mut cmd = Command::new(&program);
-    cmd.args(&full_args)
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .stdin(Stdio::piped())
+    let mut cmd = build_local_command(&local_exe, &["app-server".to_string()]);
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if let Some(dir) = local_cwd {
-        cmd.current_dir(dir);
-    }
-    for (k, v) in env_overrides {
-        cmd.env(k, v);
-    }
 
     let mut child = cmd
         .spawn()
@@ -1214,6 +1143,125 @@ pub fn sync_codex_prefs_via_app_server(
         } else {
             Ok(())
         }
+    })();
+
+    done_flag.store(true, Ordering::Release);
+    let _ = child.kill();
+    let _ = child.wait();
+    mark_codex_writeback_now();
+    result
+}
+
+/// Archives an existing Codex conversation thread via official `codex app-server` (`thread/archive`).
+pub fn archive_codex_thread_via_app_server(thread_id: &str) -> Result<(), String> {
+    let tid = thread_id.trim();
+    if tid.is_empty() || tid == "__new__" {
+        return Ok(());
+    }
+    let _guard = CODEX_PREFS_SYNC_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| "Codex 同步锁不可用".to_string())?;
+    let local_exe = resolve_codex_exe()
+        .ok_or_else(|| "未检测到本机 Codex 可执行文件".to_string())?;
+
+    mark_codex_writeback_now();
+
+    let mut cmd = build_local_command(&local_exe, &["app-server".to_string()]);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 codex app-server 失败: {e}"))?;
+    let pid = child.id();
+    let done_flag = Arc::new(AtomicBool::new(false));
+    let wd_flag = done_flag.clone();
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(5500) {
+            if wd_flag.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        if !wd_flag.load(Ordering::Acquire) {
+            let _ = Command::new("taskkill.exe")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .creation_flags(CREATE_NO_WINDOW.0)
+                .status();
+        }
+    });
+
+    let result = (|| -> Result<(), String> {
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err("codex app-server 管道初始化失败".to_string());
+        };
+        let mut reader = BufReader::new(stdout);
+        let wait_rpc_resp = |reader: &mut BufReader<std::process::ChildStdout>,
+                             want_id: i64|
+         -> Result<(), String> {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader
+                    .read_line(&mut line)
+                    .map_err(|e| format!("读取 codex app-server 响应失败: {e}"))?;
+                if n == 0 {
+                    return Err(format!("codex app-server 在响应 id={want_id} 前退出"));
+                }
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                    continue;
+                };
+                if v.get("id").and_then(|i| i.as_i64()) == Some(want_id) {
+                    if let Some(err) = v.get("error") {
+                        let msg = err
+                            .get("message")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("JSON-RPC error");
+                        return Err(format!("RPC id={want_id} 失败: {msg}"));
+                    }
+                    return Ok(());
+                }
+            }
+        };
+
+        send_jsonrpc_line(
+            &mut stdin,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "clientInfo": {
+                        "name": "anything-to-prompt",
+                        "title": "Anything-to-Prompt",
+                        "version": "0.12.9"
+                    },
+                    "capabilities": { "experimentalApi": true }
+                }
+            }),
+        )
+        .map_err(|e| format!("发送 initialize 失败: {e}"))?;
+        wait_rpc_resp(&mut reader, 1)?;
+
+        send_jsonrpc_line(
+            &mut stdin,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "thread/archive",
+                "params": { "threadId": tid }
+            }),
+        )
+        .map_err(|e| format!("发送 thread/archive 失败: {e}"))?;
+        wait_rpc_resp(&mut reader, 2)?;
+        drop(stdin);
+        Ok(())
     })();
 
     done_flag.store(true, Ordering::Release);
@@ -1371,51 +1419,30 @@ pub(super) fn run_codex_app_server_turn_in_medium(
     prompt: &str,
     pipe_writer: &mut impl Write,
 ) {
-    let profile = env::profile_for("codex");
-    let is_remote = matches!(profile.effective_mode(), "docker" | "wsl" | "ssh");
-    let cleaned_cwd = if is_remote {
-        env::map_host_cwd_to_remote(cwd, &profile)
-    } else {
-        resolve_effective_workspace_dir(cwd)
-    };
+    let cleaned_cwd = resolve_effective_workspace_dir(cwd);
+    let exe_path = Path::new(exe);
+    if !exe_path.is_file() {
+        emit_stream_event(
+            pipe_writer,
+            &HarnessStreamEvent {
+                turn_id: turn_id.to_string(),
+                harness: "codex".to_string(),
+                kind: "error".to_string(),
+                session_id: None,
+                text: None,
+                tool_name: None,
+                error: Some(format!("未找到 Codex 可执行文件: {exe}")),
+            },
+        );
+        return;
+    }
 
-    let (program, full_args, local_cwd, env_overrides) = match env::build_transport_command(
-        "codex",
-        &profile,
-        exe,
-        "codex",
-        &["app-server".to_string()],
-        cleaned_cwd.as_deref(),
-    ) {
-        Ok(v) => v,
-        Err(err) => {
-            emit_stream_event(
-                pipe_writer,
-                &HarnessStreamEvent {
-                    turn_id: turn_id.to_string(),
-                    harness: "codex".to_string(),
-                    kind: "error".to_string(),
-                    session_id: None,
-                    text: None,
-                    tool_name: None,
-                    error: Some(err),
-                },
-            );
-            return;
-        }
-    };
-
-    let mut cmd = Command::new(&program);
-    cmd.args(&full_args)
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .stdin(Stdio::piped())
+    let mut cmd = build_local_command(exe_path, &["app-server".to_string()]);
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if let Some(ref dir) = local_cwd {
+    if let Some(ref dir) = cleaned_cwd {
         cmd.current_dir(dir);
-    }
-    for (k, v) in env_overrides {
-        cmd.env(k, v);
     }
 
     let mut child = match cmd.spawn() {
@@ -2199,8 +2226,6 @@ pub(super) fn run_claude_code_turn_in_medium(
         sanitize_claude_permission_mode(permission_mode)
     };
     let full_prompt = build_prompt_with_file_attachments(prompt, attachments, true).replace('\0', "");
-    let profile = env::profile_for("claude_code");
-    let is_remote = matches!(profile.effective_mode(), "docker" | "wsl" | "ssh");
     let mut cli_args: Vec<String> = vec![
         "-p".to_string(),
         "--output-format".to_string(),
@@ -2224,13 +2249,10 @@ pub(super) fn run_claude_code_turn_in_medium(
     for att in attachments {
         if att.kind == "folder"
             && !att.path.trim().is_empty()
-            && (is_remote || Path::new(att.path.trim()).is_dir())
+            && Path::new(att.path.trim()).is_dir()
         {
             cli_args.push("--add-dir".to_string());
-            cli_args.push(
-                env::map_host_cwd_to_remote(Some(att.path.trim()), &profile)
-                    .unwrap_or_else(|| att.path.trim().to_string()),
-            );
+            cli_args.push(att.path.trim().to_string());
         }
     }
     if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
@@ -2238,49 +2260,30 @@ pub(super) fn run_claude_code_turn_in_medium(
         cli_args.push(sid.trim().to_string());
     }
 
-    let cleaned_cwd = if is_remote {
-        env::map_host_cwd_to_remote(cwd, &profile)
-    } else {
-        resolve_effective_workspace_dir(cwd)
-    };
+    let cleaned_cwd = resolve_effective_workspace_dir(cwd);
+    let exe_path = Path::new(exe);
+    if !exe_path.is_file() {
+        emit_stream_event(
+            pipe_writer,
+            &HarnessStreamEvent {
+                turn_id: turn_id.to_string(),
+                harness: "claude_code".to_string(),
+                kind: "error".to_string(),
+                session_id: None,
+                text: None,
+                tool_name: None,
+                error: Some(format!("未找到 Claude Code 可执行文件: {exe}")),
+            },
+        );
+        return;
+    }
 
-    let (program, full_args, local_cwd, env_overrides) = match env::build_transport_command(
-        "claude_code",
-        &profile,
-        exe,
-        "claude",
-        &cli_args,
-        cleaned_cwd.as_deref(),
-    ) {
-        Ok(v) => v,
-        Err(err) => {
-            emit_stream_event(
-                pipe_writer,
-                &HarnessStreamEvent {
-                    turn_id: turn_id.to_string(),
-                    harness: "claude_code".to_string(),
-                    kind: "error".to_string(),
-                    session_id: None,
-                    text: None,
-                    tool_name: None,
-                    error: Some(err),
-                },
-            );
-            return;
-        }
-    };
-
-    let mut cmd = Command::new(&program);
-    cmd.args(&full_args)
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .stdin(Stdio::piped())
+    let mut cmd = build_local_command(exe_path, &cli_args);
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if let Some(ref dir) = local_cwd {
+    if let Some(ref dir) = cleaned_cwd {
         cmd.current_dir(dir);
-    }
-    for (k, v) in env_overrides {
-        cmd.env(k, v);
     }
 
     let mut child = match cmd.spawn() {
@@ -2399,6 +2402,7 @@ pub struct ExternalTurnRequest {
     pub cwd: Option<String>,
     pub project_id: Option<String>,
     pub session_id: Option<String>,
+    pub session_title: Option<String>,
     pub permission_mode: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -2406,7 +2410,6 @@ pub struct ExternalTurnRequest {
     pub execution_mode: Option<String>,
     pub fast_speed: Option<bool>,
     pub plan_mode: Option<bool>,
-    pub sandbox_enabled: Option<bool>,
     pub chrome_enabled: Option<bool>,
     pub enabled_plugins: Vec<String>,
     pub attachments: Vec<TurnAttachment>,
@@ -2435,6 +2438,7 @@ pub fn start_external_harness_turn(
             dsh_api::DshTurnTarget {
                 session_id: req_in.session_id,
                 cwd: req_in.cwd,
+                title: req_in.session_title,
             },
             req_in.model,
             req_in.effort,
@@ -2444,47 +2448,20 @@ pub fn start_external_harness_turn(
         );
     }
 
-    let profile = env::profile_for(harness.as_str());
-    let is_remote = remote::is_profile_remotely_configured(&profile);
-    let custom_bin = profile
-        .binary_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-
     let exe = match harness {
         HarnessKind::Antigravity => {
-            if is_remote {
-                custom_bin.unwrap_or_default()
-            } else if let Some(b) = custom_bin.filter(|p| p.is_file()) {
-                b
-            } else {
-                // Desktop conversations deliver via official `agentapi` sidecar even if `agy.exe` CLI is absent.
-                match resolve_agy_exe() {
-                    Some(p) => p,
-                    None if resolve_antigravity_desktop_exe().is_some() => PathBuf::new(),
-                    None => return Err("未检测到本机 Antigravity；若在 Docker/远程主机运行，请先配置「连接/环境」".to_string()),
-                }
+            // Desktop conversations deliver via official `agentapi` sidecar even if `agy.exe` CLI is absent.
+            match resolve_agy_exe() {
+                Some(p) => p,
+                None if resolve_antigravity_desktop_exe().is_some() => PathBuf::new(),
+                None => return Err("未检测到本机 Antigravity 安装".to_string()),
             }
         }
         HarnessKind::Codex => {
-            if is_remote {
-                custom_bin.unwrap_or_default()
-            } else if let Some(b) = custom_bin.filter(|p| p.is_file()) {
-                b
-            } else {
-                resolve_codex_exe().ok_or_else(|| "未检测到本机 Codex；若在 Docker/WSL/SSH 运行，请先配置「连接/环境」".to_string())?
-            }
+            resolve_codex_exe().ok_or_else(|| "未检测到本机 Codex 安装".to_string())?
         }
         HarnessKind::ClaudeCode => {
-            if is_remote {
-                custom_bin.unwrap_or_default()
-            } else if let Some(b) = custom_bin.filter(|p| p.is_file()) {
-                b
-            } else {
-                resolve_claude_exe().ok_or_else(|| "未检测到本机 Claude Code CLI；若在远程 VPS/Docker 运行，请先配置「连接/环境」".to_string())?
-            }
+            resolve_claude_exe().ok_or_else(|| "未检测到本机 Claude Code CLI 安装".to_string())?
         }
         HarnessKind::Dsh => unreachable!(),
     };
@@ -2501,6 +2478,7 @@ pub fn start_external_harness_turn(
         cwd: req_in.cwd,
         project_id: req_in.project_id,
         session_id: req_in.session_id,
+        session_title: req_in.session_title,
         permission_mode: req_in.permission_mode,
         model: req_in.model,
         effort: req_in.effort,
@@ -2508,7 +2486,6 @@ pub fn start_external_harness_turn(
         execution_mode: req_in.execution_mode,
         fast_speed: req_in.fast_speed,
         plan_mode: req_in.plan_mode,
-        sandbox_enabled: req_in.sandbox_enabled,
         chrome_enabled: req_in.chrome_enabled,
         enabled_plugins: req_in.enabled_plugins,
         attachments: req_in.attachments,
@@ -2594,6 +2571,7 @@ pub fn start_acp_harness_turn(
         cwd: cwd.or(spec.default_cwd),
         project_id: None,
         session_id,
+        session_title: None,
         permission_mode: mode.clone(),
         model,
         effort,
@@ -2601,7 +2579,6 @@ pub fn start_acp_harness_turn(
         execution_mode: mode,
         fast_speed: None,
         plan_mode: None,
-        sandbox_enabled: None,
         chrome_enabled: None,
         enabled_plugins: Vec::new(),
         attachments,

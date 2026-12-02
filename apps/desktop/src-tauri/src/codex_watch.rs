@@ -29,7 +29,6 @@ use windows::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
-use windows::Win32::Foundation::GENERIC_READ;
 use tauri::Manager;
 
 /// What changed, so the frontend knows whether it needs to re-read settings, the catalog, or both.
@@ -127,8 +126,7 @@ fn emit_change(change: CodexChange) {
 }
 
 fn resolve_codex_dir() -> Option<PathBuf> {
-    let dir = crate::harness::env::profile_for("codex");
-    crate::harness::env::resolve_codex_home(Some(&dir))
+    crate::harness::resolve_codex_home()
 }
 
 enum DirKind {

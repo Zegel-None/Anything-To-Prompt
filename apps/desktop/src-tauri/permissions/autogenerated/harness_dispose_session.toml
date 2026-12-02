@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-harness-dispose-session"
+description = "Enables the harness_dispose_session command without any pre-configured scope."
+commands.allow = ["harness_dispose_session"]
+
+[[permission]]
+identifier = "deny-harness-dispose-session"
+description = "Denies the harness_dispose_session command without any pre-configured scope."
+commands.deny = ["harness_dispose_session"]

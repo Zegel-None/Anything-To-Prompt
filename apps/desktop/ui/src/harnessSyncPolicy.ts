@@ -1,0 +1,214 @@
+import type { CompanyHarnessId } from "./commandMatrix";
+
+export type ConfigSectionKey =
+  | "harness"
+  | "workspace"
+  | "session"
+  | "model"
+  | "effort"
+  | "permission";
+
+export type ColumnSyncMode = "bidirectional" | "new_only" | "host_to_atp";
+
+export interface ColumnSyncPolicy {
+  mode: ColumnSyncMode;
+  badge: string;
+  disabled: boolean;
+  hideAddWorkspace?: boolean;
+  tooltip: string;
+}
+
+const SESSION_SCOPED_SECTIONS = new Set<ConfigSectionKey>([
+  "model",
+  "effort",
+  "permission",
+]);
+
+/**
+ * Single source of truth for per-harness × per-column synchronization capability
+ * and consistent UI feedback (mirrors `docs/HARNESS_SYNC_MATRIX.md`).
+ *
+ * Notice that Antigravity and Codex follow the exact same rule on `model` / `effort` /
+ * `permission` because both Desktop apps hold open-conversation parameters in client
+ * memory (`host_to_atp` read-only on existing conversations; `new_only` on `__new__`).
+ */
+export function getColumnSyncPolicy(
+  harness: CompanyHarnessId,
+  section: ConfigSectionKey,
+  sessionId: string,
+): ColumnSyncPolicy {
+  const hasExistingSession =
+    Boolean(sessionId?.trim()) && sessionId.trim() !== "__new__";
+
+  if (harness === "deepseek") {
+    return {
+      mode: "bidirectional",
+      badge: "双向",
+      disabled: false,
+      tooltip: "与本机 DeepSeek Harness 实例双向实时同步",
+    };
+  }
+
+  if (harness === "claude") {
+    return {
+      mode: "bidirectional",
+      badge: "双向",
+      disabled: false,
+      tooltip:
+        section === "workspace" || section === "session" || section === "harness"
+          ? "与 ~/.claude 工作区及会话列表双向同步"
+          : "实时读写 ~/.claude/settings.json 并同步到 Claude Code",
+    };
+  }
+
+  // Codex vs Antigravity share the same model/effort/permission boundary on open conversations;
+  // only workspace mutability differs (Codex SQLite projects is strictly read-only, ADR-005).
+  if (harness === "codex") {
+    if (section === "workspace") {
+      return {
+        mode: "host_to_atp",
+        badge: "只读",
+        disabled: false,
+        hideAddWorkspace: true,
+        tooltip:
+          "Codex 工作区由客户端 state_5.sqlite 权威管理（只读同步），请在 Codex 中新建项目",
+      };
+    }
+    if (SESSION_SCOPED_SECTIONS.has(section)) {
+      if (hasExistingSession) {
+        return {
+          mode: "host_to_atp",
+          badge: "只读",
+          disabled: true,
+          tooltip:
+            "已有 Codex 会话设置由客户端内存持有（Codex→ATP 实时单向同步）；请在 Codex 修改，或切到「+ 新建对话」配置默认",
+        };
+      }
+      return {
+        mode: "new_only",
+        badge: "新对话",
+        disabled: false,
+        tooltip: "修改将写入 Codex config.toml，对新建对话生效",
+      };
+    }
+    return {
+      mode: "bidirectional",
+      badge: "双向",
+      disabled: false,
+      tooltip: "与 Codex 会话目录实时同步，归属写回 .codex-global-state.json",
+    };
+  }
+
+  // harness === "antigravity"
+  if (SESSION_SCOPED_SECTIONS.has(section)) {
+    if (hasExistingSession) {
+      return {
+        mode: "host_to_atp",
+        badge: "只读",
+        disabled: true,
+        tooltip:
+          "已有 Antigravity 桌面对话设置由客户端内存持有（AGY→ATP 实时单向同步）；请在 Antigravity 修改，或切到「+ 新建对话」配置默认",
+      };
+    }
+    return {
+      mode: "new_only",
+      badge: "新对话",
+      disabled: false,
+      tooltip: "修改将写入 Antigravity CLI 默认配置并在新建对话生效",
+    };
+  }
+
+  return {
+    mode: "bidirectional",
+    badge: "双向",
+    disabled: false,
+    tooltip: "与 ~/.gemini 工作区与对话列表双向同步",
+  };
+}
+
+/**
+ * Concise 1-line footer guidance synced with `getColumnSyncPolicy` and `docs/HARNESS_SYNC_MATRIX.md`.
+ */
+export function getHarnessFooterSyncHint(
+  harness: CompanyHarnessId,
+  sessionId: string,
+): string {
+  const hasExistingSession =
+    Boolean(sessionId?.trim()) && sessionId.trim() !== "__new__";
+
+  switch (harness) {
+    case "deepseek":
+      return "DSH 全部 6 列双向实时同步";
+    case "claude":
+      return "Claude Code 配置（settings.json）实时双向同步";
+    case "codex":
+      return hasExistingSession
+        ? "已有 Codex 对话：桌面→ATP 单向同步（模型/等级/授权只读）；切「+ 新建对话」可写默认"
+        : "Codex 新对话参数写回 config.toml；工作区由 Codex 客户端管理";
+    case "antigravity":
+      return hasExistingSession
+        ? "已有 Antigravity 对话：桌面→ATP 实时单向同步（模型/等级/授权只读）；切「+ 新建对话」可写默认"
+        : "Antigravity 新对话与工作区支持配置写入（CLI / ConversationService）";
+  }
+}
+
+export type SessionDisposeAction = "archive" | "delete";
+
+export interface SessionDisposePolicy {
+  action: SessionDisposeAction;
+  label: string;
+  tooltip: string;
+}
+
+/**
+ * Per-harness session disposal rule:
+ * - Unsent local draft (`__new__`): always `delete` (discards draft without creating on host).
+ * - Antigravity empty (`empty === true`) or Claude Code: `delete` (removes conversation / `.jsonl`).
+ * - Existing sent conversations in DSH (`workspace/archiveSession`), Antigravity (`UpdateConversation` archived),
+ *   and Codex (`thread/archive`): `archive`.
+ */
+export function getSessionDisposePolicy(
+  harness: CompanyHarnessId,
+  session: { id: string; empty?: boolean },
+): SessionDisposePolicy {
+  if (session.id === "__new__") {
+    return {
+      action: "delete",
+      label: "删除",
+      tooltip: "删除未发送的新对话（不会在主程序创建）",
+    };
+  }
+  if (harness === "claude") {
+    return {
+      action: "delete",
+      label: "删除",
+      tooltip: "删除 Claude Code 本地对话文件",
+    };
+  }
+  if (harness === "antigravity" && session.empty) {
+    return {
+      action: "delete",
+      label: "删除",
+      tooltip: "删除 Antigravity 空白对话",
+    };
+  }
+  if (harness === "deepseek") {
+    return {
+      action: "archive",
+      label: "归档",
+      tooltip: "归档 DeepSeek Harness 对话",
+    };
+  }
+  if (harness === "codex") {
+    return {
+      action: "archive",
+      label: "归档",
+      tooltip: "归档 Codex 对话",
+    };
+  }
+  return {
+    action: "archive",
+    label: "归档",
+    tooltip: "归档 Antigravity 对话",
+  };
+}

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FC } from "react";
 import {
+  Archive,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -8,11 +9,12 @@ import {
   Monitor,
   Moon,
   Palette,
+  Pencil,
   Plus,
   RefreshCw,
   ShieldAlert,
-  SlidersHorizontal,
   Sun,
+  Trash2,
 } from "lucide-react";
 import {
   HARNESS_LIST,
@@ -31,13 +33,16 @@ import {
 } from "../commandMatrix";
 import type { DockEdge } from "../motionConfig";
 import { getBrandTokens } from "../brandThemes";
-import type {
-  DetectedRuntimeEnvironmentsDto,
-  HarnessAvailabilityDto,
-  HarnessConnectionProfileDto,
-} from "../tauriBridge";
+import {
+  getColumnSyncPolicy,
+  getHarnessFooterSyncHint,
+  getSessionDisposePolicy,
+  type ColumnSyncPolicy,
+  type ConfigSectionKey,
+  type SessionDisposeAction,
+} from "../harnessSyncPolicy";
+import type { HarnessAvailabilityDto } from "../tauriBridge";
 import { CompanyLogo } from "./CompanyLogos";
-import { HarnessEnvModal } from "./HarnessEnvModal";
 
 interface SixColumnPanelProps {
   scheme: SchemeId;
@@ -51,18 +56,18 @@ interface SixColumnPanelProps {
   onRefreshCatalog?: () => void;
   onAddWorkspace?: () => void;
   onCreateSession?: () => void;
-  profiles?: Partial<Record<CompanyHarnessId, HarnessConnectionProfileDto>>;
-  detectedEnv?: DetectedRuntimeEnvironmentsDto | null;
-  onDetectEnv?: () => void;
-  onSaveProfile?: (
-    harness: CompanyHarnessId,
-    profile: HarnessConnectionProfileDto,
-  ) => Promise<void> | void;
-  onPickFolder?: () => Promise<string | null>;
+  editingSessionId?: string | null;
+  editingSessionDraft?: string;
+  onEditingSessionDraftChange?: (value: string) => void;
+  onCommitSessionName?: (title: string) => void;
+  onStartRenameSession?: (sessionId: string, currentLabel: string) => void;
+  onDisposeSession?: (sessionId: string, action: SessionDisposeAction) => void;
   onChange: (next: CommandSelection) => void;
   onSchemeChange?: (next: SchemeId) => void;
   onPolarityChange?: (next: ThemePolarity) => void;
   onThemePreferenceChange?: (next: ThemePreference) => void;
+  allowSelfPick?: boolean;
+  onAllowSelfPickChange?: (next: boolean) => void;
   liquidGlassLowSpec?: boolean;
   onLiquidGlassLowSpecChange?: (next: boolean) => void;
   dockEdge?: DockEdge;
@@ -116,15 +121,18 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
   onRefreshCatalog,
   onAddWorkspace,
   onCreateSession,
-  profiles,
-  detectedEnv,
-  onDetectEnv,
-  onSaveProfile,
-  onPickFolder,
+  editingSessionId = null,
+  editingSessionDraft = "",
+  onEditingSessionDraftChange,
+  onCommitSessionName,
+  onStartRenameSession,
+  onDisposeSession,
   onChange,
   onSchemeChange,
   onPolarityChange,
   onThemePreferenceChange,
+  allowSelfPick = false,
+  onAllowSelfPickChange,
   liquidGlassLowSpec = false,
   onLiquidGlassLowSpecChange,
   dockEdge,
@@ -136,8 +144,6 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
 }) => {
   const [hoveredSection, setHoveredSection] = useState<SectionKey | null>(null);
   const [hoveredRowTop, setHoveredRowTop] = useState<number>(42);
-  const [envModalHarness, setEnvModalHarness] =
-    useState<CompanyHarnessId | null>(null);
   const railRef = useRef<HTMLDivElement>(null);
   const closeTimerRef = useRef<number | undefined>(undefined);
 
@@ -149,12 +155,22 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
   }, []);
 
   const scheduleClose = useCallback(() => {
+    if (editingSessionId != null) return;
     cancelScheduledClose();
     closeTimerRef.current = window.setTimeout(() => {
       closeTimerRef.current = undefined;
       setHoveredSection(null);
     }, 180);
-  }, [cancelScheduledClose]);
+  }, [cancelScheduledClose, editingSessionId]);
+
+  useEffect(() => {
+    if (editingSessionId != null) {
+      cancelScheduledClose();
+      if (orientation === "vertical") {
+        setHoveredSection("session");
+      }
+    }
+  }, [cancelScheduledClose, editingSessionId, orientation]);
 
   useEffect(() => cancelScheduledClose, [cancelScheduledClose]);
 
@@ -205,27 +221,6 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
       model: nextM.id,
       effort: nextM.defaultEffort || nextM.efforts[0]?.id || "",
     });
-  };
-
-  const modeBadgeOf = (hid: CompanyHarnessId): string | null => {
-    const prof = profiles?.[hid];
-    if (prof) {
-      if (prof.mode === "docker" || prof.dockerContainer?.trim()) return "Docker";
-      if (prof.mode === "ssh" || prof.sshHost?.trim()) return "SSH";
-      if (prof.mode === "wsl" || prof.wslDistro?.trim()) return "WSL";
-      if (prof.mode === "remote_http" || prof.endpointUrl?.trim()) return "HTTP";
-      if (
-        prof.mode === "local" &&
-        (prof.configDir?.trim() || prof.binaryPath?.trim())
-      )
-        return "自定义";
-    }
-    const exe = availability?.[hid]?.exePath || "";
-    if (exe.startsWith("[Docker]")) return "Docker";
-    if (exe.startsWith("[SSH]")) return "SSH";
-    if (exe.startsWith("[WSL]")) return "WSL";
-    if (exe.startsWith("[HTTP]")) return "HTTP";
-    return null;
   };
 
   const shellCls =
@@ -323,17 +318,72 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
           ? "border-black/[0.08] bg-black/[0.025] text-[#334155] hover:bg-black/[0.06]"
           : "border-white/[0.10] bg-white/[0.04] text-[#CBD5E1] hover:bg-white/[0.09] hover:text-white";
 
+  const syncPolicyFor = (key: SectionKey): ColumnSyncPolicy | null => {
+    if (key === "skin") return null;
+    return getColumnSyncPolicy(
+      selection.harness,
+      key as ConfigSectionKey,
+      selection.session,
+    );
+  };
+  const wsPolicy = syncPolicyFor("workspace");
+  const modelPolicy = syncPolicyFor("model");
+  const effortPolicy = syncPolicyFor("effort");
+  const permPolicy = syncPolicyFor("permission");
+
+  const renderSyncBadge = (
+    key: SectionKey,
+    policy: ColumnSyncPolicy | null,
+  ) => {
+    if (!policy) return null;
+    const badgeCls =
+      policy.mode === "host_to_atp"
+        ? isLight
+          ? "bg-amber-500/12 text-amber-700"
+          : "bg-amber-400/14 text-amber-300"
+        : policy.mode === "new_only"
+          ? isLight
+            ? "bg-sky-500/12 text-sky-700"
+            : "bg-sky-400/14 text-sky-300"
+          : isLight
+            ? "bg-emerald-500/12 text-emerald-700"
+            : "bg-emerald-400/14 text-emerald-300";
+    const testId =
+      selection.harness === "codex" && key === "workspace"
+        ? "codex-workspace-readonly-hint"
+        : selection.harness === "codex" &&
+            key === "model" &&
+            policy.mode === "host_to_atp"
+          ? "codex-session-readonly-notice"
+          : undefined;
+    return (
+      <span
+        data-testid={testId}
+        data-sync-mode={policy.mode}
+        title={policy.tooltip}
+        className={`shrink-0 rounded-full px-1.5 py-0.2 text-[9px] leading-tight font-medium ${badgeCls}`}
+      >
+        {policy.badge}
+      </span>
+    );
+  };
+
   const renderModelRow = (m: ModelDef) => {
     const active = m.id === model.id;
+    const disabled = Boolean(modelPolicy?.disabled);
     return (
       <button
         key={m.id}
         type="button"
-        onClick={() => selectModel(m.id)}
+        disabled={disabled}
+        title={disabled ? modelPolicy?.tooltip : undefined}
+        onClick={() => {
+          if (!disabled) selectModel(m.id);
+        }}
         style={active ? tokens.panelActiveRowStyle : undefined}
         className={`flex w-full flex-col ${itemBase} ${
           active ? activeItemCls : idleItemCls
-        }`}
+        } ${disabled ? "cursor-not-allowed opacity-60" : ""}`}
       >
         <span className="flex w-full items-center justify-between gap-1">
           <span className="flex min-w-0 items-center gap-1">
@@ -375,7 +425,6 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
               const avail =
                 availability?.[hid]?.available ??
                 catalogOverride?.[hid]?.connected;
-              const modeTag = modeBadgeOf(hid);
               return (
                 <button
                   key={hid}
@@ -418,17 +467,6 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                     <span className="truncate text-xs">{item.name}</span>
                   </span>
                   <span className="flex shrink-0 items-center gap-1">
-                    {modeTag && (
-                      <span
-                        className={`rounded px-1 text-[9px] font-medium ${
-                          isLight
-                            ? "bg-black/[0.06] text-[#475569]"
-                            : "bg-white/[0.10] text-[#CBD5E1]"
-                        }`}
-                      >
-                        {modeTag}
-                      </span>
-                    )}
                     {active && (
                       <Check
                         className="size-3 shrink-0"
@@ -440,36 +478,28 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
               );
             })}
 
-            <div
-              className={`mt-1.5 flex items-center gap-1 border-t pt-1.5 ${dividerCls}`}
-            >
-              <button
-                type="button"
-                data-atp-action="open-env-modal"
-                onClick={() => setEnvModalHarness(selection.harness)}
-                className={`flex h-6 flex-1 items-center justify-center gap-1 rounded-lg border px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors ${actionBtnCls}`}
+            {onRefreshCatalog && (
+              <div
+                className={`mt-1.5 flex items-center gap-1 border-t pt-1.5 ${dividerCls}`}
               >
-                <SlidersHorizontal className="size-2.5 shrink-0" />
-                <span>连接/环境</span>
-              </button>
-              {onRefreshCatalog && (
                 <button
                   type="button"
                   title="刷新工作区、对话与模型列表"
                   onClick={onRefreshCatalog}
-                  className={`flex h-6 items-center justify-center gap-1 rounded-lg border px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors ${actionBtnCls}`}
+                  className={`flex h-6 flex-1 items-center justify-center gap-1 rounded-lg border px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors ${actionBtnCls}`}
                 >
                   <RefreshCw className="size-2.5 shrink-0" />
+                  <span>刷新</span>
                 </button>
-              )}
-            </div>
+              </div>
+            )}
           </div>
         );
 
       case "workspace":
         return (
           <div className="flex flex-col gap-0.5">
-            {onAddWorkspace && (
+            {!wsPolicy?.hideAddWorkspace && onAddWorkspace && (
               <button
                 type="button"
                 data-atp-action="add-workspace"
@@ -485,14 +515,6 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                 className={`rounded-lg border border-dashed p-2 text-[10.5px] leading-relaxed ${dividerCls} ${subTextCls}`}
               >
                 <div>{h.statusError || "尚未发现工作区"}</div>
-                <button
-                  type="button"
-                  onClick={() => setEnvModalHarness(selection.harness)}
-                  style={{ color: tokens.accentColor }}
-                  className="mt-1 font-medium hover:underline"
-                >
-                  配置目录 / Docker / SSH
-                </button>
               </div>
             ) : (
               h.workspaces.map((w) => {
@@ -549,23 +571,171 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
             ) : (
               ws.sessions.map((s) => {
                 const active = s.id === sess.id;
+                const disposePolicy = getSessionDisposePolicy(selection.harness, s);
+                if (editingSessionId === s.id) {
+                  return (
+                    <div
+                      key={s.id}
+                      style={tokens.panelActiveRowStyle}
+                      className={`flex w-full items-center gap-1 ${itemBase} ${activeItemCls}`}
+                    >
+                      <input
+                        type="text"
+                        data-testid="new-session-name-input"
+                        autoFocus
+                        value={editingSessionDraft}
+                        placeholder="新对话"
+                        onChange={(e) =>
+                          onEditingSessionDraftChange?.(e.target.value)
+                        }
+                        onClick={(e) => e.stopPropagation()}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            onCommitSessionName?.(editingSessionDraft);
+                          } else if (e.key === "Escape") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            onCommitSessionName?.("");
+                          }
+                        }}
+                        onBlur={() =>
+                          onCommitSessionName?.(editingSessionDraft)
+                        }
+                        className={`min-w-0 flex-1 rounded px-1 py-0.5 text-xs outline-none select-text ${
+                          isLight
+                            ? "bg-black/[0.06] text-[#0F172A] placeholder:text-[#64748B]"
+                            : "bg-white/[0.12] text-white placeholder:text-[#94A3B8]"
+                        }`}
+                      />
+                      <button
+                        type="button"
+                        aria-label="确认对话名称"
+                        title="确认（留空则默认「新对话」）"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onCommitSessionName?.(editingSessionDraft);
+                        }}
+                        className={`flex size-5 shrink-0 items-center justify-center rounded transition-colors ${
+                          isLight
+                            ? "hover:bg-black/[0.08]"
+                            : "hover:bg-white/[0.14]"
+                        }`}
+                      >
+                        <Check
+                          className="size-3"
+                          style={{ color: tokens.accentColor }}
+                        />
+                      </button>
+                      {onDisposeSession && (
+                        <button
+                          type="button"
+                          data-testid="session-dispose-btn"
+                          data-dispose-action="delete"
+                          aria-label="取消新建对话"
+                          title="删除未发送的新对话（不创建会话）"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDisposeSession(s.id, "delete");
+                          }}
+                          className={`flex size-5 shrink-0 items-center justify-center rounded transition-colors hover:text-rose-500 ${
+                            isLight
+                              ? "text-[#64748B] hover:bg-black/[0.08]"
+                              : "text-[#94A3B8] hover:bg-white/[0.14]"
+                          }`}
+                        >
+                          <Trash2 className="size-3" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                }
                 return (
-                  <button
+                  <div
                     key={s.id}
-                    type="button"
-                    onClick={() => onChange({ ...selection, session: s.id })}
                     style={active ? tokens.panelActiveRowStyle : undefined}
-                    className={`flex w-full items-center justify-between gap-2 ${itemBase} ${
+                    className={`group flex w-full items-center gap-1 ${itemBase} ${
                       active ? activeItemCls : idleItemCls
                     }`}
                   >
-                    <span className="truncate text-xs">{s.label}</span>
-                    {s.time && (
-                      <span className={`shrink-0 text-[10px] ${subTextCls}`}>
-                        {s.time}
-                      </span>
+                    <button
+                      type="button"
+                      onClick={() => onChange({ ...selection, session: s.id })}
+                      onDoubleClick={(e) => {
+                        if (s.id === "__new__" && onStartRenameSession) {
+                          e.stopPropagation();
+                          onStartRenameSession(
+                            s.id,
+                            s.label === "新对话" ? "" : s.label,
+                          );
+                        }
+                      }}
+                      className="flex min-w-0 flex-1 items-center justify-between gap-1.5 text-left"
+                    >
+                      <span className="truncate text-xs">{s.label}</span>
+                      {s.time && (
+                        <span className={`shrink-0 text-[10px] ${subTextCls}`}>
+                          {s.time}
+                        </span>
+                      )}
+                    </button>
+                    {s.id === "__new__" && onStartRenameSession && (
+                      <button
+                        type="button"
+                        aria-label="自定义对话名称"
+                        title="自定义对话名称"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onStartRenameSession(
+                            s.id,
+                            s.label === "新对话" ? "" : s.label,
+                          );
+                        }}
+                        className={`flex size-5 shrink-0 items-center justify-center rounded opacity-60 transition-opacity hover:opacity-100 ${
+                          isLight
+                            ? "hover:bg-black/[0.06]"
+                            : "hover:bg-white/[0.12]"
+                        }`}
+                      >
+                        <Pencil className="size-2.5" />
+                      </button>
                     )}
-                  </button>
+                    {onDisposeSession && (
+                      <button
+                        type="button"
+                        data-testid="session-dispose-btn"
+                        data-dispose-action={disposePolicy.action}
+                        aria-label={disposePolicy.label}
+                        title={disposePolicy.tooltip}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDisposeSession(s.id, disposePolicy.action);
+                        }}
+                        className={`flex size-5 shrink-0 items-center justify-center rounded transition-opacity ${
+                          active || s.id === "__new__"
+                            ? "opacity-65 hover:opacity-100"
+                            : "opacity-0 group-hover:opacity-75 hover:opacity-100"
+                        } ${
+                          disposePolicy.action === "delete"
+                            ? isLight
+                              ? "text-[#64748B] hover:bg-rose-500/12 hover:text-rose-600"
+                              : "text-[#94A3B8] hover:bg-rose-500/18 hover:text-rose-400"
+                            : isLight
+                              ? "text-[#64748B] hover:bg-black/[0.08] hover:text-[#0F172A]"
+                              : "text-[#94A3B8] hover:bg-white/[0.14] hover:text-white"
+                        }`}
+                      >
+                        {disposePolicy.action === "delete" ? (
+                          <Trash2 className="size-3" />
+                        ) : (
+                          <Archive className="size-3" />
+                        )}
+                      </button>
+                    )}
+                  </div>
                 );
               })
             )}
@@ -581,14 +751,6 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
               <div>
                 {h.statusError || h.sourceNote || "未读取到可用模型列表"}
               </div>
-              <button
-                type="button"
-                onClick={() => setEnvModalHarness(selection.harness)}
-                style={{ color: tokens.accentColor }}
-                className="mt-1 font-medium hover:underline"
-              >
-                检查连接与配置目录
-              </button>
             </div>
           );
         }
@@ -633,6 +795,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
             </div>
           );
         }
+        const effDisabled = Boolean(effortPolicy?.disabled);
         return (
           <div className="flex flex-col gap-0.5">
             {model.efforts.map((ef) => {
@@ -641,11 +804,17 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                 <button
                   key={ef.id}
                   type="button"
-                  onClick={() => onChange({ ...selection, effort: ef.id })}
+                  disabled={effDisabled}
+                  title={effDisabled ? effortPolicy?.tooltip : undefined}
+                  onClick={() => {
+                    if (!effDisabled) {
+                      onChange({ ...selection, effort: ef.id });
+                    }
+                  }}
                   style={active ? tokens.panelActiveRowStyle : undefined}
                   className={`flex w-full flex-col ${itemBase} ${
                     active ? activeItemCls : idleItemCls
-                  }`}
+                  } ${effDisabled ? "cursor-not-allowed opacity-60" : ""}`}
                 >
                   <span className="flex w-full items-center justify-between gap-1">
                     <span className="truncate text-xs">{ef.label}</span>
@@ -677,6 +846,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
             </div>
           );
         }
+        const permDisabled = Boolean(permPolicy?.disabled);
         return (
           <div className="flex flex-col gap-0.5">
             {h.permissions.map((p) => {
@@ -685,11 +855,17 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                 <button
                   key={p.id}
                   type="button"
-                  onClick={() => onChange({ ...selection, permission: p.id })}
+                  disabled={permDisabled}
+                  title={permDisabled ? permPolicy?.tooltip : undefined}
+                  onClick={() => {
+                    if (!permDisabled) {
+                      onChange({ ...selection, permission: p.id });
+                    }
+                  }}
                   style={active ? tokens.panelActiveRowStyle : undefined}
                   className={`flex w-full flex-col ${itemBase} ${
                     active ? activeItemCls : idleItemCls
-                  }`}
+                  } ${permDisabled ? "cursor-not-allowed opacity-60" : ""}`}
                 >
                   <span className="flex items-center gap-1 truncate text-xs">
                     {p.elevated && (
@@ -790,6 +966,45 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
               </div>
             )}
 
+            {onAllowSelfPickChange && (
+              <div
+                className={`mt-1 flex items-center justify-between gap-2 border-t px-0.5 pt-1.5 ${dividerCls}`}
+              >
+                <div className="flex flex-col leading-tight">
+                  <span className="text-[10.5px] font-medium">拾取自身窗体</span>
+                  <span className={`text-[9.5px] ${subTextCls}`}>
+                    默认关闭，防抢下层归属
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={allowSelfPick}
+                  aria-label="允许拾取悬浮条自身"
+                  data-testid="allow-self-pick-toggle"
+                  onClick={() => onAllowSelfPickChange(!allowSelfPick)}
+                  style={
+                    allowSelfPick
+                      ? { backgroundColor: tokens.accentColor }
+                      : undefined
+                  }
+                  className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                    allowSelfPick
+                      ? ""
+                      : isLight
+                        ? "bg-black/15"
+                        : "bg-white/20"
+                  }`}
+                >
+                  <span
+                    className={`inline-block size-3 rounded-full bg-white shadow-sm transition-transform ${
+                      allowSelfPick ? "translate-x-3.5" : "translate-x-0.5"
+                    }`}
+                  />
+                </button>
+              </div>
+            )}
+
             {(onThemePreferenceChange || onPolarityChange) && (
               <div
                 className={`mt-1 flex items-center gap-1 border-t pt-1.5 ${dividerCls}`}
@@ -878,36 +1093,10 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
     }
   };
 
+  const policyHint = getHarnessFooterSyncHint(selection.harness, selection.session);
   const liveStatusLine = syncing
     ? "正在同步至 Harness…"
-    : syncStatusText || h.sourceNote || "";
-
-  if (envModalHarness) {
-    return (
-      <div
-        className={
-          orientation === "horizontal"
-            ? "flex w-full justify-center"
-            : "relative flex items-end"
-        }
-      >
-        <HarnessEnvModal
-          harness={envModalHarness}
-          scheme={scheme}
-          polarity={polarity}
-          profile={profiles?.[envModalHarness]}
-          detectedEnv={detectedEnv}
-          onDetectEnv={onDetectEnv}
-          onPickFolder={onPickFolder}
-          onSave={async (hid, prof) => {
-            await onSaveProfile?.(hid, prof);
-            setEnvModalHarness(null);
-          }}
-          onClose={() => setEnvModalHarness(null)}
-        />
-      </div>
-    );
-  }
+    : syncStatusText || policyHint || h.sourceNote || "";
 
   /* ===== VERTICAL ORIENTATION: 2-Level Compact Header Rail + On-Hover Flyout Sub-Panel ===== */
   if (orientation === "vertical") {
@@ -1029,6 +1218,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                     />
                   )}
                   <span>{SECTION_TITLES[hoveredSection]}</span>
+                  {renderSyncBadge(hoveredSection, syncPolicyFor(hoveredSection))}
                 </span>
                 {countMap[hoveredSection] !== undefined && (
                   <span>共 {countMap[hoveredSection]} 项</span>
@@ -1114,19 +1304,22 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                     />
                   )}
                   <div className="flex min-w-0 flex-1 flex-col">
-                    <span className="flex items-center gap-1 text-[11.5px] font-semibold leading-tight">
-                      <span>{SECTION_TITLES[key]}</span>
-                      {countMap[key] !== undefined && (
-                        <span
-                          className={`rounded px-1 text-[9.5px] font-normal ${
-                            isLight
-                              ? "bg-black/[0.06] text-[#64748B]"
-                              : "bg-white/[0.08] text-[#94A3B8]"
-                          }`}
-                        >
-                          {countMap[key]}
-                        </span>
-                      )}
+                    <span className="flex items-center justify-between gap-1 text-[11.5px] font-semibold leading-tight">
+                      <span className="flex items-center gap-1 truncate">
+                        <span>{SECTION_TITLES[key]}</span>
+                        {countMap[key] !== undefined && (
+                          <span
+                            className={`rounded px-1 text-[9.5px] font-normal ${
+                              isLight
+                                ? "bg-black/[0.06] text-[#64748B]"
+                                : "bg-white/[0.08] text-[#94A3B8]"
+                            }`}
+                          >
+                            {countMap[key]}
+                          </span>
+                        )}
+                      </span>
+                      {renderSyncBadge(key, syncPolicyFor(key))}
                     </span>
                     <span className={`truncate text-[10.5px] ${subTextCls}`}>
                       {summaryMap[key]}
@@ -1151,16 +1344,6 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
               {liveStatusLine ||
                 `悬停任意表头向${dockSide === "right" ? "左" : "右"}展开选项`}
             </span>
-            <button
-              type="button"
-              title="配置连接与远程环境 (Docker / WSL / SSH / 自定义目录)"
-              onClick={() => setEnvModalHarness(selection.harness)}
-              className={`shrink-0 rounded p-0.5 transition-colors ${
-                isLight ? "hover:bg-black/[0.06]" : "hover:bg-white/[0.10]"
-              }`}
-            >
-              <SlidersHorizontal className="size-3" />
-            </button>
           </div>
         </div>
       </div>
@@ -1189,7 +1372,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
         >
           {SECTION_ORDER.map((key) => (
             <div key={key} className="flex flex-col p-2">
-              <div className={`flex items-center justify-between px-2 pb-1.5 ${colHeaderCls}`}>
+              <div className={`flex items-center justify-between gap-1 px-2 pb-1.5 ${colHeaderCls}`}>
                 <span className="flex items-center gap-1">
                   {key === "skin" && (
                     <Palette
@@ -1199,6 +1382,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                   )}
                   <span>{SECTION_TITLES[key]}</span>
                 </span>
+                {renderSyncBadge(key, syncPolicyFor(key))}
               </div>
               <div
                 className={`max-h-[288px] overflow-y-auto ${

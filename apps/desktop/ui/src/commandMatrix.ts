@@ -38,7 +38,7 @@ export interface PermissionDef {
 export interface WorkspaceDef {
   id: string;
   label: string;
-  sessions: { id: string; label: string; time: string }[];
+  sessions: { id: string; label: string; time: string; empty?: boolean }[];
 }
 
 export interface HarnessMatrixDef {
@@ -417,6 +417,143 @@ export function makeDefaultSelection(
     effort: model?.defaultEffort ?? model?.efforts[0]?.id ?? "",
     permission: perm?.id ?? def.defaultPermission ?? "",
   };
+}
+
+export interface PendingSessionEntry {
+  id: string;
+  label: string;
+  time: string;
+  customTitle: string;
+}
+
+export function pendingSessionKey(
+  harness: CompanyHarnessId,
+  workspaceId: string,
+): string {
+  return `${harness}::${workspaceId.trim()}`;
+}
+
+export function normalizeNewSessionTitle(raw: string): {
+  customTitle: string;
+  displayLabel: string;
+} {
+  const customTitle = raw.trim();
+  return {
+    customTitle,
+    displayLabel: customTitle || "新对话",
+  };
+}
+
+function isGenericHostSessionTitle(label: string): boolean {
+  const trimmed = label.trim();
+  if (!trimmed || trimmed === "新对话" || trimmed === "未命名对话") return true;
+  if (/^(new conversation|new session)$/i.test(trimmed)) return true;
+  return /^对话\s+\S+$/i.test(trimmed);
+}
+
+/**
+ * Overlays optimistic / user-named new sessions into Column 3 immediately on `+ 新建对话`
+ * and keeps them visible (preserving custom title over generic host placeholders) across catalog reloads.
+ */
+export function mergePendingSessionsIntoCatalog(
+  base: Partial<Record<CompanyHarnessId, HarnessMatrixDef>>,
+  pendingMap: Record<string, PendingSessionEntry>,
+): Partial<Record<CompanyHarnessId, HarnessMatrixDef>> {
+  const keys = Object.keys(pendingMap);
+  if (keys.length === 0) return base;
+
+  const next: Partial<Record<CompanyHarnessId, HarnessMatrixDef>> = { ...base };
+  for (const hid of Object.keys(next) as CompanyHarnessId[]) {
+    const def = next[hid];
+    if (!def) continue;
+
+    let changed = false;
+    const nextWorkspaces = def.workspaces.map((ws) => {
+      const pending = pendingMap[pendingSessionKey(hid, ws.id)];
+      if (!pending) return ws;
+      changed = true;
+
+      const existingIdx = ws.sessions.findIndex((s) => s.id === pending.id);
+      if (existingIdx >= 0) {
+        if (!pending.customTitle) return ws;
+        const cur = ws.sessions[existingIdx];
+        if (!isGenericHostSessionTitle(cur.label)) return ws;
+        const copy = [...ws.sessions];
+        copy[existingIdx] = { ...cur, label: pending.customTitle };
+        return { ...ws, sessions: copy };
+      }
+
+      return {
+        ...ws,
+        sessions: [
+          {
+            id: pending.id,
+            label: pending.label || pending.customTitle || "新对话",
+            time: pending.time || "刚刚",
+            empty: pending.id === "__new__",
+          },
+          ...ws.sessions,
+        ],
+      };
+    });
+
+    if (changed) {
+      next[hid] = { ...def, workspaces: nextWorkspaces };
+    }
+  }
+  return next;
+}
+
+export function upsertOptimisticWorkspace(
+  def: HarnessMatrixDef,
+  chosenPath: string,
+): HarnessMatrixDef {
+  const label = chosenPath.split(/[\\/]/).filter(Boolean).pop() || chosenPath;
+  const norm = chosenPath.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const exists = def.workspaces.some((w) => {
+    const wn = w.id.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    return wn === norm || w.id === chosenPath;
+  });
+  if (exists) return def;
+  return {
+    ...def,
+    workspaces: [{ id: chosenPath, label, sessions: [] }, ...def.workspaces],
+  };
+}
+
+export function disposedSessionKey(harness: CompanyHarnessId, sessionId: string): string {
+  return `${harness}:${sessionId}`;
+}
+
+export function filterDisposedSessionsFromCatalog(
+  catalog: Partial<Record<CompanyHarnessId, HarnessMatrixDef>>,
+  disposed: Record<string, number>,
+  now = Date.now(),
+): Partial<Record<CompanyHarnessId, HarnessMatrixDef>> {
+  const hasActive = Object.values(disposed).some((until) => until > now);
+  if (!hasActive) return catalog;
+
+  let anyChanged = false;
+  const next: Partial<Record<CompanyHarnessId, HarnessMatrixDef>> = { ...catalog };
+  for (const [hidKey, def] of Object.entries(catalog) as Array<
+    [CompanyHarnessId, HarnessMatrixDef | undefined]
+  >) {
+    if (!def) continue;
+    let defChanged = false;
+    const nextWorkspaces = def.workspaces.map((ws) => {
+      const filtered = ws.sessions.filter(
+        (s) => !((disposed[disposedSessionKey(hidKey, s.id)] ?? 0) > now),
+      );
+      if (filtered.length === ws.sessions.length) return ws;
+      defChanged = true;
+      return { ...ws, sessions: filtered };
+    });
+    if (defChanged) {
+      anyChanged = true;
+      next[hidKey] = { ...def, workspaces: nextWorkspaces };
+    }
+  }
+  return anyChanged ? next : catalog;
 }
 
 export function resolveSelectionLabels(

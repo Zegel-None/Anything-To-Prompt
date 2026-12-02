@@ -41,8 +41,10 @@ const PLUGIN_DIR_NAME: &str = "anything-to-prompt-sync";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AntigravitySidecarRequest {
-    pub action: String, // "ping" | "send_message" | "new_conversation"
+    pub action: String, // "ping" | "create_conversation" | "delete_conversation" | "archive_conversation" | "send_message" | "new_conversation"
     pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
     pub prompt: Option<String>,
     pub title: Option<String>,
     #[serde(default)]
@@ -1468,6 +1470,174 @@ fn run_command_with_timeout(
     })
 }
 
+pub(crate) fn build_conversation_service_create_body(
+    project_id: Option<&str>,
+    title: Option<&str>,
+    model: Option<&str>,
+    prompt: Option<&str>,
+) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    if let Some(pid) = project_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "default-cli-project" && *s != "outside-of-project")
+    {
+        map.insert(
+            "projectId".to_string(),
+            serde_json::Value::String(pid.to_string()),
+        );
+    }
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("title".to_string(), serde_json::Value::String(t.to_string()));
+    }
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("model".to_string(), serde_json::Value::String(m.to_string()));
+    }
+    if let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("prompt".to_string(), serde_json::json!([{ "text": p }]));
+    }
+    serde_json::Value::Object(map)
+}
+
+pub(crate) fn build_conversation_service_delete_body(conversation_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "conversationId": conversation_id.trim(),
+    })
+}
+
+pub(crate) fn build_conversation_service_archive_body(conversation_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "conversationId": conversation_id.trim(),
+        "annotations": {
+            "archived": true
+        }
+    })
+}
+
+fn normalize_antigravity_ls_base(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    if let Some(rest) = with_scheme.strip_prefix("http://localhost:") {
+        format!("http://127.0.0.1:{rest}")
+    } else if let Some(rest) = with_scheme.strip_prefix("https://localhost:") {
+        format!("https://127.0.0.1:{rest}")
+    } else if with_scheme == "http://localhost" {
+        "http://127.0.0.1".to_string()
+    } else if with_scheme == "https://localhost" {
+        "https://127.0.0.1".to_string()
+    } else {
+        with_scheme
+    }
+}
+
+fn call_conversation_service_json(
+    method: &str,
+    body: serde_json::Value,
+) -> Option<Result<serde_json::Value, String>> {
+    let addr = std::env::var("ANTIGRAVITY_LS_ADDRESS")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let token = std::env::var("ANTIGRAVITY_CSRF_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+
+    let base = normalize_antigravity_ls_base(&addr);
+    let url = format!("{base}/product.v1.ConversationService/{method}");
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(15))
+        .build();
+    let resp = match agent
+        .post(&url)
+        .set("Content-Type", "application/json")
+        .set("Connect-Protocol-Version", "1")
+        .set("x-antigravity-csrf-token", &token)
+        .send_json(body)
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, r)) => {
+            let txt = r.into_string().unwrap_or_default();
+            return Some(Err(format!("{method} HTTP {code}: {txt}")));
+        }
+        Err(e) => return Some(Err(format!("{method} 请求失败: {e}"))),
+    };
+
+    let text = match resp.into_string() {
+        Ok(t) => t,
+        Err(e) => return Some(Err(format!("{method} 响应读取失败: {e}"))),
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Some(Ok(serde_json::json!({})));
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(v) => Some(Ok(v)),
+        Err(e) => Some(Err(format!("{method} 响应解析失败: {e}"))),
+    }
+}
+
+fn call_conversation_service_create(
+    project_id: Option<&str>,
+    title: Option<&str>,
+    model: Option<&str>,
+    prompt: Option<&str>,
+) -> Option<Result<String, String>> {
+    let body = build_conversation_service_create_body(project_id, title, model, prompt);
+    let val = match call_conversation_service_json("CreateConversation", body)? {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    let cid = val
+        .pointer("/conversation/id")
+        .or_else(|| val.get("id"))
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    match cid {
+        Some(id) => Some(Ok(id)),
+        None => Some(Err("CreateConversation 未返回 conversation.id".to_string())),
+    }
+}
+
+fn call_conversation_service_dispose(conversation_id: &str, archive: bool) -> AntigravitySidecarResponse {
+    let cid = conversation_id.trim();
+    if cid.is_empty() {
+        return AntigravitySidecarResponse {
+            ok: false,
+            conversation_id: None,
+            error: Some("缺少 conversationId".to_string()),
+        };
+    }
+    let (method, body) = if archive {
+        ("UpdateConversation", build_conversation_service_archive_body(cid))
+    } else {
+        ("DeleteConversation", build_conversation_service_delete_body(cid))
+    };
+    match call_conversation_service_json(method, body) {
+        Some(Ok(_)) => AntigravitySidecarResponse {
+            ok: true,
+            conversation_id: Some(cid.to_string()),
+            error: None,
+        },
+        Some(Err(e)) => AntigravitySidecarResponse {
+            ok: false,
+            conversation_id: None,
+            error: Some(e),
+        },
+        None => AntigravitySidecarResponse {
+            ok: false,
+            conversation_id: None,
+            error: Some("Sidecar 环境变量未注入 ANTIGRAVITY_LS_ADDRESS / CSRF_TOKEN".to_string()),
+        },
+    }
+}
+
 fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidecarResponse {
     if req.action == "ping" {
         return AntigravitySidecarResponse {
@@ -1476,6 +1646,65 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
             error: None,
         };
     }
+    if req.action == "delete_conversation" {
+        return call_conversation_service_dispose(
+            req.conversation_id.as_deref().unwrap_or(""),
+            false,
+        );
+    }
+    if req.action == "archive_conversation" {
+        return call_conversation_service_dispose(
+            req.conversation_id.as_deref().unwrap_or(""),
+            true,
+        );
+    }
+    if req.action == "create_conversation" {
+        return match call_conversation_service_create(
+            req.project_id.as_deref(),
+            req.title.as_deref(),
+            req.model.as_deref(),
+            None,
+        ) {
+            Some(Ok(cid)) => AntigravitySidecarResponse {
+                ok: true,
+                conversation_id: Some(cid),
+                error: None,
+            },
+            Some(Err(e)) => AntigravitySidecarResponse {
+                ok: false,
+                conversation_id: None,
+                error: Some(e),
+            },
+            None => AntigravitySidecarResponse {
+                ok: false,
+                conversation_id: None,
+                error: Some("Sidecar 环境变量未注入 ANTIGRAVITY_LS_ADDRESS / CSRF_TOKEN".to_string()),
+            },
+        };
+    }
+    if req.action == "new_conversation" {
+        let prompt = bound_cli_prompt_arg(&req.prompt.as_deref().unwrap_or("").replace('\0', ""));
+        if prompt.trim().is_empty() {
+            return AntigravitySidecarResponse {
+                ok: false,
+                conversation_id: None,
+                error: Some("消息内容为空".to_string()),
+            };
+        }
+        if let Some(Ok(cid)) = call_conversation_service_create(
+            req.project_id.as_deref(),
+            req.title.as_deref(),
+            req.model.as_deref(),
+            Some(&prompt),
+        ) {
+            return AntigravitySidecarResponse {
+                ok: true,
+                conversation_id: Some(cid),
+                error: None,
+            };
+        }
+    }
+
     let Some((exe, leading)) = resolve_agentapi_command() else {
         return AntigravitySidecarResponse {
             ok: false,
@@ -1921,5 +2150,55 @@ mod tests {
         assert!(!stale.exists(), "stale .old backup should be cleaned up");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builds_conversation_service_create_body_for_project_and_prompt() {
+        let empty = build_conversation_service_create_body(
+            Some("proj-uuid-123"),
+            None,
+            Some("gemini-4-neon-high"),
+            None,
+        );
+        assert_eq!(empty["projectId"], "proj-uuid-123");
+        assert_eq!(empty["model"], "gemini-4-neon-high");
+        assert!(empty.get("prompt").is_none());
+
+        let cli_chat = build_conversation_service_create_body(
+            Some("default-cli-project"),
+            Some("Test"),
+            None,
+            Some("Hello Antigravity"),
+        );
+        assert!(cli_chat.get("projectId").is_none());
+        assert_eq!(cli_chat["title"], "Test");
+        assert_eq!(cli_chat["prompt"][0]["text"], "Hello Antigravity");
+
+        let del_body = build_conversation_service_delete_body(" conv-abc ");
+        assert_eq!(del_body["conversationId"], "conv-abc");
+
+        let arch_body = build_conversation_service_archive_body(" conv-xyz ");
+        assert_eq!(arch_body["conversationId"], "conv-xyz");
+        assert_eq!(arch_body["annotations"]["archived"], true);
+    }
+
+    #[test]
+    fn normalizes_localhost_to_ipv4_loopback_for_conversation_service() {
+        assert_eq!(
+            normalize_antigravity_ls_base("localhost:1973"),
+            "http://127.0.0.1:1973"
+        );
+        assert_eq!(
+            normalize_antigravity_ls_base("http://localhost:1973/"),
+            "http://127.0.0.1:1973"
+        );
+        assert_eq!(
+            normalize_antigravity_ls_base("https://localhost:8443"),
+            "https://127.0.0.1:8443"
+        );
+        assert_eq!(
+            normalize_antigravity_ls_base("http://127.0.0.1:1973"),
+            "http://127.0.0.1:1973"
+        );
     }
 }

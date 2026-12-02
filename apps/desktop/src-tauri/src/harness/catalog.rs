@@ -35,31 +35,198 @@ pub(super) fn is_antigravity_archived_in_gemini_dir(gemini_dir: &Path, conv_id: 
     raw.contains("archived:true") || raw.contains("archived: true")
 }
 
-pub fn load_antigravity_catalog() -> ExternalHarnessCatalog {
-    let profile = env::profile_for("antigravity");
-    let mode = profile.effective_mode();
-    if mode == "remote_http" {
-        return remote::merge_custom_workspaces(
-            "antigravity",
-            remote::load_antigravity_remote_http_catalog(&profile),
-        );
+pub(super) fn decode_file_uri_to_windows_path(uri: &str) -> String {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("file:///") {
+        if let Ok(parsed) = url::Url::parse(trimmed) {
+            if let Ok(pb) = parsed.to_file_path() {
+                return clean_windows_path(&pb.to_string_lossy());
+            }
+        }
+    }
+    clean_windows_path(trimmed)
+}
+
+pub(super) fn load_antigravity_project_defs(
+    gemini_dir: &Path,
+) -> (HashMap<String, (String, String)>, std::collections::HashSet<String>) {
+    let mut user_projects: HashMap<String, (String, String)> = HashMap::new();
+    let mut sidecar_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let dir = gemini_dir.join("config").join("projects");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return (user_projects, sidecar_ids);
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let id = v
+            .get("id")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if id.is_empty() {
+            continue;
+        }
+        if v.get("sidecar").is_some() {
+            sidecar_ids.insert(id);
+            continue;
+        }
+        let raw_name = v
+            .get("name")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let mut path = String::new();
+        if let Some(arr) = v.pointer("/projectResources/resources").and_then(|r| r.as_array()) {
+            for res in arr {
+                let uri = res
+                    .get("folderUri")
+                    .or_else(|| res.pointer("/gitFolder/folderUri"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("");
+                let decoded = decode_file_uri_to_windows_path(uri);
+                if !decoded.is_empty() {
+                    path = decoded;
+                    break;
+                }
+            }
+        }
+        let label = if !raw_name.is_empty() {
+            raw_name.to_string()
+        } else if !path.is_empty() {
+            basename_of_path(&path)
+        } else {
+            format!("项目 {}", &id[..id.len().min(8)])
+        };
+        user_projects.insert(id, (label, path));
+    }
+    (user_projects, sidecar_ids)
+}
+
+fn load_antigravity_projects_order() -> Vec<String> {
+    let Some(cfg_dir) = dirs::config_dir() else {
+        return Vec::new();
+    };
+    let path = cfg_dir.join("Antigravity").join("app_storage.json");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(order_str) = v.get("projectsOrder").and_then(|s| s.as_str()) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(order_str).unwrap_or_default()
+}
+
+fn generate_lowercase_uuid_v4() -> String {
+    #[cfg(windows)]
+    {
+        if let Ok(g) = unsafe { windows::Win32::System::Com::CoCreateGuid() } {
+            return format!(
+                "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                g.data1,
+                g.data2,
+                g.data3,
+                g.data4[0],
+                g.data4[1],
+                g.data4[2],
+                g.data4[3],
+                g.data4[4],
+                g.data4[5],
+                g.data4[6],
+                g.data4[7],
+            );
+        }
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}",
+        (now & 0xffff_ffff) as u32,
+        ((now >> 32) & 0xffff) as u16,
+        ((now >> 48) & 0x0fff) as u16,
+        ((now >> 60) & 0x0fff) as u16,
+        (now ^ 0x5a5a_5a5a_5a5a) & 0xffff_ffff_ffff,
+    )
+}
+
+/// Registers a local folder as an Antigravity Desktop workspace in `~/.gemini/config/projects/<uuid>.json`
+/// (reusing an existing project UUID if the normalized path already exists).
+pub fn register_antigravity_workspace(path: &str) -> Result<String, String> {
+    let cleaned = clean_windows_path(path);
+    if cleaned.trim().is_empty() {
+        return Err("工作区路径不能为空".to_string());
+    }
+    let gemini_dir = resolve_antigravity_gemini_dir()
+        .ok_or_else(|| "无法定位 Antigravity .gemini 目录".to_string())?;
+    let (user_projects, _) = load_antigravity_project_defs(&gemini_dir);
+    let target_key = normalize_win_path_key(&cleaned);
+    for (id, (_, existing_path)) in &user_projects {
+        if !existing_path.is_empty() && normalize_win_path_key(existing_path) == target_key {
+            return Ok(id.clone());
+        }
     }
 
-    let exe = profile
-        .binary_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(resolve_agy_exe);
+    let proj_dir = gemini_dir.join("config").join("projects");
+    fs::create_dir_all(&proj_dir).map_err(|e| format!("创建 projects 目录失败: {e}"))?;
 
-    let Some(gemini_dir) = env::resolve_antigravity_gemini_dir(Some(&profile)) else {
-        return remote::merge_custom_workspaces(
+    let uuid = generate_lowercase_uuid_v4();
+    let folder_uri = if let Ok(u) = url::Url::from_directory_path(&cleaned) {
+        u.to_string().trim_end_matches('/').to_string()
+    } else {
+        format!("file:///{}", cleaned.replace('\\', "/").trim_end_matches('/'))
+    };
+    let label = basename_of_path(&cleaned);
+    let doc = serde_json::json!({
+        "id": uuid,
+        "name": label,
+        "projectResources": {
+            "resources": [
+                {
+                    "folderUri": folder_uri
+                }
+            ]
+        },
+        "permissionGrants": {
+            "v2Migrated": true
+        },
+        "settings": {},
+        "isWorkspaceOnly": false
+    });
+    let pretty = serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("序列化 Antigravity 项目 JSON 失败: {e}"))?;
+    let target_file = proj_dir.join(format!("{uuid}.json"));
+    let tmp_file = proj_dir.join(format!("{uuid}.json.atp.tmp"));
+    fs::write(&tmp_file, pretty).map_err(|e| format!("写入临时项目文件失败: {e}"))?;
+    fs::rename(&tmp_file, &target_file).map_err(|e| format!("保存 Antigravity 项目文件失败: {e}"))?;
+    Ok(uuid)
+}
+
+pub fn load_antigravity_catalog() -> ExternalHarnessCatalog {
+    let exe = resolve_agy_exe();
+
+    let Some(gemini_dir) = resolve_antigravity_gemini_dir() else {
+        return merge_custom_workspaces(
             "antigravity",
             ExternalHarnessCatalog {
                 harness: "antigravity".to_string(),
-                available: exe.is_some() || remote::is_profile_remotely_configured(&profile),
+                available: exe.is_some() || resolve_antigravity_desktop_exe().is_some(),
                 exe_path: exe.map(|p| p.to_string_lossy().to_string()),
                 groups: Vec::new(),
                 error: Some("无法定位 Antigravity 配置目录".to_string()),
@@ -67,17 +234,23 @@ pub fn load_antigravity_catalog() -> ExternalHarnessCatalog {
         );
     };
 
-    // Use Antigravity Desktop's authoritative DB only so archived/deleted CLI probes never pollute the list
+    let (user_projects, sidecar_ids) = load_antigravity_project_defs(&gemini_dir);
+    let projects_order = load_antigravity_projects_order();
+
+    // Use Antigravity Desktop's authoritative DB + ~/.gemini/config/projects/*.json
     let db_path = gemini_dir
         .join("antigravity")
         .join("conversation_summaries.db");
 
-    // Map project_id -> (label, path, Vec<ExternalConversation>)
-    // Do NOT unconditionally inject a phantom "CLI Project" — only include projects that
-    // actually have active (non-killed, non-archived) conversations in Antigravity's DB,
-    // so deleted workspaces vanish immediately on refresh.
+    // Seed real registered Desktop projects first (excluding empty default-cli-project)
     let mut by_project: HashMap<String, (String, String, Vec<ExternalConversation>)> =
         HashMap::new();
+    for (pid, (label, path)) in &user_projects {
+        if pid == "default-cli-project" {
+            continue;
+        }
+        by_project.insert(pid.clone(), (label.clone(), path.clone(), Vec::new()));
+    }
     let mut seen_conv_ids: HashMap<String, usize> = HashMap::new();
 
     if let Some(conn) = open_sqlite_readonly(&db_path) {
@@ -86,10 +259,11 @@ pub fn load_antigravity_catalog() -> ExternalHarnessCatalog {
              COALESCE(CAST(strftime('%s', substr(last_modified_time, 1, 19)) AS INTEGER) * 1000, \
                       CAST(last_modified_time AS INTEGER), 0), \
              COALESCE(workspace_uris, ''), COALESCE(source, ''), \
-             COALESCE(project_id, ''), COALESCE(parent_conversation_id, '') \
+             COALESCE(project_id, ''), COALESCE(parent_conversation_id, ''), \
+             COALESCE(step_count, 0) \
              FROM conversation_summaries \
              WHERE COALESCE(killed, 0) = 0 \
-             ORDER BY last_modified_time DESC LIMIT 120",
+             ORDER BY CASE WHEN last_modified_time LIKE '0001-01-01%' THEN 1 ELSE 0 END DESC, last_modified_time DESC LIMIT 240",
         ) {
             if let Ok(rows) = stmt.query_map([], |row| {
                 Ok((
@@ -101,11 +275,21 @@ pub fn load_antigravity_catalog() -> ExternalHarnessCatalog {
                     row.get::<_, String>(5)?,
                     row.get::<_, String>(6)?,
                     row.get::<_, String>(7)?,
+                    row.get::<_, i64>(8)?,
                 ))
             }) {
                 for row in rows.flatten() {
-                    let (conv_id, title, preview, updated_at, ws_uris, source, project_id, parent_id) =
-                        row;
+                    let (
+                        conv_id,
+                        title,
+                        preview,
+                        updated_at,
+                        ws_uris,
+                        source,
+                        project_id,
+                        parent_id,
+                        step_count,
+                    ) = row;
                     if conv_id.trim().is_empty() || !parent_id.trim().is_empty() {
                         continue;
                     }
@@ -126,36 +310,60 @@ pub fn load_antigravity_catalog() -> ExternalHarnessCatalog {
                         continue;
                     }
 
-                    let ws_path = parse_first_workspace_uri(&ws_uris);
                     let normalized_pid = if project_id.trim().is_empty() {
                         "default-cli-project".to_string()
                     } else {
                         project_id.trim().to_string()
                     };
 
+                    // Skip internal plugin sidecar conversations (swarm_board, obsidian-prism, desktop-bridge, etc.)
+                    if sidecar_ids.contains(&normalized_pid) {
+                        continue;
+                    }
+
+                    let mut ws_path = parse_first_workspace_uri(&ws_uris);
+                    if ws_path.is_empty() {
+                        if let Some((_, p)) = user_projects.get(&normalized_pid) {
+                            if !p.is_empty() {
+                                ws_path = p.clone();
+                            }
+                        }
+                    }
+
                     let label = if normalized_pid == "default-cli-project" {
                         "CLI Project".to_string()
                     } else if normalized_pid == "outside-of-project" {
                         "自由对话".to_string()
+                    } else if let Some((proj_name, _)) = user_projects.get(&normalized_pid) {
+                        proj_name.clone()
                     } else if !ws_path.is_empty() {
                         basename_of_path(&ws_path)
                     } else {
                         format!("项目 {}", &normalized_pid[..normalized_pid.len().min(8)])
                     };
 
+                    let is_empty = step_count <= 0;
                     let display_title = if !title.trim().is_empty() {
                         sanitize_title(&title, "新对话")
                     } else if !preview.trim().is_empty() {
                         sanitize_title(&preview, "新对话")
+                    } else if is_empty {
+                        "未命名对话".to_string()
                     } else {
                         format!("对话 {}", &conv_id[..conv_id.len().min(8)])
                     };
 
-                    let updated_ms = if updated_at > 0 && updated_at < 10_000_000_000 {
+                    let mut updated_ms = if updated_at > 0 && updated_at < 10_000_000_000 {
                         updated_at * 1000
-                    } else {
+                    } else if updated_at > 0 {
                         updated_at
+                    } else {
+                        0
                     };
+                    if updated_ms <= 0 {
+                        let brain_dir = gemini_dir.join("antigravity").join("brain").join(&conv_id);
+                        updated_ms = file_mtime_ms(&brain_dir);
+                    }
 
                     let entry = by_project
                         .entry(normalized_pid.clone())
@@ -164,6 +372,7 @@ pub fn load_antigravity_catalog() -> ExternalHarnessCatalog {
                         entry.1 = ws_path.clone();
                         if normalized_pid != "default-cli-project"
                             && normalized_pid != "outside-of-project"
+                            && !user_projects.contains_key(&normalized_pid)
                         {
                             entry.0 = basename_of_path(&ws_path);
                         }
@@ -175,11 +384,18 @@ pub fn load_antigravity_catalog() -> ExternalHarnessCatalog {
                         source,
                         cwd: ws_path,
                         rollout_path: None,
+                        empty: is_empty,
                     });
                 }
             }
         }
     }
+
+    let order_rank: HashMap<String, usize> = projects_order
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| (id, i))
+        .collect();
 
     let mut groups: Vec<ExternalWorkspaceGroup> = by_project
         .into_iter()
@@ -194,46 +410,29 @@ pub fn load_antigravity_catalog() -> ExternalHarnessCatalog {
         })
         .collect();
 
-    // Put real Desktop projects on top (newest first) and CLI Project at the bottom — matching Antigravity Desktop
+    // Sort matching Antigravity Desktop sidebar: projectsOrder first, then newest activity, CLI Project last
     groups.sort_by(|a, b| {
         let a_cli = a.workspace_id == "default-cli-project";
         let b_cli = b.workspace_id == "default-cli-project";
-        a_cli.cmp(&b_cli).then_with(|| {
-            let a_ts = a.convs.first().map(|c| c.updated_at).unwrap_or(0);
-            let b_ts = b.convs.first().map(|c| c.updated_at).unwrap_or(0);
-            b_ts.cmp(&a_ts)
-        })
+        let a_rank = order_rank.get(&a.workspace_id).copied().unwrap_or(usize::MAX);
+        let b_rank = order_rank.get(&b.workspace_id).copied().unwrap_or(usize::MAX);
+        let a_ts = a.convs.first().map(|c| c.updated_at).unwrap_or(0);
+        let b_ts = b.convs.first().map(|c| c.updated_at).unwrap_or(0);
+        a_cli
+            .cmp(&b_cli)
+            .then_with(|| a_rank.cmp(&b_rank))
+            .then_with(|| b_ts.cmp(&a_ts))
+            .then_with(|| a.label.cmp(&b.label))
     });
 
-    let mut cat = ExternalHarnessCatalog {
+    let cat = ExternalHarnessCatalog {
         harness: "antigravity".to_string(),
-        available: exe.is_some()
-            || resolve_antigravity_desktop_exe().is_some()
-            || remote::is_profile_remotely_configured(&profile),
-        exe_path: exe
-            .map(|p| p.to_string_lossy().to_string())
-            .or_else(|| remote::profile_mode_badge(&profile)),
+        available: exe.is_some() || resolve_antigravity_desktop_exe().is_some(),
+        exe_path: exe.map(|p| p.to_string_lossy().to_string()),
         groups,
         error: None,
     };
-    if matches!(mode, "docker" | "wsl" | "ssh") {
-        if let Some(wd) = profile
-            .container_workdir
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !cat.groups.iter().any(|g| g.path == wd) {
-                cat.groups.push(ExternalWorkspaceGroup {
-                    workspace_id: wd.to_string(),
-                    label: basename_of_path(wd),
-                    path: wd.to_string(),
-                    convs: Vec::new(),
-                });
-            }
-        }
-    }
-    remote::merge_custom_workspaces("antigravity", cat)
+    merge_custom_workspaces("antigravity", cat)
 }
 
 /// Read-only lookup of an Antigravity conversation's authoritative metadata
@@ -247,8 +446,7 @@ pub fn lookup_antigravity_conversation_meta(
     if cid.is_empty() {
         return None;
     }
-    let profile = env::profile_for("antigravity");
-    let gemini_dir = env::resolve_antigravity_gemini_dir(Some(&profile))?;
+    let gemini_dir = resolve_antigravity_gemini_dir()?;
     let dbs = [
         gemini_dir
             .join("antigravity")
@@ -303,8 +501,7 @@ pub fn lookup_antigravity_conversation_meta(
 /// Returns the most recently active Antigravity Desktop project_id (excluding CLI & free chats),
 /// used to pre-populate the official Plugin Sidecar's default `projectId` if unset.
 pub fn latest_antigravity_desktop_project_id() -> Option<String> {
-    let profile = env::profile_for("antigravity");
-    let db_path = env::resolve_antigravity_gemini_dir(Some(&profile))?
+    let db_path = resolve_antigravity_gemini_dir()?
         .join("antigravity")
         .join("conversation_summaries.db");
     let conn = open_sqlite_readonly(&db_path)?;
@@ -328,8 +525,7 @@ pub(super) fn is_antigravity_cli_conversation(session_id: &str) -> bool {
     if cid.is_empty() {
         return false;
     }
-    let profile = env::profile_for("antigravity");
-    let Some(gemini_dir) = env::resolve_antigravity_gemini_dir(Some(&profile)) else {
+    let Some(gemini_dir) = resolve_antigravity_gemini_dir() else {
         return false;
     };
     if gemini_dir
@@ -391,8 +587,7 @@ pub fn lookup_codex_thread_name(thread_id: &str) -> Option<String> {
     if tid.is_empty() {
         return None;
     }
-    let profile = env::profile_for("codex");
-    let codex_dir = env::resolve_codex_home(Some(&profile))?;
+    let codex_dir = resolve_codex_home()?;
     let db_path = codex_dir.join("state_5.sqlite");
     if let Some(conn) = open_sqlite_readonly(&db_path) {
         if let Ok(name) = conn.query_row(
@@ -418,29 +613,9 @@ pub(super) fn normalize_win_path_key(p: &str) -> String {
 }
 
 pub fn load_codex_catalog() -> ExternalHarnessCatalog {
-    let profile = env::profile_for("codex");
-    let mode = profile.effective_mode();
-    let codex_dir_opt = env::resolve_codex_home(Some(&profile));
-
-    // Remote Docker/WSL/SSH without a mounted local SQLite DB -> query live `codex app-server` thread/list
-    if matches!(mode, "docker" | "wsl" | "ssh")
-        && !codex_dir_opt
-            .as_ref()
-            .is_some_and(|d| d.join("state_5.sqlite").is_file())
-    {
-        return remote::merge_custom_workspaces("codex", remote::load_codex_remote_catalog(&profile));
-    }
-
-    let exe = profile
-        .binary_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(resolve_codex_exe);
-    let Some(codex_dir) = codex_dir_opt else {
-        return remote::merge_custom_workspaces(
+    let exe = resolve_codex_exe();
+    let Some(codex_dir) = resolve_codex_home() else {
+        return merge_custom_workspaces(
             "codex",
             ExternalHarnessCatalog {
                 harness: "codex".to_string(),
@@ -454,7 +629,7 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
 
     let db_path = codex_dir.join("state_5.sqlite");
     let Some(conn) = open_sqlite_readonly(&db_path) else {
-        return remote::merge_custom_workspaces(
+        return merge_custom_workspaces(
             "codex",
             ExternalHarnessCatalog {
                 harness: "codex".to_string(),
@@ -583,6 +758,7 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
                         } else {
                             Some(clean_windows_path(&rollout))
                         },
+                        empty: tokens_used == 0,
                     },
                     db_pid,
                 ));
@@ -700,17 +876,15 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
 
     let catalog = ExternalHarnessCatalog {
         harness: "codex".to_string(),
-        available: exe.is_some() || remote::is_profile_remotely_configured(&profile),
-        exe_path: exe
-            .map(|p| p.to_string_lossy().to_string())
-            .or_else(|| remote::profile_mode_badge(&profile)),
+        available: exe.is_some(),
+        exe_path: exe.map(|p| p.to_string_lossy().to_string()),
         groups,
         error: None,
     };
     if has_desktop_global_state {
         catalog
     } else {
-        remote::merge_custom_workspaces("codex", catalog)
+        merge_custom_workspaces("codex", catalog)
     }
 }
 
@@ -937,8 +1111,7 @@ pub fn sync_codex_thread_to_global_state(thread_id: &str, cwd: &str) {
     if tid.is_empty() || cleaned_cwd.is_empty() {
         return;
     }
-    let profile = env::profile_for("codex");
-    let Some(codex_dir) = env::resolve_codex_home(Some(&profile)) else {
+    let Some(codex_dir) = resolve_codex_home() else {
         return;
     };
     let Some(pid) = find_existing_codex_project_id(&codex_dir, &cleaned_cwd) else {
@@ -1139,36 +1312,49 @@ pub(super) fn inspect_claude_session_file(path: &Path, fallback_cwd: &str) -> Op
         source: "claude_code".to_string(),
         cwd: final_cwd,
         rollout_path: Some(path.to_string_lossy().to_string()),
+        empty: false,
     })
 }
 
-pub fn load_claude_code_catalog() -> ExternalHarnessCatalog {
-    let profile = env::profile_for("claude_code");
-    let mode = profile.effective_mode();
-    let claude_dir_opt = env::resolve_claude_home(Some(&profile));
-
-    // Remote Docker/WSL/SSH without a locally mounted projects dir -> probe remote `$CLAUDE_CONFIG_DIR/projects`
-    if matches!(mode, "docker" | "wsl" | "ssh")
-        && !claude_dir_opt
-            .as_ref()
-            .is_some_and(|d| d.join("projects").is_dir())
-    {
-        return remote::merge_custom_workspaces(
-            "claude_code",
-            remote::load_claude_remote_catalog(&profile),
-        );
+/// Deletes a Claude Code conversation transcript `<session_id>.jsonl` (and optional `<session_id>/` dir)
+/// from `~/.claude/projects/*`.
+pub fn delete_claude_code_session(session_id: &str) -> Result<(), String> {
+    let sid = session_id.trim();
+    if sid.is_empty() || sid == "__new__" || sid.contains('/') || sid.contains('\\') || sid.contains("..") {
+        return Err("无效的 Claude Code 会话 ID".to_string());
     }
+    let claude_dir = resolve_claude_home()
+        .ok_or_else(|| "无法定位 Claude Code 配置目录".to_string())?;
+    let projects_root = claude_dir.join("projects");
+    let entries = fs::read_dir(&projects_root)
+        .map_err(|e| format!("无法读取 Claude Code projects 目录: {e}"))?;
+    let mut removed = false;
+    for proj in entries.flatten() {
+        let proj_path = proj.path();
+        if !proj_path.is_dir() {
+            continue;
+        }
+        let jsonl = proj_path.join(format!("{sid}.jsonl"));
+        if jsonl.is_file() {
+            fs::remove_file(&jsonl).map_err(|e| format!("删除对话文件失败: {e}"))?;
+            removed = true;
+        }
+        let sub_dir = proj_path.join(sid);
+        if sub_dir.is_dir() {
+            let _ = fs::remove_dir_all(&sub_dir);
+        }
+    }
+    if removed {
+        Ok(())
+    } else {
+        Err("未找到对应的 Claude Code 对话文件".to_string())
+    }
+}
 
-    let exe = profile
-        .binary_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(resolve_claude_exe);
-    let Some(claude_dir) = claude_dir_opt else {
-        return remote::merge_custom_workspaces(
+pub fn load_claude_code_catalog() -> ExternalHarnessCatalog {
+    let exe = resolve_claude_exe();
+    let Some(claude_dir) = resolve_claude_home() else {
+        return merge_custom_workspaces(
             "claude_code",
             ExternalHarnessCatalog {
                 harness: "claude_code".to_string(),
@@ -1247,14 +1433,12 @@ pub fn load_claude_code_catalog() -> ExternalHarnessCatalog {
         b_ts.cmp(&a_ts)
     });
 
-    remote::merge_custom_workspaces(
+    merge_custom_workspaces(
         "claude_code",
         ExternalHarnessCatalog {
             harness: "claude_code".to_string(),
-            available: exe.is_some() || remote::is_profile_remotely_configured(&profile),
-            exe_path: exe
-                .map(|p| p.to_string_lossy().to_string())
-                .or_else(|| remote::profile_mode_badge(&profile)),
+            available: exe.is_some(),
+            exe_path: exe.map(|p| p.to_string_lossy().to_string()),
             groups,
             error: None,
         },
@@ -1303,5 +1487,31 @@ mod codex_workspace_tests {
         let fallback = parse_codex_json_projects(&stale_json);
         assert_eq!(fallback.len(), 1);
         assert_eq!(fallback[0].name, "LegacyWs");
+    }
+
+    #[test]
+    fn decodes_antigravity_file_uri_and_filters_sidecar_projects() {
+        assert_eq!(
+            decode_file_uri_to_windows_path("file:///d%3A/Agent-Studio/Antigravity-Workspace/Deepseek%20Bar"),
+            r"d:\Agent-Studio\Antigravity-Workspace\Deepseek Bar"
+        );
+        let tmp = std::env::temp_dir().join(format!("atp-ag-proj-test-{}", std::process::id()));
+        let proj_dir = tmp.join("config").join("projects");
+        let _ = fs::create_dir_all(&proj_dir);
+        let _ = fs::write(
+            proj_dir.join("p-real.json"),
+            r#"{"id":"p-real","name":"Deepseek Bar","projectResources":{"resources":[{"folderUri":"file:///d%3A/Agent-Studio/Deepseek%20Bar"}]}}"#,
+        );
+        let _ = fs::write(
+            proj_dir.join("p-sidecar.json"),
+            r#"{"id":"p-sidecar","name":"swarm/swarm_board","sidecar":{"sidecarId":"swarm/swarm_board"}}"#,
+        );
+        let (users, sidecars) = load_antigravity_project_defs(&tmp);
+        assert!(sidecars.contains("p-sidecar"));
+        assert!(!users.contains_key("p-sidecar"));
+        let real = users.get("p-real").expect("user project must load");
+        assert_eq!(real.0, "Deepseek Bar");
+        assert_eq!(real.1, r"d:\Agent-Studio\Deepseek Bar");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -4,12 +4,15 @@ import {
   DEFAULT_LIQUID_GLASS_PARAMS,
   LIQUID_GLASS_ROLE_PARAMS,
   buildBackdropFilterCss,
+  buildRefractionLayerFilterCss,
+  buildSafeBackdropFilterCss,
   computeCanvasResolution,
   computeIlluminationIntensity,
   computePressStretch,
   computeVolumetricLightScale,
   generateDisplacementMap,
   roundedRectSDF,
+  shouldSyncBackdropOffset,
   smoothStep,
   springEase,
 } from "./liquidGlassEngine";
@@ -94,19 +97,25 @@ test("large panel downsampling keeps filterScale invariant", () => {
   );
 });
 
-test("buildBackdropFilterCss and defaults match user-tuned liquid-glass-web parameters", () => {
+test("buildBackdropFilterCss carries SVG url() and buildSafeBackdropFilterCss provides url-free fallback", () => {
   assert.equal(DEFAULT_LIQUID_GLASS_PARAMS.ref, 1.05);
   assert.equal(DEFAULT_LIQUID_GLASS_PARAMS.edge, 1.4);
   assert.equal(DEFAULT_LIQUID_GLASS_PARAMS.rad, 0.62);
   assert.equal(DEFAULT_LIQUID_GLASS_PARAMS.tint, 0.12);
   assert.equal(DEFAULT_LIQUID_GLASS_PARAMS.blur, 6);
 
-  const css = buildBackdropFilterCss("atp-lg-1_filter", DEFAULT_LIQUID_GLASS_PARAMS);
+  // Url-free standard fallback never drops in any Chromium build
+  const safeCss = buildSafeBackdropFilterCss(DEFAULT_LIQUID_GLASS_PARAMS);
+  assert.equal(safeCss, "blur(6px) contrast(1.2) brightness(1.05) saturate(1.1)");
+  assert.ok(!safeCss.includes("url("));
+
+  // Full optical filter carries per-element SVG feDisplacementMap
+  const refractCss = buildBackdropFilterCss("atp-lg-1_filter", DEFAULT_LIQUID_GLASS_PARAMS);
   assert.equal(
-    css,
+    refractCss,
     "url(#atp-lg-1_filter) blur(6px) contrast(1.2) brightness(1.05) saturate(1.1)",
   );
-  const panelCss = buildBackdropFilterCss("atp-lg-2_filter", LIQUID_GLASS_ROLE_PARAMS.panel);
+  const panelCss = buildRefractionLayerFilterCss("atp-lg-2_filter", LIQUID_GLASS_ROLE_PARAMS.panel);
   assert.equal(
     panelCss,
     "url(#atp-lg-2_filter) blur(6px) contrast(1.2) brightness(1.05) saturate(1.1)",
@@ -140,4 +149,12 @@ test("computeIlluminationIntensity and computeVolumetricLightScale follow refere
   const vl = computeVolumetricLightScale(180, 44);
   assert.ok(Math.abs(vl.scaleX - (180 * 2.6) / 900) < 1e-6);
   assert.ok(Math.abs(vl.scaleY - (44 * 2.6) / 900) < 1e-6);
+});
+
+test("shouldSyncBackdropOffset always updates on initial NaN coords and rejects sub-threshold jitter", () => {
+  assert.equal(shouldSyncBackdropOffset(320, 640, Number.NaN, Number.NaN), true);
+  assert.equal(shouldSyncBackdropOffset(320, 640, 320, Number.NaN), true);
+  assert.equal(shouldSyncBackdropOffset(320.1, 640.1, 320, 640), false);
+  assert.equal(shouldSyncBackdropOffset(325, 640, 320, 640), true);
+  assert.equal(shouldSyncBackdropOffset(320, 638, 320, 640), true);
 });

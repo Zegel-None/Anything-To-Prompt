@@ -217,12 +217,47 @@ export function generateDisplacementMap(
   };
 }
 
-/** Builds the Chromium backdrop-filter chain referencing the per-element SVG filter. */
+/**
+ * Builds the universally-supported standard CSS `backdrop-filter` fallback chain (NO `url(#...)`).
+ * Used when Chromium drops `backdrop-filter: url(#...)` or when desktop backdrop layer handles SVG refraction.
+ */
+export function buildSafeBackdropFilterCss(
+  params: Readonly<LiquidGlassFilterParams> = DEFAULT_LIQUID_GLASS_PARAMS,
+): string {
+  return `blur(${params.blur}px) contrast(${params.contrast}) brightness(${params.brightness}) saturate(${params.saturate})`;
+}
+
+/**
+ * Builds the full optical filter chain referencing the per-element SVG `<feDisplacementMap>` filter.
+ * Used as `backdrop-filter` in same-page preview (with runtime fallback to `buildSafeBackdropFilterCss`
+ * if `getComputedStyle` evaluates to `"none"`), and as standard CSS `filter` on the exact-size
+ * `.liquid-refract-bg` desktop snapshot layer in transparent desktop windows.
+ */
 export function buildBackdropFilterCss(
   filterId: string,
   params: Readonly<LiquidGlassFilterParams> = DEFAULT_LIQUID_GLASS_PARAMS,
 ): string {
   return `url(#${filterId}) blur(${params.blur}px) contrast(${params.contrast}) brightness(${params.brightness}) saturate(${params.saturate})`;
+}
+
+export const buildRefractionLayerFilterCss = buildBackdropFilterCss;
+
+/**
+ * Checks whether the screen-aligned desktop backdrop offset needs a `backgroundPosition` sync.
+ * Must handle non-finite initial `lastLeft`/`lastTop` (`NaN`) explicitly, since `NaN >= 0.4` is always false!
+ */
+export function shouldSyncBackdropOffset(
+  left: number,
+  top: number,
+  lastLeft: number,
+  lastTop: number,
+  thresholdPx = 0.25,
+): boolean {
+  if (!Number.isFinite(lastLeft) || !Number.isFinite(lastTop)) return true;
+  return (
+    Math.abs(left - lastLeft) >= thresholdPx ||
+    Math.abs(top - lastTop) >= thresholdPx
+  );
 }
 
 /**

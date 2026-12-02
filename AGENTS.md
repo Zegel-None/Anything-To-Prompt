@@ -1,6 +1,7 @@
 # Anything-To-Prompt 工作约定
 
 本文件是本项目的常驻约定层：只写每次改动都要遵守的事，具体做法写到代码或文档里。
+首次接手本项目或查找模块入口，请先读 [`docs/CODEBASE_INDEX.md`](docs/CODEBASE_INDEX.md)（架构地图、数据流、IPC 契约与避坑红线），无需通读全仓源码。
 
 ## 缺陷处理流程
 
@@ -14,9 +15,19 @@
 
 ## 修复收尾
 
+- 每次构建交付收尾时：先彻底清理所有旧 `anything-to-prompt` 进程与 `.old.*` 备份，将新打包的 `anything-to-prompt.exe` 部署到 `%LOCALAPPDATA%\AnythingToPrompt\bin\`（不自动拉起），并打开该目录窗口选中新 EXE 且置前展示，交由业主手动点击启动。
 - 每修完一个问题，就删除本次产生的全部临时文件：临时脚本、截图、二进制备份、令牌或凭据副本、探针目录、临时分支与 stash。仓库里只保留有意的改动，并在回复中说明清理了什么、保留了什么。
 - 每个进入发布范围的修复，都在 [`docs/FIX_HISTORY.md`](docs/FIX_HISTORY.md) 追加一条记录：症状、根因（带证据）、改动位置（文件 + 符号名）、回滚方法。写它是为了让回滚不必再去比对两个 commit 的差异；没有记录等于这次修复不可回滚。
 - 发布前把版本号随修复递增（`Cargo.toml`、`tauri.conf.json`、`ui/package.json` 及其 lock 文件），并重新构建，确保 Release 附件与源码版本一致。
+
+## 完工门禁（硬性要求）
+
+每次缺陷修复或功能改造交付前，必须更新对应活文档并跑通项目统一门禁脚本 `npm run gate`（详见 [`docs/ADR.md`](docs/ADR.md) `ADR-007`）：
+
+1. **修复台账（代码改动必更）**：只要改动任意源码（前端、Rust 后端、脚本或权限清单），必须在 [`docs/FIX_HISTORY.md`](docs/FIX_HISTORY.md) 顶部追加可回滚记录。
+2. **代码索引与 ADR（结构/入口/协议改动必更）**：只要增删源码文件或改动 `lib.rs`、`config.rs`、`build.rs`、`capabilities/`、`tauriBridge.ts` 等系统边界，必须同步更新 [`docs/CODEBASE_INDEX.md`](docs/CODEBASE_INDEX.md) 与 [`docs/ADR.md`](docs/ADR.md)。
+3. **UI 单文件产物（前端改动必更）**：改动 `apps/desktop/ui/src/` 非测试源码后，必须执行 `npm run build` 更新 `apps/desktop/src/bar-ui.html`。
+4. **脚本门禁放行**：在仓库根目录运行 `npm run gate` 并确认 `G1`–`G5` 全部 `PASS`（禁止以 `--skip-tests` 替代最终验收），才算完工。
 
 ## 构建产物
 

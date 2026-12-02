@@ -172,21 +172,6 @@ fn forget_in_memory_cookie(origin: &str) {
     }
 }
 
-fn attach_token_if_missing(raw_url: &str, token: Option<&str>) -> String {
-    let trimmed = raw_url.trim();
-    let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) else {
-        return trimmed.to_string();
-    };
-    if let Ok(mut parsed) = Url::parse(trimmed) {
-        let has_token = parsed.query_pairs().any(|(k, _)| k == "token");
-        if !has_token {
-            parsed.query_pairs_mut().append_pair("token", tok);
-        }
-        return parsed.to_string();
-    }
-    trimmed.to_string()
-}
-
 fn is_loopback_host(host: &str) -> bool {
     matches!(
         host.trim().to_ascii_lowercase().as_str(),
@@ -196,11 +181,10 @@ fn is_loopback_host(host: &str) -> bool {
 
 /// Collects ALL live, listening DSH launch URL candidates in priority order so that if a cached
 /// or older discovery file has a stale `?token=...` (returning HTTP 401/403), RPC calls seamlessly
-/// fall through to newer tokens (`instances/*.json`, `web.stdout.log`, `LAST-WEB-URL.txt`, `config.dsh_url`, `profile`).
+/// fall through to newer tokens (`instances/*.json`, `web.stdout.log`, `LAST-WEB-URL.txt`, `config.dsh_url`).
 pub fn collect_live_dsh_launch_candidates(preferred_url: Option<&str>) -> Vec<(u16, String)> {
-    let profile = super::env::profile_for("dsh");
     let cfg = AppConfig::load_or_create();
-    let dsh_home = super::env::resolve_dsh_home(Some(&profile));
+    let dsh_home = AppConfig::dsh_home_dir();
     let mut out: Vec<(u16, String)> = Vec::new();
 
     let mut push_if_reachable = |raw: &str, timeout_ms: u64| {
@@ -229,9 +213,7 @@ pub fn collect_live_dsh_launch_candidates(preferred_url: Option<&str>) -> Vec<(u
         }
     }
 
-    // 0b. Origins we already hold a durable browser-session cookie for. These need no `?token=` at
-    // all, so they keep working when `dsh web` was restarted by someone else (an upgrade script, a
-    // terminal, another tool) and every token in the discovery files went stale.
+    // 0b. Origins we already hold a durable browser-session cookie for.
     for origin in load_persisted_dsh_cookies().keys() {
         let Ok(parsed) = Url::parse(origin) else {
             continue;
@@ -243,73 +225,55 @@ pub fn collect_live_dsh_launch_candidates(preferred_url: Option<&str>) -> Vec<(u
         push_if_reachable(&bare, 180);
     }
 
-    // 1. Explicit remote/custom endpoint from user's DSH connection profile
-    if let Some(ep) = profile
-        .endpoint_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let full = attach_token_if_missing(ep, profile.auth_token.as_deref());
-        push_if_reachable(&full, 250);
-    }
-
-    // 2. Live instance JSON records where PID is verified alive (newest mtime first)
+    // 1. Live instance JSON records where PID is verified alive (newest mtime first)
     let all_records = dsh::scan_listening_instance_records(&dsh_home, cfg.preferred_port);
     for (alive, rec) in &all_records {
         if *alive {
-            let full = attach_token_if_missing(&rec.launch_url, profile.auth_token.as_deref());
-            push_if_reachable(&full, 180);
+            push_if_reachable(&rec.launch_url, 180);
         }
     }
 
-    // 3. Caller-provided preferred URL IF it carries an explicit `?token=...`
+    // 2. Caller-provided preferred URL IF it carries an explicit `?token=...`
     if let Some(raw) = preferred_url.map(str::trim).filter(|s| s.contains("token=")) {
         push_if_reachable(raw, 180);
     }
 
-    // 4. Latest `dsh web: http://.../?token=...` from `<dsh_home>/web.stdout.log`
+    // 3. Latest `dsh web: http://.../?token=...` from `<dsh_home>/web.stdout.log`
     if let Ok(raw) = std::fs::read_to_string(dsh_home.join("web.stdout.log")) {
         if let Some(url_str) = dsh::extract_latest_url_from_web_stdout_log(&raw) {
-            let full = attach_token_if_missing(&url_str, profile.auth_token.as_deref());
-            push_if_reachable(&full, 200);
+            push_if_reachable(&url_str, 200);
         }
     }
 
-    // 5. Instance JSON records whose wrapper PID exited while child node kept port listening
+    // 4. Instance JSON records whose wrapper PID exited while child node kept port listening
     for (alive, rec) in &all_records {
         if !*alive {
-            let full = attach_token_if_missing(&rec.launch_url, profile.auth_token.as_deref());
-            push_if_reachable(&full, 180);
+            push_if_reachable(&rec.launch_url, 180);
         }
     }
 
-    // 6. Explicit `config.dsh_url`
+    // 5. Explicit `config.dsh_url`
     if let Some(ref custom) = cfg.dsh_url {
-        let full = attach_token_if_missing(custom, profile.auth_token.as_deref());
-        push_if_reachable(&full, 200);
+        push_if_reachable(custom, 200);
     }
 
-    // 7. `<dsh_home>/LAST-WEB-URL.txt`
+    // 6. `<dsh_home>/LAST-WEB-URL.txt`
     if let Ok(raw) = std::fs::read_to_string(dsh_home.join("LAST-WEB-URL.txt")) {
         if let Some(url_str) = dsh::extract_url_from_last_web_txt(&raw) {
-            let full = attach_token_if_missing(&url_str, profile.auth_token.as_deref());
-            push_if_reachable(&full, 200);
+            push_if_reachable(&url_str, 200);
         }
     }
 
-    // 8. Caller-provided preferred URL without token / bare preferred port (for auth-disabled local dev)
+    // 7. Caller-provided preferred URL without token / bare preferred port (for auth-disabled local dev)
     if let Some(raw) = preferred_url.map(str::trim).filter(|s| !s.is_empty()) {
-        let full = attach_token_if_missing(raw, profile.auth_token.as_deref());
-        push_if_reachable(&full, 180);
+        push_if_reachable(raw, 180);
     }
     drop(push_if_reachable);
     if out.is_empty() && dsh::is_port_listening(cfg.preferred_port, 200) {
-        let bare = attach_token_if_missing(
-            &format!("http://127.0.0.1:{}/", cfg.preferred_port),
-            profile.auth_token.as_deref(),
-        );
-        out.push((cfg.preferred_port, bare));
+        out.push((
+            cfg.preferred_port,
+            format!("http://127.0.0.1:{}/", cfg.preferred_port),
+        ));
     }
 
     out
@@ -616,7 +580,7 @@ fn call_dsh_rpc_smart(
             *guard = None;
         }
         return Err(
-            "DSH 登录令牌已失效 (HTTP 401)：已用本地保存的会话凭据自动重试仍被拒绝。请重启一次 dsh web（新的入口链接会写入 ~/.dsh/web.stdout.log），或在「连接/环境」粘贴带 ?token= 的完整链接"
+            "DSH 登录令牌已失效 (HTTP 401)：已用本地保存的会话凭据自动重试仍被拒绝。请重启一次 dsh web（新的入口链接会写入 ~/.dsh/web.stdout.log）"
                 .to_string(),
         );
     }
@@ -886,6 +850,10 @@ pub(crate) fn parse_dsh_catalog_from_session_list_with_workspaces(
                 path: cwd.clone(),
                 convs: Vec::new(),
             });
+        let blank = item
+            .pointer("/projections/sessionListMetadata/values/blank")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         entry.convs.push(ExternalConversation {
             id: sid.to_string(),
             title: raw_title,
@@ -893,6 +861,7 @@ pub(crate) fn parse_dsh_catalog_from_session_list_with_workspaces(
             source: "dsh".to_string(),
             cwd,
             rollout_path: None,
+            empty: blank,
         });
     }
 
@@ -1679,28 +1648,61 @@ fn ensure_dsh_workspace(preferred_url: Option<&str>, path: &str) -> Result<Strin
 pub fn create_dsh_session(
     preferred_url: Option<&str>,
     cwd: Option<&str>,
+    title: Option<&str>,
 ) -> Result<String, String> {
-    let req = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
+    let map = match cwd.map(str::trim).filter(|s| !s.is_empty()) {
         Some(dir) => match ensure_dsh_workspace(preferred_url, dir) {
-            Ok(workspace_id) => serde_json::json!({ "workspaceId": workspace_id }),
+            Ok(workspace_id) => {
+                let mut m = serde_json::Map::new();
+                m.insert("workspaceId".to_string(), serde_json::json!(workspace_id));
+                m
+            }
             // A Workspace cannot be resolved (missing directory, older host): fall back to the
             // directory so the session is still created, just ungrouped.
             Err(err) => {
                 log::warn!("DSH workspace resolve failed for {dir}: {err}; creating by cwd");
-                serde_json::json!({ "cwd": dir })
+                let mut m = serde_json::Map::new();
+                m.insert("cwd".to_string(), serde_json::json!(dir));
+                m
             }
         },
-        None => serde_json::json!({}),
+        None => serde_json::Map::new(),
     };
-    let (_port, _url, val) = call_dsh_rpc_smart(
+    let req = serde_json::Value::Object(map);
+    let (_port, launch_url, val) = call_dsh_rpc_smart(
         preferred_url,
         "session/create",
         serde_json::json!({ "request": req }),
     )?;
-    val.get("sessionId")
+    let sid = val
+        .get("sessionId")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .ok_or_else(|| "DSH session/create 未返回 sessionId".to_string())
+        .ok_or_else(|| "DSH session/create 未返回 sessionId".to_string())?;
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Err(err) = call_dsh_rpc_smart(
+            Some(&launch_url),
+            "session/rename",
+            serde_json::json!({ "request": { "sessionId": sid, "title": t } }),
+        ) {
+            log::warn!("DSH session/rename failed for {sid}: {err}");
+        }
+    }
+    Ok(sid)
+}
+
+/// Archives an existing DSH session via `workspace/archiveSession`.
+pub fn archive_dsh_session(preferred_url: Option<&str>, session_id: &str) -> Result<(), String> {
+    let sid = session_id.trim();
+    if sid.is_empty() || sid == "__new__" {
+        return Ok(());
+    }
+    call_dsh_rpc_smart(
+        preferred_url,
+        "workspace/archiveSession",
+        serde_json::json!({ "request": { "sessionId": sid, "stopActivity": true } }),
+    )?;
+    Ok(())
 }
 
 pub fn cancel_dsh_turn(turn_id: &str) -> bool {
@@ -1741,6 +1743,7 @@ pub fn cancel_dsh_turn(turn_id: &str) -> bool {
 pub struct DshTurnTarget {
     pub session_id: Option<String>,
     pub cwd: Option<String>,
+    pub title: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1785,7 +1788,11 @@ pub fn start_dsh_turn(
             {
                 Some(existing) => existing.to_string(),
                 None => {
-                    let created = create_dsh_session(Some(&launch_url), target.cwd.as_deref())?;
+                    let created = create_dsh_session(
+                        Some(&launch_url),
+                        target.cwd.as_deref(),
+                        target.title.as_deref(),
+                    )?;
                     push_harness_event_to_bar(
                         &app,
                         &HarnessStreamEvent {

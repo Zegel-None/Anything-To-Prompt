@@ -697,7 +697,29 @@ export function matchSessionModelAndEffort(
     }
   } else if (rawEffort) {
     finalEffort = rawEffort;
+  } else if (modelObj && modelObj.efforts.length === 0) {
+    finalEffort = "";
   }
 
   return { model: finalModel, effort: finalEffort };
+}
+
+/**
+ * Proximity-reveal band around the floating 3-section top handle (`DockMotionShell`):
+ * reveals the handle only when the cursor approaches the upper-center rim of the bar
+ * ([-22px, +8px] relative to `winRect.top`, horizontally within `[72..88]px` of center).
+ */
+export function isPointerInTopHandleProximity(
+  clientX: number,
+  clientY: number,
+  winRect: { left: number; top: number; width: number; height: number },
+): boolean {
+  if (winRect.width <= 0 || winRect.height <= 0) return false;
+  const cx = winRect.left + winRect.width / 2;
+  const halfW = Math.min(Math.max(72, winRect.width * 0.14), 88);
+  return (
+    Math.abs(clientX - cx) <= halfW &&
+    clientY >= winRect.top - 22 &&
+    clientY <= winRect.top + 8
+  );
 }

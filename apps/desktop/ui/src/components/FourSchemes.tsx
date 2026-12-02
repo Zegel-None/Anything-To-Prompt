@@ -38,11 +38,7 @@ import {
 } from "../commandMatrix";
 import type { DockEdge } from "../motionConfig";
 import type { PickAttachment } from "../harnesses";
-import type {
-  DetectedRuntimeEnvironmentsDto,
-  HarnessAvailabilityDto,
-  HarnessConnectionProfileDto,
-} from "../tauriBridge";
+import type { HarnessAvailabilityDto } from "../tauriBridge";
 import { getBrandTokens } from "../brandThemes";
 import { CompanyLogo } from "./CompanyLogos";
 import { PickPillStrip } from "./PickPillStrip";
@@ -60,14 +56,12 @@ export interface SchemeComponentProps {
   onRefreshCatalog?: () => void;
   onAddWorkspace?: () => void;
   onCreateSession?: () => void;
-  profiles?: Partial<Record<CompanyHarnessId, HarnessConnectionProfileDto>>;
-  detectedEnv?: DetectedRuntimeEnvironmentsDto | null;
-  onDetectEnv?: () => void;
-  onSaveProfile?: (
-    harness: CompanyHarnessId,
-    profile: HarnessConnectionProfileDto,
-  ) => Promise<void> | void;
-  onPickFolder?: () => Promise<string | null>;
+  editingSessionId?: string | null;
+  editingSessionDraft?: string;
+  onEditingSessionDraftChange?: (value: string) => void;
+  onCommitSessionName?: (title: string) => void;
+  onStartRenameSession?: (sessionId: string, currentLabel: string) => void;
+  onDisposeSession?: (sessionId: string, action: "archive" | "delete") => void;
   picks: PickAttachment[];
   pinned: boolean;
   defaultPanelOpen?: boolean;
@@ -77,6 +71,9 @@ export interface SchemeComponentProps {
   /** Persistent "Hide bar during pick" mode toggle (#5, #13b) */
   hideBarDuringPick?: boolean;
   onToggleHideBarDuringPick?: () => void;
+  /** Opt-in self-pick guard toggle (default false so full-stage bar never steals attribution) */
+  allowSelfPick?: boolean;
+  onAllowSelfPickChange?: (next: boolean) => void;
   /** Liquid Glass low-spec fallback toggle (#6b) */
   liquidGlassLowSpec?: boolean;
   onLiquidGlassLowSpecChange?: (next: boolean) => void;
@@ -138,11 +135,12 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
   onRefreshCatalog,
   onAddWorkspace,
   onCreateSession,
-  profiles,
-  detectedEnv,
-  onDetectEnv,
-  onSaveProfile,
-  onPickFolder,
+  editingSessionId,
+  editingSessionDraft,
+  onEditingSessionDraftChange,
+  onCommitSessionName,
+  onStartRenameSession,
+  onDisposeSession,
   picks,
   pinned,
   defaultPanelOpen = false,
@@ -150,6 +148,8 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
   onPanelOpenChange,
   hideBarDuringPick = false,
   onToggleHideBarDuringPick,
+  allowSelfPick = false,
+  onAllowSelfPickChange,
   liquidGlassLowSpec = false,
   onLiquidGlassLowSpecChange,
   nativePickerOpen = false,
@@ -224,9 +224,6 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
     };
     const onDown = (e: MouseEvent) => {
       if (nativePickerOpen) return;
-      if ((e.target as HTMLElement | null)?.closest?.('[data-atp-modal="env"]')) {
-        return;
-      }
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setPanelOpen(false);
       }
@@ -785,11 +782,12 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
             onRefreshCatalog={onRefreshCatalog}
             onAddWorkspace={onAddWorkspace}
             onCreateSession={onCreateSession}
-            profiles={profiles}
-            detectedEnv={detectedEnv}
-            onDetectEnv={onDetectEnv}
-            onSaveProfile={onSaveProfile}
-            onPickFolder={onPickFolder}
+            editingSessionId={editingSessionId}
+            editingSessionDraft={editingSessionDraft}
+            onEditingSessionDraftChange={onEditingSessionDraftChange}
+            onCommitSessionName={onCommitSessionName}
+            onStartRenameSession={onStartRenameSession}
+            onDisposeSession={onDisposeSession}
             dockEdge={dockEdge}
             onDockEdgeChange={onDockEdgeChange}
             onResetCenter={onResetCenter}
@@ -797,6 +795,8 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
             onSchemeChange={onSchemeChange}
             onPolarityChange={onPolarityChange}
             onThemePreferenceChange={onThemePreferenceChange}
+            allowSelfPick={allowSelfPick}
+            onAllowSelfPickChange={onAllowSelfPickChange}
             liquidGlassLowSpec={liquidGlassLowSpec}
             onLiquidGlassLowSpecChange={onLiquidGlassLowSpecChange}
             onClose={() => setPanelOpen(false)}
@@ -990,11 +990,12 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
   onRefreshCatalog,
   onAddWorkspace,
   onCreateSession,
-  profiles,
-  detectedEnv,
-  onDetectEnv,
-  onSaveProfile,
-  onPickFolder,
+  editingSessionId,
+  editingSessionDraft,
+  onEditingSessionDraftChange,
+  onCommitSessionName,
+  onStartRenameSession,
+  onDisposeSession,
   picks,
   pinned,
   defaultPanelOpen = false,
@@ -1002,6 +1003,8 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
   onPanelOpenChange,
   hideBarDuringPick = false,
   onToggleHideBarDuringPick,
+  allowSelfPick = false,
+  onAllowSelfPickChange,
   liquidGlassLowSpec = false,
   onLiquidGlassLowSpecChange,
   nativePickerOpen = false,
@@ -1067,9 +1070,6 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
     };
     const onDown = (e: MouseEvent) => {
       if (nativePickerOpen) return;
-      if ((e.target as HTMLElement | null)?.closest?.('[data-atp-modal="env"]')) {
-        return;
-      }
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
         setPanelOpen(false);
       }
@@ -1168,11 +1168,12 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
         onRefreshCatalog={onRefreshCatalog}
         onAddWorkspace={onAddWorkspace}
         onCreateSession={onCreateSession}
-        profiles={profiles}
-        detectedEnv={detectedEnv}
-        onDetectEnv={onDetectEnv}
-        onSaveProfile={onSaveProfile}
-        onPickFolder={onPickFolder}
+        editingSessionId={editingSessionId}
+        editingSessionDraft={editingSessionDraft}
+        onEditingSessionDraftChange={onEditingSessionDraftChange}
+        onCommitSessionName={onCommitSessionName}
+        onStartRenameSession={onStartRenameSession}
+        onDisposeSession={onDisposeSession}
         dockEdge={dockEdge}
         onDockEdgeChange={onDockEdgeChange}
         onResetCenter={onResetCenter}
@@ -1180,6 +1181,8 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
         onSchemeChange={onSchemeChange}
         onPolarityChange={onPolarityChange}
         onThemePreferenceChange={onThemePreferenceChange}
+        allowSelfPick={allowSelfPick}
+        onAllowSelfPickChange={onAllowSelfPickChange}
         liquidGlassLowSpec={liquidGlassLowSpec}
         onLiquidGlassLowSpecChange={onLiquidGlassLowSpecChange}
         onClose={() => setPanelOpen(false)}
