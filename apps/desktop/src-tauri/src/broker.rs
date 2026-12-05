@@ -152,26 +152,88 @@ fn encode_powershell_utf16le(script: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+/// Conservative threshold below Windows `CreateProcessW` 32,767-char command-line limit.
+/// Scripts whose UTF-16LE + Base64 `-EncodedCommand` exceeds this are transparently run via a
+/// RAII-cleaned UTF-8-with-BOM temp `.ps1` file so large COM scripts (e.g. Excel range / PPT
+/// multi-shape pickers) never fail with `os error 206`.
+const PS51_ENCODED_CMD_MAX_CHARS: usize = 20_000;
+
+static PS51_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn should_use_temp_ps1_file(encoded_len: usize) -> bool {
+    encoded_len > PS51_ENCODED_CMD_MAX_CHARS
+}
+
+struct TempPs1Guard(std::path::PathBuf);
+
+impl Drop for TempPs1Guard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn write_temp_ps1_utf8_bom(content: &str) -> Result<TempPs1Guard> {
+    let seq = PS51_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("dsb-ps51-{pid}-{seq}-{ts}.ps1"));
+    let mut bytes = Vec::with_capacity(3 + content.len());
+    // UTF-8 BOM ensures Windows PowerShell 5.1 parses CJK & Unicode literals as UTF-8.
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(content.as_bytes());
+    std::fs::write(&path, &bytes)
+        .with_context(|| format!("failed to write temp ps1: {}", path.display()))?;
+    Ok(TempPs1Guard(path))
+}
+
 pub fn execute_ps51_local(script: &str, timeout_ms: u64) -> Result<String> {
     let wrapped = format!(
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $ErrorActionPreference = 'Stop'; {}",
         script
     );
     let encoded = encode_powershell_utf16le(&wrapped);
-    let mut child = Command::new("powershell.exe")
-        .args([
+    let use_file = should_use_temp_ps1_file(encoded.len());
+    let _temp_guard = if use_file {
+        Some(write_temp_ps1_utf8_bom(&wrapped)?)
+    } else {
+        None
+    };
+
+    let mut cmd = Command::new("powershell.exe");
+    if let Some(ref guard) = _temp_guard {
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&guard.0);
+    } else {
+        cmd.args([
             "-NoProfile",
             "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
             "-EncodedCommand",
             &encoded,
-        ])
+        ]);
+    }
+    let mut child = cmd
         .creation_flags(CREATE_NO_WINDOW.0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("failed to spawn powershell.exe")?;
+        .with_context(|| {
+            format!(
+                "failed to spawn powershell.exe (encoded_len={}, via_file={})",
+                encoded.len(),
+                use_file
+            )
+        })?;
 
     // Drain stdout & stderr concurrently on background threads so large Explorer multi-select
     // outputs (>4KB pipe buffer) NEVER deadlock PowerShell before `try_wait()` completes!
@@ -749,5 +811,34 @@ impl BrokerClient {
                 raw_handle: pipe_handle,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ps51_temp_file_threshold_guards_32kb_cmdline_limit() {
+        assert!(!should_use_temp_ps1_file(1024));
+        assert!(!should_use_temp_ps1_file(PS51_ENCODED_CMD_MAX_CHARS));
+        assert!(should_use_temp_ps1_file(PS51_ENCODED_CMD_MAX_CHARS + 1));
+    }
+
+    #[test]
+    fn ps51_large_script_executes_via_raii_temp_file_with_utf8_cjk() {
+        // Build a ~13KB script whose UTF-16LE + Base64 exceeds 35,000 chars (> Win32 32KB limit)
+        let pad = "# ".to_string() + &"x".repeat(120) + "
+";
+        let mut big_script = pad.repeat(110);
+        big_script.push_str("Write-Output 'OK:表格与PPT多选正常'
+");
+        let encoded_len = encode_powershell_utf16le(&big_script).len();
+        assert!(encoded_len > 33_000, "expected >33k encoded chars, got {encoded_len}");
+        assert!(should_use_temp_ps1_file(encoded_len));
+
+        let out = execute_ps51_local(&big_script, 5000)
+            .expect("large PS5.1 script should succeed via temp .ps1 file");
+        assert_eq!(out.trim(), "OK:表格与PPT多选正常");
     }
 }

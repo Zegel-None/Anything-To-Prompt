@@ -158,3 +158,80 @@ test("shouldSyncBackdropOffset always updates on initial NaN coords and rejects 
   assert.equal(shouldSyncBackdropOffset(325, 640, 320, 640), true);
   assert.equal(shouldSyncBackdropOffset(320, 638, 320, 640), true);
 });
+
+test('parseBackdropFramePacket validates ATPB v1 36-byte header and returns zero-copy RGBA view', async () => {
+  const { BACKDROP_FRAME_HEADER_BYTES, parseBackdropFramePacket } = await import('./liquidGlassEngine');
+  const w = 4;
+  const h = 3;
+  const buf = new ArrayBuffer(BACKDROP_FRAME_HEADER_BYTES + w * h * 4);
+  const u8 = new Uint8Array(buf);
+  u8.set([0x41, 0x54, 0x50, 0x42], 0);
+  const dv = new DataView(buf);
+  dv.setUint16(4, 1, true);
+  dv.setUint16(6, 1, true);
+  dv.setUint32(8, 42, true);
+  dv.setUint32(12, 0, true);
+  dv.setInt32(16, 600, true);
+  dv.setInt32(20, 920, true);
+  dv.setInt32(24, 800, true);
+  dv.setInt32(28, 120, true);
+  dv.setUint16(32, w, true);
+  dv.setUint16(34, h, true);
+  u8[36] = 11;
+  u8[37] = 22;
+  u8[38] = 33;
+  u8[39] = 255;
+
+  const pkt = parseBackdropFramePacket(buf);
+  assert.ok(pkt);
+  assert.equal(pkt.header.seq, 42);
+  assert.equal(pkt.header.isDxgi, true);
+  assert.equal(pkt.header.roiXDip, 600);
+  assert.equal(pkt.header.roiYDip, 920);
+  assert.equal(pkt.header.roiWDip, 800);
+  assert.equal(pkt.header.roiHDip, 120);
+  assert.equal(pkt.header.pixelW, w);
+  assert.equal(pkt.header.pixelH, h);
+  assert.equal(pkt.rgba.length, w * h * 4);
+  assert.equal(pkt.rgba[0], 11);
+  assert.equal(pkt.rgba[3], 255);
+
+  // Bad magic rejected
+  u8[0] = 0x00;
+  assert.equal(parseBackdropFramePacket(buf), null);
+});
+
+test('computeCanvasSliceSourceRect maps inside ROI and clamps partial overhang safely', async () => {
+  const { computeCanvasSliceSourceRect } = await import('./liquidGlassEngine');
+  const header = { roiXDip: 500, roiYDip: 900, roiWDip: 800, roiHDip: 160, pixelW: 400, pixelH: 80 };
+  const full = computeCanvasSliceSourceRect({ left: 600, top: 940, width: 400, height: 80 }, header, 400, 80);
+  assert.ok(full);
+  assert.equal(full.sx, 50);
+  assert.equal(full.sy, 20);
+  assert.equal(full.sw, 200);
+  assert.equal(full.sh, 40);
+  assert.equal(full.dx, 0);
+  assert.equal(full.dw, 400);
+
+  // Partial overhang on left edge
+  const over = computeCanvasSliceSourceRect({ left: 460, top: 900, width: 100, height: 80 }, header, 100, 80);
+  assert.ok(over);
+  assert.equal(over.sx, 0);
+  assert.equal(over.dx, 40);
+  assert.equal(over.dw, 60);
+
+  // Completely outside returns null
+  assert.equal(computeCanvasSliceSourceRect({ left: 0, top: 0, width: 100, height: 50 }, header, 100, 50), null);
+});
+
+test('BackdropStreamBackpressure coalesces burst pings into latest frame only', async () => {
+  const { BackdropStreamBackpressure } = await import('./liquidGlassEngine');
+  const bp = new BackdropStreamBackpressure();
+  assert.equal(bp.onPing(1), 1);
+  assert.equal(bp.onPing(2), null);
+  assert.equal(bp.onPing(5), null);
+  assert.equal(bp.onPing(3), null);
+  assert.equal(bp.onFetchComplete(1, true), 5);
+  assert.equal(bp.onFetchComplete(5, true), null);
+  assert.equal(bp.onPing(4), null);
+});

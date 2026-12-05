@@ -260,6 +260,10 @@ pub struct UiaAffordance {
     pub runtime_id: Vec<i32>,
     pub patterns: Vec<String>,
     pub state_summary: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_action: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shortcut: String,
 }
 
 impl UiaAffordance {
@@ -316,6 +320,31 @@ impl UiaAffordance {
             runtime_id,
             patterns,
             state_summary: states.join(" "),
+            default_action: String::new(),
+            shortcut: String::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_cached_fields(
+        enabled: bool,
+        focusable: bool,
+        offscreen: bool,
+        runtime_id: Vec<i32>,
+        patterns: Vec<String>,
+        state_summary: String,
+        default_action: String,
+        shortcut: String,
+    ) -> Self {
+        Self {
+            enabled,
+            focusable,
+            offscreen,
+            runtime_id,
+            patterns,
+            state_summary,
+            default_action,
+            shortcut,
         }
     }
 
@@ -336,14 +365,26 @@ impl UiaAffordance {
         } else {
             format!(" state=\"{}\"", self.state_summary)
         };
+        let action = if self.default_action.is_empty() {
+            String::new()
+        } else {
+            format!(" action=\"{}\"", self.default_action.replace('"', "'"))
+        };
+        let shortcut = if self.shortcut.is_empty() {
+            String::new()
+        } else {
+            format!(" shortcut=\"{}\"", self.shortcut.replace('"', "'"))
+        };
         format!(
-            "  uia_affordance: type={} enabled={} focusable={} offscreen={} patterns=[{}]{}{}",
+            "  uia_affordance: type={} enabled={} focusable={} offscreen={} patterns=[{}]{}{}{}{}",
             control_type,
             self.enabled,
             self.focusable,
             self.offscreen,
             self.patterns.join(","),
             state,
+            action,
+            shortcut,
             rid
         )
     }
@@ -376,6 +417,241 @@ fn format_monitor_and_window_lines(
     ]
 }
 
+/// Chained selector sizing & dynamic-ID filtering constants (Stage 3).
+pub const MAX_SELECTOR_ANCESTORS: usize = 3;
+pub const MAX_SELECTOR_SEGMENTS: usize = 5;
+pub const SELECTOR_LABEL_MAX_CHARS: usize = 48;
+pub const DYNAMIC_ID_MAX_HASH_LEN: usize = 36;
+
+/// One structured node along a Playwright-style cross-session Chained Selector path.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectorSegment {
+    pub role: String,
+    pub name: String,
+    pub automation_id: String,
+    #[serde(default)]
+    pub class_name: String,
+    pub index_in_siblings: Option<usize>,
+}
+
+fn truncate_selector_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    s.chars().take(max_chars).collect()
+}
+
+fn escape_selector_value(s: &str) -> String {
+    let trimmed = truncate_selector_chars(s.trim(), SELECTOR_LABEL_MAX_CHARS);
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' | '\t' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn is_uuid_like(s: &str) -> bool {
+    let clean = s.trim_end_matches('…').trim_end_matches('.');
+    let bytes = clean.as_bytes();
+    // Match full 36-char UUIDs and >=24-char truncated UUID prefixes (e.g. ancestor IDs capped at 32 chars).
+    if bytes.len() < 24 || bytes.len() > 36 {
+        return false;
+    }
+    if bytes.len() != 36
+        && !(bytes[8] == b'-' && bytes[13] == b'-' && bytes[18] == b'-' && bytes[23] == b'-')
+    {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Detects unstable/ephemeral automation IDs (UUIDs, >36-char hex/digit hashes, React/Ember/MUI
+/// generated IDs) that should be skipped in favor of human-readable names or sibling indices.
+pub fn is_likely_dynamic_id(id: &str) -> bool {
+    let t = id.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if is_uuid_like(t) {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("react-id-")
+        || lower.starts_with("react-select-")
+        || lower.starts_with("ember")
+        || lower.starts_with("headlessui-")
+        || lower.starts_with("radix-")
+        || lower.starts_with("mui-")
+        || (lower.starts_with(":r") && lower.ends_with(':'))
+    {
+        return true;
+    }
+    if t.len() > DYNAMIC_ID_MAX_HASH_LEN
+        && t.bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'-' || b == b'_')
+    {
+        return true;
+    }
+    false
+}
+
+fn is_anonymous_selector_wrapper(seg: &SelectorSegment) -> bool {
+    let role = seg.role.trim();
+    let has_name = !seg.name.trim().is_empty();
+    let has_stable_id =
+        !seg.automation_id.trim().is_empty() && !is_likely_dynamic_id(&seg.automation_id);
+    matches!(role, "Group" | "Pane" | "Custom" | "") && !has_name && !has_stable_id
+}
+
+/// Extracts a stable native/framework control class token (e.g. `KToolButton`, `KMenuButton`,
+/// `KPromeTab`, `ToolbarWindow32`, `NavigationViewItem`) while rejecting multi-token Tailwind/CSS
+/// utility strings and generated CSS-in-JS hash classes.
+pub fn select_stable_class_token(raw_class: &str) -> Option<&str> {
+    let t = raw_class.trim();
+    if t.len() < 2 || t.len() > 48 {
+        return None;
+    }
+    if t.bytes().any(|b| {
+        b.is_ascii_whitespace() || matches!(b, b':' | b'/' | b'[' | b']' | b'!' | b'=' | b'(' | b')')
+    }) {
+        return None;
+    }
+    if !t.as_bytes()[0].is_ascii_alphabetic() {
+        return None;
+    }
+    if !t
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return None;
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("css-")
+        || lower.starts_with("sc-")
+        || lower.starts_with("jsx-")
+        || lower.starts_with("mui-")
+        || lower.starts_with("tw-")
+        || matches!(lower.as_str(), "div" | "span" | "section" | "article")
+    {
+        return None;
+    }
+    if let Some((_, suffix)) = t.rsplit_once(['-', '_']) {
+        if suffix.len() >= 6 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+    }
+    Some(t)
+}
+
+fn format_selector_segment(seg: &SelectorSegment) -> String {
+    let role = if seg.role.trim().is_empty() {
+        "Custom"
+    } else {
+        seg.role.trim()
+    };
+    if !seg.automation_id.trim().is_empty() && !is_likely_dynamic_id(&seg.automation_id) {
+        return format!(
+            "role:{role} && id:\"{}\"",
+            escape_selector_value(&seg.automation_id)
+        );
+    }
+    if !seg.name.trim().is_empty() {
+        return format!("role:{role} && name:\"{}\"", escape_selector_value(&seg.name));
+    }
+    if let Some(stable_cls) = select_stable_class_token(&seg.class_name) {
+        let esc = escape_selector_value(stable_cls);
+        return match seg.index_in_siblings {
+            Some(idx) => format!("role:{role} && class:\"{esc}\" && nth:{idx}"),
+            None => format!("role:{role} && class:\"{esc}\""),
+        };
+    }
+    if let Some(idx) = seg.index_in_siblings {
+        return format!("role:{role} && nth:{idx}");
+    }
+    format!("role:{role}")
+}
+
+/// Parses ATP's canonical `inner -> outer` ancestor strings (`Button(name="...", id="...")`)
+/// into `top -> down` `SelectorSegment`s for `build_chained_selector`.
+pub fn parse_ancestor_entries_top_down(ancestors_inner_to_outer: &[String]) -> Vec<SelectorSegment> {
+    let mut out = Vec::with_capacity(ancestors_inner_to_outer.len());
+    for entry in ancestors_inner_to_outer.iter().rev() {
+        let Some((role_raw, rest)) = entry.split_once('(') else {
+            continue;
+        };
+        let role = role_raw.trim().to_string();
+        let (name, automation_id) = rest
+            .strip_prefix("name=\"")
+            .and_then(|inner| inner.strip_suffix("\")"))
+            .and_then(|inner| inner.rsplit_once("\", id=\""))
+            .map(|(n, id)| (n.to_string(), id.to_string()))
+            .unwrap_or_else(|| (String::new(), String::new()));
+        out.push(SelectorSegment {
+            role,
+            name,
+            automation_id,
+            class_name: String::new(),
+            index_in_siblings: None,
+        });
+    }
+    out
+}
+
+/// Builds a compact, Playwright-style cross-session Chained Selector (` >> ` separated):
+/// - Skips anonymous `Group`/`Pane`/`Custom` intermediate wrappers
+/// - Retains at most `1 Window root + 3 nearest meaningful ancestors + 1 target` (<= 5 segments)
+/// - Prefers stable `id:"..."`, falls back to `name:"..."` (<= 48 chars, escaped), then `nth:<idx>`.
+pub fn build_chained_selector(
+    window_title: &str,
+    ancestors_top_down: &[SelectorSegment],
+    target: &SelectorSegment,
+) -> String {
+    let mut segments: Vec<String> = Vec::with_capacity(MAX_SELECTOR_SEGMENTS);
+    let win_trimmed = window_title.trim();
+    if !win_trimmed.is_empty() {
+        segments.push(format!(
+            "role:Window && name:\"{}\"",
+            escape_selector_value(win_trimmed)
+        ));
+    }
+
+    let meaningful: Vec<&SelectorSegment> = ancestors_top_down
+        .iter()
+        .filter(|seg| !is_anonymous_selector_wrapper(seg))
+        .filter(|seg| {
+            !(seg.role.trim() == "Window"
+                && !win_trimmed.is_empty()
+                && (seg.name.trim().is_empty() || seg.name.trim() == win_trimmed))
+        })
+        .collect();
+
+    let skip = meaningful.len().saturating_sub(MAX_SELECTOR_ANCESTORS);
+    for anc in meaningful.into_iter().skip(skip) {
+        segments.push(format_selector_segment(anc));
+    }
+
+    segments.push(format_selector_segment(target));
+    if segments.len() > MAX_SELECTOR_SEGMENTS {
+        let excess = segments.len() - MAX_SELECTOR_SEGMENTS;
+        segments.drain(1..1 + excess);
+    }
+    segments.join(" >> ")
+}
+
 /// Formats compact, deterministic Computer Use grounding lines for a single-click pick.
 pub fn format_tap_grounding(
     hwnd: HWND,
@@ -399,6 +675,35 @@ pub fn format_tap_grounding(
     }
     if let Some(aff) = affordance {
         lines.push(aff.format_line(control_type));
+    }
+    lines
+}
+
+/// Extended Tap grounding formatter that appends `  selector: <chained_selector>` when present,
+/// while keeping `format_tap_grounding` 100% signature-compatible (R4).
+#[allow(clippy::too_many_arguments)]
+pub fn format_tap_grounding_with_selector(
+    hwnd: HWND,
+    win_rect: ScreenRect,
+    mon: &MonitorSpace,
+    click_pt: (i32, i32),
+    element_rect: ScreenRect,
+    control_type: &str,
+    affordance: Option<&UiaAffordance>,
+    chained_selector: &str,
+) -> Vec<String> {
+    let mut lines = format_tap_grounding(
+        hwnd,
+        win_rect,
+        mon,
+        click_pt,
+        element_rect,
+        control_type,
+        affordance,
+    );
+    let sel = chained_selector.trim();
+    if !sel.is_empty() {
+        lines.push(format!("  selector: {sel}"));
     }
     lines
 }
@@ -538,6 +843,8 @@ mod tests {
             runtime_id: vec![42, 1001, 4],
             patterns: vec!["Invoke".into()],
             state_summary: String::new(),
+            default_action: String::new(),
+            shortcut: String::new(),
         };
         let tap_lines = format_tap_grounding(
             HWND(0x1234 as *mut std::ffi::c_void),
@@ -555,6 +862,8 @@ mod tests {
         assert!(joined.contains("click_point: px=(838,519)"));
         assert!(joined.contains("patterns=[Invoke]"));
         assert!(joined.contains("runtime_id=[42,1001,4]"));
+        assert!(!joined.contains("action="));
+        assert!(!joined.contains("shortcut="));
 
         let drag_lines = format_drag_grounding(
             HWND(0x1234 as *mut std::ffi::c_void),
@@ -573,5 +882,182 @@ mod tests {
         assert!(drag_joined.contains("bbox_center: px=(400,400)"));
         assert!(drag_joined.contains("drag_start: px=(200,300)"));
         assert!(drag_joined.contains("drag_end: px=(600,500)"));
+    }
+
+    #[test]
+    fn uia_affordance_format_line_backward_compatible_and_emits_optional_action_shortcut() {
+        let base = UiaAffordance::from_cached_fields(
+            true,
+            true,
+            false,
+            vec![1, 2],
+            vec!["Invoke".into()],
+            String::new(),
+            String::new(),
+            String::new(),
+        );
+        assert_eq!(
+            base.format_line("Button"),
+            "  uia_affordance: type=Button enabled=true focusable=true offscreen=false patterns=[Invoke] runtime_id=[1,2]"
+        );
+
+        let rich = UiaAffordance::from_cached_fields(
+            true,
+            true,
+            false,
+            vec![1, 2],
+            vec!["Invoke".into()],
+            "toggle=On".into(),
+            "Press".into(),
+            "Ctrl+S".into(),
+        );
+        let line = rich.format_line("Button");
+        assert!(line.contains("state=\"toggle=On\""));
+        assert!(line.contains("action=\"Press\""));
+        assert!(line.contains("shortcut=\"Ctrl+S\""));
+        assert!(line.contains("runtime_id=[1,2]"));
+    }
+
+    #[test]
+    fn chained_selector_skips_anonymous_wrappers_and_escapes_quotes() {
+        let ancestors = vec![
+            SelectorSegment {
+                role: "Group".into(),
+                name: String::new(),
+                automation_id: String::new(),
+                class_name: String::new(), index_in_siblings: None,
+            },
+            SelectorSegment {
+                role: "ToolBar".into(),
+                name: "Main \"Edit\" Tools".into(),
+                automation_id: String::new(),
+                class_name: String::new(), index_in_siblings: None,
+            },
+            SelectorSegment {
+                role: "Pane".into(),
+                name: "  ".into(),
+                automation_id: String::new(),
+                class_name: String::new(), index_in_siblings: None,
+            },
+        ];
+        let target = SelectorSegment {
+            role: "Button".into(),
+            name: "Save \\ Export".into(),
+            automation_id: String::new(),
+            class_name: String::new(), index_in_siblings: Some(2),
+        };
+        let sel = build_chained_selector("Visual Studio Code", &ancestors, &target);
+        assert_eq!(
+            sel,
+            "role:Window && name:\"Visual Studio Code\" >> role:ToolBar && name:\"Main \\\"Edit\\\" Tools\" >> role:Button && name:\"Save \\\\ Export\""
+        );
+    }
+
+    #[test]
+    fn chained_selector_ignores_uuid_like_dynamic_automation_ids() {
+        assert!(is_likely_dynamic_id("550e8400-e29b-41d4-a716-446655440000"));
+        assert!(is_likely_dynamic_id("react-id-42"));
+        assert!(is_likely_dynamic_id("ember1234"));
+        assert!(is_likely_dynamic_id(":r1a:"));
+        assert!(is_likely_dynamic_id("0123456789abcdef0123456789abcdef0123456789"));
+        assert!(!is_likely_dynamic_id("btnExportPdf"));
+        assert!(!is_likely_dynamic_id("ribbon-tab-home"));
+
+        let target_with_uuid = SelectorSegment {
+            role: "Button".into(),
+            name: "导出".into(),
+            automation_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+            class_name: String::new(), index_in_siblings: Some(1),
+        };
+        let sel = build_chained_selector("WPS Office", &[], &target_with_uuid);
+        assert_eq!(
+            sel,
+            "role:Window && name:\"WPS Office\" >> role:Button && name:\"导出\""
+        );
+
+        // Nameless node with dynamic id falls back cleanly to nth:<idx>
+        let nameless = SelectorSegment {
+            role: "Button".into(),
+            name: String::new(),
+            automation_id: "react-id-99".into(),
+            class_name: String::new(), index_in_siblings: Some(4),
+        };
+        let sel2 = build_chained_selector("App", &[], &nameless);
+        assert_eq!(sel2, "role:Window && name:\"App\" >> role:Button && nth:4");
+
+        // Truncated 32-char UUID from format_ancestor_entry must also be filtered, and quoted names parsed cleanly.
+        assert!(is_likely_dynamic_id("550e8400-e29b-41d4-a716-4466554…"));
+        let parsed = parse_ancestor_entries_top_down(&[
+            "ToolBar(name=\"Main \"Tools\"\", id=\"550e8400-e29b-41d4-a716-4466554…\")".to_string(),
+        ]);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "Main \"Tools\"");
+        let sel3 = build_chained_selector("App", &parsed, &target_with_uuid);
+        assert!(!sel3.contains("550e8400"));
+        assert!(sel3.contains("role:ToolBar && name:\"Main \\\"Tools\\\"\""));
+    }
+
+    #[test]
+    fn chained_selector_limits_depth_to_max_5_segments() {
+        let ancestors = vec![
+            SelectorSegment { role: "Pane".into(), name: "L1".into(), automation_id: String::new(), class_name: String::new(), index_in_siblings: None },
+            SelectorSegment { role: "Group".into(), name: "L2".into(), automation_id: String::new(), class_name: String::new(), index_in_siblings: None },
+            SelectorSegment { role: "ToolBar".into(), name: "L3".into(), automation_id: "tb3".into(), class_name: String::new(), index_in_siblings: None },
+            SelectorSegment { role: "Group".into(), name: "L4".into(), automation_id: String::new(), class_name: String::new(), index_in_siblings: None },
+            SelectorSegment { role: "Menu".into(), name: "L5".into(), automation_id: "menu5".into(), class_name: String::new(), index_in_siblings: None },
+        ];
+        let target = SelectorSegment {
+            role: "MenuItem".into(),
+            name: "Paste".into(),
+            automation_id: "cmdPaste".into(),
+            class_name: String::new(), index_in_siblings: Some(0),
+        };
+        let sel = build_chained_selector("Chrome", &ancestors, &target);
+        let parts: Vec<&str> = sel.split(" >> ").collect();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(parts[0], "role:Window && name:\"Chrome\"");
+        assert_eq!(parts[1], "role:ToolBar && id:\"tb3\"");
+        assert_eq!(parts[2], "role:Group && name:\"L4\"");
+        assert_eq!(parts[3], "role:Menu && id:\"menu5\"");
+        assert_eq!(parts[4], "role:MenuItem && id:\"cmdPaste\"");
+    }
+
+    #[test]
+    fn chained_selector_uses_stable_control_class_and_rejects_tailwind_noise() {
+        assert_eq!(select_stable_class_token("KToolButton"), Some("KToolButton"));
+        assert_eq!(select_stable_class_token("KMenuButton"), Some("KMenuButton"));
+        assert_eq!(select_stable_class_token("KPromeTab"), Some("KPromeTab"));
+        assert_eq!(
+            select_stable_class_token(
+                "relative flex size-8 items-center justify-center rounded-full hover:bg-white/15"
+            ),
+            None
+        );
+        assert_eq!(select_stable_class_token("css-1a2b3c4d"), None);
+        assert_eq!(select_stable_class_token("btn_deadbeef"), None);
+
+        let qt_btn = SelectorSegment {
+            role: "Group".into(),
+            name: String::new(),
+            automation_id: String::new(),
+            class_name: "KToolButton".into(),
+            index_in_siblings: Some(3),
+        };
+        assert_eq!(
+            build_chained_selector("WPS Office", &[], &qt_btn),
+            "role:Window && name:\"WPS Office\" >> role:Group && class:\"KToolButton\" && nth:3"
+        );
+
+        let tw_btn = SelectorSegment {
+            role: "Button".into(),
+            name: String::new(),
+            automation_id: String::new(),
+            class_name: "flex items-center px-2 hover:bg-white/15".into(),
+            index_in_siblings: Some(1),
+        };
+        assert_eq!(
+            build_chained_selector("ATP", &[], &tw_btn),
+            "role:Window && name:\"ATP\" >> role:Button && nth:1"
+        );
     }
 }

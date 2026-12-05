@@ -134,6 +134,7 @@ pub fn read_win32_popup_menu_entries(popup_hwnd: HWND) -> Vec<HitMapEntry> {
             source: HitMapSource::MsaaSnapshot,
             is_expandable: has_submenu,
             trigger_pt,
+            default_action: String::new(),
         });
     }
     out
@@ -282,6 +283,7 @@ pub fn read_win32_toolbar_or_tab_entries(hwnd: HWND, class_lower: &str) -> Vec<H
                 source: HitMapSource::MsaaSnapshot,
                 is_expandable: false,
                 trigger_pt: None,
+                default_action: String::new(),
             });
         }
     }

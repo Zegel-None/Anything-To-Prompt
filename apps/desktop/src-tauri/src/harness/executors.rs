@@ -1240,7 +1240,7 @@ pub fn archive_codex_thread_via_app_server(thread_id: &str) -> Result<(), String
                     "clientInfo": {
                         "name": "anything-to-prompt",
                         "title": "Anything-to-Prompt",
-                        "version": "0.12.9"
+                        "version": "0.12.10"
                     },
                     "capabilities": { "experimentalApi": true }
                 }

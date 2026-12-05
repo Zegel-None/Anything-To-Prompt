@@ -17,7 +17,7 @@
 ## ADR-002 · 透明 WebView2 液态玻璃采用屏幕对齐快照 + 临时 `WDA_EXCLUDEFROMCAPTURE` + 标准 `filter:`
 
 - **日期**：2026-12-02
-- **状态**：已采纳（现行）
+- **状态**：已演进（桌面实时背景主路径已由 ADR-014 替代，保留为首帧与浏览器预览兜底）
 - **背景**：Windows 11 透明 WebView2 的 CSS `backdrop-filter` 无法读取底层桌面窗像素，且 Chromium 会丢弃包含 `url(#svg)` 的 `backdrop-filter` 整链；同时默认为兼容录屏/远程桌面设 `hide_from_screen_capture = false`，导致拖拽触发 `capture_stage_desktop_backdrop` 时把 ATP 自身拍进底图并冻结折射错位。
 - **决策**：桌面端液态玻璃在每个 `.liquid-glass-*` / `.liquid-panel-*` 内挂载 `z-index: -1` 的 `.liquid-refract-backdrop` 切片（`filter: url(#atp-lg-N_filter)`，外层保持纯标准 `backdrop-filter`）并以 60fps 同步 `-rect.left / -rect.top`；截屏前若 `WDA_NONE` 则由 RAII 守卫临时置 `WDA_EXCLUDEFROMCAPTURE` 并 `DwmFlush` 两帧，截完立即恢复原值，前端对拖拽刷新做 400ms 节流。
 - **后果与红线**：禁止将 `url(#svg)` 写进 `backdrop-filter`；允许 OBS/远程桌面可见的同时绝不允许桌面背景捕获拍到 ATP 自身。
@@ -125,3 +125,46 @@
   2. 点击 `+ 新建对话` 仅在 ATP 本地生成可命名草稿 `__new__`（未发消息不请求宿主创建），发送首条消息时携带 `sessionTitle` 一次性落盘建会话；
   3. 第 3 列每行由 `getSessionDisposePolicy` + `harness_dispose_session` 提供一致的退场按钮：未发送草稿与 Antigravity 零步数空白对话仅展示**删除**（直接丢弃或调用 `DeleteConversation`）；既有对话按 Harness 分别对接 DSH `workspace/archiveSession`（归档）、Antigravity `UpdateConversation` 归档、Codex `thread/archive`（归档）及 Claude Code 本地 `.jsonl` 删除。
 - **后果与红线**：禁止在未发送消息前预调用宿主创建空白对话；`__new__` 草稿行只能执行删除且不得向宿主发 RPC。所有新增 `#[tauri::command]` 必须在 `lib.rs`、`build.rs`（`AppManifest::commands`）、`capabilities/local.json` 与 `capabilities/remote.json` 四处同步登记；Antigravity Connect-JSON 必须规范化 `localhost:` → `127.0.0.1:` 以避免 Windows IPv6 2s 超时退回；删除/归档期间前端以 `disposedSessions`（4.5s TTL）屏蔽 `[AG-WATCH]` 回写竞争并支持失败回滚。
+
+---
+
+## ADR-012 · 原生 UIA6 批量缓存、交互父级提升与 UIA+视觉 IoU 融合拾取引擎
+
+- **日期**：2026-12-02
+- **状态**：已采纳（现行）
+- **背景**：旧版 `pick/` 引擎每次悬停/点选触发 15–25 次独立 UIA RPC 且缺少事务超时自恢复，在 Electron/浏览器深层匿名包装层、`<button><span>` 叶节点、未唤醒的 Chromium 渲染器、UWP `CoreWindow`、无名自定义手型指针控件以及高 DPI 多模态融合场景下存在延迟波动、漏识与重复框问题。
+- **决策**：在不新增外部 Rust crate、严格保持 R1 SolidWorks 零 UIA 禁令与既有数据结构/函数签名 100% 向后兼容的前提下，分 4 阶段升级纯 Rust 拾取后端：
+  1. `pick/uia_fast.rs`：原生 `CUIAutomation8 -> IUIAutomation6` 单次 `CacheRequest` 批量预取标准属性 + `LegacyIAccessible*` + 9 项 Pattern 标志，开启 `ConnectionRecoveryBehaviorOptions_Enabled` 与双档事务超时（Hover `150ms` / Tap `1200ms`），配套 `RuntimeIdCycleGuard`、`FastUiaOutcome`（仅 `SessionUnavailable` 回退旧路径）、UWP `walk_root_by_pid`、0ms `GetCursorInfo`/`WM_NCHITTEST` 与 Chromium 80ms `WM_GETOBJECT` 冷却唤醒。
+  2. `pick/uia_logic.rs`（零 Win32 纯逻辑）：实现匿名包装层穿透的 `DrillBudget(48/16/120)`、`evaluate_interactive_promotion` 交互父级提升（继承叶节点名）、窗口/显示器视口裁剪 + 浏览器 `IsOffscreen` 误报豁免与 `classify_hover_target_with_signals`。
+  3. `pick/probe.rs` + `pick/hitmap.rs` + `pick/grounding.rs`：补齐 MSAA `state_flags` 屏外/不可见过滤、`default_action`/`shortcut` 与下拉按钮角色保真；新增 Playwright 风格 Chained Selector（`build_chained_selector` + `is_likely_dynamic_id`）写入 `computer_use_grounding:`。
+  4. `pick/fusion.rs`（零 Win32 纯逻辑）+ `hitmap.rs` + `blue_selection.rs`：落地 UIA-first + `IoU < 0.30` 视觉补盲、同源 `IoU >= 0.65` NMS、原生无名元素 `IoU >= 0.50` 仅借用语义标签不偏移几何框，以及 `12px` 行容差阅读序 `som_id` 编号。
+- **后果与红线**：所有新 UIA 入口函数第一行必须执行 `is_uia_forbidden_for_pid` 守卫以严守 SolidWorks 零 UIA 禁令；`EmptyOrFiltered` 结果严禁回退旧版无超时 `uiautomation` 路径；所有新增结构体字段保持 `#[serde(default)]` 确保历史 profile 与单测零破坏。
+
+---
+
+## ADR-013 · Hover/Tap 统一 2-Phase 1-RPC 接地内核、HitMap 抗污染与双窗口归属分离
+
+- **日期**：2026-12-03
+- **状态**：已采纳（现行）
+- **背景**：实机 41 胶囊跨应用验收暴露 5 类系统性架构缺陷：Hover 与 Tap 存在可见性/超时/自拾取/COM 套间四重割裂导致“悬停无框、点击有框”；目标归属与容器下钻缺失导致弹窗/浮层失明；`SCOUT-SCHEME-B` 误对 UIA 健康应用永久开启 `auto_wake_omniparser` 并灌入无几何过滤的窄条污染 `HitMap` 与 Excel 选区；异步 OCR 补丁未同步 Bar WebView 导致 `按钮 · 识别中…` 永久卡死；瞬态弹窗 `GA_ROOT` 污染主文档窗口归属与 `win_rel`。
+- **决策**：
+  1. **2-Phase 统一接地内核**：`dsb-uia-hover` 启动即初始化 MTA；Phase 1 使用 9 属性轻量 `DRILL_LIGHT_PROPERTIES` + 每层 1 次 `FindAllBuildCache(TreeScope_Children)` + 有界回溯 + 1-RPC 越界浮层补救 + `EnumChildWindows` PID/HWND 归属校验；Phase 2 仅对单个胜出节点水合完整属性；`is_effectively_offscreen` 改为通用几何优先公理，Hover 与 Tap 共享同一可见性与 `allow_self_pick()` 门禁。
+  2. **抗污染护栏**：`hitmap.rs` 在读写两端用 `is_plausible_visual_control_rect` 拦截窄条/分割线与巨型背景；`scout.rs` 记录原生 UIA 健康度并阻止对 UIA 健康应用永久学习 `auto_wake_omniparser`；Office 画布蓝框选区屏蔽外部视觉 `Button` 并支持起/中/终点画布判定。
+  3. **同步语义闭环与稳定类名锚点**：Tap 发出胶囊前同步执行 `text_snippet → 被动 Tooltip → 局部 Windows OCR` 级联，根除 `识别中…` 占位符；`SelectorSegment` 增加经 `select_stable_class_token` 过滤的稳定控件类名（排除 Tailwind/哈希噪声）。
+  4. **双窗口归属分离**：区分 `hit_root_hwnd`（`GA_ROOT` 用于控件拾取）与 `owner_root_hwnd`（`GW_OWNER`/`GA_ROOTOWNER` 用于主窗口标题、`adapter[office]` 与非负 `win_rel`）。
+  5. **自审收口加固（Remediation v1）**：`build_popup_condition` 仅允许 rare `CT_MENU | CT_WINDOW | CT_TOOL_TIP` 走 `TreeScope_Descendants`（`Pane`/`List` Portal 走浅层 `TreeScope_Children`），从而安全回归 `HOVER_TRANSACTION_TIMEOUT_MS = 150ms`（严格对齐 `ADR-012` R6）；新增 `is_same_uia_element` 杜绝空 `runtime_id` 假相等；`is_ocr_eligible_control_rect` 限制 Tap 同步 OCR 包围盒上限（`<=480x160`, 面积 `<=60000`）；Tap 路径补齐 1-RPC 直接 `CT_TEXT` 子节点回读并上提语义补全至深度适配器之前；`scout.rs` 在冷启动 `scheme_b_auto_wake` 前执行 1 次快速 UIA 探活并自动调用 `profile::clear_auto_wake_omniparser` 自愈磁盘脏标记；`is_popup_window_class` 统一 Hover/Scout/Tap 弹窗判定且 `resolve_owner_document_window` 同步覆盖 `picked_hitmap` 与跨进程浮窗。
+- **后果与红线**：禁止在 `dsb-uia-hover` 线程初始化 STA `uiautomation::UIAutomation::new()`；禁止对 `CT_PANE | CT_LIST` 执行 `TreeScope_Descendants` 全树枚举；禁止退回按 exe/role 白名单判断 `IsOffscreen`；严守 R1 SolidWorks 零 UIA 禁令与零前端漂移约束。
+
+---
+
+## ADR-014 · 液态玻璃全场景实时穿透采用 DXGI Desktop Duplication + ROI 局部裁剪 + `atpbackdrop://` 二进制流与共享 Canvas 渲染
+
+- **日期**：2026-12-03
+- **状态**：已采纳（现行 · 方案 A）
+- **背景**：透明 WebView2 的 CSS `backdrop-filter` 与 SVG `feDisplacementMap` 无法直接采样 Windows DWM 桌面；此前基于前景窗句柄/坐标/鼠标左键猜测触发的整屏 JPEG 刷新无法响应视频播放、滚轮信息流、窗口化/无边框游戏及非焦点弹窗变化，且整屏 Base64 `eval` 难以低占用支撑 45~60 FPS。
+- **决策**：
+  1. 新增 `apps/desktop/src-tauri/src/backdrop_stream.rs`，主引擎使用 Windows 原生 `IDXGIOutputDuplication`（仅在现有 `windows` 0.62.2 crate 增开 4 个 DXGI/D3D11 标准 feature，零新第三方 crate），按 `HMONITOR` 精准绑定当前显示器，基于 DWM `AcquireNextFrame` 事件驱动与 `GetFrameDirtyRects`/`GetFrameMoveRects` ROI 求交，仅通过 `CopySubresourceRegion` 拷贝悬浮条 `STAGE_HIT_RECTS` 外扩 48 DIP 的局部区域（`MAX_STREAM_PIXELS = 120_000`）；遇到双显卡异常、RDP 或连续 `DXGI_ERROR_ACCESS_LOST` 自动降级至 `GdiRoiFallbackEngine` 局部 `StretchBlt`。
+  2. 在 `lib.rs` 注册自定义协议 `atpbackdrop`（WebView2 访问 `http://atpbackdrop.localhost/frame/{seq}`），零拷贝返回固定 36 字节小端 `ATPB` v1 头 + 原始 `RGBA8888`，控制面仅推送 ~24 字节帧号 `window.__ATP_BACKDROP_PING__(seq)`；复用已授权命令 `bar_capture_desktop_backdrop(active?: bool)` 联动皮肤/显隐启停，零改动 `capabilities/`。
+  3. 前端 `LiquidGlassSvgDefs.tsx` 与 `liquidGlassEngine.ts` 维护单一离屏共享 `<canvas>` 与 `BackdropStreamBackpressure` 单并发背压锁，将裁剪后的实时画布绘制到各玻璃元素 `.liquid-refract-canvas`（完全保留原有 SVG 凸透镜折射算法），浏览器预览或未收到首帧时自动回退 `--atp-backdrop-url`。
+  4. 拾取遮罩可见、隐藏、切走液态皮肤或原生弹窗打开时，立即暂停采集并释放 `WDA_EXCLUDEFROMCAPTURE` 守卫，保证拾取引擎与 SolidWorks/Office 零冲突。
+- **后果**：视频、滚屏、无边框游戏、突现弹窗、拖窗均可 45~60 FPS 实时穿透折射；桌面静止时 DXGI 线程阻塞休眠 CPU 趋近 0%；实时穿透开启期间悬浮条肉眼 100% 可见，但对 OBS/系统截屏保持捕获排除以防止自反射鬼影。

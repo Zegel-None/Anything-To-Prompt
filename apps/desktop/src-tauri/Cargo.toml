@@ -1,6 +1,6 @@
 [package]
 name = "anything-to-prompt"
-version = "0.12.9"
+version = "0.12.10"
 description = "Anything-to-Prompt — Pick anything on your Windows desktop, straight into your AI prompt"
 authors = ["Anything-to-Prompt Contributors"]
 edition = "2021"
@@ -39,7 +39,11 @@ windows = { version = "0.62.2", features = [
   "Media_Ocr",
   "Storage_Streams",
   "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
   "Win32_Graphics_Dwm",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
   "Win32_NetworkManagement_IpHelper",
   "Win32_Networking_WinSock",

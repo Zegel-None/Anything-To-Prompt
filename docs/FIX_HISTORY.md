@@ -6,6 +6,293 @@
 
 ---
 
+## v0.12.9+bg-dwell-1s-no-ppt-filter (2026-12-05): Remove non-CAD background hard filters; 1s dwell before blue box
+
+- **Symptom**: Full-slide PPT/WPS graphics and loading-window slide areas were silently filtered out as background; 0.5s dwell was too short.
+- **Root Cause**: `office.rs` dropped `>=85%/88%` textless shapes; `pick/mod.rs` returned `None` during PPT COM `Loading` and set `ignore_bg = true` outside slide; `overlay.js`/`lib.rs` used 500ms/480ms dwell.
+- **Changes**:
+  - `apps/desktop/src/overlay.js`: `BG_DWELL_MS=1000`, `BG_RING_SHOW_AFTER_MS=100` (minimal cursor progress ring while dwelling; blue highlight box only appears at 1s).
+  - `apps/desktop/src-tauri/src/lib.rs`: `BG_DWELL_UNLOCK_MS=980`.
+  - `apps/desktop/src-tauri/src/pick/adapters/office.rs`: added `is_ppt_full_slide_backdrop`, `PptHoverHit.is_background`, `PptElementPickResult.slide_area_ratio`; removed hard background-shape drops in hover, tap COM, and drag filter; classified >=85% textless plates and empty slide area as `Background` (1s dwell).
+  - `apps/desktop/src-tauri/src/pick/office_flow.rs`: `try_execute_office_tap_pick` accepts `allow_background` and gates full-slide textless PPT backdrops on 1s dwell.
+  - `apps/desktop/src-tauri/src/pick/mod.rs`: restricted `ignore_bg` exclusively to CAD 3D apps (`should_ignore_background_for_app`), removed `OutsideSlideChrome` `ignore_bg=true`, allowed `PptHoverLookup::Loading` and non-CAD `UiaPolicy::Forbidden` 1s background dwell, and updated 1s dwell toast/comments.
+  - `apps/desktop/src-tauri/src/pick/adapters/office.rs` & `office_flow.rs`: aligned Step 2 `$slide.Shapes` foreground-over-backdrop priority, removed drag PowerShell `$isBg` select/score filter, added `cached_ppt_slide_at` for exact `slide_rect` blank-slide 1s background pick.
+  - `apps/desktop/src-tauri/src/pick/profile.rs`: synced `enforce_hard_invariants` `ignore_background` to `should_ignore_background_for_app` single source of truth.
+- **Rollback**: Revert `BG_DWELL_MS`/`BG_DWELL_UNLOCK_MS` to `500`/`480` and restore the above functions in `office.rs`, `office_flow.rs`, and `pick/mod.rs`.
+
+---
+
+## v0.12.9+wps-office-hover-preview — 修复 WPS/Office 拾取悬停仅在顶部 Ribbon 出现蓝框、幻灯片/母版元素与侧栏无悬停框
+
+### 症状
+
+在 WPS 演示（`PP12FrameClass` / `wps.exe`）及 Office 拾取模式下移动鼠标，只有窗口最上方约 `104px` 以内的标签/菜单区域会实时显示蓝色悬停高亮框；下半截 Ribbon 命令按钮、右侧「美化助手」内嵌 CEF 面板与纯 Qt 侧栏、最右侧竖排图标栏、底部状态栏以及幻灯片内部元素（含母版/版式元素）、左侧缩略图栏与底部备注栏在悬停时全部无蓝框。
+
+### 根因
+
+1. **Chrome 与文档画布误判**：`office::detect_office_canvas_at` 原先仅用固定 `104px` 顶部阈值判定画布，误把 WPS 下半截 Ribbon、右侧 CEF/Qt 侧栏、最右竖排图标条与底部状态栏判为 `in_canvas = true`。
+2. **PPT 画布悬停直接短路**：`pick/mod.rs` 对 `in_canvas == true` 直接返回 `None`，屏蔽了幻灯片/母版元素悬停与缩略图/备注栏回落。
+3. **粗粒度 Qt UIA 容器与子带视觉切分缺失**：WPS Qt5 外壳仅暴露整条粗容器或无 UIA。
+
+### 改动位置
+
+- `apps/desktop/src-tauri/src/pick/adapters/office.rs`：子窗口几何分区与 8 类语义子带（`OfficeChromeZone`、`derive_office_chrome_subband`、`find_office_layout_rects`、`is_point_in_office_document_canvas`、`is_wps_office_exe`、`ppt_com_prog_ids_for_exe`）；高 DPI 物理投影的非阻塞只读 PPT 悬停缓存（`resolve_ppt_hover_slide_rect`、`project_ppt_pt_box_to_screen`、`hit_test_ppt_hover_shapes`、`is_point_outside_cached_ppt_slide`、`lookup_or_refresh_ppt_hover_at`、`invalidate_ppt_hover_cache`）；`pick_ppt_element_com` 增加母版/版式降级拾取与 `>=88%` 空白底板过滤；新增 4 项单测。
+- `apps/desktop/src-tauri/src/pick/hitmap.rs`：新增 `classify_subband_cache_decision` 与 `lookup_or_build_static_visual_subband`（窗口缩放即时重建、650ms 缝隙防抖、采样哈希切页感知）及单测。
+- `apps/desktop/src-tauri/src/pick/mod.rs`：新增 `should_drill_coarse_uia_element_into_office_subband`、`should_replace_coarse_uia_with_subband_entry`、`inspect_office_subband_visual_at`，在 `inspect_hover_at_with_context` 接入 PPT 悬停缓存与 `Element/Background/None` 全路径子带兜底，保持 Word/Excel 画布无干扰与 SolidWorks 零 UIA 路径不变，并补充单测。
+- `apps/desktop/src-tauri/src/pick/office_flow.rs`：PPT 点击通过 `is_point_outside_cached_ppt_slide` 毫秒级跳过画布外侧慢速 COM，点击/拖拽均刷新缓存并透传 `exe_name`。
+
+### 回滚方法
+
+恢复上述 4 个 Rust 文件及本条日志即可完整回滚。
+
+---
+
+## v0.12.9+multimon-resize-ghost-liquid-legibility — 修复跨 DPI 副屏竖版溢出无法底边缩放、跨屏隐藏残影及液态玻璃黑白分界可读性
+
+### 症状
+
+1. 从 100% DPI 主屏（`1920x1080` DIP）切到 125% DPI 副屏（`1536x864` DIP，可用高度 `816` DIP）双击 `Ctrl` 唤出竖版悬浮窗后，面板过高并溢出任务栏/顶边，底部缩放热区被压在任务栏下方无法拖拉缩小。
+2. 跨不同 DPI 屏幕来回拖拽、调整尺寸并收起后，屏幕上残留一条左边缘笔直裁切、右侧可见 `↺ 📌 ×` 的悬浮窗垂直残影。
+3. 液态玻璃深色模式下窗口跨黑白混合背景（左白网页、右深界面）时，纯白区域穿透后的浅色文字与输入框占位符对比度过低发糊。
+
+### 根因
+
+1. `DesktopBarApp.tsx` 将持久化 `verticalHeight`（如 `860px`）未经工作区钳位直接传给 `DockMotionShell` 与 `SchemeVerticalDock`，且 `FourSchemes.tsx` 仅用 `calc(100vh - 40px)` 未扣除任务栏、上下边距与顶部三段把手安全区；`DockMotionShell.tsx::startResize` 使用未钳位 `heightPx` 作为起点导致缩放起手跳变。
+2. `DockMotionShell.tsx` 收起时仅将 `opacity` 置 `0` 且保留 `visibility: visible` 与 `willChange: "transform, opacity"`；同时 `window.rs::sync_stage_geometry_hwnd` 跨同物理分辨率（`1920x1080`）不同 DPI（`96 -> 120`）切屏后未强制 `RedrawWindow(..., RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME)`，叠加 `LiquidGlassSvgDefs.tsx` 隐藏时未清 `<canvas>`，触发 Chromium DirectComposition 局部脏矩形交换（partial-swap）残留旧位置切片。
+3. 在 `isolation: isolate` 堆叠上下文中，`.liquid-refract-backdrop`（`z-index: -1`）内的不透明实时 `<canvas>` 盖住了外壳自身的 `background-color`，仅剩 `.liquid-refract-tint`（中段 `0.26` 透明深蓝）隔在 `#FFFFFF` 与白字之间，导致白底侧文字对比度跌至约 `1.6:1`。
+
+### 改动位置
+
+- `apps/desktop/ui/src/dockStateLogic.ts`（+ `dockStateLogic.test.ts`）：新增纯函数 `computeEffectiveVerticalHeight` 按实时视口高度与任务栏/把手安全区无损钳位竖版渲染高度（不破坏持久化偏好），并统一 `computeVerticalHeightResize` 高度上限与 `offsetY` 钳位；新增跨 DPI 副屏钳位与 1:1 缩高单测（前端测试 48/48）。
+- `apps/desktop/ui/src/DesktopBarApp.tsx`：追踪实时 `stageViewport`（响应 `resize` / `getMonitorMetrics` / `stage-resynced`），统一传递 `computeEffectiveVerticalHeight` 并触发跨屏舞台重绘标记 `data-stage-flush`。
+- `apps/desktop/ui/src/components/DockMotionShell.tsx`：`startResize` 取实测钳位高度防起手跳变；收起动画结束后切换 `visibility: hidden` 与 `willChange: auto` 彻底释放 DirectComposition 合成层。
+- `apps/desktop/ui/src/components/LiquidGlassSvgDefs.tsx`：backdrop 释放时立即 `clearRect` 清空共享与各元素 `<canvas>`。
+- `apps/desktop/src-tauri/src/window.rs`：`sync_stage_geometry_hwnd` 跨屏移动/缩放后调用 `RedrawWindow(..., RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME)` 强制全舞台子窗口表面失效。
+- `apps/desktop/ui/src/index.css` & `apps/desktop/ui/src/components/FourSchemes.tsx`：在 `.liquid-refract-backdrop`（`isolation: isolate`）内增加空间自适应光学压亮/提暗层（深色 `mix-blend-mode: multiply` 将 `#FFFFFF` 平滑压至约 `7:1` WCAG AA+ 可读烟熏玻璃同时保留深色侧通透折射；浅色对称 `mix-blend-mode: screen`），强化深色玻璃 `text-shadow`、行内 `code` 底衬与纯白正文/输入框占位符对比度；重编 `apps/desktop/src/bar-ui.html`。
+
+### 回滚方法
+
+- 还原上述 7 个文件改动，重新在 `apps/desktop/ui` 执行 `SINGLE_FILE=1 vite build` 更新 `apps/desktop/src/bar-ui.html`，再执行 `cargo build --release` 与 `npm run gate` 即可完全回滚。
+
+---
+
+## v0.12.9+liquid-backdrop-zero-wda-magnifier — 修复液态玻璃持续 WDA_EXCLUDEFROMCAPTURE 导致远程桌面/录屏下双击 Ctrl 闪一下即消失
+
+### 症状
+
+在 `hideFromScreenCapture: false`（默认，兼容 GameViewer / ToDesk / Parsec / Sunshine / OBS / 屏幕共享等远程桌面与录屏）环境下，双击 `Ctrl` 唤出悬浮条后仅闪现约 16–32ms 即从画面中完全消失，但进程日志显示悬浮条仍处于 `visible=true` 展开态且占据原坐标区域。
+
+### 根因
+
+`backdrop_stream.rs::start_realtime_backdrop_stream` 在 `STAGE_BACKDROP_ACTIVE` 为真期间无条件持续持有 `acquire_temporary_capture_exclusion(bar_hwnd, 2)`（将 `bar_hwnd` 持续置为 `WDA_EXCLUDEFROMCAPTURE`），直接违背用户显式配置 `hideFromScreenCapture: false` 与 `ADR-002`“允许 OBS/远程桌面可见”契约，导致一切基于 DXGI/WGC 的远程桌面与录屏软件在首帧后将悬浮条完全剔除。
+
+### 改动位置
+
+- `apps/desktop/src-tauri/src/window.rs`：新增 `is_user_hide_from_capture()`，实时读取 `BAR_AFFINITY_STATE.user_hide`。
+- `apps/desktop/src-tauri/src/backdrop_stream.rs`：新增双隐私模式策略 `BackdropCapturePrivacyMode`（`DirectDxgiExcluded` vs `ZeroWdaMagnifier`）与纯逻辑 `select_capture_privacy_mode`（配单测 `privacy_mode_never_holds_sustained_wda_when_user_allows_capture`）；新增轻量零拷贝 `DxgiDuplicatorEngine::wait_for_roi_dirty` 与动态加载 `Magnification.dll` 的 `MagnifierRoiEngine`（通过 `MagSetWindowFilterList(MW_FILTERMODE_EXCLUDE, [host, bar_hwnd])` 仅对内部放大镜采样排除 `bar_hwnd`，同时保持 `bar_hwnd` 始终处于 `WDA_NONE`）。当 `hideFromScreenCapture == false` 时绝不持续持有 `WDA_EXCLUDEFROMCAPTURE`，由 DXGI 脏矩形休眠唤醒 `MagnifierRoiEngine` 实时流式输出背后桌面并经 FNV-1a 内容哈希消除自重绘回声；暂停/拾取时即刻销毁不可见宿主窗；当 `hideFromScreenCapture == true` 时仍走零开销直采 `DirectDxgiExcluded`。
+- `docs/FIX_HISTORY.md`、`docs/ANTI_AMNESIA_HANDOFF.md`：同步活文档与最新 SHA256。
+
+### 回滚方法
+
+回退 `window.rs` 中的 `is_user_hide_from_capture` 与 `backdrop_stream.rs` 中的 `BackdropCapturePrivacyMode` / `wait_for_roi_dirty` / `MagnifierRoiEngine` 即可恢复此前版本。
+
+---
+
+## v0.12.9+liquid-backdrop-plan-a-dxgi-stream — 方案 A：液态玻璃升级为 DXGI 显卡合成器事件驱动 + ROI 局部裁剪 + 共享 Canvas 60FPS 实时穿透
+
+### 症状
+
+将液态玻璃悬浮条固定并盖在播放中的视频、滚轮信息流、无边框游戏或突现提醒弹窗上方时，底层画面变化不会透过液态玻璃实时流动（仅拖动窗口坐标时刷新）。
+
+### 根因
+
+1. 旧版 `StageBackdropRefreshTracker` 依赖前景窗句柄/坐标/标题/鼠标左键猜测何时抓图，视频播放、滚轮滚动、游戏渲染与非焦点弹窗不触发窗口坐标变化。
+2. 旧版整屏截图 + JPEG/Base64 + `eval()` 注入 CSS 变量开销偏高，无法在极低占用下支撑 45~60 FPS 连续帧流。
+
+### 改动位置
+
+- `apps/desktop/src-tauri/Cargo.toml`：在现有 `windows = "0.62.2"` 中启用 `Win32_Graphics_Direct3D`、`Win32_Graphics_Direct3D11`、`Win32_Graphics_Dxgi`、`Win32_Graphics_Dxgi_Common`（零新第三方 crate）。
+- `apps/desktop/src-tauri/src/backdrop_stream.rs`（新增）：实现纯逻辑内核（`compute_padded_roi_dip`、`dip_roi_to_phys_and_dxgi`、`phys_rect_to_stage_roi_dip`、`clamp_dxgi_roi_to_tex`、`compute_stream_target_dims`、`any_rect_intersects_roi`、`encode_backdrop_frame_packet` / `decode_backdrop_frame_packet`、`downsample_bgra_strided_to_rgba` 含 2×2 盒式降采样与 1:1 快速通道、`BackdropEnginePolicy`、`should_stream_run` `dxgi_frame_has_valid_desktop_image` 首帧未提交全黑纹理防呆 + 10 项单元测试）、`DxgiDuplicatorEngine` 主引擎（`DXGI_IDLE_TIMEOUT_MS = 250`、`force_emit` 0ms 非阻塞探测保 60FPS 拖拽、`div_ceil` 元数据缓冲防截断、`desktop_tex.GetDesc()` 拷贝钳位并回传精确 `clamped_dxgi_roi`）、`GdiRoiFallbackEngine` 局部兜底引擎与 `start_realtime_backdrop_stream` 独立线程（唤醒后 `stream_still_allowed` 二次复检、统一 `emit_backdrop_frame`、0 新编译器告警）。
+- `apps/desktop/src-tauri/src/window.rs`：新增 `Mutex<BarAffinityState>`（`BAR_AFFINITY_STATE` + `resolve_effective_bar_capture_exclusion`）串行化 `acquire_temporary_capture_exclusion`、`TemporaryExcludeFromCaptureGuard::drop` 与 `apply_capture_affinity`（`DwmFlush` 在锁外执行），彻底消除双线程交错导致的自捕获重影与防录屏设置覆盖；将 `start_stage_backdrop_refresher` 委派至 `backdrop_stream::start_realtime_backdrop_stream`。
+- `apps/desktop/src-tauri/src/lib.rs`：声明 `pub mod backdrop_stream`，注册 `atpbackdrop` 自定义 URI 协议（`http://atpbackdrop.localhost/frame/{seq}`）零拷贝返回 `ATPB` v1 二进制帧；复用已授权命令 `bar_capture_desktop_backdrop(active?: bool)` 控制启停（零改动 `capabilities/` 与 `build.rs`）。
+- `apps/desktop/ui/src/liquidGlassEngine.ts` + `liquidGlassEngine.test.ts`：新增 `parseBackdropFramePacket`、`computeCanvasSliceSourceRect`、`BackdropStreamBackpressure` 与 3 项前端单测。
+- `apps/desktop/ui/src/components/LiquidGlassSvgDefs.tsx`、`DesktopBarApp.tsx`、`index.css`、`tauriBridge.ts`：接入全局共享离屏画布、单并发背压拉取器、`data-atp-backdrop-wanted` 防在途 `fetch` 复活门禁、`ResizeObserver` + 尺寸变更重绘与越界透明清边，保留全部 SVG 折射算法与 `--atp-backdrop-url` 降级兜底。
+- `apps/desktop/src/bar-ui.html`：通过 `SINGLE_FILE=1 vite build` 重新生成并通过 `verify-ui-bundle.mjs`。
+- `docs/CODEBASE_INDEX.md`、`docs/ADR.md`（演进 `ADR-002` 并新增 `ADR-014`）、`docs/FIX_HISTORY.md`、`docs/PLAN_A_LIQUID_REALTIME_PASS_THROUGH.md`、`docs/ANTI_AMNESIA_HANDOFF.md`：同步活文档。
+
+### 回滚方法
+
+移除 `apps/desktop/src-tauri/src/backdrop_stream.rs`、`lib.rs` 中的 `atpbackdrop` 协议与 `bar_capture_desktop_backdrop` 的 `active` 参数、`Cargo.toml` 新增的 4 个 DXGI/D3D11 feature 及前端 5 文件的 canvas 流逻辑，恢复 `window.rs` 旧版 `start_stage_backdrop_refresher` 并重编 `bar-ui.html` 即可。
+
+---
+
+## v0.12.9+liquid-backdrop-30fps-gdi — 液态玻璃背景升级至 ~30 FPS 实时刷新与低占用 GDI 硬件下采样
+
+### 症状
+
+将液态玻璃悬浮条固定（Pin）后，拖动下方软件窗口穿过悬浮条时，背景刷新率仅 ~2-3 FPS，视觉上一卡一卡，且每帧执行全屏 BitBlt、双次 DwmFlush 与 CPU 缩放。
+
+### 根因
+
+1. `StageBackdropRefreshTracker` 初版采用 70ms 轮询 + 130ms 位置稳定防抖 + 220ms 最小抓拍间隔，拖动过程中被节流至 ~3 FPS。
+2. `capture_stage_desktop_backdrop` 每帧重复 `SetWindowDisplayAffinity` + 2x `DwmFlush()`（约 33ms）并抓取全屏原始像素再做 CPU `image::resize` 与高质量 JPEG 编码。
+
+### 改动位置
+
+- `apps/desktop/src-tauri/src/window.rs`：
+  - 引入 `BackdropRefreshAction`（`None` / `CaptureLive` / `CaptureSettle`），将 `StageBackdropRefreshTracker` 升级为自适应 `Idle <-> LiveMotion` 双态实时状态机（拖动期间 `LIVE_FRAME_INTERVAL_MS = 28` 配合 `33ms` 帧步进实现稳定 ~30 FPS，停止后自动切回单次高清晰 `CaptureSettle` 与 48ms 轻量空转）。
+  - 新增 `ReusableDibSurface` 与 `FastBackdropCapturer`：复用常驻 32-bit top-down `CreateDIBSection`、`rgb_buf` 与 `jpeg_buf`（热路径零堆分配），拖动帧直接通过 GDI 硬件 `StretchBlt(COLORONCOLOR)` 下采样至 <=480px 宽 + quality 58（单帧约 6-8KB），停止收尾帧用 `HALFTONE` 960px + quality 74。
+  - 新增 `compute_roi_pixel_bounds` 与 6-bit 量化 FNV-1a 像素差分：仅对悬浮条 `STAGE_HIT_RECTS` 外扩 24 DIP 的 ROI 区域做像素变化检测，未命中悬浮条背后像素变化时直接跳过 RGB 转换、JPEG 编码与 WebView2 注入。
+  - 新增 `acquire_temporary_capture_exclusion`：在 `LiveMotion` 连续拖动期间仅首帧申请一次 `WDA_EXCLUDEFROMCAPTURE` 守卫（后续拖动帧 0 次 `DwmFlush`），停止/隐藏/进入拾取遮罩或拖动悬浮条时立即释放恢复 `WDA_NONE`。
+  - 节流 `sample_desktop_background_signature` 的 `GetWindowTextW` 与 Z 序遍历至每 3 帧或前台窗句柄变更时执行，静止空转 CPU 趋近 0%。
+  - 新增并更新单测：`stage_backdrop_refresh_tracker_streams_30fps_during_drag_and_settles_to_idle`、`compute_roi_pixel_bounds_maps_bar_union_into_downscaled_surface`。
+- `docs/CODEBASE_INDEX.md`、`docs/FIX_HISTORY.md`：同步活文档。
+
+### 回滚方法
+
+回退 `apps/desktop/src-tauri/src/window.rs` 中 `ReusableDibSurface`、`FastBackdropCapturer`、`BackdropRefreshAction`、`compute_roi_pixel_bounds` 与 `acquire_temporary_capture_exclusion`，恢复 `StageBackdropRefreshTracker` 初版布尔节流与 `capture_stage_desktop_backdrop` 调用即可。
+
+---
+
+## v0.12.9+liquid-backdrop-live-refresh — 修复液态玻璃静止/固定时切换前台窗口背景不刷新
+
+### 症状
+
+液态玻璃皮肤在拖动悬浮条时折射透明效果实时更新，但当悬浮条静止或固定（Pin）后，将其他软件切到前台、切换标签页或调整后台窗口时，悬浮条背板仍停留在上一个软件的旧截图背景。
+
+### 根因
+
+`DesktopBarApp.tsx` 仅在展开、切换皮肤与开始拖拽时调用 `bar_capture_desktop_backdrop` 刷新 `--atp-backdrop-url`；悬浮条静止/固定期间后端未监听外部前台窗口与 Z 序变化，导致 `--atp-backdrop-url` 长期停留为旧桌面快照。
+
+### 改动位置
+
+- `apps/desktop/src-tauri/src/window.rs`：新增纯状态机 `StageBackdropRefreshTracker`（解耦 Win32 FFI 并配单测）、`DesktopBackgroundSignature`、`set_stage_backdrop_active`、`push_stage_backdrop_to_webview` 与独立低占用后台线程 `start_stage_backdrop_refresher`（监听前台窗口切换、悬浮条正后方 Z 序顶层窗口变化、前台窗移动/缩放、窗口标题/标签页切换与外部点击释放；切窗/缩放时安排 90ms 快速刷新 + 340ms 动画收尾补拍；零前端改动直接按 `data-atp-has-backdrop="1"` 安全刷新 CSS 变量；拾取遮罩激活或拖拽中自动暂停）。
+- `apps/desktop/src-tauri/src/lib.rs`：`bar_capture_desktop_backdrop` 成功后激活 `set_stage_backdrop_active(true)`，`bar_set_visibility_state(visible=false)` 时立即关闭（隐藏态 0 占用）。
+- `docs/CODEBASE_INDEX.md`、`docs/FIX_HISTORY.md`：同步活文档。
+
+### 回滚方法
+
+回退 `window.rs` 与 `lib.rs` 改动（零前端/ACL/Crate 变更），重跑 `cargo test --lib` 与 `cargo build --release` 即可恢复。
+
+---
+
+## v0.12.9+office-drag-multiselect — 修复 Excel/WPS 表格与 PPT/WPS 演示拖选框选误判背景失效
+
+### 症状
+
+1. Excel / WPS 表格中单个点选单元格正常，但左键蓝线拖选多个单元格时被判定为背景（`蓝线范围内未检测到前景元素（已自动排除背景）`），无法框选多格区域。
+2. PowerPoint / WPS 演示中单个点选图形正常，但左键蓝线框选或套索多个幻灯片图形时同样判定为背景、无法一次选多个图形。
+
+### 根因
+
+1. `broker.rs::execute_ps51_local` 一律以 `-EncodedCommand` 传参；`pick_excel_range_com` 拼入 `EXCEL_RECT_SOLVER_PS` 与 SafeArray 批量读取逻辑后，UTF-16LE + Base64 编码长度突破 Windows `CreateProcessW` 32,767 字符命令行上限（`os error 206`），导致 `powershell.exe` 启动直接失败并回退到 `blue_selection.rs` UIA 空白采样。
+2. `pick/office_flow.rs::try_execute_office_drag_pick` 中 `OfficeAppKind::PowerPoint` 分支误以为影响右键红线涂鸦而无条件返回 `false`（实际红线涂鸦走独立 `execute_red_screenshot_pick`），导致左键蓝线拖选落入无 PPT 图形节点的 UIA 空白采样；此外 `try_execute_office_drag_pick` 仅以首尾两点构造 `bbox`，未适配自由套索（Lasso）全轨迹包围盒。
+
+### 改动位置
+
+- `apps/desktop/src-tauri/src/broker.rs`：新增 `PS51_ENCODED_CMD_MAX_CHARS`（`20_000`）、`should_use_temp_ps1_file`、`TempPs1Guard` 与 `write_temp_ps1_utf8_bom`；`execute_ps51_local` 对超长脚本透明切换至带 UTF-8 BOM 的 RAII 临时 `.ps1` 文件执行并在退出/超时后自动删除；补充大脚本 UTF-8/中文执行与阈值单元测试。
+- `apps/desktop/src-tauri/src/pick/adapters/office.rs`：新增 `PptDragShapeItem`、`PptMultiPickResult`（兼容 PS 5.1 单对象/数组反序列化 `deserialize_ppt_shape_vec`）、纯逻辑 `filter_ppt_shapes_for_drag`（支持 Box/Lasso 几何判定、整页纯背景图形排除、去重与阅读序排序）与 `pick_ppt_elements_in_rect_com`（`RangeFromPoint` 活点校准 + 幻灯片边界窗口贴合兜底 + 原生 `Range().Select()` / `Select(-1)/Select(0)` 多选）；加固 `pick_excel_range_com` 起终点贴边退化时的内插回退；新增单测。
+- `apps/desktop/src-tauri/src/pick/office_flow.rs`：`try_execute_office_drag_pick` 改用全轨迹 `full_bbox` 与 `classify_blue_gesture`；补齐 `OfficeAppKind::PowerPoint` 左键蓝线 Box/Lasso 单图形与多图形（`kind=office_ppt_group` + `itemRects` 逐项高亮）提交链路，右键红线涂鸦零改动；Excel 套索（Lasso）自动覆盖全轨迹外接框。
+- `docs/CODEBASE_INDEX.md`、`docs/FIX_HISTORY.md`：同步活文档。
+
+### 回滚方法
+
+回退 `broker.rs`、`pick/adapters/office.rs`、`pick/office_flow.rs` 三处改动（零前端/ACL/Crate 变更，所有既有单测与 JSON Schema 100% 向后兼容），重跑 `cargo test --lib` 与 `cargo build --release` 即可恢复。
+
+---
+
+## v0.12.9+pick-engine-remediation-v1 — 拾取引擎自审缺陷全量收口（P0 扫描风暴 / 空 RuntimeId / Tap OCR 护栏 / 冷启动自愈 / 双窗口全链路统一）
+
+### 症状
+
+1. `rescue_out_of_flow_popup_light` 对 `CT_PANE | CT_LIST` 执行 `TreeScope_Descendants`，在巨型 Chromium/Electron/WPS 树上易触发跨进程全树枚举风暴；`HOVER_TRANSACTION_TIMEOUT_MS` 漂移至 `250ms` 未与 `ADR-012` R6（`150ms`）对齐。
+2. 无 `runtime_id`（`[]`）的 UIA Provider 在 `find_target_light` / `drill_deepest_light` 中因 `[] != [] == false` 被误判为未下钻；轻量下钻误拿空 `pattern_flags` 调用 `is_transparent_wrapper`；每次 Hover 都无条件执行 `EnumChildWindows`。
+3. Tap 同步 OCR 无包围盒尺寸上限，点中无名大容器易引发长耗时 OCR 与文本污染；Tap 漏掉了直接 `CT_TEXT` 子节点 `Name` 回读且 `collect_deep_adapter_outputs` 跑在语义补全之前；`ENRICH_CACHE` 无 TTL 且 `x / 4` 在负坐标存在零附近碰撞。
+4. 磁盘历史遗留的 `auto_wake_omniparser: true` 在冷启动前 2 次 Hover 仍可能抢先劫持原生应用；`picked_hitmap` Tap 漏接双窗口归属、`scout.rs` 漏接 `allow_self_pick()`、弹窗类名存在两套重复实现；`hitmap` 窄竖条规则可能误杀 `28×64` 合法竖按钮；`office_flow` 拖拽含 `end` 点可能误触发画布选区；`dsb-uia-hover` 残留 STA 兜底。
+
+### 根因
+
+1. `uia_fast.rs::build_popup_condition` 将高频容器角色放入 `TreeScope_Descendants`；多处直接比较 `runtime_id` 切片而未处理空切片退化；`read_light_snapshot` 与 `read_cached_snapshot` 存在 9 字段重复读取。
+2. `enricher.rs` 缺少 OCR 尺寸护栏与缓存 TTL；`pick/mod.rs::execute_tap_pick` 中 `resolve_owner_document_window` 滞后于 `picked_hitmap` 返回且语义补全滞后于深度适配器调用。
+3. `scout.rs::UIA_HEALTHY_HITS` 为纯内存计数器，未在冷启动前探活也未反向清理磁盘脏 `auto_wake_omniparser`。
+
+### 改动位置
+
+- `apps/desktop/src-tauri/src/pick/uia_fast.rs`：`HOVER_TRANSACTION_TIMEOUT_MS`/`HOVER_CONNECTION_TIMEOUT_MS` 回归 `150ms`；`build_popup_condition` 仅保留 `[CT_MENU, CT_WINDOW, CT_TOOL_TIP]`；`rescue_out_of_flow_popup_light` 改为浅层 `TreeScope_Children` 优先 + 精简 `TreeScope_Descendants` 兜底；抽取 `read_light_snapshot` 为 `read_cached_snapshot` 公共基础；新增 `snapshots_same_element`、`collect_window_tree_pids_cached`（2s TTL 按需调用）、`build_text_condition` 及 Tap 直接 `CT_TEXT` 子节点 1-RPC 回读；`drill_deepest_light` 改用 `is_light_transparent_wrapper`。
+- `apps/desktop/src-tauri/src/pick/uia_logic.rs`：新增 `is_same_uia_element`、`is_light_transparent_wrapper` 与单测；`is_desktop_top_window` 统一复用 `uia_fast::CT_*` 常量。
+- `apps/desktop/src-tauri/src/pick/enricher.rs`：新增 `is_ocr_eligible_control_rect`（`w<=480, h<=160, area<=60000`）、`resolve_tap_label_non_empty`；`rect_cache_key` 改 `div_euclid(4)` 并为 `ENRICH_CACHE` 增加 12s TTL。
+- `apps/desktop/src-tauri/src/pick/mod.rs` & `pick/adapters/solidworks.rs`：抽出共享 `is_popup_window_class` 统一弹窗判定；`resolve_owner_document_window` 支持跨进程可见宿主窗并上提至 `picked_hitmap` 分支之前；Tap 无名 UIA 语义补全上移至 `collect_deep_adapter_outputs` 之前并向 `scout::record_uia_native_hit` 上报。
+- `apps/desktop/src-tauri/src/pick/scout.rs` & `pick/profile.rs`：`scout.rs` 尊重 `allow_self_pick()`；新增 `profile::clear_auto_wake_omniparser` 在 UIA 健康达标后自愈磁盘脏标记；冷启动 `scheme_b_auto_wake` 前执行 1 次快速 UIA 探活拦截误唤醒。
+- `apps/desktop/src-tauri/src/pick/hitmap.rs`、`pick/office_flow.rs`、`lib.rs`：窄竖条残片规则收敛为 `w <= 36 && h >= 72 && h*10 > w*25`；Office 拖拽探测收敛为 `[start, center]`；`dsb-uia-hover` 线程移除 STA `UIAutomation::new()` 兜底保持纯 MTA。
+- `docs/CODEBASE_INDEX.md`、`docs/ADR.md`、`docs/FIX_HISTORY.md`：同步活文档。
+
+### 回滚方法
+
+直接回退上述 Rust 文件改动（零前端/ACL/Crate 变更，所有公开结构体与 JSON Schema 100% 向后兼容），重跑 `cargo test --lib` 与 `cargo build --release` 即可恢复。
+
+---
+
+## v0.12.9+pick-engine-unified-v2 — 拾取引擎通用架构级重构（Hover/Tap 统一 2-Phase 1-RPC 引擎、HitMap 抗污染、同步语义补全与双窗口归属）
+
+### 症状
+
+1. 跨应用普遍出现“鼠标悬停按钮不出蓝框、点击后却准确出蓝框”（ATP 自身、Edge、资源管理器、WPS 均复现）。
+2. 浮层/下拉菜单/内嵌 `role="dialog"` 悬停失明或被底层窗口穿透抢占。
+3. Edge/资源管理器部分区域落入 `ui_hitmap` 把 `20×83`/`26×83`/`33×83` 窄条误标为 `Button`；`bar.log` 频繁对 `msedge.exe`/`wps.exe` 触发 `[SCOUT-SCHEME-B] learned auto_wake_omniparser`；WPS Excel 蓝框选区跌回 `hitmap` 吐出 18/62 个 `Button`。
+4. `ui_hitmap` 胶囊永久卡在 `按钮 · 识别中…`；WPS `KToolButton`/`KMenuButton`/`KPromeTab` 等无名控件退化为裸 `nth:N`。
+5. 命中 `Qt5QWindowPopupSaveBits` / `191×502` 瞬态下拉弹窗时，窗口归属错乱且 `win_rel` 出现负数。
+
+### 根因
+
+1. **Hover/Tap 双轨割裂**：`is_effectively_offscreen` 仅豁免 7 个 exe + 4 个 role 且 Hover 拦截/Tap 放行；Hover 150ms 超时下每节点串行拉 29 属性极易超时熔断；Hover 硬拒 `own_pid` 无视 `allow_self_pick()`；`dsb-uia-hover` 线程先调旧版 STA `UIAutomation::new()` 导致 `RPC_E_CHANGED_MODE`。
+2. **归属与下钻模型不全**：`matches_target` 仅靠矩形包含未校验 `EnumChildWindows` PID 集合与 HWND 树归属；`is_top_window` 将内嵌 `dialog` 误判桌面顶层窗口；缺少 1-RPC 批量下钻、有界回溯与越界浮层补救。
+3. **级联视觉污染**：Hover 失明触发 `SCOUT-SCHEME-B` 无视 UIA 健康度永久开启 `auto_wake_omniparser`，无几何过滤的视觉框污染 `HitMap` 与蓝框选区。
+4. **异步补全断链与类名缺失**：`patch_capsule_in_bar` 未推送 Bar WebView；`SelectorSegment` 未利用稳定控件类名。
+5. **双窗口角色混淆**：`resolve_root_window_at` 将瞬态弹窗 `GA_ROOT` 直接当成主文档归属窗口。
+
+### 改动位置
+
+- **Phase 1**：`apps/desktop/src-tauri/src/lib.rs`（`dsb-uia-hover` MTA 优先初始化）；`pick/uia_logic.rs`（几何优先 `is_effectively_offscreen`、`element_belongs_to_target`、`is_desktop_top_window`、`should_drill_from_direct_hit`、`rank_drill_candidates`、`pick_best_out_of_flow_popup`）；`pick/uia_fast.rs`（2-Phase `DRILL_LIGHT_PROPERTIES` + 1-RPC `FindAllBuildCache(TreeScope_Children)` + 有界回溯 + 1-RPC 越界浮层补救 + `hydrate_winner` + `warmup_thread_local_session`）；`pick/mod.rs`（Hover 遵守 `allow_self_pick()`）。
+- **Phase 2**：`pick/hitmap.rs`（`is_plausible_visual_control_rect` 读写双向拦截窄条与巨型背景）；`pick/scout.rs` + `pick/mod.rs`（`record_uia_native_hit`、`should_learn_scheme_b_auto_wake`）；`pick/office_flow.rs` + `pick/blue_selection.rs`（Office 画布中心/终点兜底与禁止 OmniParser 污染画布选区）。
+- **Phase 3**：`pick/enricher.rs` + `pick/mod.rs`（`resolve_tap_label_cascade` + Tap 同步 Windows OCR 补全，根除 `按钮 · 识别中…` 并补全无名 UIA 控件）；`pick/grounding.rs`（`SelectorSegment.class_name` + `select_stable_class_token`）。
+- **Phase 4**：`pick/mod.rs`（`is_transient_popup_window` + `resolve_owner_document_window` 实现 `hit_root_hwnd` 与 `owner_root_hwnd` 分离）；`docs/ADR.md`（`ADR-013`）与 `docs/FIX_HISTORY.md`。
+
+### 回滚方法
+
+以 `Anything-To-Prompt-0.12.9` 为基线仅保留 Stage 1–4 补丁即可回退本次改动（本次零改动前端 UI、`bar-ui.html`、`Cargo.toml` 与 `capabilities/`）。
+
+---
+
+## v0.12.9+pick-engine-stage1-4 — 拾取识别引擎 4 阶段升级（原生 UIA6 批量缓存、交互提升、Chromium 唤醒/MSAA/Selector 与 UIA+视觉融合）
+
+### 症状
+
+1. 悬停/点选单次触发 15–25 次跨进程 UIA RPC 且无事务超时恢复，在卡顿或复杂桌面窗口上易延迟波动；无名 Qt/WPS 按钮常丢失名称与默认动作。
+2. Electron/浏览器深层匿名包装层截断下钻、`<button><span>` 仅命中内层文本、半出屏/浏览器 `IsOffscreen` 误报、无名手型自绘控件判为背景、UWP `CoreWindow` 停在顶层壳窗口。
+3. 未激活无障碍树的 Chromium/Electron 窗口首次拾取仅得整页 `Document`；MSAA 缺少屏外状态过滤与 `default_action`/快捷键保真；`computer_use_grounding` 缺少跨会话 Chained Selector；高 DPI 下 HitMap 重复框堆积且蓝框选区未做 UIA-first 视觉补盲。
+
+### 根因
+
+1. 旧 `pick/` 依赖 `uiautomation` 逐属性发起 RPC 且无 `IUIAutomation6` `TransactionTimeout` / `ConnectionRecoveryBehavior` 与 `RuntimeId` 防循环保护。
+2. 下钻仅按物理深度 16 层计数，未区分匿名包装层，缺少交互父级提升、视口裁剪与 0ms 光标/NCHITTEST 信号融合。
+3. 缺少 Chromium `WM_GETOBJECT` 节流唤醒、MSAA `get_accState` 过滤、动态 ID 过滤的 Chained Selector，以及基于 IoU 的 UIA+视觉去重补盲融合层。
+
+### 改动位置
+
+- **Stage 1**：新增 `apps/desktop/src-tauri/src/pick/uia_fast.rs`（`FastUiaSession`、`UiaBudget`、`FastUiaOutcome`、`RuntimeIdCycleGuard`、`is_uia_forbidden_for_pid`）；扩展 `pick/mod.rs`（`UiaElementInfo`）、`pick/grounding.rs`（`UiaAffordance`）、`pick/probe.rs`（`probe_uia_with_watchdog`）。
+- **Stage 2**：新增 `apps/desktop/src-tauri/src/pick/uia_logic.rs`（`DrillBudget`、`is_transparent_wrapper`、`evaluate_interactive_promotion`、`clip_element_rect`、`is_effectively_offscreen`、`classify_hover_target_with_signals`）；`uia_fast.rs` 补齐 `query_cursor_interactivity` 与 UWP `walk_root_by_pid`。
+- **Stage 3**：`uia_fast.rs` 新增 Chromium `WM_GETOBJECT` 80ms 冷却唤醒；`pick/probe.rs` 与 `pick/hitmap.rs` 补齐 MSAA `state_flags` 过滤与 `default_action`/`shortcut`（同步 `brush_scan.rs`、`win32_controls.rs`、`hover_diff.rs`、`scout.rs`）；`pick/grounding.rs` 新增 `build_chained_selector` 与 `is_likely_dynamic_id`。
+- **Stage 4**：新增 `apps/desktop/src-tauri/src/pick/fusion.rs`（`rect_iou`、`rect_containment_ratio`、`nms_visual_candidates`、`fuse_uia_and_visual_candidates`、`sort_reading_order_and_assign_som_ids`）；接入 `pick/hitmap.rs` 与 `pick/blue_selection.rs`；同步更新 `docs/ADR.md`（`ADR-012`）、`docs/CODEBASE_INDEX.md` 与 `docs/FIX_HISTORY.md`。
+
+### 回滚方法
+
+```bash
+git checkout -- apps/desktop/src-tauri/src/pick/ docs/ADR.md docs/CODEBASE_INDEX.md docs/FIX_HISTORY.md
+rm -f apps/desktop/src-tauri/src/pick/uia_fast.rs apps/desktop/src-tauri/src/pick/uia_logic.rs apps/desktop/src-tauri/src/pick/fusion.rs
+```
+
+---
+
 ## v0.12.9++++++++++ — 修复 Tauri ACL 遗漏导致删除/归档未下发宿主、Antigravity IPv6 2s 延迟及 `[AG-WATCH]` 竞争回写
 
 ### 症状

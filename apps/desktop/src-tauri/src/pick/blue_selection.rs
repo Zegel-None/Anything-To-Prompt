@@ -549,7 +549,7 @@ pub(super) fn sample_blue_foreground_elements(
     cap: usize,
 ) -> Vec<UiaElementInfo> {
     let mut out: Vec<UiaElementInfo> = Vec::new();
-    if expected_pid != 0 && solidworks::is_solidworks_exe(&office::fast_exe_basename_for_pid(expected_pid)) {
+    if expected_pid != 0 && crate::pick::uia_fast::is_uia_forbidden_for_pid(expected_pid) {
         return out;
     }
     let Ok(auto) = UIAutomation::new() else {
@@ -876,7 +876,22 @@ pub(super) fn execute_blue_selection_pick(
 
     // Priority 2: CAD-style Blue Box / Freehand Lasso foreground element selection (NEVER background!)
     let raw_sampled = sample_blue_foreground_elements(&points, bbox, gesture, target_pid, 80);
-    let sampled = coalesce_inline_text_runs(raw_sampled);
+    let coalesced_native = coalesce_inline_text_runs(raw_sampled);
+    let in_office_canvas = office::detect_office_canvas_at(center_x, center_y)
+        .map(|h| h.in_canvas)
+        .unwrap_or(false);
+    let cached_visuals: Vec<hitmap::HitMapEntry> = if in_office_canvas {
+        Vec::new()
+    } else {
+        hitmap::collect_cached_visual_entries_in_rect(root_hwnd.0 as isize, win_rect, bbox)
+    }
+            .into_iter()
+            .filter(|e| match gesture {
+                BlueGestureKind::Box => rects_intersect(bbox, e.rect),
+                BlueGestureKind::Lasso => polyline_touches_or_encloses_rect(&points, e.rect),
+            })
+            .collect();
+    let sampled = fuse_blue_selection_with_visual_cache(coalesced_native, cached_visuals);
     if sampled.is_empty() {
         log::info!(
             "Blue {:?} found 0 foreground elements (background excluded) in bbox=({},{},{}x{})",
@@ -1003,6 +1018,85 @@ pub(super) fn execute_blue_selection_pick(
 /// (common in Electron / streaming Markdown DOMs where every CJK word or inline code
 /// token is a separate span) into a single continuous text item with a union bbox.
 /// Non-Text interactive controls (Button, Edit, etc.) and far-apart columns are untouched.
+/// Merges native UIA elements with cached OmniParser/StaticVisual blind-spot detections via
+/// `fusion::fuse_uia_and_visual_candidates` (UIA-first, `IoU < 0.30` visual supplementation,
+/// semantic label borrowing without shifting native rects, and deterministic reading order).
+pub(super) fn fuse_blue_selection_with_visual_cache(
+    native_elements: Vec<UiaElementInfo>,
+    visual_entries: Vec<hitmap::HitMapEntry>,
+) -> Vec<UiaElementInfo> {
+    if native_elements.is_empty() && visual_entries.is_empty() {
+        return Vec::new();
+    }
+    let native_cands: Vec<fusion::FusionCandidate> = native_elements
+        .iter()
+        .enumerate()
+        .map(|(idx, el)| fusion::FusionCandidate {
+            rect: el.rect,
+            role: el.control_type.clone(),
+            label: el.name.clone(),
+            description: el.help_text.clone(),
+            default_action: el.legacy_default_action.clone(),
+            source: fusion::CandidateSource::Native,
+            confidence: 1.0,
+            native_index: Some(idx),
+            som_id: 0,
+        })
+        .collect();
+    let visual_cands: Vec<fusion::FusionCandidate> = visual_entries
+        .into_iter()
+        .map(|e| {
+            let conf = match e.source {
+                hitmap::HitMapSource::ExternalBoxProvider => 0.90,
+                hitmap::HitMapSource::StaticVisual => 0.60,
+                hitmap::HitMapSource::MsaaSnapshot => 0.95,
+            };
+            fusion::FusionCandidate {
+                rect: e.rect,
+                role: if e.role.trim().is_empty() {
+                    "Button".to_string()
+                } else {
+                    e.role
+                },
+                label: e.label,
+                description: e.description,
+                default_action: e.default_action,
+                source: fusion::CandidateSource::VisualSupplement,
+                confidence: conf,
+                native_index: None,
+                som_id: 0,
+            }
+        })
+        .collect();
+
+    let fused = fusion::fuse_uia_and_visual_candidates(&native_cands, &visual_cands);
+    let mut out = Vec::with_capacity(fused.len());
+    for cand in fused {
+        if let Some(orig_idx) = cand.native_index {
+            if let Some(orig) = native_elements.get(orig_idx) {
+                let mut el = orig.clone();
+                if el.name.trim().is_empty() && !cand.label.trim().is_empty() {
+                    el.name = cand.label;
+                }
+                if el.help_text.trim().is_empty() && !cand.description.trim().is_empty() {
+                    el.help_text = cand.description;
+                }
+                out.push(el);
+                continue;
+            }
+        }
+        out.push(UiaElementInfo {
+            name: cand.label,
+            control_type: cand.role,
+            help_text: cand.description,
+            rect: cand.rect,
+            legacy_default_action: cand.default_action,
+            ..UiaElementInfo::default()
+        });
+    }
+    out
+}
+
 pub(super) fn coalesce_inline_text_runs(mut elements: Vec<UiaElementInfo>) -> Vec<UiaElementInfo> {
     if elements.len() <= 1 {
         return elements;

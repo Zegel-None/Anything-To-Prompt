@@ -20,6 +20,9 @@ pub mod profile;
 pub mod rebrush;
 pub mod scout;
 pub mod self_heal;
+pub mod uia_fast;
+pub mod uia_logic;
+pub mod fusion;
 pub mod vision;
 pub mod win32_controls;
 
@@ -53,7 +56,7 @@ use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetForegroundWindow, GetLayeredWindowAttributes, GetTopWindow, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT,
+    IsWindowVisible, WindowFromPoint, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GW_HWNDNEXT, GW_OWNER,
     LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 
@@ -73,6 +76,43 @@ pub struct UiaElementInfo {
     pub is_root_or_empty: bool,
     #[serde(default)]
     pub affordance: Option<UiaAffordance>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub legacy_default_action: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shortcut_key: String,
+    #[serde(default)]
+    pub is_offscreen: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub chained_selector: String,
+}
+
+impl Default for UiaElementInfo {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            control_type: String::new(),
+            control_type_id: 0,
+            automation_id: String::new(),
+            class_name: String::new(),
+            value: String::new(),
+            help_text: String::new(),
+            text_snippet: String::new(),
+            rect: ScreenRect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            },
+            sibling_index: 0,
+            ancestors: Vec::new(),
+            is_root_or_empty: false,
+            affordance: None,
+            legacy_default_action: String::new(),
+            shortcut_key: String::new(),
+            is_offscreen: false,
+            chained_selector: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,6 +393,114 @@ pub fn resolve_root_window_at(x: i32, y: i32) -> (HWND, u32, String, String) {
     (HWND::default(), 0, String::new(), String::new())
 }
 
+/// Pure classifier distinguishing transient popup/dropdown/menu/tooltip windows
+/// (e.g. `Qt5QWindowPopupSaveBits`, `#32768`, `Net UI Tool Window`, untitled 191x502 dropdowns)
+/// from standalone main windows or titled dialogs.
+/// Shared pure classifier for Win32/Qt/Office/CAD floating popup & menu window classes.
+/// Reused by both `is_transient_popup_window` and `solidworks::is_popup_menu_hwnd` so Hover,
+/// Scout, and Tap never disagree on whether a window is a transient popup.
+pub fn is_popup_window_class(cls_lower: &str) -> bool {
+    let cls = cls_lower.trim();
+    cls == "#32768"
+        || cls.contains("popup")
+        || cls.contains("bcgppopup")
+        || cls.contains("menu")
+        || cls.contains("dropdown")
+        || cls.contains("tooltip")
+        || cls.contains("balloon")
+        || cls == "net ui tool window"
+        || cls.starts_with("qt5qwindowtool")
+}
+
+pub fn is_transient_popup_window(
+    win_class: &str,
+    win_title: &str,
+    win_rect: ScreenRect,
+    has_owner: bool,
+    owner_rect: Option<ScreenRect>,
+) -> bool {
+    if !has_owner {
+        return false;
+    }
+    let cls = win_class.trim().to_ascii_lowercase();
+    let is_popup_class = is_popup_window_class(&cls);
+    if is_popup_class {
+        return true;
+    }
+    // Untitled compact popup owned by a significantly larger main document window (e.g. 191x502)
+    if win_title.trim().is_empty() {
+        if let Some(or) = owner_rect {
+            let h_area = (win_rect.w.max(1) as i64) * (win_rect.h.max(1) as i64);
+            let o_area = (or.w.max(1) as i64) * (or.h.max(1) as i64);
+            if o_area > h_area * 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Resolves the owning main document window (`owner_root_hwnd`) when `hit_root_hwnd` is a
+/// transient popup/dropdown menu, so `adapter[office]`, window title/class attribution, and
+/// `win_rel` coordinates remain anchored to the main document while UIA hit-testing still
+/// targets controls inside `hit_root_hwnd`.
+fn resolve_owner_document_window(
+    hit_root_hwnd: HWND,
+    hit_pid: u32,
+    hit_title: &str,
+    hit_class: &str,
+    hit_rect: ScreenRect,
+) -> (HWND, String, String, ScreenRect) {
+    if hit_root_hwnd.0.is_null() || hit_pid == 0 {
+        return (hit_root_hwnd, hit_title.to_string(), hit_class.to_string(), hit_rect);
+    }
+    let mut best_owner = HWND::default();
+    unsafe {
+        let is_valid_owner = |cand: HWND| -> bool {
+            if cand.0.is_null() || cand == hit_root_hwnd {
+                return false;
+            }
+            if !IsWindowVisible(cand).as_bool() || IsIconic(cand).as_bool() {
+                return false;
+            }
+            if is_own_overlay_window(cand) {
+                return false;
+            }
+            let cls = get_hwnd_class_name(cand);
+            !is_desktop_window_class(&cls)
+        };
+        let mut cur = hit_root_hwnd;
+        for _ in 0..4 {
+            let next = GetWindow(cur, GW_OWNER).unwrap_or_default();
+            if next.0.is_null() || next == cur {
+                break;
+            }
+            if is_valid_owner(next) {
+                best_owner = next;
+                cur = next;
+            } else {
+                break;
+            }
+        }
+        if best_owner.0.is_null() {
+            let root_owner = GetAncestor(hit_root_hwnd, GA_ROOTOWNER);
+            if is_valid_owner(root_owner) {
+                best_owner = root_owner;
+            }
+        }
+    }
+    if best_owner.0.is_null() {
+        return (hit_root_hwnd, hit_title.to_string(), hit_class.to_string(), hit_rect);
+    }
+    let owner_rect = get_window_screen_rect(best_owner);
+    if is_transient_popup_window(hit_class, hit_title, hit_rect, true, Some(owner_rect)) {
+        let owner_title = get_window_title(best_owner);
+        let owner_class = get_hwnd_class_name(best_owner);
+        return (best_owner, owner_title, owner_class, owner_rect);
+    }
+    (hit_root_hwnd, hit_title.to_string(), hit_class.to_string(), hit_rect)
+}
+
 fn find_target_uia_element(
     automation: &UIAutomation,
     walker: &UITreeWalker,
@@ -361,8 +509,8 @@ fn find_target_uia_element(
     x: i32,
     y: i32,
 ) -> Option<UIElement> {
-    // P0-1: Never touch Windows UIAutomation on SolidWorks (FeatureManager/Ribbon UIA hang hazard).
-    if target_pid != 0 && solidworks::is_solidworks_exe(&office::fast_exe_basename_for_pid(target_pid)) {
+    // R1 hard invariant: never touch Windows UIAutomation on SolidWorks or UiaPolicy::Forbidden.
+    if uia_fast::is_uia_forbidden_for_pid(target_pid) {
         return None;
     }
     let is_own_bar = target_pid == std::process::id();
@@ -409,11 +557,21 @@ fn find_target_uia_element(
         }
     }
 
-    // Fallback: walk down target_hwnd's UIA ControlView tree to deepest element containing (x, y)
+    // Fallback: walk down target_hwnd's UIA ControlView tree using Stage 2 logical-depth budget & cycle guard
     let root_el = automation
         .element_from_handle(UiaHandle::from(root_hwnd.0 as isize))
         .ok()?;
-    Some(drill_deepest_containing(&root_el, walker, x, y, 0))
+    let mut guard = uia_fast::RuntimeIdCycleGuard::new(uia_logic::MAX_PHYSICAL_DEPTH + 16);
+    let root_rid = root_el.get_runtime_id().unwrap_or_default();
+    let _ = guard.visit(&root_rid);
+    Some(drill_deepest_containing(
+        &root_el,
+        walker,
+        x,
+        y,
+        uia_logic::DrillBudget::default(),
+        &mut guard,
+    ))
 }
 
 fn drill_deepest_containing(
@@ -421,17 +579,23 @@ fn drill_deepest_containing(
     walker: &UITreeWalker,
     x: i32,
     y: i32,
-    depth: usize,
+    budget: uia_logic::DrillBudget,
+    guard: &mut uia_fast::RuntimeIdCycleGuard,
 ) -> UIElement {
-    if depth >= 16 {
+    if !budget.can_descend() {
         return el.clone();
     }
-    let mut best_child: Option<(UIElement, i64)> = None;
+    let mut best_child: Option<(UIElement, i64, Vec<i32>)> = None;
     if let Ok(mut child) = walker.get_first_child(el) {
         let mut scanned = 0usize;
+        let mut sib_guard = uia_fast::RuntimeIdCycleGuard::new(uia_logic::MAX_SIBLINGS_PER_LEVEL);
         loop {
             scanned += 1;
-            if scanned > 120 {
+            if scanned > uia_logic::MAX_SIBLINGS_PER_LEVEL {
+                break;
+            }
+            let rid = child.get_runtime_id().unwrap_or_default();
+            if !sib_guard.visit(&rid) {
                 break;
             }
             if let Ok(r) = child.get_bounding_rectangle() {
@@ -447,10 +611,10 @@ fn drill_deepest_containing(
                     let area = w * h;
                     let replace = best_child
                         .as_ref()
-                        .map(|(_, best_area)| area <= *best_area)
+                        .map(|(_, best_area, _)| area <= *best_area)
                         .unwrap_or(true);
                     if replace {
-                        best_child = Some((child.clone(), area));
+                        best_child = Some((child.clone(), area, rid));
                     }
                 }
             }
@@ -461,11 +625,24 @@ fn drill_deepest_containing(
         }
     }
 
-    if let Some((chosen, _)) = best_child {
-        drill_deepest_containing(&chosen, walker, x, y, depth + 1)
-    } else {
-        el.clone()
+    if let Some((chosen, _, chosen_rid)) = best_child {
+        if guard.visit(&chosen_rid) {
+            let ct = chosen.get_control_type().unwrap_or(ControlType::Custom);
+            let ct_name = format!("{ct:?}");
+            let cname = chosen.get_name().unwrap_or_default();
+            let caid = chosen.get_automation_id().unwrap_or_default();
+            let transparent = uia_logic::is_transparent_wrapper(
+                &ct_name,
+                &cname,
+                &caid,
+                &uia_fast::CachedPatternFlags::default(),
+                "",
+            );
+            let next_budget = budget.advance(transparent);
+            return drill_deepest_containing(&chosen, walker, x, y, next_budget, guard);
+        }
     }
+    el.clone()
 }
 
 pub(crate) fn get_window_screen_rect_pub(hwnd: HWND) -> ScreenRect {
@@ -519,7 +696,7 @@ pub fn is_desktop_window_class(win_class: &str) -> bool {
 }
 
 /// Returns true ONLY for SolidWorks and professional CAD apps where hovering/clicking the
-/// empty 3D/2D model canvas must NEVER trigger the 0.5s background dwell ring or select the
+/// empty 3D/2D model canvas must NEVER trigger the 1s background dwell ring or select the
 /// entire window background. All other apps (Office/WPS, IDEs, browsers, editors, etc.) keep
 /// normal background/canvas behavior.
 pub fn should_ignore_background_for_app(exe_name: &str, _win_class: &str) -> bool {
@@ -538,6 +715,10 @@ pub fn should_ignore_background_for_app(exe_name: &str, _win_class: &str) -> boo
             | "rhino.exe"
             | "cnext.exe"
             | "freecad.exe"
+            | "kicad.exe"
+            | "pcbnew.exe"
+            | "eeschema.exe"
+            | "blender.exe"
     )
 }
 
@@ -548,12 +729,43 @@ pub fn classify_hover_target(
     win_rect: ScreenRect,
     win_class: &str,
 ) -> HoverTargetKind {
-    // 1. Windows desktop: icons (ListItem) highlight immediately; desktop canvas requires 0.5s dwell
+    classify_hover_target_with_signals(
+        info,
+        win_rect,
+        win_class,
+        uia_logic::CursorInteractivitySignal::default(),
+    )
+}
+
+/// Extended classifier that fuses OS cursor shape signals (`IDC_HAND` / `IDC_IBEAM` +
+/// `WM_NCHITTEST`) so compact custom/unnamed controls under an interactive pointer promote
+/// immediately to `HoverTargetKind::Element`, while large backdrop canvases stay `Background`.
+pub fn classify_hover_target_with_signals(
+    info: &UiaElementInfo,
+    win_rect: ScreenRect,
+    win_class: &str,
+    signal: uia_logic::CursorInteractivitySignal,
+) -> HoverTargetKind {
+    let base = classify_hover_target_base(info, win_rect, win_class);
+    if base == HoverTargetKind::Background
+        && uia_logic::should_promote_background_by_cursor(info, win_rect, win_class, signal)
+    {
+        return HoverTargetKind::Element;
+    }
+    base
+}
+
+fn classify_hover_target_base(
+    info: &UiaElementInfo,
+    win_rect: ScreenRect,
+    win_class: &str,
+) -> HoverTargetKind {
+    // 1. Windows desktop: icons (ListItem) highlight immediately; desktop canvas requires 1s dwell
     if is_desktop_window_class(win_class) {
         if info.control_type == "ListItem"
             && !info.name.trim().is_empty()
-            && info.rect.w > 2
-            && info.rect.h > 2
+            && info.rect.w > uia_logic::MIN_VISIBLE_RECT_PX
+            && info.rect.h > uia_logic::MIN_VISIBLE_RECT_PX
         {
             return HoverTargetKind::Element;
         }
@@ -565,7 +777,8 @@ pub fn classify_hover_target(
         return HoverTargetKind::Background;
     }
 
-    let valid_rect = info.rect.w > 2 && info.rect.h > 2;
+    let valid_rect =
+        info.rect.w > uia_logic::MIN_VISIBLE_RECT_PX && info.rect.h > uia_logic::MIN_VISIBLE_RECT_PX;
 
     // 3. Explicit foreground content & interactive controls (including unnamed <img alt=""> avatars)
     let is_foreground_control = matches!(
@@ -605,7 +818,7 @@ pub fn classify_hover_target(
 
     // 4. Container types (Pane / Group / Custom / List / Table / Tree):
     //    Only genuine huge backdrop plates (>= 55% window area, or >= 75%W x >= 60%H, or blank nameless/classless spacer)
-    //    require 0.5s dwell. Regular cards/components (e.g. feed items, avatars, small cards) highlight immediately!
+    //    require 1s dwell. Regular cards/components (e.g. feed items, avatars, small cards) highlight immediately!
     let is_container_type = matches!(
         info.control_type.as_str(),
         "Pane" | "Group" | "Custom" | "List" | "Table" | "Tree"
@@ -658,6 +871,68 @@ fn format_background_label(
     } else {
         "窗口背景".to_string()
     }
+}
+
+pub(crate) fn should_drill_coarse_uia_element_into_office_subband(
+    info: &UiaElementInfo,
+    subband: &office::OfficeChromeSubBand,
+) -> bool {
+    let is_coarse_container = matches!(
+        info.control_type.as_str(),
+        "ToolBar"
+            | "StatusBar"
+            | "Tab"
+            | "Pane"
+            | "Group"
+            | "Custom"
+            | "List"
+            | "MenuBar"
+            | "Window"
+            | "Document"
+    );
+    if !is_coarse_container {
+        return false;
+    }
+    if info.rect.w > 180 || info.rect.h > 120 {
+        return true;
+    }
+    let el_area = (info.rect.w.max(1) as i64) * (info.rect.h.max(1) as i64);
+    let band_area = (subband.rect.w.max(1) as i64) * (subband.rect.h.max(1) as i64);
+    el_area * 100 >= band_area * 35
+}
+
+pub(crate) fn should_replace_coarse_uia_with_subband_entry(
+    uia_rect: ScreenRect,
+    sub_rect: ScreenRect,
+) -> bool {
+    let uia_area = (uia_rect.w.max(1) as i64) * (uia_rect.h.max(1) as i64);
+    let sub_area = (sub_rect.w.max(1) as i64) * (sub_rect.h.max(1) as i64);
+    if sub_area >= uia_area {
+        return false;
+    }
+    uia_area >= sub_area * 2
+        || sub_rect.w + 16 < uia_rect.w
+        || sub_rect.h + 16 < uia_rect.h
+}
+
+fn inspect_office_subband_visual_at(
+    root_hwnd: HWND,
+    subband: office::OfficeChromeSubBand,
+    x: i32,
+    y: i32,
+) -> Option<(hitmap::HitMapEntry, isize)> {
+    let cache_key = ((root_hwnd.0 as isize).wrapping_shl(4) | (subband.cache_slot as isize))
+        ^ isize::MIN;
+    let entry = hitmap::lookup_or_build_static_visual_subband(
+        root_hwnd,
+        cache_key,
+        subband.rect,
+        subband.class_hint(),
+        subband.layout,
+        x,
+        y,
+    )?;
+    Some((entry, cache_key))
 }
 
 pub fn inspect_hover_at(x: i32, y: i32, own_pid: u32) -> HoverInspection {
@@ -802,7 +1077,7 @@ pub fn inspect_hover_at_with_context(
     }
 
     let (root_hwnd, target_pid, win_title, win_class) = resolve_root_window_at(x, y);
-    if target_pid == 0 || (own_pid != 0 && target_pid == own_pid) {
+    if target_pid == 0 || (own_pid != 0 && target_pid == own_pid && !allow_self_pick()) {
         return HoverInspection {
             ok: false,
             kind: HoverTargetKind::None,
@@ -821,10 +1096,9 @@ pub fn inspect_hover_at_with_context(
             self_heal::maybe_trigger_first_time_onboarding(a, root_hwnd, &target_exe, (x, y));
         }
     }
-    let ignore_bg =
-        prof.ignore_background || should_ignore_background_for_app(&target_exe, &win_class);
+    let ignore_bg = should_ignore_background_for_app(&target_exe, &win_class);
 
-    // P0-1 + CAD UX: Never run UIA hover traversal or 0.5s background dwell ring on SolidWorks.
+    // P0-1 + CAD UX: Never run UIA hover traversal or 1s background dwell ring on SolidWorks.
     // Uses universal L2 MSAA Hit-Map -> L3 Static Visual Hit-Map + Win32 controls (<0.3ms cached)
     // + Stage B passive Tooltip Catcher / cached OCR enrichment!
     if solidworks::is_solidworks_exe(&target_exe) {
@@ -869,20 +1143,92 @@ pub fn inspect_hover_at_with_context(
         };
     }
 
-    // Inside Office / WPS document/grid/slide canvases, keep hover completely clean & distraction-free
-    // (no giant pane frame, no 0.5s background dwell ring) so text drag / cell pick / shape click feel native.
-    if let Some(hit) = office::detect_office_canvas_at(x, y) {
+    let office_hit = office::detect_office_canvas_at(x, y);
+    let mut office_ppt_slide_rect: Option<ScreenRect> = None;
+    if let Some(ref hit) = office_hit {
         if hit.in_canvas {
-            return HoverInspection {
-                ok: false,
-                kind: HoverTargetKind::None,
-                target_key: String::new(),
-                rect: None,
-                cursor,
-                label: String::new(),
-            };
+            match hit.kind {
+                office::OfficeAppKind::PowerPoint => {
+                    match office::lookup_or_refresh_ppt_hover_at(
+                        hit.root_hwnd,
+                        &hit.exe_name,
+                        win_rect,
+                        hit.canvas_rect,
+                        hit.dpi_scale,
+                        x,
+                        y,
+                    ) {
+                        office::PptHoverLookup::Hit(ppt_hit) => {
+                            return HoverInspection {
+                                ok: true,
+                                kind: if ppt_hit.is_background {
+                                    HoverTargetKind::Background
+                                } else {
+                                    HoverTargetKind::Element
+                                },
+                                target_key: ppt_hit.target_key,
+                                rect: Some(ppt_hit.rect),
+                                cursor,
+                                label: ppt_hit.label,
+                            };
+                        }
+                        office::PptHoverLookup::InsideSlideEmpty {
+                            slide_index,
+                            slide_rect,
+                        } => {
+                            let label = if slide_index > 0 {
+                                format!("Slide {slide_index} · 幻灯片背景")
+                            } else {
+                                "幻灯片背景".to_string()
+                            };
+                            return HoverInspection {
+                                ok: true,
+                                kind: HoverTargetKind::Background,
+                                target_key: format!(
+                                    "bg-ppt-slide:{}:{}:{}:{}:{}",
+                                    target_pid,
+                                    slide_rect.x,
+                                    slide_rect.y,
+                                    slide_rect.w,
+                                    slide_rect.h
+                                ),
+                                rect: Some(slide_rect),
+                                cursor,
+                                label,
+                            };
+                        }
+                        office::PptHoverLookup::Loading => {
+                            // Fall through to normal UIA / Hit-Map / 1s background dwell while COM snapshot warms up.
+                        }
+                        office::PptHoverLookup::OutsideSlideChrome(slide_rc) => {
+                            office_ppt_slide_rect = slide_rc;
+                        }
+                    }
+                }
+                office::OfficeAppKind::Word | office::OfficeAppKind::Excel => {
+                    return HoverInspection {
+                        ok: false,
+                        kind: HoverTargetKind::None,
+                        target_key: String::new(),
+                        rect: None,
+                        cursor,
+                        label: String::new(),
+                    };
+                }
+            }
         }
     }
+    let office_subband = office_hit.as_ref().and_then(|oh| {
+        office::derive_office_chrome_subband(
+            win_rect,
+            oh.canvas_rect,
+            oh.cef_rect,
+            office_ppt_slide_rect,
+            oh.dpi_scale,
+            x,
+            y,
+        )
+    });
 
     // For UIA-forbidden or Hit-Map-first apps (Blender, RDP/ToDesk/Sunlogin, AutoCAD, Photoshop,
     // or auto-healed slow legacy apps), run universal L2 MSAA -> L3 Static Visual Hit-Map directly!
@@ -924,6 +1270,19 @@ pub fn inspect_hover_at_with_context(
             };
         }
         if prof.uia_policy == profile::UiaPolicy::Forbidden {
+            if !ignore_bg && win_rect.w > 24 && win_rect.h > 24 {
+                return HoverInspection {
+                    ok: true,
+                    kind: HoverTargetKind::Background,
+                    target_key: format!(
+                        "bg:{}:{}:{}:{}:{}",
+                        target_pid, win_rect.x, win_rect.y, win_rect.w, win_rect.h
+                    ),
+                    rect: Some(win_rect),
+                    cursor,
+                    label: format_background_label(None, &win_title, &win_class),
+                };
+            }
             return HoverInspection {
                 ok: false,
                 kind: HoverTargetKind::None,
@@ -936,17 +1295,31 @@ pub fn inspect_hover_at_with_context(
     }
 
     let uia_t0 = std::time::Instant::now();
-    let uia_info = uia.and_then(|(automation, walker)| {
-        let el = find_target_uia_element(automation, walker, root_hwnd, target_pid, x, y)?;
-        Some(extract_uia_element_info(&el, walker, false))
-    });
+    let uia_outcome = uia_fast::inspect_point_cached_outcome(
+        uia_fast::UiaBudget::Hover,
+        root_hwnd,
+        target_pid,
+        x,
+        y,
+        false,
+    );
+    let ran_fast_uia = !uia_outcome.should_fallback_to_legacy();
+    let uia_info = match uia_outcome {
+        uia_fast::FastUiaOutcome::Hit(info) => Some(info),
+        uia_fast::FastUiaOutcome::EmptyOrFiltered => None,
+        uia_fast::FastUiaOutcome::SessionUnavailable => uia.and_then(|(automation, walker)| {
+            let el = find_target_uia_element(automation, walker, root_hwnd, target_pid, x, y)?;
+            Some(extract_uia_element_info(&el, walker, false))
+        }),
+    };
     let uia_elapsed_ms = uia_t0.elapsed().as_millis() as u64;
-    if uia.is_some() {
+    if ran_fast_uia || uia.is_some() {
         self_heal::record_uia_latency(app, &target_exe, uia_elapsed_ms, prof.uia_timeout_ms, (x, y));
     }
 
     if let Some(ref info) = uia_info {
-        match classify_hover_target(info, win_rect, &win_class) {
+        let cursor_signal = uia_fast::query_cursor_interactivity(root_hwnd, target_pid, x, y);
+        match classify_hover_target_with_signals(info, win_rect, &win_class, cursor_signal) {
             HoverTargetKind::Element => {
                 // If Dose 1 Shake-to-Wake found a much finer button (>= 4x smaller) inside a coarse
                 // custom UIA Group/Pane/Custom container, prefer the finer woken button!
@@ -995,6 +1368,49 @@ pub fn inspect_hover_at_with_context(
                         }
                     }
                 }
+                if let Some(subband) = office_subband {
+                    if should_drill_coarse_uia_element_into_office_subband(info, &subband) {
+                        if let Some((entry, sub_key)) =
+                            inspect_office_subband_visual_at(root_hwnd, subband, x, y)
+                        {
+                            if should_replace_coarse_uia_with_subband_entry(info.rect, entry.rect) {
+                                let (child_hwnd, _, _) = resolve_child_hwnd_at(root_hwnd, x, y);
+                                let enriched = enricher::enrich_box_semantics(
+                                    child_hwnd,
+                                    target_pid,
+                                    &target_exe,
+                                    entry.rect,
+                                    &entry.label,
+                                    &entry.description,
+                                    &entry.role,
+                                    None,
+                                    false,
+                                );
+                                let lbl = if enriched.label.is_empty() {
+                                    enriched.role
+                                } else {
+                                    truncate_chars(&enriched.label, 32)
+                                };
+                                return HoverInspection {
+                                    ok: true,
+                                    kind: HoverTargetKind::Element,
+                                    target_key: format!(
+                                        "hm-sub:{}:{}:{}:{}:{}",
+                                        sub_key,
+                                        entry.rect.x,
+                                        entry.rect.y,
+                                        entry.rect.w,
+                                        entry.rect.h
+                                    ),
+                                    rect: Some(entry.rect),
+                                    cursor,
+                                    label: lbl,
+                                };
+                            }
+                        }
+                    }
+                }
+                scout::record_uia_native_hit(&target_exe);
                 self_heal::record_hover_box(app, &target_exe, info.rect, win_rect, false, (x, y));
                 self_heal::record_hover_stability(app, &target_exe, (x, y), info.rect);
                 let display = resolve_primary_element_label(info).unwrap_or_else(|| {
@@ -1059,6 +1475,39 @@ pub fn inspect_hover_at_with_context(
                         label,
                     };
                 }
+                if let Some(subband) = office_subband {
+                    if let Some((entry, sub_key)) =
+                        inspect_office_subband_visual_at(root_hwnd, subband, x, y)
+                    {
+                        let enriched = enricher::enrich_box_semantics(
+                            child_hwnd,
+                            target_pid,
+                            &target_exe,
+                            entry.rect,
+                            &entry.label,
+                            &entry.description,
+                            &entry.role,
+                            None,
+                            false,
+                        );
+                        let label = if enriched.label.is_empty() {
+                            enriched.role
+                        } else {
+                            truncate_chars(&enriched.label, 32)
+                        };
+                        return HoverInspection {
+                            ok: true,
+                            kind: HoverTargetKind::Element,
+                            target_key: format!(
+                                "hm-sub:{}:{}:{}:{}:{}",
+                                sub_key, entry.rect.x, entry.rect.y, entry.rect.w, entry.rect.h
+                            ),
+                            rect: Some(entry.rect),
+                            cursor,
+                            label,
+                        };
+                    }
+                }
                 if let Some((entry, child_hwnd, _cls)) =
                     inspect_non_uia_hitmap_at(root_hwnd, x, y, &prof)
                 {
@@ -1122,8 +1571,72 @@ pub fn inspect_hover_at_with_context(
                     }
                 }
             }
-            HoverTargetKind::None => {}
+            HoverTargetKind::None => {
+                if let Some((entry, sub_key)) = office_subband
+                    .and_then(|subband| inspect_office_subband_visual_at(root_hwnd, subband, x, y))
+                {
+                    let (child_hwnd, _, _) = resolve_child_hwnd_at(root_hwnd, x, y);
+                    let enriched = enricher::enrich_box_semantics(
+                        child_hwnd,
+                        target_pid,
+                        &target_exe,
+                        entry.rect,
+                        &entry.label,
+                        &entry.description,
+                        &entry.role,
+                        None,
+                        false,
+                    );
+                    let label = if enriched.label.is_empty() {
+                        enriched.role
+                    } else {
+                        truncate_chars(&enriched.label, 32)
+                    };
+                    return HoverInspection {
+                        ok: true,
+                        kind: HoverTargetKind::Element,
+                        target_key: format!(
+                            "hm-sub:{}:{}:{}:{}:{}",
+                            sub_key, entry.rect.x, entry.rect.y, entry.rect.w, entry.rect.h
+                        ),
+                        rect: Some(entry.rect),
+                        cursor,
+                        label,
+                    };
+                }
+            }
         }
+    } else if let Some((entry, sub_key)) = office_subband
+        .and_then(|subband| inspect_office_subband_visual_at(root_hwnd, subband, x, y))
+    {
+        let (child_hwnd, _, _) = resolve_child_hwnd_at(root_hwnd, x, y);
+        let enriched = enricher::enrich_box_semantics(
+            child_hwnd,
+            target_pid,
+            &target_exe,
+            entry.rect,
+            &entry.label,
+            &entry.description,
+            &entry.role,
+            None,
+            false,
+        );
+        let label = if enriched.label.is_empty() {
+            enriched.role
+        } else {
+            truncate_chars(&enriched.label, 32)
+        };
+        return HoverInspection {
+            ok: true,
+            kind: HoverTargetKind::Element,
+            target_key: format!(
+                "hm-sub:{}:{}:{}:{}:{}",
+                sub_key, entry.rect.x, entry.rect.y, entry.rect.w, entry.rect.h
+            ),
+            rect: Some(entry.rect),
+            cursor,
+            label,
+        };
     } else if let Some((entry, child_hwnd, _cls)) =
         inspect_non_uia_hitmap_at(root_hwnd, x, y, &prof)
     {
@@ -1248,9 +1761,9 @@ fn extract_uia_element_info(
 
     if include_ancestors_and_text {
         affordance = Some(UiaAffordance::extract(el));
-        // Count previous siblings (cap 64)
+        // Count previous siblings (capped by shared uia_logic limit)
         let mut prev_cur = el.clone();
-        for _ in 0..64 {
+        for _ in 0..uia_logic::MAX_PREV_SIBLING_SCAN {
             if let Ok(prev) = walker.get_previous_sibling(&prev_cur) {
                 sibling_index += 1;
                 prev_cur = prev;
@@ -1259,24 +1772,27 @@ fn extract_uia_element_info(
             }
         }
 
-        // Walk up 8 ancestor levels
+        // Walk up ancestor levels
         let mut cur = el.clone();
-        for _ in 0..8 {
+        for _ in 0..uia_logic::MAX_ANCESTOR_WALK_DEPTH {
             let Ok(p) = walker.get_parent(&cur) else {
                 break;
             };
             let p_ct = p.get_control_type().unwrap_or(ControlType::Custom);
-            let p_name = truncate_chars(p.get_name().unwrap_or_default().trim(), 48);
+            let p_name_raw = p.get_name().unwrap_or_default();
             let p_aid = p.get_automation_id().unwrap_or_default();
-            if p_name.is_empty() && p_aid.is_empty() && p_ct == ControlType::Pane {
+            if p_name_raw.trim().is_empty() && p_aid.trim().is_empty() && p_ct == ControlType::Pane
+            {
                 // Likely desktop root; stop climbing if its parent doesn't exist
                 if walker.get_parent(&p).is_err() {
                     break;
                 }
             }
-            ancestors.push(format!(
-                "{p_ct:?}(name=\"{p_name}\", id=\"{}\")",
-                truncate_chars(p_aid.trim(), 32)
+            let p_ct_str = format!("{p_ct:?}");
+            ancestors.push(uia_logic::format_ancestor_entry(
+                &p_ct_str,
+                &p_name_raw,
+                &p_aid,
             ));
             cur = p;
         }
@@ -1284,7 +1800,7 @@ fn extract_uia_element_info(
         if !is_password {
             if let Ok(tp) = el.get_pattern::<UITextPattern>() {
                 if let Ok(dr) = tp.get_document_range() {
-                    if let Ok(t) = dr.get_text(2400) {
+                    if let Ok(t) = dr.get_text(uia_logic::TEXT_PATTERN_MAX_CHARS) {
                         text_snippet = t.trim().to_string();
                     }
                 }
@@ -1306,6 +1822,7 @@ fn extract_uia_element_info(
         ancestors,
         is_root_or_empty: is_top_window,
         affordance,
+        ..Default::default()
     }
 }
 
@@ -1395,7 +1912,14 @@ pub fn execute_tap_pick(
     // Specialized Office / WPS tap handling:
     // - Excel / WPS Spreadsheets: single-click picks a single worksheet cell
     // - PowerPoint / WPS Presentation: single-click picks a single design element (text/shape/table/picture)
-    if try_execute_office_tap_pick(app, &shared, x, y, pre_capture.as_ref()) {
+    if try_execute_office_tap_pick(
+        app,
+        &shared,
+        x,
+        y,
+        pre_capture.as_ref(),
+        allow_background,
+    ) {
         return;
     }
 
@@ -1419,8 +1943,7 @@ pub fn execute_tap_pick(
         return;
     }
     let prof = profile::get_effective_profile(&target_exe);
-    let ignore_bg =
-        prof.ignore_background || should_ignore_background_for_app(&target_exe, &win_class);
+    let ignore_bg = should_ignore_background_for_app(&target_exe, &win_class);
 
     // Universal L2/L3 Hit-Map tap pick for UIA-forbidden / Hit-Map-first apps (AutoCAD, Blender,
     // Photoshop, RDP/ToDesk/Sunlogin, or auto-healed legacy apps) with Stage B semantic enrichment
@@ -1436,21 +1959,39 @@ pub fn execute_tap_pick(
     }
 
     let uia_info = if picked_hitmap.is_none() && prof.uia_policy != profile::UiaPolicy::Forbidden {
-        UIAutomation::new().ok().and_then(|auto| {
-            let walker = auto.get_control_view_walker().ok()?;
-            let el = find_target_uia_element(&auto, &walker, root_hwnd, target_pid, x, y)?;
-            Some(extract_uia_element_info(&el, &walker, true))
-        })
+        match uia_fast::inspect_point_cached_outcome(
+            uia_fast::UiaBudget::Tap,
+            root_hwnd,
+            target_pid,
+            x,
+            y,
+            true,
+        ) {
+            uia_fast::FastUiaOutcome::Hit(info) => Some(info),
+            uia_fast::FastUiaOutcome::EmptyOrFiltered => None,
+            uia_fast::FastUiaOutcome::SessionUnavailable => UIAutomation::new().ok().and_then(|auto| {
+                let walker = auto.get_control_view_walker().ok()?;
+                let el = find_target_uia_element(&auto, &walker, root_hwnd, target_pid, x, y)?;
+                Some(extract_uia_element_info(&el, &walker, true))
+            }),
+        }
     } else {
         None
+    };
+
+    let cursor_signal = if prof.uia_policy != profile::UiaPolicy::Forbidden {
+        uia_fast::query_cursor_interactivity(root_hwnd, target_pid, x, y)
+    } else {
+        uia_logic::CursorInteractivitySignal::default()
     };
 
     // If UIA missed (returned None or Background on a Canvas/WebGL/custom button), check whether
     // Dose 1 Shake-to-Wake already cached a visually-located button at `(x, y)`!
     if picked_hitmap.is_none() {
-        let uia_is_element = uia_info
-            .as_ref()
-            .is_some_and(|i| classify_hover_target(i, win_rect, &win_class) == HoverTargetKind::Element);
+        let uia_is_element = uia_info.as_ref().is_some_and(|i| {
+            classify_hover_target_with_signals(i, win_rect, &win_class, cursor_signal)
+                == HoverTargetKind::Element
+        });
         if !uia_is_element {
             let (child_hwnd, child_class, _) = resolve_child_hwnd_at(root_hwnd, x, y);
             if let Some(entry) = hitmap::lookup_cached_any_source(child_hwnd.0 as isize, x, y) {
@@ -1458,6 +1999,9 @@ pub fn execute_tap_pick(
             }
         }
     }
+
+    let (attr_hwnd, attr_title, attr_class, attr_rect) =
+        resolve_owner_document_window(root_hwnd, target_pid, &win_title, &win_class, win_rect);
 
     if let Some((entry, child_hwnd, child_class)) = picked_hitmap {
         let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
@@ -1475,8 +2019,10 @@ pub fn execute_tap_pick(
             }
         };
         let screenshots = save_blue_dual_paths(app, raw_ref, Some(entry.rect), &[], &[], n, &cfg);
-        // Stage B fast enrichment (Native MSAA/Win32 + live Tooltip Catcher + session cache)
-        let fast_enriched = enricher::enrich_box_semantics(
+        // Stage B synchronous enrichment (Native MSAA/Win32 + Passive Tooltip + ~10ms Windows OCR).
+        // Running fast local OCR synchronously on Tap eliminates the stuck "按钮 · 识别中…" state
+        // across Bar UI, clipboard, and external hosts without requiring frontend patch events.
+        let enriched = enricher::enrich_box_semantics(
             child_hwnd,
             target_pid,
             &target_exe,
@@ -1484,151 +2030,75 @@ pub fn execute_tap_pick(
             &entry.label,
             &entry.description,
             &entry.role,
-            None,
-            false,
+            raw_ref,
+            true,
         );
-        let needs_ocr = fast_enriched.label.trim().is_empty() && raw_ref.is_some();
         let cap_id = format!("cap-hm-{n}-{}", profile::now_unix_secs());
-        let initial_label = if needs_ocr {
-            "按钮 · 识别中…".to_string()
-        } else if fast_enriched.label.trim().is_empty() {
-            fast_enriched.role.clone()
-        } else {
-            fast_enriched.label.clone()
-        };
+        let final_label = enricher::resolve_tap_label_cascade(
+            &entry.label,
+            "",
+            &enriched.label,
+            if enriched.role.trim().is_empty() {
+                "图标按钮"
+            } else {
+                &enriched.role
+            },
+        );
         let app_label = if prof.display_name.is_empty() {
             target_exe.clone()
         } else {
             prof.display_name.clone()
         };
-        let build_hm_capsule = |lbl: &str, desc: &str| -> CapsulePayload {
-            let mut lines = vec![
-                format!("[DSB-PICK #{n} | kind=ui_hitmap]"),
-                format!(
-                    "应用: {} ({}) | 控件: role={} label=\"{}\" class=\"{}\" rect=({},{},{}x{})",
-                    app_label,
-                    target_exe,
-                    fast_enriched.role,
-                    lbl,
-                    child_class,
-                    entry.rect.x,
-                    entry.rect.y,
-                    entry.rect.w,
-                    entry.rect.h
-                ),
-            ];
-            if !desc.is_empty() {
-                lines.push(format!("description: \"{desc}\""));
-            }
-            if !win_title.trim().is_empty() {
-                lines.push(format!("window: \"{}\"", win_title.trim()));
-            }
-            push_blue_dual_screenshot_lines(&mut lines, &screenshots);
-            lines.push("[/DSB-PICK]".to_string());
-            CapsulePayload {
-                summary: CapsuleQuoteSummary {
-                    label: badge.clone(),
-                    title: truncate_chars(&format!("{badge} {lbl}"), 44),
-                    detail: truncate_chars(&format!("{app_label} · {}", fast_enriched.role), 44),
-                    body: truncate_chars(&format!("{lbl} ({child_class})"), 110),
-                },
-                text: lines.join("\n"),
-            }
+        let mut lines = vec![
+            format!("[DSB-PICK #{n} | kind=ui_hitmap]"),
+            format!(
+                "应用: {} ({}) | 控件: role={} label=\"{}\" class=\"{}\" rect=({},{},{}x{})",
+                app_label,
+                target_exe,
+                enriched.role,
+                final_label,
+                child_class,
+                entry.rect.x,
+                entry.rect.y,
+                entry.rect.w,
+                entry.rect.h
+            ),
+        ];
+        if !enriched.description.is_empty() {
+            lines.push(format!("description: \"{}\"", enriched.description));
+        }
+        if !attr_title.trim().is_empty() {
+            lines.push(format!("window: \"{}\"", attr_title.trim()));
+        }
+        push_blue_dual_screenshot_lines(&mut lines, &screenshots);
+        lines.push("[/DSB-PICK]".to_string());
+        let cap = CapsulePayload {
+            summary: CapsuleQuoteSummary {
+                label: badge.clone(),
+                title: truncate_chars(&format!("{badge} {final_label}"), 44),
+                detail: truncate_chars(&format!("{app_label} · {}", enriched.role), 44),
+                body: truncate_chars(&format!("{final_label} ({child_class})"), 110),
+            },
+            text: lines.join("\n"),
         };
-        let initial_cap = build_hm_capsule(&initial_label, &fast_enriched.description);
         inject_capsule_into_bar_with_meta(
             app,
-            &initial_cap,
+            &cap,
             Some(&cap_id),
             Some(serde_json::json!({
                 "exe": target_exe,
                 "containerClass": child_class,
             })),
         );
-        let toast_msg = if needs_ocr {
-            "已抓取按钮 · 后台补全名称…".to_string()
-        } else {
-            format!("已加入 {app_label} 控件")
-        };
-        emit_pick_toast(app, &toast_msg);
-        if needs_ocr {
-            if let Some(raw_cloned) = raw_ref.cloned() {
-                let app_bg = app.clone();
-                let cap_id_bg = cap_id.clone();
-                let rect_bg = entry.rect;
-                let role_bg = fast_enriched.role.clone();
-                let desc_bg = fast_enriched.description.clone();
-                let cls_bg = child_class.clone();
-                let exe_bg = target_exe.clone();
-                let app_lbl_bg = app_label.clone();
-                let win_t_bg = win_title.clone();
-                let shots_bg = screenshots.clone();
-                let badge_bg = badge.clone();
-                let child_raw_bg = child_hwnd.0 as isize;
-                let _ = std::thread::Builder::new()
-                    .name(format!("atp-hm-ocr-{n}"))
-                    .spawn(move || {
-                        let full = enricher::enrich_box_semantics(
-                            HWND(child_raw_bg as *mut std::ffi::c_void),
-                            target_pid,
-                            &exe_bg,
-                            rect_bg,
-                            "",
-                            &desc_bg,
-                            &role_bg,
-                            Some(&raw_cloned),
-                            true,
-                        );
-                        let final_lbl = if !full.label.trim().is_empty() {
-                            full.label
-                        } else {
-                            "图标按钮".to_string()
-                        };
-                        let final_desc = full.description;
-                        let mut lines = vec![
-                            format!("[DSB-PICK #{n} | kind=ui_hitmap]"),
-                            format!(
-                                "应用: {} ({}) | 控件: role={} label=\"{}\" class=\"{}\" rect=({},{},{}x{})",
-                                app_lbl_bg,
-                                exe_bg,
-                                role_bg,
-                                final_lbl,
-                                cls_bg,
-                                rect_bg.x,
-                                rect_bg.y,
-                                rect_bg.w,
-                                rect_bg.h
-                            ),
-                        ];
-                        if !final_desc.is_empty() {
-                            lines.push(format!("description: \"{final_desc}\""));
-                        }
-                        if !win_t_bg.trim().is_empty() {
-                            lines.push(format!("window: \"{}\"", win_t_bg.trim()));
-                        }
-                        push_blue_dual_screenshot_lines(&mut lines, &shots_bg);
-                        lines.push("[/DSB-PICK]".to_string());
-                        let patched = CapsulePayload {
-                            summary: CapsuleQuoteSummary {
-                                label: badge_bg.clone(),
-                                title: truncate_chars(&format!("{badge_bg} {final_lbl}"), 44),
-                                detail: truncate_chars(&format!("{app_lbl_bg} · {role_bg}"), 44),
-                                body: truncate_chars(&format!("{final_lbl} ({cls_bg})"), 110),
-                            },
-                            text: lines.join("\n"),
-                        };
-                        patch_capsule_in_bar(&app_bg, &cap_id_bg, &patched);
-                    });
-            }
-        }
+        emit_pick_toast(app, &format!("已加入 {app_label} 控件"));
         return;
     }
-    if prof.uia_policy == profile::UiaPolicy::Forbidden {
+    if prof.uia_policy == profile::UiaPolicy::Forbidden && ignore_bg {
         return;
     }
 
     let mut kind = match uia_info.as_ref() {
-        Some(info) => classify_hover_target(info, win_rect, &win_class),
+        Some(info) => classify_hover_target_with_signals(info, win_rect, &win_class, cursor_signal),
         None if win_rect.w > 24 && win_rect.h > 24 => HoverTargetKind::Background,
         None => HoverTargetKind::None,
     };
@@ -1645,11 +2115,11 @@ pub fn execute_tap_pick(
 
     if kind == HoverTargetKind::Background && !allow_background {
         log::info!(
-            "Tap pick on background ignored before 0.5s dwell at ({x},{y}) in '{}' ({})",
+            "Tap pick on background ignored before 1s dwell at ({x},{y}) in '{}' ({})",
             win_title,
             win_class
         );
-        emit_pick_toast(app, "在背景停留 0.5 秒后可点选 · 或拖拽涂鸦");
+        emit_pick_toast(app, "在背景停留 1 秒后可点选 · 或拖拽涂鸦");
         return;
     }
 
@@ -1693,6 +2163,7 @@ pub fn execute_tap_pick(
             ancestors: Vec::new(),
             is_root_or_empty: true,
             affordance: None,
+            ..Default::default()
         },
     };
 
@@ -1713,12 +2184,56 @@ pub fn execute_tap_pick(
     let screenshots =
         save_blue_dual_paths(app, raw_cap.as_ref(), Some(el_info.rect), &[], &[], n, &cfg);
 
+    let mut el_info = el_info;
+    if !is_bg {
+        scout::record_uia_native_hit(&target_exe);
+    }
+    if !is_bg && el_info.name.trim().is_empty() {
+        // First try zero-cost UIA text_snippet (TextPattern / direct CT_TEXT child readback)
+        // before invoking Stage B Tooltip/OCR enrichment.
+        if let Some(from_text) =
+            enricher::resolve_tap_label_non_empty(&el_info.name, &el_info.text_snippet, "")
+        {
+            el_info.name = from_text;
+        } else {
+            let (child_hwnd, _, _) = resolve_child_hwnd_at(root_hwnd, x, y);
+            let enriched = enricher::enrich_box_semantics(
+                child_hwnd,
+                target_pid,
+                &target_exe,
+                el_info.rect,
+                "",
+                &el_info.help_text,
+                &el_info.control_type,
+                raw_cap.as_ref(),
+                true,
+            );
+            if let Some(resolved) = enricher::resolve_tap_label_non_empty(
+                &el_info.name,
+                &el_info.text_snippet,
+                &enriched.label,
+            ) {
+                el_info.name = resolved;
+            }
+            if el_info.help_text.trim().is_empty() && !enriched.description.trim().is_empty() {
+                el_info.help_text = enriched.description;
+            }
+        }
+    }
+
     let proc_meta = inspect_process(target_pid, &cfg.app_source_map);
+    // Use owner window rect for win_rel grounding when it contains the click (preventing negative
+    // win_rel on transient 191x502 popups); fall back to hit window rect if popup overhangs outside.
+    let grounding_win_rect = if uia_logic::rect_contains_point(attr_rect, x, y) {
+        attr_rect
+    } else {
+        win_rect
+    };
     let adapter_outputs = collect_deep_adapter_outputs(
         AdapterContext {
-            hwnd: root_hwnd.0 as isize,
-            window_title: win_title.clone(),
-            window_class: win_class.clone(),
+            hwnd: attr_hwnd.0 as isize,
+            window_title: attr_title.clone(),
+            window_class: attr_class.clone(),
             proc_meta: proc_meta.clone(),
             primary_element: Some(el_info.clone()),
             tap_point: Some((x, y)),
@@ -1726,30 +2241,43 @@ pub fn execute_tap_pick(
         },
         1500,
     );
+    if !is_bg && el_info.chained_selector.is_empty() {
+        let anc_segments = grounding::parse_ancestor_entries_top_down(&el_info.ancestors);
+        let target_seg = grounding::SelectorSegment {
+            role: el_info.control_type.clone(),
+            name: el_info.name.clone(),
+            automation_id: el_info.automation_id.clone(),
+            class_name: el_info.class_name.clone(),
+            index_in_siblings: Some(el_info.sibling_index),
+        };
+        el_info.chained_selector =
+            grounding::build_chained_selector(&attr_title, &anc_segments, &target_seg);
+    }
 
-    let mon = MonitorSpace::for_point(x, y, root_hwnd);
-    let grounding_lines = grounding::format_tap_grounding(
-        root_hwnd,
-        win_rect,
+    let mon = MonitorSpace::for_point(x, y, attr_hwnd);
+    let grounding_lines = grounding::format_tap_grounding_with_selector(
+        attr_hwnd,
+        grounding_win_rect,
         &mon,
         (x, y),
         el_info.rect,
         &el_info.control_type,
         el_info.affordance.as_ref(),
+        &el_info.chained_selector,
     );
 
     let pick_kind = if is_bg { "background" } else { "tap" };
     let capsule = build_capsule_payload(
         n,
         pick_kind,
-        &win_title,
-        &win_class,
+        &attr_title,
+        &attr_class,
         &proc_meta,
         Some(&el_info),
         &[],
         &adapter_outputs,
         &grounding_lines,
-        Some((&mon, win_rect)),
+        Some((&mon, grounding_win_rect)),
         Some(&screenshots),
     );
 
@@ -2083,16 +2611,10 @@ fn sample_uia_grid_in_rect(
     cap: usize,
 ) -> Vec<UiaElementInfo> {
     let mut out = Vec::new();
-    if expected_pid != 0 && solidworks::is_solidworks_exe(&office::fast_exe_basename_for_pid(expected_pid)) {
+    if uia_fast::is_uia_forbidden_for_pid(expected_pid) {
         return out;
     }
-    let Ok(auto) = UIAutomation::new() else {
-        return out;
-    };
-    let Ok(walker) = auto.get_control_view_walker() else {
-        return out;
-    };
-
+    let mut legacy_ctx: Option<(UIAutomation, UITreeWalker)> = None;
     let mut seen = HashSet::new();
     let cols = grid_side.max(2);
     let rows = grid_side.max(2);
@@ -2108,8 +2630,31 @@ fn sample_uia_grid_in_rect(
             if pid != expected_pid {
                 continue;
             }
-            if let Some(el) = find_target_uia_element(&auto, &walker, rhwnd, pid, px, py) {
-                let info = extract_uia_element_info(&el, &walker, out.is_empty());
+            let info_opt = match uia_fast::inspect_point_cached_outcome(
+                uia_fast::UiaBudget::Hover,
+                rhwnd,
+                pid,
+                px,
+                py,
+                out.is_empty(),
+            ) {
+                uia_fast::FastUiaOutcome::Hit(info) => Some(info),
+                uia_fast::FastUiaOutcome::EmptyOrFiltered => None,
+                uia_fast::FastUiaOutcome::SessionUnavailable => {
+                    if legacy_ctx.is_none() {
+                        if let Ok(auto) = UIAutomation::new() {
+                            if let Ok(walker) = auto.get_control_view_walker() {
+                                legacy_ctx = Some((auto, walker));
+                            }
+                        }
+                    }
+                    legacy_ctx.as_ref().and_then(|(auto, walker)| {
+                        let el = find_target_uia_element(auto, walker, rhwnd, pid, px, py)?;
+                        Some(extract_uia_element_info(&el, walker, out.is_empty()))
+                    })
+                }
+            };
+            if let Some(info) = info_opt {
                 if !is_valid_tap_element(&info) {
                     continue;
                 }
@@ -2129,28 +2674,11 @@ fn sample_uia_grid_in_rect(
 /// Extracts a meaningful control name from the nearest interactive UIA ancestor
 /// (e.g. `Button(name="固定展开", id="")` when the user clicked an unnamed `<svg>`/`Image` inside it).
 pub fn extract_interactive_ancestor_label(ancestors: &[String]) -> Option<String> {
-    const INTERACTIVE_TYPES: &[&str] = &[
-        "Button",
-        "MenuItem",
-        "TabItem",
-        "Hyperlink",
-        "CheckBox",
-        "RadioButton",
-        "ComboBox",
-        "ListItem",
-        "TreeItem",
-        "SplitButton",
-        "Edit",
-        "Slider",
-        "ToggleButton",
-        "HeaderItem",
-        "DataItem",
-    ];
-    for entry in ancestors.iter().take(3) {
+    for entry in ancestors.iter().take(uia_logic::MAX_PROMOTION_ANCESTOR_HOPS) {
         let Some((ctrl_type, rest)) = entry.split_once('(') else {
             continue;
         };
-        if !INTERACTIVE_TYPES.contains(&ctrl_type.trim()) {
+        if !uia_logic::is_interactive_ancestor_role(ctrl_type) {
             continue;
         }
         if let Some(after_key) = rest.split("name=\"").nth(1) {
@@ -2321,6 +2849,12 @@ fn build_capsule_payload(
         }
         if !el.help_text.is_empty() {
             lines.push(format!("  help_text: {}", el.help_text));
+        }
+        if !el.legacy_default_action.is_empty() {
+            lines.push(format!("  default_action: {}", el.legacy_default_action));
+        }
+        if !el.shortcut_key.is_empty() {
+            lines.push(format!("  shortcut: {}", el.shortcut_key));
         }
         if !el.ancestors.is_empty() {
             lines.push(format!(
@@ -2746,6 +3280,7 @@ mod tests {
             ancestors: Vec::new(),
             is_root_or_empty: true,
             affordance: None,
+            ..Default::default()
         };
         assert!(!is_valid_tap_element(&root_pane));
 
@@ -2768,6 +3303,7 @@ mod tests {
             ancestors: vec!["MenuBar(name=\"应用程序\", id=\"MenuBar\")".into()],
             is_root_or_empty: false,
             affordance: None,
+            ..Default::default()
         };
         assert!(is_valid_tap_element(&valid_btn));
     }
@@ -2794,6 +3330,7 @@ mod tests {
             ancestors: Vec::new(),
             is_root_or_empty: root,
             affordance: None,
+            ..Default::default()
         };
 
         // Small button, unnamed 55x55 avatar Image, and Bilibili feed cards -> immediate Element
@@ -2882,6 +3419,11 @@ mod tests {
         assert!(should_ignore_background_for_app("inventor.exe", "AfxFrame"));
         assert!(should_ignore_background_for_app("rhino.exe", "Rhino"));
         assert!(should_ignore_background_for_app("cnext.exe", "AfxFrame"));
+        assert!(should_ignore_background_for_app("kicad.exe", "wxWindowNR"));
+        assert!(should_ignore_background_for_app("pcbnew.exe", "wxWindowNR"));
+        assert!(should_ignore_background_for_app("eeschema.exe", "wxWindowNR"));
+        assert!(should_ignore_background_for_app("blender.exe", "GHOST_WindowClass"));
+        assert!(!should_ignore_background_for_app("mstsc.exe", "TscShellContainerClass"));
 
         // Office / WPS / IDEs / Design / Desktop / Browsers do NOT suppress background
         assert!(!should_ignore_background_for_app("winword.exe", "OpusApp"));
@@ -3008,6 +3550,7 @@ mod tests {
             ancestors: Vec::new(),
             is_root_or_empty: false,
             affordance: None,
+            ..Default::default()
         };
         assert!(!is_strict_foreground_for_blue(
             &desktop_pane,
@@ -3034,6 +3577,7 @@ mod tests {
             ancestors: Vec::new(),
             is_root_or_empty: false,
             affordance: None,
+            ..Default::default()
         };
         assert!(is_strict_foreground_for_blue(
             &desktop_icon,
@@ -3060,6 +3604,7 @@ mod tests {
             ancestors: Vec::new(),
             is_root_or_empty: false,
             affordance: None,
+            ..Default::default()
         };
         assert!(!is_strict_foreground_for_blue(
             &big_bg_pane,
@@ -3089,6 +3634,7 @@ mod tests {
             ancestors: Vec::new(),
             is_root_or_empty: false,
             affordance: None,
+            ..Default::default()
         };
         let proc_meta = process::ProcessMetadata {
             pid: 1234,
@@ -3153,6 +3699,7 @@ mod tests {
             ],
             is_root_or_empty: false,
             affordance: None,
+            ..Default::default()
         };
         assert_eq!(
             resolve_primary_element_label(&el).as_deref(),
@@ -3176,6 +3723,7 @@ mod tests {
             ancestors: Vec::new(),
             is_root_or_empty: false,
             affordance: None,
+            ..Default::default()
         };
         let mk_btn = |name: &str, x: i32, y: i32, w: i32| UiaElementInfo {
             control_type: "Button".into(),
@@ -3235,5 +3783,76 @@ mod tests {
             classify_capsule_category("Edge", "摘要文字段落", "320x48", "control_type=\"Text\""),
             ("text", "文字", "region")
         );
+    }
+
+    #[test]
+    fn transient_popup_window_detector_identifies_qt_popups_and_untitled_dropdowns() {
+        let main_rc = ScreenRect { x: 0, y: 0, w: 1920, h: 1080 };
+        let popup_rc = ScreenRect { x: 1000, y: 120, w: 191, h: 502 };
+        // Qt5 popup class owned by main window -> transient popup
+        assert!(is_transient_popup_window(
+            "Qt5QWindowPopupSaveBits",
+            "wps",
+            popup_rc,
+            true,
+            Some(main_rc),
+        ));
+        // Standard Win32 context menu owned by main window -> transient popup
+        assert!(is_transient_popup_window(
+            "#32768",
+            "",
+            popup_rc,
+            true,
+            Some(main_rc),
+        ));
+        // Untitled compact dropdown owned by main window -> transient popup
+        assert!(is_transient_popup_window(
+            "Qt5QWindowIcon",
+            "",
+            popup_rc,
+            true,
+            Some(main_rc),
+        ));
+        // Regular titled modal dialog (not popup class) -> NOT collapsed as transient popup
+        assert!(!is_transient_popup_window(
+            "#32770",
+            "另存为",
+            ScreenRect { x: 400, y: 200, w: 720, h: 480 },
+            true,
+            Some(main_rc),
+        ));
+        // Standalone unowned window -> never transient popup
+        assert!(!is_transient_popup_window(
+            "Qt5QWindowPopupSaveBits",
+            "",
+            popup_rc,
+            false,
+            None,
+        ));
+    }
+
+    #[test]
+    fn drills_coarse_office_uia_containers_but_preserves_crisp_native_buttons() {
+        let ribbon_band = office::OfficeChromeSubBand {
+            zone: office::OfficeChromeZone::TopRibbon,
+            rect: ScreenRect { x: 0, y: 70, w: 1920, h: 80 },
+            layout: hitmap::ContainerLayoutKind::HorizontalRibbon,
+            cache_slot: 1,
+        };
+        let mut coarse_toolbar = UiaElementInfo::default();
+        coarse_toolbar.control_type = "ToolBar".to_string();
+        coarse_toolbar.rect = ScreenRect { x: 0, y: 70, w: 1920, h: 80 };
+        assert!(should_drill_coarse_uia_element_into_office_subband(&coarse_toolbar, &ribbon_band));
+
+        let mut native_btn = UiaElementInfo::default();
+        native_btn.control_type = "Button".to_string();
+        native_btn.rect = ScreenRect { x: 24, y: 80, w: 56, h: 58 };
+        assert!(!should_drill_coarse_uia_element_into_office_subband(&native_btn, &ribbon_band));
+
+        assert!(!should_replace_coarse_uia_with_subband_entry(
+            ScreenRect { x: 100, y: 80, w: 200, h: 24 },
+            ScreenRect { x: 100, y: 70, w: 160, h: 60 }
+        ));
+        assert!(should_replace_coarse_uia_with_subband_entry(coarse_toolbar.rect, native_btn.rect));
     }
 }

@@ -6,6 +6,7 @@ pub(super) fn try_execute_office_tap_pick(
     x: i32,
     y: i32,
     pre_capture: Option<&RawScreenCapture>,
+    allow_background: bool,
 ) -> bool {
     if !adapter_plugins::is_builtin_adapter_enabled("office") {
         return false;
@@ -145,15 +146,114 @@ pub(super) fn try_execute_office_tap_pick(
             true
         }
         OfficeAppKind::PowerPoint => {
+            let win_rect = get_window_screen_rect(hit.root_hwnd);
+            if office::is_point_outside_cached_ppt_slide(
+                hit.root_hwnd,
+                win_rect,
+                hit.dpi_scale,
+                x,
+                y,
+            ) {
+                office::invalidate_ppt_hover_cache();
+                return false;
+            }
+            let cached_slide =
+                office::cached_ppt_slide_at(hit.root_hwnd, win_rect, hit.dpi_scale, x, y);
+            office::invalidate_ppt_hover_cache();
             let Some(ppt) = office::pick_ppt_element_com(
                 &shared.broker,
                 hit.root_hwnd,
+                &hit.exe_name,
                 x,
                 y,
                 hit.dpi_scale,
             ) else {
+                if let Some((slide_index, slide_rect)) = cached_slide {
+                    if !allow_background {
+                        log::info!(
+                            "Tap pick on PPT slide background ignored before 1s dwell at ({x},{y}): slide={slide_index}"
+                        );
+                        emit_pick_toast(app, "在背景停留 1 秒后可点选 · 或拖拽涂鸦");
+                        return true;
+                    }
+                    let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
+                    let n = shared.allocate_pick_number();
+                    let badge = circled_badge(n);
+                    if let Some(ov) = app.get_webview_window("overlay") {
+                        let _ = ov.emit(
+                            "pen:picked",
+                            serde_json::json!({ "n": n, "rect": slide_rect, "mode": "ppt_slide_bg" }),
+                        );
+                    }
+                    let owned_cap;
+                    let raw_ref = match pre_capture {
+                        Some(r) => Some(r),
+                        None => {
+                            owned_cap = capture_target_window_bitblt(hit.root_hwnd, x, y).ok();
+                            owned_cap.as_ref()
+                        }
+                    };
+                    let screenshots =
+                        save_blue_dual_paths(app, raw_ref, Some(slide_rect), &[], &[], n, &cfg);
+                    let proc_meta = inspect_process(hit.pid, &cfg.app_source_map);
+                    let app_label =
+                        office_app_display_name(&proc_meta.exe_name, OfficeAppKind::PowerPoint);
+                    let slide_tag = if slide_index > 0 {
+                        format!("Slide {slide_index} · 幻灯片背景")
+                    } else {
+                        "幻灯片背景".to_string()
+                    };
+                    let mut lines = Vec::new();
+                    lines.push(format!(
+                        "[DSB-PICK #{n} badge={badge} kind=office_ppt_slide_background app=\"{}\"]",
+                        proc_meta.exe_name
+                    ));
+                    lines.push(format!("office_app: {app_label}"));
+                    lines.push(format!("window_hwnd: {}", hit.root_hwnd.0 as isize));
+                    if !hit.win_title.trim().is_empty() {
+                        lines.push(format!("window_title: {}", hit.win_title.trim()));
+                    }
+                    if slide_index > 0 {
+                        lines.push(format!("ppt_slide: {slide_index}"));
+                    }
+                    let mon = MonitorSpace::for_point(x, y, hit.root_hwnd);
+                    lines.extend(grounding::format_tap_grounding(
+                        hit.root_hwnd,
+                        win_rect,
+                        &mon,
+                        (x, y),
+                        slide_rect,
+                        "SlideBackground",
+                        None,
+                    ));
+                    push_blue_dual_screenshot_lines(&mut lines, &screenshots);
+                    lines.push("[/DSB-PICK]".to_string());
+                    let capsule = CapsulePayload {
+                        summary: CapsuleQuoteSummary {
+                            label: badge.clone(),
+                            title: truncate_chars(&format!("{badge} {slide_tag}"), 44),
+                            detail: format!("{app_label} · {}", truncate_chars(hit.win_title.trim(), 26)),
+                            body: format!("{slide_tag} ({}x{})", slide_rect.w, slide_rect.h),
+                        },
+                        text: lines.join("
+"),
+                    };
+                    inject_capsule_into_bar(app, &capsule);
+                    return true;
+                }
                 return false;
             };
+            if office::is_ppt_full_slide_backdrop(&ppt.shape_type, &ppt.text, ppt.slide_area_ratio)
+                && !allow_background
+            {
+                log::info!(
+                    "Tap pick on PPT full-slide backdrop ignored before 1s dwell at ({x},{y}): slide={} shape='{}'",
+                    ppt.slide_index,
+                    ppt.shape_name
+                );
+                emit_pick_toast(app, "在背景停留 1 秒后可点选 · 或拖拽涂鸦");
+                return true;
+            }
             let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
             let n = shared.allocate_pick_number();
             let badge = circled_badge(n);
@@ -316,12 +416,30 @@ pub(super) fn try_execute_office_drag_pick(
     }
     let start = points[0];
     let end = *points.last().unwrap_or(&start);
-    let Some(hit) = office::detect_office_canvas_at(start.0, start.1) else {
+    let mut min_x = start.0;
+    let mut max_x = start.0;
+    let mut min_y = start.1;
+    let mut max_y = start.1;
+    for &(px, py) in points {
+        min_x = min_x.min(px);
+        max_x = max_x.max(px);
+        min_y = min_y.min(py);
+        max_y = max_y.max(py);
+    }
+    let full_bbox = ScreenRect {
+        x: min_x,
+        y: min_y,
+        w: (max_x - min_x).max(24),
+        h: (max_y - min_y).max(18),
+    };
+    let full_center = (full_bbox.x + full_bbox.w / 2, full_bbox.y + full_bbox.h / 2);
+    let gesture = classify_blue_gesture(points);
+    let hit = [start, full_center, end]
+        .into_iter()
+        .find_map(|(px, py)| office::detect_office_canvas_at(px, py).filter(|h| h.in_canvas));
+    let Some(hit) = hit else {
         return false;
     };
-    if !hit.in_canvas {
-        return false;
-    }
 
     let bbox = ScreenRect {
         x: start.0.min(end.0),
@@ -332,8 +450,255 @@ pub(super) fn try_execute_office_drag_pick(
 
     match hit.kind {
         OfficeAppKind::PowerPoint => {
-            // PowerPoint / WPS Presentation drag MUST keep drawing the red freehand stroke unchanged!
-            false
+            office::invalidate_ppt_hover_cache();
+            // Left-button blue Box/Lasso multi-shape pick on PowerPoint / WPS Presentation
+            // (Right-button red freehand doodle uses execute_red_screenshot_pick and stays untouched.)
+            let is_lasso = gesture == BlueGestureKind::Lasso;
+            let Some(multi) = office::pick_ppt_elements_in_rect_com(
+                &shared.broker,
+                hit.root_hwnd,
+                full_bbox,
+                points,
+                is_lasso,
+                hit.dpi_scale,
+            ) else {
+                return false;
+            };
+            let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
+            let n = shared.allocate_pick_number();
+            let badge = circled_badge(n);
+            let item_rects: Vec<ScreenRect> = multi
+                .shapes
+                .iter()
+                .filter_map(|s| s.screen_rect)
+                .collect();
+            let union_rect = if item_rects.is_empty() {
+                full_bbox
+            } else {
+                let ux1 = item_rects.iter().map(|r| r.x).min().unwrap_or(full_bbox.x);
+                let uy1 = item_rects.iter().map(|r| r.y).min().unwrap_or(full_bbox.y);
+                let ux2 = item_rects.iter().map(|r| r.x + r.w).max().unwrap_or(full_bbox.x + full_bbox.w);
+                let uy2 = item_rects.iter().map(|r| r.y + r.h).max().unwrap_or(full_bbox.y + full_bbox.h);
+                ScreenRect { x: ux1, y: uy1, w: (ux2 - ux1).max(12), h: (uy2 - uy1).max(12) }
+            };
+
+            if let Some(ov) = app.get_webview_window("overlay") {
+                if multi.shapes.len() == 1 {
+                    let _ = ov.emit(
+                        "pen:picked",
+                        serde_json::json!({ "n": n, "rect": union_rect, "mode": "ppt_element" }),
+                    );
+                } else {
+                    let pts_json: Vec<serde_json::Value> = points
+                        .iter()
+                        .map(|&(px, py)| serde_json::json!({ "x": px, "y": py }))
+                        .collect();
+                    let _ = ov.emit(
+                        "pen:picked",
+                        serde_json::json!({
+                            "n": n,
+                            "mode": if is_lasso { "blue_lasso" } else { "blue_box" },
+                            "color": "blue",
+                            "strokes": pts_json,
+                            "rect": union_rect,
+                            "itemRects": item_rects,
+                        }),
+                    );
+                }
+            }
+
+            let owned_cap;
+            let raw_ref = match pre_capture {
+                Some(r) => Some(r),
+                None => {
+                    owned_cap = capture_target_window_bitblt(
+                        hit.root_hwnd,
+                        union_rect.x + union_rect.w / 2,
+                        union_rect.y + union_rect.h / 2,
+                    )
+                    .ok();
+                    owned_cap.as_ref()
+                }
+            };
+            let stroke_slice: &[(i32, i32)] = if is_lasso { points } else { &[] };
+            let capture_items: &[ScreenRect] = if multi.shapes.len() > 1 { &item_rects } else { &[] };
+            let screenshots = save_blue_dual_paths(
+                app,
+                raw_ref,
+                Some(union_rect),
+                capture_items,
+                stroke_slice,
+                n,
+                &cfg,
+            );
+            let proc_meta = inspect_process(hit.pid, &cfg.app_source_map);
+            let app_label = office_app_display_name(&proc_meta.exe_name, OfficeAppKind::PowerPoint);
+            let pres_badge = if !multi.pres_name.is_empty() {
+                multi.pres_name.as_str()
+            } else {
+                hit.win_title.trim()
+            };
+            let doc_id = if multi.full_name.is_empty() {
+                multi.pres_name.as_str()
+            } else {
+                multi.full_name.as_str()
+            };
+
+            let mut lines = Vec::new();
+            let count = multi.shapes.len();
+            let (chip_title, chip_detail, chip_body, target_locator) = if count == 1 {
+                let s = &multi.shapes[0];
+                let first_line = s.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+                let elem_label = if !first_line.is_empty() {
+                    truncate_chars(first_line, 20)
+                } else if !s.shape_name.is_empty() {
+                    truncate_chars(&s.shape_name, 22)
+                } else {
+                    s.shape_type.clone()
+                };
+                lines.push(format!(
+                    "[DSB-PICK #{n} badge={badge} kind=office_ppt_element app=\"{}\"]",
+                    proc_meta.exe_name
+                ));
+                lines.push(format!("office_app: {app_label}"));
+                if !multi.prog_id.is_empty() {
+                    lines.push(format!("office_prog_id: {}", multi.prog_id));
+                }
+                lines.push(format!("window_hwnd: {}", hit.root_hwnd.0 as isize));
+                if !multi.full_name.is_empty() {
+                    lines.push(format!("office_document_path: {}", multi.full_name));
+                }
+                lines.push(format!("ppt_presentation: {}", multi.pres_name));
+                lines.push(format!("ppt_slide: {} / {}", multi.slide_index, multi.slide_count));
+                lines.push(format!(
+                    "ppt_shape: id={} name=\"{}\" type={}",
+                    s.shape_id, s.shape_name, s.shape_type
+                ));
+                if let Some(gid) = s.parent_group_id {
+                    lines.push(format!("ppt_parent_group: id={gid} name=\"{}\"", s.parent_group_name));
+                }
+                if !s.geometry.is_empty() {
+                    lines.push(format!("ppt_geometry: {}", s.geometry));
+                }
+                if !s.style.is_empty() {
+                    lines.push(format!("ppt_style: {}", s.style));
+                }
+                if !s.text.is_empty() {
+                    lines.push(format!("ppt_shape_text:
+{}", s.text));
+                }
+                let loc = format!(
+                    "{doc_id} | slide={} shape_id={} shape_name=\"{}\"",
+                    multi.slide_index, s.shape_id, s.shape_name
+                );
+                (
+                    format!("{badge} Slide {} · {elem_label}", multi.slide_index),
+                    format!("{app_label} · {} ({})", truncate_chars(pres_badge, 22), s.shape_type),
+                    if s.text.is_empty() { format!("{} ({})", s.shape_name, s.shape_type) } else { truncate_chars(&s.text, 120) },
+                    loc,
+                )
+            } else {
+                let gesture_label = if is_lasso { "lasso" } else { "box" };
+                lines.push(format!(
+                    "[DSB-PICK #{n} badge={badge} kind=office_ppt_group count={count} gesture={gesture_label} app=\"{}\"]",
+                    proc_meta.exe_name
+                ));
+                lines.push(format!("office_app: {app_label}"));
+                if !multi.prog_id.is_empty() {
+                    lines.push(format!("office_prog_id: {}", multi.prog_id));
+                }
+                lines.push(format!("window_hwnd: {}", hit.root_hwnd.0 as isize));
+                if !multi.full_name.is_empty() {
+                    lines.push(format!("office_document_path: {}", multi.full_name));
+                }
+                lines.push(format!("ppt_presentation: {}", multi.pres_name));
+                lines.push(format!("ppt_slide: {} / {}", multi.slide_index, multi.slide_count));
+                lines.push(format!("ppt_selected_count: {count}"));
+                lines.push("ppt_selected_shapes:".to_string());
+                let mut id_list = Vec::with_capacity(count);
+                let mut previews = Vec::new();
+                for (idx, s) in multi.shapes.iter().enumerate() {
+                    id_list.push(s.shape_id.to_string());
+                    let one_line = s.text.replace(['\r', '\n'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+                    if previews.len() < 3 {
+                        let lbl = if !one_line.is_empty() {
+                            truncate_chars(&one_line, 16)
+                        } else {
+                            truncate_chars(&s.shape_name, 16)
+                        };
+                        if !lbl.is_empty() {
+                            previews.push(lbl);
+                        }
+                    }
+                    let rc_str = s
+                        .screen_rect
+                        .map(|r| format!(" rect=({},{},{}x{})", r.x, r.y, r.w, r.h))
+                        .unwrap_or_default();
+                    let mut entry = format!(
+                        "  [{}] id={} name=\"{}\" type={}{}",
+                        idx + 1, s.shape_id, s.shape_name, s.shape_type, rc_str
+                    );
+                    if !s.geometry.is_empty() {
+                        entry.push_str(&format!(" | {}", s.geometry));
+                    }
+                    if !s.style.is_empty() {
+                        entry.push_str(&format!(" | {}", s.style));
+                    }
+                    if !one_line.is_empty() {
+                        entry.push_str(&format!(" | text=\"{}\"", truncate_chars(&one_line, 160)));
+                    }
+                    lines.push(entry);
+                }
+                let loc = format!(
+                    "{doc_id} | slide={} shape_ids=[{}]",
+                    multi.slide_index,
+                    id_list.join(",")
+                );
+                (
+                    format!("{badge} Slide {} · {count} 个图形", multi.slide_index),
+                    format!("{app_label} · {} (多选)", truncate_chars(pres_badge, 22)),
+                    if previews.is_empty() { format!("{count} 个幻灯片图形") } else { previews.join(" · ") },
+                    loc,
+                )
+            };
+
+            lines.extend(office::format_live_edit_guidance(
+                "ppt",
+                is_wps_exe(&proc_meta.exe_name),
+                &target_locator,
+            ));
+            let win_rect = get_window_screen_rect(hit.root_hwnd);
+            let mon = MonitorSpace::for_point(full_center.0, full_center.1, hit.root_hwnd);
+            lines.extend(grounding::format_drag_grounding(
+                hit.root_hwnd,
+                win_rect,
+                &mon,
+                start,
+                end,
+                union_rect,
+            ));
+            push_blue_dual_screenshot_lines(&mut lines, &screenshots);
+            lines.push("[/DSB-PICK]".to_string());
+
+            let capsule = CapsulePayload {
+                summary: CapsuleQuoteSummary {
+                    label: badge,
+                    title: chip_title,
+                    detail: chip_detail,
+                    body: chip_body,
+                },
+                text: lines.join("
+"),
+            };
+            log::info!(
+                "Committed PPT Drag Pick #{n}: slide={} count={} gesture={:?} screenshot={:?}",
+                multi.slide_index,
+                count,
+                gesture,
+                screenshots.annotated
+            );
+            inject_capsule_into_bar(app, &capsule);
+            true
         }
         OfficeAppKind::Word => {
             let uia_text = office::select_word_text_uia(hit.root_hwnd, start, end, true);
@@ -508,13 +873,23 @@ pub(super) fn try_execute_office_drag_pick(
             true
         }
         OfficeAppKind::Excel => {
+            // For freehand Lasso circles, start and end may be adjacent; span the full stroke bbox.
+            let (ex_p1, ex_p2, ex_fallback_rect) = if gesture == BlueGestureKind::Lasso {
+                (
+                    (full_bbox.x + 2, full_bbox.y + 2),
+                    (full_bbox.x + full_bbox.w - 2, full_bbox.y + full_bbox.h - 2),
+                    full_bbox,
+                )
+            } else {
+                (start, end, bbox)
+            };
             let Some(ex) = office::pick_excel_range_com(
                 &shared.broker,
                 hit.root_hwnd,
-                start.0,
-                start.1,
-                end.0,
-                end.1,
+                ex_p1.0,
+                ex_p1.1,
+                ex_p2.0,
+                ex_p2.1,
                 hit.dpi_scale,
             ) else {
                 return false;
@@ -522,7 +897,7 @@ pub(super) fn try_execute_office_drag_pick(
             let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
             let n = shared.allocate_pick_number();
             let badge = circled_badge(n);
-            let rect = ex.screen_rect.unwrap_or(bbox);
+            let rect = ex.screen_rect.unwrap_or(ex_fallback_rect);
             if let Some(ov) = app.get_webview_window("overlay") {
                 let _ = ov.emit(
                     "pen:picked",

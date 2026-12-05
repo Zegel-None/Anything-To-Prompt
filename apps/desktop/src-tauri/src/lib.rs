@@ -1,5 +1,6 @@
 pub mod acp;
 pub mod antigravity_watch;
+pub mod backdrop_stream;
 pub mod broker;
 pub mod captures;
 pub mod codex_watch;
@@ -1138,13 +1139,27 @@ fn bar_get_monitor_metrics(app: AppHandle) -> window::MonitorMetricsDip {
 #[tauri::command]
 async fn bar_capture_desktop_backdrop(
     app: AppHandle,
+    active: Option<bool>,
 ) -> Result<window::DesktopBackdropPayload, String> {
+    if active == Some(false) {
+        window::set_stage_backdrop_active(false);
+        backdrop_stream::clear_latest_packet();
+        return Ok(window::DesktopBackdropPayload {
+            data_url: String::new(),
+            stage_width_dip: 0,
+            stage_height_dip: 0,
+        });
+    }
     let Some(bar_win) = app.get_webview_window("bar") else {
         return Err("bar 窗口未就绪".to_string());
     };
-    tauri::async_runtime::spawn_blocking(move || window::capture_stage_desktop_backdrop(&bar_win))
+    let res = tauri::async_runtime::spawn_blocking(move || window::capture_stage_desktop_backdrop(&bar_win))
         .await
-        .map_err(|e| format!("后台桌面截图任务异常: {e}"))?
+        .map_err(|e| format!("后台桌面截图任务异常: {e}"))?;
+    // Activate Plan A real-time DXGI/GDI ROI stream even if the one-shot GDI fallback snapshot
+    // errored transiently so Liquid Glass pass-through stays self-healing.
+    window::set_stage_backdrop_active(true);
+    res
 }
 
 #[tauri::command]
@@ -1208,6 +1223,9 @@ fn bar_set_visibility_state(
                     window::raise_bar_topmost_noactivate(&bar_win);
                 }
             }
+        } else {
+            window::set_stage_backdrop_active(false);
+            backdrop_stream::clear_latest_packet();
         }
     }
 }
@@ -3375,7 +3393,7 @@ struct BgDwellState {
     unlocked: bool,
 }
 
-const BG_DWELL_UNLOCK_MS: u64 = 480;
+const BG_DWELL_UNLOCK_MS: u64 = 980;
 const BG_DWELL_JITTER_SQ: i64 = 100; // 10px physical tolerance
 
 fn update_bg_dwell_on_hover(
@@ -3511,9 +3529,15 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
         std::thread::Builder::new()
             .name("dsb-uia-hover".to_string())
             .spawn(move || {
-                let mut cached_uia = uiautomation::UIAutomation::new()
-                    .ok()
-                    .and_then(|auto| auto.get_control_view_walker().ok().map(|w| (auto, w)));
+                // Initialize thread-local native IUIAutomation6 in MTA FIRST.
+                // Never eagerly call legacy uiautomation::UIAutomation::new() on this pump-less
+                // worker thread, otherwise COM locks into STA (RPC_E_CHANGED_MODE) and suffers
+                // cross-process reentrancy stalls.
+                // Keep this pump-less worker thread strictly MTA — retry fast session warmup
+                // lazily if needed, and never initialize legacy STA uiautomation::UIAutomation::new().
+                let mut fast_uia_ready = pick::uia_fast::warmup_thread_local_session(
+                    pick::uia_fast::UiaBudget::Hover,
+                );
                 let mut last_query_at = std::time::Instant::now() - Duration::from_secs(1);
 
                 loop {
@@ -3556,16 +3580,16 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
                         }
                     }
 
-                    if cached_uia.is_none() {
-                        cached_uia = uiautomation::UIAutomation::new().ok().and_then(|auto| {
-                            auto.get_control_view_walker().ok().map(|w| (auto, w))
-                        });
+                    if !fast_uia_ready {
+                        fast_uia_ready = pick::uia_fast::warmup_thread_local_session(
+                            pick::uia_fast::UiaBudget::Hover,
+                        );
                     }
 
                     last_query_at = std::time::Instant::now();
                     let hov = pick::inspect_hover_at_with_context(
                         Some(&uia_app),
-                        cached_uia.as_ref().map(|(a, w)| (a, w)),
+                        None,
                         x,
                         y,
                         own_pid,
@@ -4262,6 +4286,19 @@ pub fn run() {
     let startup_dev_dump = cli.dev_dump;
 
     tauri::Builder::default()
+        .register_uri_scheme_protocol("atpbackdrop", |_ctx, _request| {
+            let body = backdrop_stream::read_latest_packet()
+                .map(|arc| (*arc).clone())
+                .unwrap_or_default();
+            let status = if body.is_empty() { 204 } else { 200 };
+            tauri::http::Response::builder()
+                .status(status)
+                .header("Content-Type", "application/octet-stream")
+                .header("Cache-Control", "no-store")
+                .header("Access-Control-Allow-Origin", "*")
+                .body(body)
+                .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+        })
         .manage(app_shared)
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             let forwarded = CliOptions::parse(argv);
@@ -4805,5 +4842,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn background_dwell_requires_one_second_and_resets_on_move_or_element() {
+        assert_eq!(BG_DWELL_UNLOCK_MS, 980);
+        let bg = pick::HoverInspection {
+            ok: true,
+            kind: pick::HoverTargetKind::Background,
+            target_key: "bg:1:0:0:1920:1080".to_string(),
+            rect: Some(captures::ScreenRect { x: 0, y: 0, w: 1920, h: 1080 }),
+            cursor: serde_json::json!({ "x": 500, "y": 500 }),
+            label: "bg".to_string(),
+        };
+        let el = pick::HoverInspection {
+            ok: true,
+            kind: pick::HoverTargetKind::Element,
+            target_key: "el:1:1:10:10:80".to_string(),
+            rect: Some(captures::ScreenRect { x: 10, y: 10, w: 80, h: 30 }),
+            cursor: serde_json::json!({ "x": 50, "y": 20 }),
+            label: "btn".to_string(),
+        };
+        let mut dwell: Option<BgDwellState> = None;
+        update_bg_dwell_on_hover(&mut dwell, &bg, 500, 500);
+        assert!(!is_bg_dwell_unlocked(&mut dwell), "must stay locked before 1s");
+        if let Some(st) = dwell.as_mut() {
+            st.started_at = std::time::Instant::now() - Duration::from_millis(BG_DWELL_UNLOCK_MS - 120);
+        }
+        assert!(!is_bg_dwell_unlocked(&mut dwell), "must stay locked before 980ms");
+        // Moving >10px resets timer
+        update_bg_dwell_on_hover(&mut dwell, &bg, 530, 500);
+        assert!(!is_bg_dwell_unlocked(&mut dwell), "jitter >10px must reset dwell");
+        // Reaching >=980ms unlocks
+        if let Some(st) = dwell.as_mut() {
+            st.started_at = std::time::Instant::now() - Duration::from_millis(BG_DWELL_UNLOCK_MS + 10);
+        }
+        assert!(is_bg_dwell_unlocked(&mut dwell), "must unlock at 1s dwell");
+        // Moving to an Element clears dwell state
+        update_bg_dwell_on_hover(&mut dwell, &el, 50, 20);
+        assert!(dwell.is_none());
     }
 }

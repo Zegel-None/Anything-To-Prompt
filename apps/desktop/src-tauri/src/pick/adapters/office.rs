@@ -5,17 +5,23 @@ use crate::pick::resolve_root_window_at;
 use crate::window::{dpi_scale_for_hwnd, get_hwnd_class_name};
 use serde::Deserialize;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use uiautomation::patterns::UITextPattern;
 use uiautomation::types::{Handle as UiaHandle, Point as UiaPoint, TextPatternRangeEndpoint};
 use uiautomation::{UIAutomation, UIElement};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{
     LogicalToPhysicalPointForPerMonitorDPI, PhysicalToLogicalPointForPerMonitorDPI,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, WindowFromPoint};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumChildWindows, GetWindowRect, IsWindowVisible, WindowFromPoint,
+};
 
 /// Concise, suite-aware MCP routing guidance for the AI agent when an Office/WPS document is open.
 pub fn format_live_edit_guidance(app_arg: &str, is_wps: bool, target_locator: &str) -> Vec<String> {
@@ -76,10 +82,13 @@ pub struct OfficeCanvasHit {
     pub kind: OfficeAppKind,
     pub root_hwnd: HWND,
     pub pid: u32,
+    pub exe_name: String,
     pub win_title: String,
     pub win_class: String,
     pub dpi_scale: f64,
     pub in_canvas: bool,
+    pub canvas_rect: Option<ScreenRect>,
+    pub cef_rect: Option<ScreenRect>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -177,6 +186,77 @@ pub struct PptElementPickResult {
     pub screen_rect: Option<ScreenRect>,
     #[serde(default)]
     pub coord_space: String,
+    #[serde(default)]
+    pub slide_area_ratio: f64,
+}
+
+fn deserialize_ppt_shape_vec<'de, D>(deserializer: D) -> Result<Vec<PptDragShapeItem>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    match val {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Ok(parsed) = serde_json::from_value::<PptDragShapeItem>(item) {
+                    out.push(parsed);
+                }
+            }
+            Ok(out)
+        }
+        serde_json::Value::Object(_) => {
+            Ok(serde_json::from_value::<PptDragShapeItem>(val).into_iter().collect())
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PptDragShapeItem {
+    #[serde(default)]
+    pub shape_name: String,
+    #[serde(default)]
+    pub shape_id: i32,
+    #[serde(default)]
+    pub parent_group_id: Option<i32>,
+    #[serde(default)]
+    pub parent_group_name: String,
+    #[serde(default)]
+    pub shape_type: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub geometry: String,
+    #[serde(default)]
+    pub style: String,
+    #[serde(default)]
+    pub z_order: i32,
+    #[serde(default)]
+    pub slide_area_ratio: f64,
+    #[serde(default)]
+    pub screen_rect: Option<ScreenRect>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PptMultiPickResult {
+    #[serde(default)]
+    pub prog_id: String,
+    #[serde(default)]
+    pub full_name: String,
+    #[serde(default)]
+    pub pres_name: String,
+    #[serde(default)]
+    pub slide_index: i32,
+    #[serde(default)]
+    pub slide_count: i32,
+    #[serde(default)]
+    pub coord_space: String,
+    #[serde(default, deserialize_with = "deserialize_ppt_shape_vec")]
+    pub shapes: Vec<PptDragShapeItem>,
 }
 
 pub fn matches(ctx: &AdapterContext) -> bool {
@@ -290,49 +370,249 @@ pub fn fast_exe_basename_for_pid(pid: u32) -> String {
     }
 }
 
-/// Fast synchronous (<0.5ms) Office/WPS detector at screen coordinates `(x, y)`.
-/// Also distinguishes document/grid/slide canvas from top Ribbon/Titlebar.
+fn is_office_cef_child_class(child_class: &str) -> bool {
+    matches!(
+        child_class,
+        "Chrome_RenderWidgetHostHWND"
+            | "Chrome_WidgetWin_0"
+            | "Chrome_WidgetWin_1"
+            | "CefBrowserWindow"
+            | "KCefContainerWindow"
+            | "Intermediate D3D Window"
+    )
+}
+
+fn is_office_chrome_child_class(child_class: &str) -> bool {
+    is_office_cef_child_class(child_class) || child_class == "NetUIHWND"
+}
+
+fn is_direct_office_canvas_class(child_class: &str) -> bool {
+    matches!(
+        child_class,
+        "_WwG" | "EXCEL7" | "XLDESK" | "paneClassDC" | "mdiClass" | "MDIClient"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfficeChromeZone {
+    TopRibbon,
+    RightSidebarHeader,
+    RightCefSidebar,
+    RightQtSidebar,
+    RightIconRail,
+    BottomStatusBar,
+    LeftThumbnailStrip,
+    BottomNotesBar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfficeChromeSubBand {
+    pub zone: OfficeChromeZone,
+    pub rect: ScreenRect,
+    pub layout: crate::pick::hitmap::ContainerLayoutKind,
+    pub cache_slot: u8,
+}
+
+impl OfficeChromeSubBand {
+    pub fn class_hint(self) -> &'static str {
+        match self.zone {
+            OfficeChromeZone::TopRibbon => "wps-ribbon",
+            OfficeChromeZone::RightSidebarHeader => "wps-sidebar-header",
+            OfficeChromeZone::RightCefSidebar => "wps-cef-sidebar",
+            OfficeChromeZone::RightQtSidebar => "wps-qt-sidebar",
+            OfficeChromeZone::RightIconRail => "wps-icon-rail",
+            OfficeChromeZone::BottomStatusBar => "wps-status-bar",
+            OfficeChromeZone::LeftThumbnailStrip => "wps-slide-thumbs",
+            OfficeChromeZone::BottomNotesBar => "wps-notes-bar",
+        }
+    }
+}
+
+pub fn is_wps_office_exe(exe_name: &str) -> bool {
+    let lower = exe_name.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "wps.exe" | "wpsoffice.exe" | "wpp.exe" | "et.exe")
+}
+
+pub fn ppt_com_prog_ids_for_exe(exe_name: &str) -> [&'static str; 3] {
+    if is_wps_office_exe(exe_name) {
+        ["KWPP.Application", "Kwpp.Application", "PowerPoint.Application"]
+    } else {
+        ["PowerPoint.Application", "KWPP.Application", "Kwpp.Application"]
+    }
+}
+
+pub fn is_point_in_office_document_canvas(
+    child_class: &str,
+    x: i32,
+    y: i32,
+    win_rc: Option<(i32, i32, i32, i32)>,
+    canvas_child_rc: Option<ScreenRect>,
+    dpi_scale: f64,
+) -> bool {
+    if is_office_chrome_child_class(child_class) { return false; }
+    if is_direct_office_canvas_class(child_class) { return true; }
+    if let Some(rc) = canvas_child_rc {
+        return x >= rc.x && x < rc.x + rc.w && y >= rc.y && y < rc.y + rc.h;
+    }
+    if let Some((_wl, wt, _wr, wb)) = win_rc {
+        let scale = dpi_scale.max(0.5);
+        let top_chrome_px = (148.0 * scale).round() as i32;
+        let bottom_chrome_px = (24.0 * scale).round() as i32;
+        return y >= wt + top_chrome_px && y <= wb - bottom_chrome_px;
+    }
+    false
+}
+
+pub fn derive_office_chrome_subband(
+    win_rect: ScreenRect,
+    canvas_rc: Option<ScreenRect>,
+    cef_rc: Option<ScreenRect>,
+    slide_rc: Option<ScreenRect>,
+    dpi_scale: f64,
+    x: i32,
+    y: i32,
+) -> Option<OfficeChromeSubBand> {
+    use crate::pick::hitmap::ContainerLayoutKind;
+    if win_rect.w < 120 || win_rect.h < 120 { return None; }
+    let win_right = win_rect.x + win_rect.w;
+    let win_bottom = win_rect.y + win_rect.h;
+    if x < win_rect.x || x >= win_right || y < win_rect.y || y >= win_bottom { return None; }
+
+    let scale = dpi_scale.max(0.5);
+    let canvas_top = canvas_rc.map(|r| r.y).unwrap_or_else(|| win_rect.y + (148.0 * scale).round() as i32).clamp(win_rect.y, win_bottom);
+    let canvas_bottom = canvas_rc.map(|r| r.y + r.h).unwrap_or_else(|| win_bottom - (24.0 * scale).round() as i32).clamp(canvas_top, win_bottom);
+
+    if y < canvas_top {
+        let menu_split = win_rect.y + (70.0 * scale).round() as i32;
+        if canvas_top - menu_split >= 28 {
+            if y >= menu_split {
+                return Some(OfficeChromeSubBand { zone: OfficeChromeZone::TopRibbon, rect: ScreenRect { x: win_rect.x, y: menu_split, w: win_rect.w, h: canvas_top - menu_split }, layout: ContainerLayoutKind::HorizontalRibbon, cache_slot: 1 });
+            }
+            if menu_split - win_rect.y >= 18 {
+                return Some(OfficeChromeSubBand { zone: OfficeChromeZone::TopRibbon, rect: ScreenRect { x: win_rect.x, y: win_rect.y, w: win_rect.w, h: menu_split - win_rect.y }, layout: ContainerLayoutKind::HorizontalRibbon, cache_slot: 2 });
+            }
+        }
+        let h = canvas_top - win_rect.y;
+        if h >= 18 {
+            return Some(OfficeChromeSubBand { zone: OfficeChromeZone::TopRibbon, rect: ScreenRect { x: win_rect.x, y: win_rect.y, w: win_rect.w, h }, layout: ContainerLayoutKind::HorizontalRibbon, cache_slot: 1 });
+        }
+    }
+    if y >= canvas_bottom {
+        let h = win_bottom - canvas_bottom;
+        if h >= 16 {
+            return Some(OfficeChromeSubBand { zone: OfficeChromeZone::BottomStatusBar, rect: ScreenRect { x: win_rect.x, y: canvas_bottom, w: win_rect.w, h }, layout: ContainerLayoutKind::HorizontalRibbon, cache_slot: 3 });
+        }
+    }
+    if let Some(cef) = cef_rc {
+        let cef_right = (cef.x + cef.w).min(win_right);
+        let cef_bottom = (cef.y + cef.h).min(win_bottom);
+        if x >= cef.x && x < cef_right && y >= cef.y && y < cef_bottom {
+            return Some(OfficeChromeSubBand { zone: OfficeChromeZone::RightCefSidebar, rect: cef, layout: ContainerLayoutKind::IconCardGrid, cache_slot: 5 });
+        }
+        if x >= cef.x && x < cef_right && y >= canvas_top && y < cef.y {
+            let hdr_h = cef.y - canvas_top;
+            if hdr_h >= 18 && cef.w >= 40 {
+                return Some(OfficeChromeSubBand { zone: OfficeChromeZone::RightSidebarHeader, rect: ScreenRect { x: cef.x, y: canvas_top, w: cef_right - cef.x, h: hdr_h }, layout: ContainerLayoutKind::HorizontalRibbon, cache_slot: 8 });
+            }
+        }
+    }
+    let rail_max_w = (120.0 * scale).round() as i32;
+    let default_rail_w = (56.0 * scale).round() as i32;
+    if canvas_bottom > canvas_top + 40 {
+        if let Some(cef) = cef_rc {
+            let rail_left = cef.x + cef.w;
+            let rail_w = win_right - rail_left;
+            if x >= rail_left && rail_w >= 24 && rail_w <= rail_max_w {
+                return Some(OfficeChromeSubBand { zone: OfficeChromeZone::RightIconRail, rect: ScreenRect { x: rail_left, y: canvas_top, w: rail_w, h: canvas_bottom - canvas_top }, layout: ContainerLayoutKind::VerticalIconStrip, cache_slot: 4 });
+            }
+        } else if let Some(cv) = canvas_rc {
+            let right_panel_left = cv.x + cv.w;
+            let right_span = win_right - right_panel_left;
+            if x >= right_panel_left && right_span >= 24 {
+                if right_span <= rail_max_w {
+                    return Some(OfficeChromeSubBand { zone: OfficeChromeZone::RightIconRail, rect: ScreenRect { x: right_panel_left, y: canvas_top, w: right_span, h: canvas_bottom - canvas_top }, layout: ContainerLayoutKind::VerticalIconStrip, cache_slot: 4 });
+                }
+                let rail_w = default_rail_w.clamp(36, right_span / 3);
+                let rail_left = win_right - rail_w;
+                if x >= rail_left {
+                    return Some(OfficeChromeSubBand { zone: OfficeChromeZone::RightIconRail, rect: ScreenRect { x: rail_left, y: canvas_top, w: rail_w, h: canvas_bottom - canvas_top }, layout: ContainerLayoutKind::VerticalIconStrip, cache_slot: 4 });
+                }
+                let qt_w = rail_left - right_panel_left;
+                if qt_w >= 40 {
+                    return Some(OfficeChromeSubBand { zone: OfficeChromeZone::RightQtSidebar, rect: ScreenRect { x: right_panel_left, y: canvas_top, w: qt_w, h: canvas_bottom - canvas_top }, layout: ContainerLayoutKind::TreeOrMenuRows, cache_slot: 9 });
+                }
+            }
+        }
+    }
+    if let (Some(cv), Some(sr)) = (canvas_rc, slide_rc) {
+        let cv_right = cv.x + cv.w;
+        let cv_bottom = cv.y + cv.h;
+        if x >= cv.x && x < cv_right && y >= cv.y && y < cv_bottom && sr.w >= 40 && sr.h >= 40 {
+            if x < sr.x - 4 {
+                let thumb_w = sr.x - cv.x;
+                if thumb_w >= 40 && cv.h >= 60 {
+                    return Some(OfficeChromeSubBand { zone: OfficeChromeZone::LeftThumbnailStrip, rect: ScreenRect { x: cv.x, y: cv.y, w: thumb_w, h: cv.h }, layout: ContainerLayoutKind::IconCardGrid, cache_slot: 6 });
+                }
+            } else if y > sr.y + sr.h + 4 {
+                let notes_y = sr.y + sr.h;
+                let notes_h = cv_bottom - notes_y;
+                let notes_w = cv_right - sr.x;
+                if notes_w >= 80 && notes_h >= 20 {
+                    return Some(OfficeChromeSubBand { zone: OfficeChromeZone::BottomNotesBar, rect: ScreenRect { x: sr.x, y: notes_y, w: notes_w, h: notes_h }, layout: ContainerLayoutKind::TreeOrMenuRows, cache_slot: 7 });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_office_layout_rects(root_hwnd: HWND) -> (Option<ScreenRect>, Option<ScreenRect>) {
+    if root_hwnd.0.is_null() { return (None, None); }
+    struct Ctx { best_canvas: Option<(i64, ScreenRect)>, best_cef: Option<(i64, ScreenRect)> }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        if !IsWindowVisible(hwnd).as_bool() { return BOOL(1); }
+        let cls = get_hwnd_class_name(hwnd);
+        let is_canvas = is_direct_office_canvas_class(&cls);
+        let is_cef = !is_canvas && is_office_cef_child_class(&cls);
+        if !is_canvas && !is_cef { return BOOL(1); }
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_ok() {
+            let w = rc.right - rc.left; let h = rc.bottom - rc.top;
+            if w >= 120 && h >= 120 {
+                let area = (w as i64) * (h as i64);
+                let sr = ScreenRect { x: rc.left, y: rc.top, w, h };
+                if is_canvas {
+                    if ctx.best_canvas.map(|(a, _)| area > a).unwrap_or(true) { ctx.best_canvas = Some((area, sr)); }
+                } else if ctx.best_cef.map(|(a, _)| area > a).unwrap_or(true) {
+                    ctx.best_cef = Some((area, sr));
+                }
+            }
+        }
+        BOOL(1)
+    }
+    let mut ctx = Ctx { best_canvas: None, best_cef: None };
+    unsafe { let _ = EnumChildWindows(Some(root_hwnd), Some(enum_cb), LPARAM(&mut ctx as *mut Ctx as isize)); }
+    (ctx.best_canvas.map(|(_, rect)| rect), ctx.best_cef.map(|(_, rect)| rect))
+}
+
 pub fn detect_office_canvas_at(x: i32, y: i32) -> Option<OfficeCanvasHit> {
     let (root_hwnd, pid, win_title, win_class) = resolve_root_window_at(x, y);
-    if pid == 0 || root_hwnd.0.is_null() {
-        return None;
-    }
+    if pid == 0 || root_hwnd.0.is_null() { return None; }
     let exe = fast_exe_basename_for_pid(pid);
     let child_class = unsafe {
         let hit = WindowFromPoint(POINT { x, y });
-        if hit.0.is_null() {
-            String::new()
-        } else {
-            get_hwnd_class_name(hit)
-        }
+        if hit.0.is_null() { String::new() } else { get_hwnd_class_name(hit) }
     };
     let kind = detect_office_app(&exe, &win_title, &win_class, &child_class)?;
     let dpi_scale = dpi_scale_for_hwnd(root_hwnd);
-
     let mut win_rc = RECT::default();
-    let has_rc = unsafe { GetWindowRect(root_hwnd, &mut win_rc).is_ok() };
-    let known_canvas_child = matches!(
-        child_class.as_str(),
-        "_WwG" | "EXCEL7" | "XLDESK" | "paneClassDC" | "mdiClass" | "NetUIHWND"
-    );
-    let top_chrome_px = (104.0 * dpi_scale).round() as i32;
-    let in_canvas = if child_class == "_WwG" || child_class == "EXCEL7" || child_class == "XLDESK" {
-        true
-    } else if has_rc {
-        y >= win_rc.top + top_chrome_px && y <= win_rc.bottom - (20.0 * dpi_scale).round() as i32
-    } else {
-        known_canvas_child
-    };
-
-    Some(OfficeCanvasHit {
-        kind,
-        root_hwnd,
-        pid,
-        win_title,
-        win_class,
-        dpi_scale,
-        in_canvas,
-    })
+    let win_rc_tuple = if unsafe { GetWindowRect(root_hwnd, &mut win_rc).is_ok() } {
+        Some((win_rc.left, win_rc.top, win_rc.right, win_rc.bottom))
+    } else { None };
+    let (canvas_rect, cef_rect) = find_office_layout_rects(root_hwnd);
+    let in_canvas = is_point_in_office_document_canvas(&child_class, x, y, win_rc_tuple, canvas_rect, dpi_scale);
+    Some(OfficeCanvasHit { kind, root_hwnd, pid, exe_name: exe, win_title, win_class, dpi_scale, in_canvas, canvas_rect, cef_rect })
 }
 
 /// Fast (~3-8ms) UIA `UITextPattern` character-level selection between two screen points in Word / WPS.
@@ -988,6 +1268,24 @@ $sh = $app.ActiveSheet
 $hit1 = Try-ExcelCellWithSpace $win {hx1} {hy1} {x1} {y1} {lx1} {ly1} ''
 $prefSpace = if ($null -ne $hit1) {{ [string]$hit1.space }} else {{ '' }}
 $hit2 = Try-ExcelCellWithSpace $win {hx2} {hy2} {x2} {y2} {lx2} {ly2} $prefSpace
+if ($null -eq $hit1) {{
+  foreach ($t in @(0.18, 0.35, 0.50)) {{
+    $ihx = [int][Math]::Round({hx1} + ({hx2} - {hx1}) * $t); $ihy = [int][Math]::Round({hy1} + ({hy2} - {hy1}) * $t)
+    $ipx = [int][Math]::Round({x1} + ({x2} - {x1}) * $t); $ipy = [int][Math]::Round({y1} + ({y2} - {y1}) * $t)
+    $ilx = [int][Math]::Round({lx1} + ({lx2} - {lx1}) * $t); $ily = [int][Math]::Round({ly1} + ({ly2} - {ly1}) * $t)
+    $cand = Try-ExcelCellWithSpace $win $ihx $ihy $ipx $ipy $ilx $ily $prefSpace
+    if ($null -ne $cand) {{ $hit1 = $cand; if (-not $prefSpace) {{ $prefSpace = [string]$cand.space }}; break }}
+  }}
+}}
+if ($null -eq $hit2) {{
+  foreach ($t in @(0.82, 0.65, 0.50)) {{
+    $ihx = [int][Math]::Round({hx1} + ({hx2} - {hx1}) * $t); $ihy = [int][Math]::Round({hy1} + ({hy2} - {hy1}) * $t)
+    $ipx = [int][Math]::Round({x1} + ({x2} - {x1}) * $t); $ipy = [int][Math]::Round({y1} + ({y2} - {y1}) * $t)
+    $ilx = [int][Math]::Round({lx1} + ({lx2} - {lx1}) * $t); $ily = [int][Math]::Round({ly1} + ({ly2} - {ly1}) * $t)
+    $cand = Try-ExcelCellWithSpace $win $ihx $ihy $ipx $ipy $ilx $ily $prefSpace
+    if ($null -ne $cand) {{ $hit2 = $cand; break }}
+  }}
+}}
 if ($null -eq $hit1 -and $null -eq $hit2) {{ exit 0 }}
 if ($null -eq $hit1) {{ $hit1 = $hit2 }}
 if ($null -eq $hit2) {{ $hit2 = $hit1 }}
@@ -1147,6 +1445,7 @@ $rectMethod = if ($null -ne $solved) {{ [string]$solved.method }} else {{ '' }}
 pub fn pick_ppt_element_com(
     broker: &BrokerClient,
     root_hwnd: HWND,
+    exe_name: &str,
     x: i32,
     y: i32,
     dpi_scale: f64,
@@ -1155,12 +1454,14 @@ pub fn pick_ppt_element_com(
     let (hx, hy) = physical_to_window_logical(root_hwnd, x, y, scale);
     let lx = ((x as f64) / scale).round() as i32;
     let ly = ((y as f64) / scale).round() as i32;
+    let prog_ids = ppt_com_prog_ids_for_exe(exe_name);
+    let prog_array_ps = format!("@('{}', '{}', '{}')", prog_ids[0], prog_ids[1], prog_ids[2]);
 
     let script = format!(
         r#"
 $app = $null
 $usedProgId = ''
-foreach ($prog in @('PowerPoint.Application', 'KWPP.Application', 'Kwpp.Application')) {{
+foreach ($prog in {prog_array_ps}) {{
   try {{ $app = [Runtime.InteropServices.Marshal]::GetActiveObject($prog); if ($null -ne $app) {{ $usedProgId = $prog; break }} }} catch {{}}
 }}
 if ($null -eq $app -or $null -eq $app.ActivePresentation) {{ exit 0 }}
@@ -1261,9 +1562,14 @@ foreach ($pt in $ptList) {{
   }} catch {{}}
 }}
 
-# 2. Geometric Z-order fallback (works on WPS Kwpp.Application and all shape types)
+$slideAreaPt = 960.0 * 540.0
+try {{ $slideAreaPt = [double]$pres.PageSetup.SlideWidth * [double]$pres.PageSetup.SlideHeight }} catch {{}}
+if ($slideAreaPt -lt 100.0) {{ $slideAreaPt = 960.0 * 540.0 }}
+
+# 2. Geometric Z-order fallback (works on WPS Kwpp.Application and all shape types; foreground beats full-slide backdrop)
 if ($null -eq $target) {{
   $best = $null
+  $bestIsBg = $true
   $bestZ = -1
   $bestArea = [double]::MaxValue
   foreach ($pt in $ptList) {{
@@ -1275,10 +1581,17 @@ if ($null -eq $target) {{
       if ($null -ne $rc -and [int]$pt[0] -ge $rc.x -and [int]$pt[0] -le $rc.x2 -and [int]$pt[1] -ge $rc.y -and [int]$pt[1] -le $rc.y2) {{
         $cand = Drill-Group $win $sh ([int]$pt[0]) ([int]$pt[1]) {scale}
         $crc = Get-ShapeRectForPoint $win $cand ([int]$pt[0]) ([int]$pt[1]) {scale}
+        $tc = 0; try {{ $tc = [int]$cand.Type }} catch {{}}
+        $hasTxt = $false
+        try {{ if ($cand.HasTextFrame -and $cand.TextFrame.HasText -and -not [string]::IsNullOrWhiteSpace([string]$cand.TextFrame.TextRange.Text)) {{ $hasTxt = $true }} }} catch {{}}
+        if (-not $hasTxt) {{ try {{ if ($cand.HasTextFrame2 -and $cand.TextFrame2.HasText -and -not [string]::IsNullOrWhiteSpace([string]$cand.TextFrame2.TextRange.Text)) {{ $hasTxt = $true }} }} catch {{}} }}
+        $cAreaPt = 0.0; try {{ $cAreaPt = [double]$cand.Width * [double]$cand.Height }} catch {{}}
+        $isBgCand = ($slideAreaPt -gt 0 -and ($cAreaPt / $slideAreaPt) -ge 0.85 -and -not $hasTxt -and $tc -ne 19 -and $tc -ne 3 -and $tc -ne 24)
         $z = 0; try {{ $z = [int]$sh.ZOrderPosition }} catch {{}}
         $area = if ($null -ne $crc) {{ [double]$crc.w * [double]$crc.h }} else {{ [double]$rc.w * [double]$rc.h }}
-        if ($z -gt $bestZ -or ($z -eq $bestZ -and $area -lt $bestArea)) {{
+        if ($null -eq $best -or ($bestIsBg -and -not $isBgCand) -or ($bestIsBg -eq $isBgCand -and ($z -gt $bestZ -or ($z -eq $bestZ -and $area -lt $bestArea)))) {{
           $best = $cand
+          $bestIsBg = $isBgCand
           $bestZ = $z
           $bestArea = $area
           $hitX = [int]$pt[0]; $hitY = [int]$pt[1]; $hitSpace = [string]$pt[2]
@@ -1288,10 +1601,54 @@ if ($null -eq $target) {{
   }}
   $target = $best
 }}
-
+$isMasterOrLayout = $false
+if ($null -eq $target) {{
+  $showMaster = $true
+  try {{ if ([int]$slide.DisplayMasterShapes -eq 0) {{ $showMaster = $false }} }} catch {{}}
+  if ($showMaster) {{
+    $fallbackColls = @()
+    try {{ if ($null -ne $slide.CustomLayout -and $null -ne $slide.CustomLayout.Shapes) {{ $fallbackColls += ,$slide.CustomLayout.Shapes }} }} catch {{}}
+    try {{
+      $mShapes = $null
+      try {{ $mShapes = $slide.Master.Shapes }} catch {{}}
+      if ($null -eq $mShapes) {{ try {{ $mShapes = $slide.Design.SlideMaster.Shapes }} catch {{}} }}
+      if ($null -ne $mShapes) {{ $fallbackColls += ,$mShapes }}
+    }} catch {{}}
+    foreach ($coll in $fallbackColls) {{
+      if ($null -ne $target) {{ break }}
+      $best = $null; $bestIsBg = $true; $bestArea = [double]::MaxValue
+      foreach ($pt in $ptList) {{
+        if ($null -ne $best) {{ break }}
+        $cnt = 0; try {{ $cnt = [int]$coll.Count }} catch {{}}
+        for ($i = $cnt; $i -ge 1; $i--) {{
+          try {{
+            $sh = $coll.Item($i)
+            try {{ if (-not $sh.Visible) {{ continue }} }} catch {{}}
+            $tc = 0; try {{ $tc = [int]$sh.Type }} catch {{}}
+            $hasTxt = $false
+            try {{ if ($sh.HasTextFrame -and $sh.TextFrame.HasText -and -not [string]::IsNullOrWhiteSpace([string]$sh.TextFrame.TextRange.Text)) {{ $hasTxt = $true }} }} catch {{}}
+            if (-not $hasTxt) {{ try {{ if ($sh.HasTextFrame2 -and $sh.TextFrame2.HasText -and -not [string]::IsNullOrWhiteSpace([string]$sh.TextFrame2.TextRange.Text)) {{ $hasTxt = $true }} }} catch {{}} }}
+            if ($tc -eq 14 -and -not $hasTxt) {{ continue }}
+            $shAreaPt = 0.0; try {{ $shAreaPt = [double]$sh.Width * [double]$sh.Height }} catch {{}}
+            $isBgCand = ($slideAreaPt -gt 0 -and ($shAreaPt / $slideAreaPt) -ge 0.85 -and -not $hasTxt -and $tc -ne 19 -and $tc -ne 3 -and $tc -ne 24)
+            $rc = Get-ShapeRectForPoint $win $sh ([int]$pt[0]) ([int]$pt[1]) {scale}
+            if ($null -ne $rc -and [int]$pt[0] -ge $rc.x -and [int]$pt[0] -le $rc.x2 -and [int]$pt[1] -ge $rc.y -and [int]$pt[1] -le $rc.y2) {{
+              $cand = Drill-Group $win $sh ([int]$pt[0]) ([int]$pt[1]) {scale}
+              $crc = Get-ShapeRectForPoint $win $cand ([int]$pt[0]) ([int]$pt[1]) {scale}
+              $area = if ($null -ne $crc) {{ [double]$crc.w * [double]$crc.h }} else {{ [double]$rc.w * [double]$rc.h }}
+              if ($null -eq $best -or ($bestIsBg -and -not $isBgCand) -or ($bestIsBg -eq $isBgCand -and $area -lt $bestArea)) {{
+                $best = $cand; $bestIsBg = $isBgCand; $bestArea = $area; $hitX = [int]$pt[0]; $hitY = [int]$pt[1]; $hitSpace = [string]$pt[2]
+              }}
+            }}
+          }} catch {{}}
+        }}
+      }}
+      if ($null -ne $best) {{ $target = $best; $isMasterOrLayout = $true }}
+    }}
+  }}
+}}
 if ($null -eq $target) {{ exit 0 }}
-
-try {{ [void]$target.Select() }} catch {{}}
+if (-not $isMasterOrLayout) {{ try {{ [void]$target.Select() }} catch {{}} }}
 
 $shapeTypeMap = @{{
   1='AutoShape'; 2='Callout'; 3='Chart'; 4='Comment'; 5='Freeform'; 6='Group';
@@ -1386,6 +1743,7 @@ $rectObj = if ($null -ne $finalRc) {{ @{{ x = $finalRc.x; y = $finalRc.y; w = $f
   style = ($styleParts -join ", ")
   screenRect = $rectObj
   coordSpace = $hitSpace
+  slideAreaRatio = if ($slideAreaPt -gt 0) {{ [Math]::Round(([double]$target.Width * [double]$target.Height) / $slideAreaPt, 4) }} else {{ 0.0 }}
 }} | ConvertTo-Json -Compress -Depth 4
 "#
     );
@@ -1406,6 +1764,713 @@ $rectObj = if ($null -ne $finalRc) {{ @{{ x = $finalRc.x; y = $finalRc.y; w = $f
         parsed.screen_rect = validate_office_rect_against_anchors(phys, &[(x, y)], 24);
     }
     Some(parsed)
+}
+
+/// Pure geometry & background-exclusion filter for PowerPoint / WPS Presentation multi-shape drag.
+pub fn filter_ppt_shapes_for_drag(
+    shapes: Vec<PptDragShapeItem>,
+    bbox: ScreenRect,
+    points: &[(i32, i32)],
+    is_lasso: bool,
+) -> Vec<PptDragShapeItem> {
+    use crate::pick::blue_selection::{polyline_touches_or_encloses_rect, rects_intersect};
+    use std::collections::HashSet;
+
+    let mut matched: Vec<PptDragShapeItem> = Vec::new();
+    let mut seen: HashSet<(i32, String)> = HashSet::new();
+    for item in shapes {
+        let Some(rc) = item.screen_rect else { continue };
+        if rc.w < 4 || rc.h < 4 { continue; }
+        let hit = if is_lasso && points.len() >= 3 {
+            polyline_touches_or_encloses_rect(points, rc)
+        } else {
+            rects_intersect(bbox, rc)
+        };
+        if !hit { continue; }
+        if !seen.insert((item.shape_id, item.shape_name.clone())) { continue; }
+        matched.push(item);
+    }
+    if matched.is_empty() { return matched; }
+    matched.sort_by(|a, b| {
+        let ra = a.screen_rect.unwrap_or(ScreenRect { x: 0, y: 0, w: 0, h: 0 });
+        let rb = b.screen_rect.unwrap_or(ScreenRect { x: 0, y: 0, w: 0, h: 0 });
+        (ra.y / 20, ra.x, a.shape_id).cmp(&(rb.y / 20, rb.x, b.shape_id))
+    });
+    matched.truncate(40);
+    matched
+}
+
+/// COM-backed PowerPoint / WPS Presentation multi-shape drag selection (`Box` or `Lasso`).
+pub fn pick_ppt_elements_in_rect_com(
+    broker: &BrokerClient,
+    root_hwnd: HWND,
+    bbox: ScreenRect,
+    points: &[(i32, i32)],
+    is_lasso: bool,
+    dpi_scale: f64,
+) -> Option<PptMultiPickResult> {
+    let scale = dpi_scale.max(0.5);
+    let (bx1, by1, bx2, by2) = (bbox.x, bbox.y, bbox.x + bbox.w, bbox.y + bbox.h);
+    let (hbx1, hby1) = physical_to_window_logical(root_hwnd, bx1, by1, scale);
+    let (hbx2, hby2) = physical_to_window_logical(root_hwnd, bx2, by2, scale);
+    let (lbx1, lby1) = (((bx1 as f64) / scale).round() as i32, ((by1 as f64) / scale).round() as i32);
+    let (lbx2, lby2) = (((bx2 as f64) / scale).round() as i32, ((by2 as f64) / scale).round() as i32);
+    let (wl, wt, wr, wb) = query_window_bounds_tuple(root_hwnd);
+    let (hwl, hwt) = physical_to_window_logical(root_hwnd, wl, wt, scale);
+    let (hwr, hwb) = physical_to_window_logical(root_hwnd, wr, wb, scale);
+    let (lwl, lwt) = (((wl as f64) / scale).round() as i32, ((wt as f64) / scale).round() as i32);
+    let (lwr, lwb) = (((wr as f64) / scale).round() as i32, ((wb as f64) / scale).round() as i32);
+
+    let script = format!(
+        r#"
+$app = $null; $usedProgId = ''
+foreach ($prog in @('PowerPoint.Application','KWPP.Application','Kwpp.Application')) {{
+  try {{ $app = [Runtime.InteropServices.Marshal]::GetActiveObject($prog); if ($null -ne $app) {{ $usedProgId = $prog; break }} }} catch {{}}
+}}
+if ($null -eq $app -or $null -eq $app.ActivePresentation) {{ exit 0 }}
+$pres = $app.ActivePresentation; $win = $app.ActiveWindow; $slide = $null
+try {{ $slide = $win.View.Slide }} catch {{}}
+if ($null -eq $slide) {{ exit 0 }}
+$slideW = 960.0; $slideH = 540.0
+try {{ $slideW = [double]$pres.PageSetup.SlideWidth; $slideH = [double]$pres.PageSetup.SlideHeight }} catch {{}}
+if ($slideW -lt 10) {{ $slideW = 960.0 }}; if ($slideH -lt 10) {{ $slideH = 540.0 }}
+$slideArea = [Math]::Max(1.0, $slideW * $slideH)
+$ox = 0.0; $oy = 0.0
+try {{ $ox = [double]$win.PointsToScreenPixelsX(0.0); $oy = [double]$win.PointsToScreenPixelsY(0.0) }} catch {{}}
+$zoom = 1.0
+try {{ $zv = [double]$win.View.Zoom; if ($zv -ge 10 -and $zv -le 400) {{ $zoom = $zv / 100.0 }} }} catch {{}}
+$ptToPx = (96.0 / 72.0) * {scale} * $zoom
+
+function Get-RC($w, [double]$l, [double]$t, [double]$wid, [double]$hei) {{
+  $list = @()
+  try {{
+    $x1 = [double]$w.PointsToScreenPixelsX($l); $y1 = [double]$w.PointsToScreenPixelsY($t)
+    $x2 = [double]$w.PointsToScreenPixelsX($l + $wid); $y2 = [double]$w.PointsToScreenPixelsY($t + $hei)
+    $raw = @(
+      @($x1, $y1, $x2, $y2),
+      @(($x1 * {scale}), ($y1 * {scale}), ($x2 * {scale}), ($y2 * {scale})),
+      @(($ox + ($x1 - $ox) * {scale}), ($oy + ($y1 - $oy) * {scale}), ($ox + ($x2 - $ox) * {scale}), ($oy + ($y2 - $oy) * {scale})),
+      @(($ox + ($x1 - $ox) * $ptToPx), ($oy + ($y1 - $oy) * $ptToPx), ($ox + ($x2 - $ox) * $ptToPx), ($oy + ($y2 - $oy) * $ptToPx))
+    )
+    foreach ($c in $raw) {{
+      $ix1 = [int][Math]::Round([Math]::Min($c[0], $c[2])); $iy1 = [int][Math]::Round([Math]::Min($c[1], $c[3]))
+      $ix2 = [int][Math]::Round([Math]::Max($c[0], $c[2])); $iy2 = [int][Math]::Round([Math]::Max($c[1], $c[3]))
+      $list += ,@{{ x = $ix1; y = $iy1; w = [Math]::Max(1, $ix2 - $ix1); h = [Math]::Max(1, $iy2 - $iy1); x2 = $ix2; y2 = $iy2 }}
+    }}
+  }} catch {{}}
+  return $list
+}}
+function Hit-RC($rc, [int]$dx1, [int]$dy1, [int]$dx2, [int]$dy2, [int]$pad) {{
+  $null -ne $rc -and $rc.x -le ($dx2 + $pad) -and $rc.x2 -ge ($dx1 - $pad) -and $rc.y -le ($dy2 + $pad) -and $rc.y2 -ge ($dy1 - $pad)
+}}
+
+$spaces = @(
+  @{{ name='hwnd';     bx1={hbx1}; by1={hby1}; bx2={hbx2}; by2={hby2}; wl={hwl}; wt={hwt}; wr={hwr}; wb={hwb}; prio=2 }},
+  @{{ name='physical'; bx1={bx1};  by1={by1};  bx2={bx2};  by2={by2};  wl={wl};  wt={wt};  wr={wr};  wb={wb};  prio=3 }},
+  @{{ name='div_dpi';  bx1={lbx1}; by1={lby1}; bx2={lbx2}; by2={lby2}; wl={lwl}; wt={lwt}; wr={lwr}; wb={lwb}; prio=1 }}
+)
+$chosenSp = $null; $chosenCi = -1
+foreach ($sp in $spaces) {{
+  if ($null -ne $chosenSp) {{ break }}
+  $cx = [int][Math]::Round(($sp.bx1 + $sp.bx2) / 2.0); $cy = [int][Math]::Round(($sp.by1 + $sp.by2) / 2.0)
+  $q1x = [int][Math]::Round($sp.bx1 + ($sp.bx2 - $sp.bx1) * 0.25); $q3x = [int][Math]::Round($sp.bx1 + ($sp.bx2 - $sp.bx1) * 0.75)
+  $q1y = [int][Math]::Round($sp.by1 + ($sp.by2 - $sp.by1) * 0.25); $q3y = [int][Math]::Round($sp.by1 + ($sp.by2 - $sp.by1) * 0.75)
+  foreach ($pr in @(@($cx,$cy),@($q1x,$q1y),@($q3x,$q1y),@($q1x,$q3y),@($q3x,$q3y),@($cx,$q1y),@($cx,$q3y))) {{
+    try {{
+      $hit = $win.RangeFromPoint([int]$pr[0], [int]$pr[1]); if ($null -eq $hit) {{ continue }}
+      $anc = $null
+      try {{ if (-not [string]::IsNullOrWhiteSpace([string]$hit.Name)) {{ $anc = $hit }} }} catch {{}}
+      if ($null -eq $anc) {{ try {{ $o = $hit.Parent.Parent; if ($null -ne $o -and -not [string]::IsNullOrWhiteSpace([string]$o.Name)) {{ $anc = $o }} }} catch {{}} }}
+      if ($null -ne $anc) {{
+        $ac = Get-RC $win ([double]$anc.Left) ([double]$anc.Top) ([double]$anc.Width) ([double]$anc.Height)
+        for ($ci = 0; $ci -lt $ac.Count; $ci++) {{
+          $rc = $ac[$ci]
+          if ([int]$pr[0] -ge ($rc.x - 8) -and [int]$pr[0] -le ($rc.x2 + 8) -and [int]$pr[1] -ge ($rc.y - 8) -and [int]$pr[1] -le ($rc.y2 + 8)) {{
+            $chosenSp = $sp; $chosenCi = $ci; break
+          }}
+        }}
+        if ($null -ne $chosenSp) {{ break }}
+      }}
+    }} catch {{}}
+  }}
+}}
+
+$allItems = New-Object System.Collections.Generic.List[object]
+for ($i = 1; $i -le $slide.Shapes.Count; $i++) {{
+  $sh = $slide.Shapes.Item($i)
+  try {{ if (-not $sh.Visible) {{ continue }} }} catch {{}}
+  $sw = 0.0; $shH = 0.0
+  try {{ $sw = [double]$sh.Width; $shH = [double]$sh.Height }} catch {{}}
+  if ($sw -lt 1 -or $shH -lt 1) {{ continue }}
+  $ratio = ($sw * $shH) / $slideArea; $exp = $false
+  try {{
+    if ([int]$sh.Type -eq 6 -and $ratio -ge 0.85 -and $sh.GroupItems.Count -gt 0) {{
+      $gid = [int]$sh.Id; $gn = [string]$sh.Name
+      for ($gi = 1; $gi -le $sh.GroupItems.Count; $gi++) {{
+        $ch = $sh.GroupItems.Item($gi)
+        try {{ if (-not $ch.Visible) {{ continue }} }} catch {{}}
+        $cw = [double]$ch.Width; $chH = [double]$ch.Height
+        if ($cw -lt 1 -or $chH -lt 1) {{ continue }}
+        $cs = Get-RC $win ([double]$ch.Left) ([double]$ch.Top) $cw $chH
+        if ($cs.Count -gt 0) {{ $allItems.Add(@{{ shape=$ch; top=$null; cands=$cs; ratio=($cw*$chH)/$slideArea; pgId=$gid; pgName=$gn }}) }}
+      }}
+      $exp = $true
+    }}
+  }} catch {{}}
+  if (-not $exp) {{
+    $cs = Get-RC $win ([double]$sh.Left) ([double]$sh.Top) $sw $shH
+    if ($cs.Count -gt 0) {{ $allItems.Add(@{{ shape=$sh; top=$sh; cands=$cs; ratio=$ratio; pgId=$null; pgName='' }}) }}
+  }}
+}}
+if ($allItems.Count -eq 0) {{ exit 0 }}
+
+if ($null -eq $chosenSp -or $chosenCi -lt 0) {{
+  $sc = Get-RC $win 0.0 0.0 $slideW $slideH
+  $cPrio = @(4, 1, 3, 2); $best = -1
+  foreach ($sp in $spaces) {{
+    $ww = [Math]::Max(1, $sp.wr - $sp.wl); $wh = [Math]::Max(1, $sp.wb - $sp.wt)
+    for ($ci = 0; $ci -lt $sc.Count; $ci++) {{
+      $sr = $sc[$ci]
+      if ($sr.w -lt 40 -or $sr.h -lt 30 -or $sr.w -gt ($ww * 1.45) -or $sr.h -gt ($wh * 1.45)) {{ continue }}
+      $ovW = [Math]::Max(0, [Math]::Min($sr.x2, $sp.wr) - [Math]::Max($sr.x, $sp.wl))
+      $ovH = [Math]::Max(0, [Math]::Min($sr.y2, $sp.wb) - [Math]::Max($sr.y, $sp.wt))
+      if (([double]$ovW * [double]$ovH) / [Math]::Max(1.0, [double]$sr.w * [double]$sr.h) -lt 0.50) {{ continue }}
+      $hits = 0
+      foreach ($it in $allItems) {{ if ($ci -lt $it.cands.Count -and (Hit-RC $it.cands[$ci] $sp.bx1 $sp.by1 $sp.bx2 $sp.by2 10)) {{ $hits++ }} }}
+      $score = $hits * 1000 + $(if (Hit-RC $sr $sp.bx1 $sp.by1 $sp.bx2 $sp.by2 12) {{ 200 }} else {{ 0 }}) + $sp.prio * 10 + $cPrio[$ci]
+      if ($score -gt $best) {{ $best = $score; $chosenSp = $sp; $chosenCi = $ci }}
+    }}
+  }}
+}}
+if ($null -eq $chosenSp -or $chosenCi -lt 0) {{ $chosenSp = $spaces[1]; $chosenCi = 0 }}
+
+$tMap = @{{ 1='AutoShape';2='Callout';3='Chart';4='Comment';5='Freeform';6='Group';7='EmbeddedOLE';8='FormControl';9='Line';10='LinkedOLE';11='LinkedPicture';12='OLEControl';13='Picture';14='Placeholder';15='TextEffect';16='Media';17='TextBox';19='Table';24='SmartArt';28='Graphic' }}
+$outShapes = New-Object System.Collections.Generic.List[object]
+$selObjs = New-Object System.Collections.Generic.List[object]
+$selNames = New-Object System.Collections.Generic.List[string]
+
+foreach ($it in $allItems) {{
+  if ($chosenCi -ge $it.cands.Count) {{ continue }}
+  $rc = $it.cands[$chosenCi]
+  if (-not (Hit-RC $rc $chosenSp.bx1 $chosenSp.by1 $chosenSp.bx2 $chosenSp.by2 10)) {{ continue }}
+  $t = $it.shape
+  $tc = 0; try {{ $tc = [int]$t.Type }} catch {{}}
+  $tn = if ($tMap.ContainsKey($tc)) {{ $tMap[$tc] }} else {{ 'Shape(' + $tc + ')' }}
+  $txt = ''
+  try {{ if ($t.HasTextFrame -and $t.TextFrame.HasText) {{ $txt = [string]$t.TextFrame.TextRange.Text }} }} catch {{}}
+  if ([string]::IsNullOrWhiteSpace($txt)) {{ try {{ if ($t.HasTextFrame2 -and $t.TextFrame2.HasText) {{ $txt = [string]$t.TextFrame2.TextRange.Text }} }} catch {{}} }}
+  if ([string]::IsNullOrWhiteSpace($txt)) {{
+    try {{
+      if ($t.HasTable) {{
+        $tbl = $t.Table; $tl = @()
+        for ($r = 1; $r -le [Math]::Min([int]$tbl.Rows.Count, 12); $r++) {{
+          $rv = @()
+          for ($c = 1; $c -le [Math]::Min([int]$tbl.Columns.Count, 8); $c++) {{
+            $ct = ''; try {{ $ct = ([string]$tbl.Cell($r,$c).Shape.TextFrame.TextRange.Text -replace '[
+
+]+',' ').Trim() }} catch {{}}
+            $rv += $ct
+          }}
+          $tl += ($rv -join ' | ')
+        }}
+        $txt = $tl -join [char]10
+      }}
+    }} catch {{}}
+  }}
+  $txt = ($txt -replace [char]13,[char]10).Trim()
+  if ($txt.Length -gt 800) {{ $txt = $txt.Substring(0, 800) }}
+  $geom = ''
+  try {{ $geom = ('left={{0}}pt top={{1}}pt size={{2}}x{{3}}pt rot={{4}}deg' -f [Math]::Round([double]$t.Left,1),[Math]::Round([double]$t.Top,1),[Math]::Round([double]$t.Width,1),[Math]::Round([double]$t.Height,1),[Math]::Round([double]$t.Rotation,1)) }} catch {{}}
+  $sparts = @()
+  try {{ if ($t.HasTextFrame -and $t.TextFrame.HasText) {{ $fn=[string]$t.TextFrame.TextRange.Font.Name; $fs=[double]$t.TextFrame.TextRange.Font.Size; if ($fn) {{ $sparts += ('font=' + $fn + ' ' + $fs + 'pt') }} }} }} catch {{}}
+  try {{ if ($t.Fill.Visible -and $t.Fill.Type -eq 1) {{ $rgb=[int]$t.Fill.ForeColor.RGB; $sparts += ('fill=#{{0:X2}}{{1:X2}}{{2:X2}}' -f ($rgb -band 0xFF),(($rgb -shr 8) -band 0xFF),(($rgb -shr 16) -band 0xFF)) }} }} catch {{}}
+  $zo = 0; try {{ $zo = [int]$t.ZOrderPosition }} catch {{}}
+  $sn = ''; try {{ $sn = [string]$t.Name }} catch {{}}
+  $si = 0; try {{ $si = [int]$t.Id }} catch {{}}
+  $outShapes.Add(@{{
+    shapeName=$sn; shapeId=$si; parentGroupId=$it.pgId; parentGroupName=$it.pgName; shapeType=$tn;
+    text=$txt; geometry=$geom; style=($sparts -join ', '); zOrder=$zo;
+    slideAreaRatio=[Math]::Round([double]$it.ratio, 4);
+    screenRect=@{{ x=$rc.x; y=$rc.y; w=$rc.w; h=$rc.h }}
+  }})
+  if ($null -ne $it.top -and -not [string]::IsNullOrWhiteSpace($sn)) {{ $selObjs.Add($it.top); $selNames.Add($sn) }}
+}}
+if ($outShapes.Count -eq 0) {{ exit 0 }}
+
+if ($selObjs.Count -eq 1) {{ try {{ [void]$selObjs[0].Select() }} catch {{}} }}
+elseif ($selObjs.Count -ge 2) {{
+  $okSel = $false
+  try {{ [void]$slide.Shapes.Range([string[]]$selNames.ToArray()).Select(); $okSel = $true }} catch {{}}
+  if (-not $okSel) {{
+    $fst = $true
+    foreach ($so in $selObjs) {{ try {{ if ($fst) {{ [void]$so.Select(-1); $fst=$false }} else {{ [void]$so.Select(0) }} }} catch {{}} }}
+  }}
+}}
+
+@{{
+  progId=$usedProgId; fullName=[string]$pres.FullName; presName=[string]$pres.Name;
+  slideIndex=[int]$slide.SlideIndex; slideCount=[int]$pres.Slides.Count;
+  coordSpace=[string]$chosenSp.name; shapes=@($outShapes.ToArray())
+}} | ConvertTo-Json -Compress -Depth 5
+"#
+    );
+
+    let resp = broker.call(BrokerRequest::RunPs51 {
+        script,
+        timeout_ms: 2800,
+    });
+    if !resp.ok || resp.text.trim().is_empty() {
+        log::warn!(
+            "pick_ppt_elements_in_rect_com returned empty/err (ok={}, err={:?})",
+            resp.ok,
+            resp.error
+        );
+        return None;
+    }
+    let mut parsed = serde_json::from_str::<PptMultiPickResult>(resp.text.trim()).ok()?;
+    for sh in &mut parsed.shapes {
+        if let Some(raw_rect) = sh.screen_rect {
+            sh.screen_rect = Some(map_office_rect_to_physical(
+                root_hwnd,
+                raw_rect,
+                &parsed.coord_space,
+                scale,
+            ));
+        }
+    }
+    parsed.shapes = filter_ppt_shapes_for_drag(parsed.shapes, bbox, points, is_lasso);
+    if parsed.shapes.is_empty() {
+        return None;
+    }
+    Some(parsed)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PptHoverShape {
+    #[serde(default)] pub shape_id: i32,
+    #[serde(default)] pub shape_name: String,
+    #[serde(default)] pub shape_type: String,
+    #[serde(default)] pub text: String,
+    #[serde(default)] pub z_order: i32,
+    #[serde(default)] pub layer: String,
+    pub rect: ScreenRect,
+}
+
+/// Returns true ONLY for a full-slide (>=85% slide area) textless visual backdrop plate
+/// (excluding Tables/Charts/SmartArt). Never dropped; gated by 1s dwell before blue box.
+pub fn is_ppt_full_slide_backdrop(shape_type: &str, text: &str, slide_area_ratio: f64) -> bool {
+    slide_area_ratio >= 0.85
+        && text.trim().is_empty()
+        && !matches!(shape_type, "Table" | "Chart" | "SmartArt")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PptHoverHit {
+    pub slide_index: i32,
+    pub shape_id: i32,
+    pub rect: ScreenRect,
+    pub label: String,
+    pub target_key: String,
+    pub is_background: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PptHoverLookup {
+    Hit(PptHoverHit),
+    InsideSlideEmpty { slide_index: i32, slide_rect: ScreenRect },
+    OutsideSlideChrome(Option<ScreenRect>),
+    Loading,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PptHoverRawShape {
+    #[serde(default)] shape_id: i32,
+    #[serde(default)] shape_name: String,
+    #[serde(default)] shape_type: String,
+    #[serde(default)] text: String,
+    #[serde(default)] z_order: i32,
+    #[serde(default)] layer: String,
+    #[serde(default)] pt_left: f64,
+    #[serde(default)] pt_top: f64,
+    #[serde(default)] pt_width: f64,
+    #[serde(default)] pt_height: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PptHoverRawSnapshot {
+    #[serde(default)] slide_index: i32,
+    #[serde(default)] slide_pt_w: f64,
+    #[serde(default)] slide_pt_h: f64,
+    #[serde(default)] zoom: f64,
+    #[serde(default)] raw_slide_rect: Option<ScreenRect>,
+    #[serde(default)] shapes: Vec<PptHoverRawShape>,
+}
+
+#[derive(Debug, Clone)]
+struct PptHoverSnapshot {
+    hwnd_raw: isize,
+    win_rect: (i32, i32, i32, i32),
+    dpi_milli: i32,
+    slide_index: i32,
+    slide_rect: Option<ScreenRect>,
+    shapes: Vec<PptHoverShape>,
+    fetched_at: Instant,
+}
+
+const PPT_HOVER_FRESH_MS: u64 = 1500;
+const PPT_HOVER_STALE_SERVE_MS: u64 = 4500;
+const PPT_HOVER_FAIL_COOLDOWN_MS: u64 = 450;
+
+static PPT_HOVER_CACHE: OnceLock<Mutex<Option<PptHoverSnapshot>>> = OnceLock::new();
+static PPT_HOVER_FAIL_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static PPT_HOVER_INFLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn ppt_hover_cache() -> &'static Mutex<Option<PptHoverSnapshot>> { PPT_HOVER_CACHE.get_or_init(|| Mutex::new(None)) }
+fn ppt_hover_fail_at() -> &'static Mutex<Option<Instant>> { PPT_HOVER_FAIL_AT.get_or_init(|| Mutex::new(None)) }
+
+fn truncate_hover_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() { format!("{prefix}…") } else { prefix }
+}
+
+pub fn hit_test_ppt_hover_shapes(
+    slide_index: i32,
+    slide_rect: Option<ScreenRect>,
+    shapes: &[PptHoverShape],
+    x: i32,
+    y: i32,
+) -> PptHoverLookup {
+    let valid_slide_rect = slide_rect.filter(|sr| sr.w >= 40 && sr.h >= 40);
+    if let Some(sr) = valid_slide_rect {
+        let in_slide = x >= sr.x - 6 && x <= sr.x + sr.w + 6 && y >= sr.y - 6 && y <= sr.y + sr.h + 6;
+        if !in_slide { return PptHoverLookup::OutsideSlideChrome(valid_slide_rect); }
+    }
+    let slide_area = valid_slide_rect.map(|sr| (sr.w.max(1) as f64) * (sr.h.max(1) as f64));
+    let mut best: Option<(&PptHoverShape, bool, i32, i64)> = None;
+    for shape in shapes {
+        let r = shape.rect;
+        if r.w < 4 || r.h < 4 { continue; }
+        if x < r.x - 3 || x > r.x + r.w + 3 || y < r.y - 3 || y > r.y + r.h + 3 { continue; }
+        let ratio = slide_area
+            .map(|sa| ((r.w as f64) * (r.h as f64)) / sa)
+            .unwrap_or(0.0);
+        let is_backdrop = is_ppt_full_slide_backdrop(&shape.shape_type, &shape.text, ratio);
+        let area = (r.w as i64) * (r.h as i64);
+        let replace = match best {
+            None => true,
+            Some((_, best_is_bg, best_z, best_area)) => {
+                (best_is_bg && !is_backdrop)
+                    || (best_is_bg == is_backdrop
+                        && (shape.z_order > best_z || (shape.z_order == best_z && area < best_area)))
+            }
+        };
+        if replace { best = Some((shape, is_backdrop, shape.z_order, area)); }
+    }
+    if let Some((hit, is_backdrop, _, _)) = best {
+        let first_line = hit.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        let raw_display = if !first_line.is_empty() { first_line } else if !hit.shape_name.trim().is_empty() { hit.shape_name.trim() } else if !hit.shape_type.trim().is_empty() { hit.shape_type.trim() } else { "元素" };
+        let short = truncate_hover_chars(raw_display, 24);
+        let layer_tag = if is_backdrop {
+            "背景 · "
+        } else {
+            match hit.layer.as_str() { "master" => "母版 · ", "layout" => "版式 · ", _ => "" }
+        };
+        let label = if slide_index > 0 { format!("Slide {slide_index} · {layer_tag}{short}") } else { format!("{layer_tag}{short}") };
+        let r = hit.rect;
+        let layer_key = if hit.layer.is_empty() { "slide" } else { hit.layer.as_str() };
+        let prefix = if is_backdrop { "bg-ppt" } else { "ppt-hover" };
+        let target_key = format!("{prefix}:{slide_index}:{layer_key}:{}:{}:{}:{}:{}", hit.shape_id, r.x, r.y, r.w, r.h);
+        return PptHoverLookup::Hit(PptHoverHit { slide_index, shape_id: hit.shape_id, rect: r, label, target_key, is_background: is_backdrop });
+    }
+    if let Some(sr) = valid_slide_rect {
+        PptHoverLookup::InsideSlideEmpty { slide_index, slide_rect: sr }
+    } else {
+        PptHoverLookup::OutsideSlideChrome(None)
+    }
+}
+
+pub fn invalidate_ppt_hover_cache() {
+    if let Ok(mut guard) = ppt_hover_cache().lock() { *guard = None; }
+    if let Ok(mut guard) = ppt_hover_fail_at().lock() { *guard = None; }
+}
+
+pub fn resolve_ppt_hover_slide_rect(
+    raw_slide_rect: Option<ScreenRect>,
+    hwnd_mapped_slide: Option<ScreenRect>,
+    win_rect: ScreenRect,
+    canvas_rc: Option<ScreenRect>,
+    dpi_scale: f64,
+    zoom: f64,
+    slide_pt_w: f64,
+    slide_pt_h: f64,
+) -> Option<ScreenRect> {
+    let raw = raw_slide_rect?;
+    if raw.w < 20 || raw.h < 20 { return None; }
+    let scale = dpi_scale.max(0.5);
+    let sw = if slide_pt_w > 10.0 { slide_pt_w } else { 960.0 };
+    let sh = if slide_pt_h > 10.0 { slide_pt_h } else { 540.0 };
+    let has_zoom = (0.05..=5.0).contains(&zoom);
+    let expected_w = sw * (96.0 / 72.0) * scale * zoom;
+    let expected_h = sh * (96.0 / 72.0) * scale * zoom;
+    let ref_rc = canvas_rc.unwrap_or(win_rect);
+
+    let mut cands: Vec<ScreenRect> = Vec::with_capacity(5);
+    cands.push(raw);
+    if let Some(hm) = hwnd_mapped_slide {
+        if hm.w >= 20 && hm.h >= 20 { cands.push(hm); }
+    }
+    if (scale - 1.0).abs() > 0.02 {
+        cands.push(scale_screen_rect(raw, scale));
+        cands.push(ScreenRect { x: raw.x, y: raw.y, w: (((raw.w as f64) * scale).round() as i32).max(20), h: (((raw.h as f64) * scale).round() as i32).max(20) });
+    }
+    if has_zoom {
+        let pw = expected_w.round() as i32; let ph = expected_h.round() as i32;
+        if pw >= 40 && ph >= 40 { cands.push(ScreenRect { x: raw.x, y: raw.y, w: pw, h: ph }); }
+    }
+    let ref_x2 = ref_rc.x + ref_rc.w; let ref_y2 = ref_rc.y + ref_rc.h;
+    let ref_area = ((ref_rc.w.max(1) as f64) * (ref_rc.h.max(1) as f64)).max(1.0);
+    let target_aspect = sw / sh;
+    let mut best: Option<(f64, ScreenRect)> = None;
+    for (idx, c) in cands.into_iter().enumerate() {
+        if c.w < 40 || c.h < 30 { continue; }
+        let cx2 = c.x + c.w; let cy2 = c.y + c.h;
+        let ix1 = c.x.max(ref_rc.x); let iy1 = c.y.max(ref_rc.y);
+        let ix2 = cx2.min(ref_x2); let iy2 = cy2.min(ref_y2);
+        let inter_area = if ix2 > ix1 && iy2 > iy1 { ((ix2 - ix1) as f64) * ((iy2 - iy1) as f64) } else { 0.0 };
+        let c_area = ((c.w as f64) * (c.h as f64)).max(1.0);
+        let overlap_ratio = inter_area / c_area;
+        let mut score = (idx as f64) * 0.01;
+        if overlap_ratio < 0.25 { score += 12.0; } else { score += (1.0 - overlap_ratio) * 2.5; }
+        if c.y < ref_rc.y - 16 { score += 4.0; }
+        if c.x < ref_rc.x - 16 { score += 2.0; }
+        let aspect = (c.w as f64) / (c.h as f64);
+        score += ((aspect - target_aspect).abs() / target_aspect.max(0.1)) * 2.0;
+        if has_zoom {
+            let w_err = ((c.w as f64) - expected_w).abs() / expected_w.max(1.0);
+            let h_err = ((c.h as f64) - expected_h).abs() / expected_h.max(1.0);
+            score += (w_err + h_err) * 6.0;
+        } else {
+            let fill = c_area / ref_area;
+            if fill < 0.15 { score += (0.15 - fill) * 6.0; } else if fill > 1.35 { score += (fill - 1.35) * 4.0; }
+        }
+        if best.is_none_or(|(bs, _)| score < bs) { best = Some((score, c)); }
+    }
+    best.map(|(_, rect)| rect).or(Some(raw))
+}
+
+pub fn project_ppt_pt_box_to_screen(
+    slide_rect: ScreenRect,
+    slide_pt_w: f64,
+    slide_pt_h: f64,
+    pt_left: f64,
+    pt_top: f64,
+    pt_width: f64,
+    pt_height: f64,
+) -> Option<ScreenRect> {
+    if slide_rect.w < 20 || slide_rect.h < 20 || pt_width <= 0.5 || pt_height <= 0.5 { return None; }
+    let sw = if slide_pt_w > 10.0 { slide_pt_w } else { 960.0 };
+    let sh = if slide_pt_h > 10.0 { slide_pt_h } else { 540.0 };
+    let sx = (slide_rect.w as f64) / sw; let sy = (slide_rect.h as f64) / sh;
+    let x1 = (slide_rect.x as f64 + pt_left * sx).round() as i32;
+    let y1 = (slide_rect.y as f64 + pt_top * sy).round() as i32;
+    let x2 = (slide_rect.x as f64 + (pt_left + pt_width) * sx).round() as i32;
+    let y2 = (slide_rect.y as f64 + (pt_top + pt_height) * sy).round() as i32;
+    let w = x2 - x1; let h = y2 - y1;
+    if w < 4 || h < 4 { return None; }
+    Some(ScreenRect { x: x1, y: y1, w, h })
+}
+
+fn build_ppt_hover_snapshot_script(exe_name: &str) -> String {
+    let prog_ids = ppt_com_prog_ids_for_exe(exe_name);
+    let prog_array_ps = format!("@('{}', '{}', '{}')", prog_ids[0], prog_ids[1], prog_ids[2]);
+    format!(
+        r#"
+$app = $null
+foreach ($prog in {prog_array_ps}) {{
+  try {{ $app = [Runtime.InteropServices.Marshal]::GetActiveObject($prog); if ($null -ne $app) {{ break }} }} catch {{}}
+}}
+if ($null -eq $app -or $null -eq $app.ActivePresentation) {{ exit 0 }}
+$pres = $app.ActivePresentation
+$win = $app.ActiveWindow
+$slide = $null
+try {{ $slide = $win.View.Slide }} catch {{}}
+if ($null -eq $slide) {{ exit 0 }}
+$sw = 960.0; $sh = 540.0
+try {{ $sw = [double]$pres.PageSetup.SlideWidth; $sh = [double]$pres.PageSetup.SlideHeight }} catch {{}}
+$zoom = 0.0
+try {{ $zv = [double]$win.View.Zoom; if ($zv -ge 10 -and $zv -le 500) {{ $zoom = $zv / 100.0 }} }} catch {{}}
+$rawSlideRc = $null
+try {{
+  $rx1 = [int][Math]::Round([double]$win.PointsToScreenPixelsX(0.0))
+  $ry1 = [int][Math]::Round([double]$win.PointsToScreenPixelsY(0.0))
+  $rx2 = [int][Math]::Round([double]$win.PointsToScreenPixelsX($sw))
+  $ry2 = [int][Math]::Round([double]$win.PointsToScreenPixelsY($sh))
+  if (($rx2 - $rx1) -ge 20 -and ($ry2 - $ry1) -ge 20) {{
+    $rawSlideRc = @{{ x = $rx1; y = $ry1; w = ($rx2 - $rx1); h = ($ry2 - $ry1) }}
+  }}
+}} catch {{}}
+if ($null -eq $rawSlideRc) {{ exit 0 }}
+$shapeTypeMap = @{{
+  1='AutoShape'; 2='Callout'; 3='Chart'; 4='Comment'; 5='Freeform'; 6='Group';
+  7='EmbeddedOLE'; 8='FormControl'; 9='Line'; 10='LinkedOLE'; 11='LinkedPicture';
+  12='OLEControl'; 13='Picture'; 14='Placeholder'; 15='TextEffect'; 16='Media';
+  17='TextBox'; 19='Table'; 24='SmartArt'; 28='Graphic'
+}}
+$outShapes = New-Object System.Collections.ArrayList
+$seenKeys = @{{}}
+function Add-HoverShape($item, [int]$zVal, [string]$layerName, [bool]$skipEmptyPlaceholder) {{
+  if ($outShapes.Count -ge 160) {{ return }}
+  try {{
+    $l = [double]$item.Left; $t = [double]$item.Top; $w = [double]$item.Width; $h = [double]$item.Height
+    if ($w -le 0.5 -or $h -le 0.5) {{ return }}
+    $tc = 0; try {{ $tc = [int]$item.Type }} catch {{}}
+    $tn = if ($shapeTypeMap.ContainsKey($tc)) {{ $shapeTypeMap[$tc] }} else {{ "Shape($tc)" }}
+    $txt = ''
+    try {{ if ($item.HasTextFrame -and $item.TextFrame.HasText) {{ $txt = [string]$item.TextFrame.TextRange.Text }} }} catch {{}}
+    if ([string]::IsNullOrWhiteSpace($txt)) {{ try {{ if ($item.HasTextFrame2 -and $item.TextFrame2.HasText) {{ $txt = [string]$item.TextFrame2.TextRange.Text }} }} catch {{}} }}
+    $txt = ($txt -replace "`r", "`n").Trim()
+    if ($skipEmptyPlaceholder -and $tc -eq 14 -and [string]::IsNullOrWhiteSpace($txt)) {{ return }}
+    if ($txt.Length -gt 120) {{ $txt = $txt.Substring(0, 120) }}
+    $sid = 0; try {{ $sid = [int]$item.Id }} catch {{}}
+    $sn = ''; try {{ $sn = [string]$item.Name }} catch {{}}
+    $dedupKey = "$layerName`:$sid`:$([Math]::Round($l,1)),$([Math]::Round($t,1)),$([Math]::Round($w,1)),$([Math]::Round($h,1))"
+    if ($seenKeys.ContainsKey($dedupKey)) {{ return }}
+    $seenKeys[$dedupKey] = $true
+    [void]$outShapes.Add(@{{ shapeId = $sid; shapeName = $sn; shapeType = $tn; text = $txt; zOrder = $zVal; layer = $layerName; ptLeft = [Math]::Round($l, 2); ptTop = [Math]::Round($t, 2); ptWidth = [Math]::Round($w, 2); ptHeight = [Math]::Round($h, 2) }})
+  }} catch {{}}
+}}
+function Collect-HoverShapes($coll, [int]$zOffset, [string]$layerName, [bool]$skipEmptyPlaceholder) {{
+  $cnt = 0; try {{ $cnt = [int]$coll.Count }} catch {{}}
+  for ($i = 1; $i -le $cnt; $i++) {{
+    if ($outShapes.Count -ge 160) {{ break }}
+    try {{
+      $sh = $coll.Item($i)
+      try {{ if (-not $sh.Visible) {{ continue }} }} catch {{}}
+      $bz = $i; try {{ $bz = [int]$sh.ZOrderPosition }} catch {{}}
+      $finalZ = $zOffset + $bz
+      $isGrp = $false; try {{ if ([int]$sh.Type -eq 6 -and $sh.GroupItems.Count -gt 0) {{ $isGrp = $true }} }} catch {{}}
+      if ($isGrp) {{
+        $gc = [int]$sh.GroupItems.Count
+        for ($g = 1; $g -le $gc; $g++) {{
+          if ($outShapes.Count -ge 160) {{ break }}
+          try {{ Add-HoverShape $sh.GroupItems.Item($g) $finalZ $layerName $skipEmptyPlaceholder }} catch {{}}
+        }}
+      }} else {{ Add-HoverShape $sh $finalZ $layerName $skipEmptyPlaceholder }}
+    }} catch {{}}
+  }}
+}}
+Collect-HoverShapes $slide.Shapes 0 'slide' $false
+$showMaster = $true
+try {{ if ([int]$slide.DisplayMasterShapes -eq 0) {{ $showMaster = $false }} }} catch {{}}
+if ($showMaster) {{
+  try {{ if ($null -ne $slide.CustomLayout -and $null -ne $slide.CustomLayout.Shapes) {{ Collect-HoverShapes $slide.CustomLayout.Shapes -1000 'layout' $true }} }} catch {{}}
+  try {{
+    $mShapes = $null; try {{ $mShapes = $slide.Master.Shapes }} catch {{}}
+    if ($null -eq $mShapes) {{ try {{ $mShapes = $slide.Design.SlideMaster.Shapes }} catch {{}} }}
+    if ($null -ne $mShapes) {{ Collect-HoverShapes $mShapes -2000 'master' $true }}
+  }} catch {{}}
+}}
+$slideIdx = 0; try {{ $slideIdx = [int]$slide.SlideIndex }} catch {{}}
+@{{ slideIndex = $slideIdx; slidePtW = $sw; slidePtH = $sh; zoom = $zoom; rawSlideRect = $rawSlideRc; shapes = @($outShapes) }} | ConvertTo-Json -Compress -Depth 4
+"#
+    )
+}
+
+fn spawn_ppt_hover_refresh(hwnd_raw: isize, exe_name: &str, win_rect: ScreenRect, canvas_rc: Option<ScreenRect>, dpi_scale: f64) {
+    if let Ok(guard) = ppt_hover_fail_at().lock() {
+        if let Some(fail_at) = *guard {
+            if fail_at.elapsed() < Duration::from_millis(PPT_HOVER_FAIL_COOLDOWN_MS) { return; }
+        }
+    }
+    if PPT_HOVER_INFLIGHT.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() { return; }
+    let win_tuple = (win_rect.x, win_rect.y, win_rect.w, win_rect.h);
+    let dpi_milli = (dpi_scale.max(0.5) * 1000.0).round() as i32;
+    let script = build_ppt_hover_snapshot_script(exe_name);
+    std::thread::spawn(move || {
+        struct InflightReset;
+        impl Drop for InflightReset { fn drop(&mut self) { PPT_HOVER_INFLIGHT.store(false, Ordering::Release); } }
+        let _reset = InflightReset;
+        match crate::broker::execute_ps51_local(&script, 1400) {
+            Ok(out) if !out.trim().is_empty() => {
+                if let Ok(parsed) = serde_json::from_str::<PptHoverRawSnapshot>(out.trim()) {
+                    let root_hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+                    let hwnd_mapped = parsed.raw_slide_rect.map(|r| window_logical_rect_to_physical(root_hwnd, r, dpi_scale));
+                    let resolved_slide = resolve_ppt_hover_slide_rect(parsed.raw_slide_rect, hwnd_mapped, win_rect, canvas_rc, dpi_scale, parsed.zoom, parsed.slide_pt_w, parsed.slide_pt_h);
+                    let projected_shapes: Vec<PptHoverShape> = match resolved_slide {
+                        Some(sr) => parsed.shapes.into_iter().filter_map(|s| {
+                            let rect = project_ppt_pt_box_to_screen(sr, parsed.slide_pt_w, parsed.slide_pt_h, s.pt_left, s.pt_top, s.pt_width, s.pt_height)?;
+                            Some(PptHoverShape { shape_id: s.shape_id, shape_name: s.shape_name, shape_type: s.shape_type, text: s.text, z_order: s.z_order, layer: s.layer, rect })
+                        }).collect(),
+                        None => Vec::new(),
+                    };
+                    let snap = PptHoverSnapshot { hwnd_raw, win_rect: win_tuple, dpi_milli, slide_index: parsed.slide_index, slide_rect: resolved_slide, shapes: projected_shapes, fetched_at: Instant::now() };
+                    if let Ok(mut guard) = ppt_hover_cache().lock() { *guard = Some(snap); }
+                    if let Ok(mut guard) = ppt_hover_fail_at().lock() { *guard = None; }
+                    return;
+                }
+            }
+            _ => {}
+        }
+        if let Ok(mut guard) = ppt_hover_fail_at().lock() { *guard = Some(Instant::now()); }
+    });
+}
+
+pub fn cached_ppt_slide_at(root_hwnd: HWND, win_rect: ScreenRect, dpi_scale: f64, x: i32, y: i32) -> Option<(i32, ScreenRect)> {
+    let hwnd_raw = root_hwnd.0 as isize;
+    let win_tuple = (win_rect.x, win_rect.y, win_rect.w, win_rect.h);
+    let dpi_milli = (dpi_scale.max(0.5) * 1000.0).round() as i32;
+    let guard = ppt_hover_cache().lock().ok()?;
+    let snap = guard.as_ref()?;
+    if snap.hwnd_raw != hwnd_raw || snap.win_rect != win_tuple || snap.dpi_milli != dpi_milli || snap.fetched_at.elapsed() > Duration::from_millis(PPT_HOVER_STALE_SERVE_MS) { return None; }
+    let sr = snap.slide_rect.filter(|r| r.w >= 40 && r.h >= 40)?;
+    if x >= sr.x - 6 && x <= sr.x + sr.w + 6 && y >= sr.y - 6 && y <= sr.y + sr.h + 6 {
+        Some((snap.slide_index, sr))
+    } else {
+        None
+    }
+}
+
+pub fn is_point_outside_cached_ppt_slide(root_hwnd: HWND, win_rect: ScreenRect, dpi_scale: f64, x: i32, y: i32) -> bool {
+    let hwnd_raw = root_hwnd.0 as isize;
+    let win_tuple = (win_rect.x, win_rect.y, win_rect.w, win_rect.h);
+    let dpi_milli = (dpi_scale.max(0.5) * 1000.0).round() as i32;
+    let Ok(guard) = ppt_hover_cache().lock() else { return false; };
+    let Some(snap) = guard.as_ref() else { return false; };
+    if snap.hwnd_raw != hwnd_raw || snap.win_rect != win_tuple || snap.dpi_milli != dpi_milli || snap.fetched_at.elapsed() > Duration::from_millis(PPT_HOVER_STALE_SERVE_MS) { return false; }
+    let Some(sr) = snap.slide_rect.filter(|r| r.w >= 40 && r.h >= 40) else { return false; };
+    x < sr.x - 8 || x > sr.x + sr.w + 8 || y < sr.y - 8 || y > sr.y + sr.h + 8
+}
+
+pub fn lookup_or_refresh_ppt_hover_at(root_hwnd: HWND, exe_name: &str, win_rect: ScreenRect, canvas_rc: Option<ScreenRect>, dpi_scale: f64, x: i32, y: i32) -> PptHoverLookup {
+    let hwnd_raw = root_hwnd.0 as isize;
+    let win_tuple = (win_rect.x, win_rect.y, win_rect.w, win_rect.h);
+    let dpi_milli = (dpi_scale.max(0.5) * 1000.0).round() as i32;
+    let cached_outcome = if let Ok(guard) = ppt_hover_cache().lock() {
+        if let Some(snap) = guard.as_ref() {
+            if snap.hwnd_raw == hwnd_raw && snap.win_rect == win_tuple && snap.dpi_milli == dpi_milli {
+                let age = snap.fetched_at.elapsed();
+                if age <= Duration::from_millis(PPT_HOVER_FRESH_MS) {
+                    Some((hit_test_ppt_hover_shapes(snap.slide_index, snap.slide_rect, &snap.shapes, x, y), false))
+                } else if age <= Duration::from_millis(PPT_HOVER_STALE_SERVE_MS) {
+                    Some((hit_test_ppt_hover_shapes(snap.slide_index, snap.slide_rect, &snap.shapes, x, y), true))
+                } else { None }
+            } else { None }
+        } else { None }
+    } else { None };
+    match cached_outcome {
+        Some((res, needs_refresh)) => {
+            if needs_refresh { spawn_ppt_hover_refresh(hwnd_raw, exe_name, win_rect, canvas_rc, dpi_scale); }
+            res
+        }
+        None => {
+            spawn_ppt_hover_refresh(hwnd_raw, exe_name, win_rect, canvas_rc, dpi_scale);
+            PptHoverLookup::Loading
+        }
+    }
 }
 
 pub fn run(ctx: &AdapterContext) -> Option<AdapterOutput> {
@@ -1699,6 +2764,50 @@ mod tests {
     }
 
     #[test]
+    fn filter_ppt_shapes_for_drag_handles_box_lasso_bg_and_reading_order() {
+        let mk = |id: i32, name: &str, typ: &str, text: &str, ratio: f64, rect: (i32, i32, i32, i32)| PptDragShapeItem {
+            shape_name: name.to_string(), shape_id: id, parent_group_id: None,
+            parent_group_name: String::new(), shape_type: typ.to_string(),
+            text: text.to_string(), geometry: String::new(), style: String::new(),
+            z_order: id, slide_area_ratio: ratio,
+            screen_rect: Some(ScreenRect { x: rect.0, y: rect.1, w: rect.2, h: rect.3 }),
+        };
+        let shapes = vec![
+            mk(1, "SlideBg", "Picture", "", 0.98, (100, 100, 1200, 680)),
+            mk(3, "CardRight", "AutoShape", "右卡片", 0.12, (600, 220, 200, 120)),
+            mk(2, "CardLeft", "TextBox", "左卡片", 0.12, (260, 225, 200, 120)),
+            mk(2, "CardLeft", "TextBox", "左卡片", 0.12, (260, 225, 200, 120)),
+            mk(4, "FooterNote", "TextBox", "底部备注", 0.08, (260, 500, 300, 60)),
+            mk(5, "FarOutside", "Picture", "", 0.05, (1100, 600, 80, 80)),
+        ];
+        let bbox = ScreenRect { x: 240, y: 200, w: 600, h: 180 };
+        let ids: Vec<i32> = filter_ppt_shapes_for_drag(shapes.clone(), bbox, &[(240, 200), (840, 380)], false)
+            .into_iter().map(|s| s.shape_id).collect();
+        assert_eq!(ids, vec![1, 2, 3]);
+
+        let lasso = vec![(240, 200), (480, 200), (480, 580), (240, 580), (240, 200)];
+        let lbox = ScreenRect { x: 240, y: 200, w: 240, h: 380 };
+        let ids_l: Vec<i32> = filter_ppt_shapes_for_drag(shapes, lbox, &lasso, true)
+            .into_iter().map(|s| s.shape_id).collect();
+        assert_eq!(ids_l, vec![1, 2, 4]);
+
+        let tbl = vec![mk(9, "DataTable", "Table", "", 0.90, (120, 120, 1100, 600))];
+        assert_eq!(filter_ppt_shapes_for_drag(tbl, bbox, &[(240, 200), (840, 380)], false).len(), 1);
+    }
+
+    #[test]
+    fn ppt_multi_pick_result_deserializes_single_object_and_array() {
+        let s: PptMultiPickResult = serde_json::from_str(
+            r#"{"progId":"KWPP.Application","slideIndex":2,"shapes":{"shapeName":"标题 1","shapeId":10,"shapeType":"Placeholder","text":"总览"}}"#,
+        ).expect("single object");
+        assert_eq!(s.shapes.len(), 1);
+        let a: PptMultiPickResult = serde_json::from_str(
+            r#"{"progId":"PowerPoint.Application","slideIndex":1,"shapes":[{"shapeName":"A","shapeId":1},{"shapeName":"B","shapeId":2}]}"#,
+        ).expect("array");
+        assert_eq!(a.shapes.len(), 2);
+    }
+
+    #[test]
     fn excel_rect_solver_ps_runs_mock_wps_raw_points_and_freeze_pane_bsearch() {
         // End-to-end PowerShell 5.1 verification of EXCEL_RECT_SOLVER_PS with mock Window COM objects:
         // Case 1: WPS raw-points bug (PointsToScreenPixels adds 1:1 pt at 125% DPI) -> p2s_verified
@@ -1763,5 +2872,80 @@ $r3 = Resolve-ExcelRangeRect (New-MockWin 'freeze_shifted') $rng 1775 663 1946 8
             assert!((rw - 240).abs() <= 2, "{label} w={rw}");
             assert!((rh - 192).abs() <= 2, "{label} h={rh}");
         }
+    }
+
+    #[test]
+    fn classifies_wps_chrome_cef_sidebar_rail_status_vs_document_canvas() {
+        let win = Some((0, 0, 1920, 1032));
+        let mdi = Some(ScreenRect { x: 0, y: 150, w: 1543, h: 858 });
+        assert!(!is_point_in_office_document_canvas("Qt5QWindowIcon", 420, 110, win, mdi, 1.0));
+        assert!(!is_point_in_office_document_canvas("Chrome_RenderWidgetHostHWND", 1680, 450, win, mdi, 1.0));
+        assert!(!is_point_in_office_document_canvas("Qt5QWindowIcon", 1890, 450, win, mdi, 1.0));
+        assert!(!is_point_in_office_document_canvas("Qt5QWindowIcon", 400, 1020, win, mdi, 1.0));
+        assert!(is_point_in_office_document_canvas("mdiClass", 640, 420, win, mdi, 1.0));
+        assert!(is_point_in_office_document_canvas("_WwG", 640, 420, win, None, 1.0));
+        assert!(is_point_in_office_document_canvas("EXCEL7", 640, 420, win, None, 1.0));
+    }
+
+    #[test]
+    fn hit_tests_ppt_hover_shapes_skips_bg_and_separates_outside_chrome() {
+        let slide_rc = Some(ScreenRect { x: 281, y: 219, w: 1221, h: 686 });
+        let shapes = vec![
+            PptHoverShape { shape_id: 1, shape_name: "BgRect".into(), shape_type: "AutoShape".into(), text: String::new(), z_order: -1999, layer: "master".into(), rect: ScreenRect { x: 281, y: 219, w: 1221, h: 686 } },
+            PptHoverShape { shape_id: 90, shape_name: "MasterLogo".into(), shape_type: "Picture".into(), text: "AMIES".into(), z_order: -1995, layer: "master".into(), rect: ScreenRect { x: 1300, y: 245, w: 160, h: 48 } },
+            PptHoverShape { shape_id: 91, shape_name: "Footer".into(), shape_type: "TextBox".into(), text: "Confidential".into(), z_order: -995, layer: "layout".into(), rect: ScreenRect { x: 350, y: 830, w: 140, h: 32 } },
+            PptHoverShape { shape_id: 2, shape_name: "标题 1".into(), shape_type: "Placeholder".into(), text: "一、章标题".into(), z_order: 2, layer: "slide".into(), rect: ScreenRect { x: 369, y: 256, w: 740, h: 58 } },
+        ];
+        match hit_test_ppt_hover_shapes(3, slide_rc, &shapes, 500, 280) { PptHoverLookup::Hit(h) => { assert_eq!(h.shape_id, 2); assert!(!h.is_background); assert!(h.label.contains("Slide 3")); } other => panic!("got {other:?}") }
+        match hit_test_ppt_hover_shapes(3, slide_rc, &shapes, 1360, 270) { PptHoverLookup::Hit(h) => { assert_eq!(h.shape_id, 90); assert!(!h.is_background); assert!(h.label.contains("母版")); } other => panic!("got {other:?}") }
+        match hit_test_ppt_hover_shapes(3, slide_rc, &shapes, 400, 845) { PptHoverLookup::Hit(h) => { assert_eq!(h.shape_id, 91); assert!(!h.is_background); assert!(h.label.contains("版式")); } other => panic!("got {other:?}") }
+        match hit_test_ppt_hover_shapes(3, slide_rc, &shapes, 310, 860) { PptHoverLookup::Hit(h) => { assert_eq!(h.shape_id, 1); assert!(h.is_background); assert!(h.label.contains("背景")); } other => panic!("got {other:?}") }
+        assert_eq!(hit_test_ppt_hover_shapes(3, slide_rc, &shapes[1..], 310, 860), PptHoverLookup::InsideSlideEmpty { slide_index: 3, slide_rect: slide_rc.unwrap() });
+        assert_eq!(hit_test_ppt_hover_shapes(3, slide_rc, &shapes, 120, 420), PptHoverLookup::OutsideSlideChrome(slide_rc));
+        assert_eq!(hit_test_ppt_hover_shapes(3, slide_rc, &shapes, 600, 950), PptHoverLookup::OutsideSlideChrome(slide_rc));
+    }
+
+    #[test]
+    fn derives_clean_single_layout_subbands_for_all_wps_chrome_zones() {
+        use crate::pick::hitmap::ContainerLayoutKind;
+        let win = ScreenRect { x: 0, y: 0, w: 1920, h: 1032 };
+        let mdi = Some(ScreenRect { x: 0, y: 150, w: 1543, h: 858 });
+        let cef = Some(ScreenRect { x: 1544, y: 242, w: 320, h: 766 });
+        let slide = Some(ScreenRect { x: 281, y: 219, w: 1221, h: 686 });
+        assert_eq!(derive_office_chrome_subband(win, mdi, cef, slide, 1.0, 420, 110).unwrap().zone, OfficeChromeZone::TopRibbon);
+        assert_eq!(derive_office_chrome_subband(win, mdi, cef, slide, 1.0, 1680, 190).unwrap().zone, OfficeChromeZone::RightSidebarHeader);
+        assert_eq!(derive_office_chrome_subband(win, mdi, cef, slide, 1.0, 1680, 450).unwrap().zone, OfficeChromeZone::RightCefSidebar);
+        assert_eq!(derive_office_chrome_subband(win, mdi, cef, slide, 1.0, 1890, 420).unwrap().zone, OfficeChromeZone::RightIconRail);
+        assert_eq!(derive_office_chrome_subband(win, mdi, None, slide, 1.0, 1680, 450).unwrap().zone, OfficeChromeZone::RightQtSidebar);
+        assert_eq!(derive_office_chrome_subband(win, mdi, None, slide, 1.0, 1890, 450).unwrap().zone, OfficeChromeZone::RightIconRail);
+        assert_eq!(derive_office_chrome_subband(win, mdi, cef, slide, 1.0, 500, 1020).unwrap().zone, OfficeChromeZone::BottomStatusBar);
+        assert_eq!(derive_office_chrome_subband(win, mdi, cef, slide, 1.0, 120, 420).unwrap().layout, ContainerLayoutKind::IconCardGrid);
+        assert_eq!(derive_office_chrome_subband(win, mdi, cef, slide, 1.0, 600, 950).unwrap().zone, OfficeChromeZone::BottomNotesBar);
+        assert!(derive_office_chrome_subband(win, mdi, cef, slide, 1.0, 600, 420).is_none());
+    }
+
+    #[test]
+    fn resolves_high_dpi_ppt_slide_rect_for_both_logical_and_physical_com() {
+        let win_150 = ScreenRect { x: 0, y: 0, w: 2880, h: 1548 };
+        let mdi_150 = Some(ScreenRect { x: 0, y: 225, w: 2315, h: 1287 });
+        let logical_raw = ScreenRect { x: 281, y: 200, w: 896, h: 504 };
+        let hwnd_phys = ScreenRect { x: 422, y: 300, w: 1344, h: 756 };
+        assert_eq!(resolve_ppt_hover_slide_rect(Some(logical_raw), Some(hwnd_phys), win_150, mdi_150, 1.5, 0.70, 960.0, 540.0).unwrap(), hwnd_phys);
+        assert_eq!(resolve_ppt_hover_slide_rect(Some(hwnd_phys), Some(scale_screen_rect(hwnd_phys, 1.5)), win_150, mdi_150, 1.5, 0.70, 960.0, 540.0).unwrap(), hwnd_phys);
+        let proj = project_ppt_pt_box_to_screen(hwnd_phys, 960.0, 540.0, 240.0, 135.0, 480.0, 270.0).unwrap();
+        assert_eq!(proj, ScreenRect { x: 422 + 336, y: 300 + 189, w: 672, h: 378 });
+        assert_eq!(ppt_com_prog_ids_for_exe("wps.exe")[0], "KWPP.Application");
+        assert_eq!(ppt_com_prog_ids_for_exe("POWERPNT.EXE")[0], "PowerPoint.Application");
+    }
+
+    #[test]
+    fn classifies_ppt_full_slide_backdrop_boundaries() {
+        assert!(!is_ppt_full_slide_backdrop("Picture", "", 0.84));
+        assert!(is_ppt_full_slide_backdrop("Picture", "", 0.85));
+        assert!(is_ppt_full_slide_backdrop("AutoShape", "   ", 0.99));
+        assert!(!is_ppt_full_slide_backdrop("AutoShape", "Heading", 0.99));
+        assert!(!is_ppt_full_slide_backdrop("Table", "", 0.95));
+        assert!(!is_ppt_full_slide_backdrop("Chart", "", 0.95));
+        assert!(!is_ppt_full_slide_backdrop("SmartArt", "", 0.95));
     }
 }

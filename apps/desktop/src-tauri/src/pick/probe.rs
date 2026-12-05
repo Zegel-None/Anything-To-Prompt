@@ -24,6 +24,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const CHILDID_SELF: i32 = 0;
 
+/// MSAA `STATE_SYSTEM_INVISIBLE` (0x8000) & `STATE_SYSTEM_OFFSCREEN` (0x10000) flags.
+pub const MSAA_STATE_SYSTEM_INVISIBLE: u32 = 0x0000_8000;
+pub const MSAA_STATE_SYSTEM_OFFSCREEN: u32 = 0x0001_0000;
+
+/// Pure-logic MSAA state filter: drops invisible and offscreen ghost items while keeping
+/// focusable, checked, hottracked, pressed, and normal visible controls.
+pub fn is_msaa_state_visible_and_valid(state_flags: u32) -> bool {
+    (state_flags & (MSAA_STATE_SYSTEM_INVISIBLE | MSAA_STATE_SYSTEM_OFFSCREEN)) == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeChildWindow {
@@ -45,6 +55,12 @@ pub struct ProbeMsaaItem {
     pub description: String,
     pub role: String,
     pub rect: ScreenRect,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_action: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shortcut: String,
+    #[serde(default)]
+    pub state_flags: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,22 +204,28 @@ pub fn enumerate_win32_tree(root_hwnd: HWND) -> Vec<ProbeChildWindow> {
     ctx.out
 }
 
-fn role_id_to_name(role_id: i32) -> &'static str {
+pub fn role_id_to_name(role_id: i32) -> &'static str {
     match role_id {
         0x0A => "Client",
+        0x15 => "Separator",
         0x16 => "ToolBar",
         0x19 => "MenuItem",
+        0x1E => "Link",
         0x22 => "ListItem",
         0x24 => "OutlineItem",
         0x25 => "PageTab",
+        0x29 => "StaticText",
+        0x2A => "Text",
         0x2B => "PushButton",
         0x2C => "CheckButton",
         0x2D => "RadioButton",
         0x2E => "ComboBox",
+        0x33 => "Slider",
+        0x34 => "SpinButton",
         0x38 => "ButtonDropDown",
         0x39 => "ButtonMenu",
         0x3A => "ButtonDropDownGrid",
-        0x15 => "Separator",
+        0x3C => "Grip",
         _ => "Control",
     }
 }
@@ -221,11 +243,28 @@ fn read_msaa_item_props(acc: &IAccessible, child_var: &VARIANT) -> Option<ProbeM
         return None;
     }
 
+    let state_flags = unsafe { acc.get_accState(child_var) }
+        .ok()
+        .and_then(|v| i32::try_from(&v).ok())
+        .map(|st| st as u32)
+        .unwrap_or(0);
+    if !is_msaa_state_visible_and_valid(state_flags) {
+        return None;
+    }
+
     let name = unsafe { acc.get_accName(child_var) }
         .ok()
         .map(|b| b.to_string().replace('\0', "").trim().to_string())
         .unwrap_or_default();
     let description = unsafe { acc.get_accDescription(child_var) }
+        .ok()
+        .map(|b| b.to_string().replace('\0', "").trim().to_string())
+        .unwrap_or_default();
+    let default_action = unsafe { acc.get_accDefaultAction(child_var) }
+        .ok()
+        .map(|b| b.to_string().replace('\0', "").trim().to_string())
+        .unwrap_or_default();
+    let shortcut = unsafe { acc.get_accKeyboardShortcut(child_var) }
         .ok()
         .map(|b| b.to_string().replace('\0', "").trim().to_string())
         .unwrap_or_default();
@@ -249,6 +288,9 @@ fn read_msaa_item_props(acc: &IAccessible, child_var: &VARIANT) -> Option<ProbeM
             w: width,
             h: height,
         },
+        default_action,
+        shortcut,
+        state_flags,
     })
 }
 
@@ -389,28 +431,32 @@ pub fn probe_uia_with_watchdog(
         .name("atp-uia-probe".to_string())
         .spawn(move || {
             let t0 = Instant::now();
-            let res = (|| -> Option<(String, String, ScreenRect)> {
-                let auto = uiautomation::UIAutomation::new().ok()?;
-                let pt = uiautomation::types::Point::new(px, py);
-                let el = auto.element_from_point(pt).ok()?;
-                let ct = el
-                    .get_control_type()
-                    .map(|c| format!("{c:?}"))
-                    .unwrap_or_default();
-                let name = el.get_name().unwrap_or_default();
-                let br = el.get_bounding_rectangle().ok()?;
-                let _ = hwnd_raw;
-                Some((
-                    ct,
-                    name,
-                    ScreenRect {
-                        x: br.get_left(),
-                        y: br.get_top(),
-                        w: br.get_width(),
-                        h: br.get_height(),
-                    },
-                ))
-            })();
+            let res = match crate::pick::uia_fast::probe_point_fast_outcome(px, py) {
+                crate::pick::uia_fast::FastUiaOutcome::Hit(v) => Some(v),
+                crate::pick::uia_fast::FastUiaOutcome::EmptyOrFiltered => None,
+                crate::pick::uia_fast::FastUiaOutcome::SessionUnavailable => (|| {
+                    let auto = uiautomation::UIAutomation::new().ok()?;
+                    let pt = uiautomation::types::Point::new(px, py);
+                    let el = auto.element_from_point(pt).ok()?;
+                    let ct = el
+                        .get_control_type()
+                        .map(|c| format!("{c:?}"))
+                        .unwrap_or_default();
+                    let name = el.get_name().unwrap_or_default();
+                    let br = el.get_bounding_rectangle().ok()?;
+                    let _ = hwnd_raw;
+                    Some((
+                        ct,
+                        name,
+                        ScreenRect {
+                            x: br.get_left(),
+                            y: br.get_top(),
+                            w: br.get_width(),
+                            h: br.get_height(),
+                        },
+                    ))
+                })(),
+            };
             let _ = tx.send((res, t0.elapsed().as_millis() as u64));
         });
 
@@ -704,5 +750,43 @@ pub fn run_probe_window_cli(target: &str, out_path: Option<&str>) {
         println!("Wrote probe report to {p}");
     } else {
         println!("{json}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn msaa_state_filter_drops_invisible_and_offscreen_keeps_focusable_and_checked() {
+        // Normal visible (0), checked (0x10), focusable (0x100000), hottracked (0x80) -> keep
+        assert!(is_msaa_state_visible_and_valid(0));
+        assert!(is_msaa_state_visible_and_valid(0x0010_0010));
+        assert!(is_msaa_state_visible_and_valid(0x0010_0080));
+
+        // STATE_SYSTEM_INVISIBLE (0x8000) and STATE_SYSTEM_OFFSCREEN (0x10000) -> drop
+        assert!(!is_msaa_state_visible_and_valid(MSAA_STATE_SYSTEM_INVISIBLE));
+        assert!(!is_msaa_state_visible_and_valid(MSAA_STATE_SYSTEM_OFFSCREEN));
+        assert!(!is_msaa_state_visible_and_valid(
+            0x0010_0000 | MSAA_STATE_SYSTEM_INVISIBLE
+        ));
+        assert!(!is_msaa_state_visible_and_valid(
+            0x0000_0010 | MSAA_STATE_SYSTEM_OFFSCREEN
+        ));
+    }
+
+    #[test]
+    fn msaa_role_map_preserves_dropdown_menu_and_grid_buttons() {
+        assert_eq!(role_id_to_name(0x38), "ButtonDropDown");
+        assert_eq!(role_id_to_name(0x39), "ButtonMenu");
+        assert_eq!(role_id_to_name(0x3A), "ButtonDropDownGrid");
+        assert_eq!(role_id_to_name(0x1E), "Link");
+        assert_eq!(role_id_to_name(0x29), "StaticText");
+        assert_eq!(role_id_to_name(0x2A), "Text");
+        assert_eq!(role_id_to_name(0x33), "Slider");
+        assert_eq!(role_id_to_name(0x34), "SpinButton");
+        assert_eq!(role_id_to_name(0x3C), "Grip");
+        assert_eq!(role_id_to_name(0x2B), "PushButton");
+        assert_eq!(role_id_to_name(0x9999), "Control");
     }
 }

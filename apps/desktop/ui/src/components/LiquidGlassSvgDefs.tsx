@@ -1,7 +1,11 @@
 import React, { useEffect, useRef } from "react";
 import {
+  BackdropStreamBackpressure,
+  type BackdropFrameHeader,
   LIQUID_GLASS_ROLE_PARAMS,
   type LiquidGlassRole,
+  computeCanvasSliceSourceRect,
+  parseBackdropFramePacket,
   buildBackdropFilterCss,
   buildRefractionLayerFilterCss,
   buildSafeBackdropFilterCss,
@@ -39,6 +43,8 @@ interface GlassBinding {
   ctx: CanvasRenderingContext2D | null;
   backdropEl: HTMLDivElement;
   sliceEl: HTMLDivElement;
+  bgCanvas: HTMLCanvasElement;
+  bgCtx: CanvasRenderingContext2D | null;
   glowEl: HTMLSpanElement;
   resizeObserver: ResizeObserver;
   strength: number;
@@ -46,6 +52,8 @@ interface GlassBinding {
   lastH: number;
   lastLeft: number;
   lastTop: number;
+  lastRectW: number;
+  lastRectH: number;
   lastStrength: number;
   lastRole: LiquidGlassRole;
   rafId: number | null;
@@ -258,10 +266,11 @@ export const LiquidGlassSvgDefs: React.FC = () => {
         document.documentElement.getAttribute("data-atp-has-backdrop") === "1";
 
       if (hasDesktopBackdrop) {
-        // Transparent desktop window mode (Fix A + Fix C):
-        // Exact 1:1 `cssW × cssH` `.liquid-refract-bg` carries the screen-aligned desktop image via
-        // `background-position: -left -top` and applies SVG `feDisplacementMap` via standard `filter:`,
-        // while outer `backdrop-filter` stays on the safe standard blur chain (never `none`).
+        // Transparent desktop window mode (Plan A real-time canvas stream + Fix A fallback):
+        // Exact 1:1 `cssW × cssH` `.liquid-refract-bg` hosts `.liquid-refract-canvas` (when
+        // `data-atp-backdrop-stream="1"`) or falls back to `--atp-backdrop-url` at `-left -top`,
+        // applying SVG `feDisplacementMap` via standard `filter:` while outer `backdrop-filter`
+        // stays on the safe standard blur chain (never `none`).
         const safeCss = buildSafeBackdropFilterCss(params);
         el.style.backdropFilter = safeCss;
         el.style.setProperty("-webkit-backdrop-filter", safeCss);
@@ -389,6 +398,10 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       backdropEl.setAttribute("data-atp-desktop-backdrop", "1");
       const sliceEl = document.createElement("div");
       sliceEl.className = "liquid-refract-bg";
+      const bgCanvas = document.createElement("canvas");
+      bgCanvas.className = "liquid-refract-canvas";
+      const bgCtx = bgCanvas.getContext("2d", { alpha: true });
+      sliceEl.appendChild(bgCanvas);
       const tintEl = document.createElement("div");
       tintEl.className = "liquid-refract-tint";
       backdropEl.appendChild(sliceEl);
@@ -415,6 +428,8 @@ export const LiquidGlassSvgDefs: React.FC = () => {
         ctx,
         backdropEl,
         sliceEl,
+        bgCanvas,
+        bgCtx,
         glowEl,
         resizeObserver: null as unknown as ResizeObserver,
         strength: 1.0,
@@ -422,6 +437,8 @@ export const LiquidGlassSvgDefs: React.FC = () => {
         lastH: 0,
         lastLeft: Number.NaN,
         lastTop: Number.NaN,
+        lastRectW: Number.NaN,
+        lastRectH: Number.NaN,
         lastStrength: 1.0,
         lastRole: detected.role,
         rafId: null,
@@ -515,6 +532,9 @@ export const LiquidGlassSvgDefs: React.FC = () => {
 
       const ro = new ResizeObserver(() => {
         scheduleRasterize(binding, false);
+        if (sharedHeader) {
+          scheduleStreamBlit();
+        }
       });
       ro.observe(el);
       binding.resizeObserver = ro;
@@ -544,6 +564,131 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       el.removeAttribute("data-lg-filter");
     };
 
+    // Plan A: Global shared offscreen canvas + single-concurrency backpressure stream consumer
+    const sharedCanvas = document.createElement("canvas");
+    const sharedCtx = sharedCanvas.getContext("2d", { alpha: false });
+    let sharedImageData: ImageData | null = null;
+    let sharedHeader: BackdropFrameHeader | null = null;
+    const backpressure = new BackdropStreamBackpressure();
+    let streamBlitRaf: number | null = null;
+    let disposed = false;
+
+    const blitBindingCanvas = (b: GlassBinding, r: DOMRect) => {
+      if (!sharedHeader || !b.bgCtx || r.width <= 1 || r.height <= 1) return;
+      const dstW = Math.max(2, Math.min(512, Math.round(r.width * 0.65)));
+      const dstH = Math.max(2, Math.min(512, Math.round(r.height * 0.65)));
+      if (b.bgCanvas.width !== dstW || b.bgCanvas.height !== dstH) {
+        b.bgCanvas.width = dstW;
+        b.bgCanvas.height = dstH;
+      }
+      const blit = computeCanvasSliceSourceRect(
+        { left: r.left, top: r.top, width: r.width, height: r.height },
+        sharedHeader,
+        dstW,
+        dstH,
+      );
+      if (!blit) {
+        b.bgCtx.clearRect(0, 0, dstW, dstH);
+        return;
+      }
+      if (
+        blit.dx > 0.5 ||
+        blit.dy > 0.5 ||
+        blit.dx + blit.dw < dstW - 0.5 ||
+        blit.dy + blit.dh < dstH - 0.5
+      ) {
+        b.bgCtx.clearRect(0, 0, dstW, dstH);
+      }
+      b.bgCtx.drawImage(
+        sharedCanvas,
+        blit.sx,
+        blit.sy,
+        blit.sw,
+        blit.sh,
+        blit.dx,
+        blit.dy,
+        blit.dw,
+        blit.dh,
+      );
+    };
+
+    const blitAllStreamBindings = () => {
+      if (!sharedHeader) return;
+      bindings.forEach((b) => {
+        if (!b.el.isConnected) return;
+        blitBindingCanvas(b, b.el.getBoundingClientRect());
+      });
+    };
+
+    const scheduleStreamBlit = () => {
+      if (streamBlitRaf !== null || disposed) return;
+      streamBlitRaf = requestAnimationFrame(() => {
+        streamBlitRaf = null;
+        blitAllStreamBindings();
+      });
+    };
+
+    const fetchBackdropFrame = (seq: number) => {
+      if (disposed) return;
+      const url = `http://atpbackdrop.localhost/frame/${seq}`;
+      void fetch(url, { cache: "no-store" })
+        .then((res) => (res.status === 200 ? res.arrayBuffer() : null))
+        .then((buf) => {
+          if (disposed) return;
+          const root = document.documentElement;
+          if (root.getAttribute("data-atp-backdrop-wanted") !== "1") {
+            backpressure.reset();
+            return;
+          }
+          let applied = false;
+          if (buf && sharedCtx) {
+            const pkt = parseBackdropFramePacket(buf);
+            if (pkt) {
+              const { pixelW, pixelH } = pkt.header;
+              if (sharedCanvas.width !== pixelW || sharedCanvas.height !== pixelH) {
+                sharedCanvas.width = pixelW;
+                sharedCanvas.height = pixelH;
+                sharedImageData = sharedCtx.createImageData(pixelW, pixelH);
+              } else if (!sharedImageData) {
+                sharedImageData = sharedCtx.createImageData(pixelW, pixelH);
+              }
+              sharedImageData.data.set(pkt.rgba);
+              sharedCtx.putImageData(sharedImageData, 0, 0);
+              sharedHeader = pkt.header;
+              if (root.getAttribute("data-atp-has-backdrop") !== "1") {
+                root.setAttribute("data-atp-has-backdrop", "1");
+              }
+              if (root.getAttribute("data-atp-backdrop-stream") !== "1") {
+                root.setAttribute("data-atp-backdrop-stream", "1");
+              }
+              scheduleStreamBlit();
+              applied = true;
+            }
+          }
+          const nextSeq = backpressure.onFetchComplete(seq, applied);
+          if (nextSeq !== null) {
+            fetchBackdropFrame(nextSeq);
+          }
+        })
+        .catch(() => {
+          if (disposed) return;
+          const nextSeq = backpressure.onFetchComplete(seq, false);
+          if (nextSeq !== null) {
+            fetchBackdropFrame(nextSeq);
+          }
+        });
+    };
+
+    const winWithPing = window as unknown as { __ATP_BACKDROP_PING__?: (seq: number) => void };
+    winWithPing.__ATP_BACKDROP_PING__ = (seq: number) => {
+      if (disposed) return;
+      if (document.documentElement.getAttribute("data-atp-backdrop-wanted") !== "1") return;
+      const target = backpressure.onPing(seq);
+      if (target !== null) {
+        fetchBackdropFrame(target);
+      }
+    };
+
     const syncBackdropPositions = () => {
       if (document.documentElement.getAttribute("data-atp-has-backdrop") !== "1") {
         return;
@@ -551,10 +696,21 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       bindings.forEach((b) => {
         if (!b.el.isConnected) return;
         const r = b.el.getBoundingClientRect();
-        if (shouldSyncBackdropOffset(r.left, r.top, b.lastLeft, b.lastTop)) {
+        const posMoved = shouldSyncBackdropOffset(r.left, r.top, b.lastLeft, b.lastTop);
+        const sizeMoved =
+          Number.isNaN(b.lastRectW) ||
+          Math.abs(r.width - b.lastRectW) > 0.4 ||
+          Math.abs(r.height - b.lastRectH) > 0.4;
+        if (posMoved || (sharedHeader && sizeMoved)) {
           b.lastLeft = r.left;
           b.lastTop = r.top;
-          b.sliceEl.style.backgroundPosition = `${(-r.left).toFixed(1)}px ${(-r.top).toFixed(1)}px`;
+          b.lastRectW = r.width;
+          b.lastRectH = r.height;
+          if (sharedHeader) {
+            blitBindingCanvas(b, r);
+          } else {
+            b.sliceEl.style.backgroundPosition = `${(-r.left).toFixed(1)}px ${(-r.top).toFixed(1)}px`;
+          }
         }
       });
     };
@@ -641,20 +797,44 @@ export const LiquidGlassSvgDefs: React.FC = () => {
     });
 
     const htmlMo = new MutationObserver(() => {
+      const root = document.documentElement;
+      const wanted = root.getAttribute("data-atp-backdrop-wanted") === "1";
+      const hasBackdrop = root.getAttribute("data-atp-has-backdrop") === "1";
+      if (!hasBackdrop || !wanted) {
+        sharedHeader = null;
+        backpressure.reset();
+        root.removeAttribute("data-atp-backdrop-stream");
+        if (sharedCtx && sharedCanvas.width > 0 && sharedCanvas.height > 0) {
+          sharedCtx.clearRect(0, 0, sharedCanvas.width, sharedCanvas.height);
+        }
+        bindings.forEach((b) => {
+          if (b.bgCtx && b.bgCanvas.width > 0 && b.bgCanvas.height > 0) {
+            b.bgCtx.clearRect(0, 0, b.bgCanvas.width, b.bgCanvas.height);
+          }
+        });
+      }
       bindings.forEach((b) => {
         b.lastLeft = Number.NaN;
         b.lastTop = Number.NaN;
+        b.lastRectW = Number.NaN;
+        b.lastRectH = Number.NaN;
         rasterizeBinding(b, true);
       });
       syncBackdropPositions();
+      if (sharedHeader) {
+        scheduleStreamBlit();
+      }
       ensurePosLoop();
     });
     htmlMo.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ["data-atp-has-backdrop"],
+      attributeFilter: ["data-atp-has-backdrop", "data-atp-backdrop-wanted"],
     });
 
     return () => {
+      disposed = true;
+      delete winWithPing.__ATP_BACKDROP_PING__;
+      if (streamBlitRaf !== null) cancelAnimationFrame(streamBlitRaf);
       if (syncRaf !== null) cancelAnimationFrame(syncRaf);
       if (posRaf !== null) cancelAnimationFrame(posRaf);
       mo.disconnect();

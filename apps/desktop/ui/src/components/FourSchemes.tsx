@@ -942,7 +942,9 @@ const VerticalAssistantMsg: FC<{
               : "text-[#E2E8F0]"
             : isLight
               ? "text-[#0F172A]"
-              : "text-[#E6EBF5]"
+              : scheme === "liquid"
+                ? "text-[#F8FAFC]"
+                : "text-[#E6EBF5]"
         }`}
       >
         <MessagePrimitive.Parts>
@@ -1198,7 +1200,7 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
       data-harness={selection.harness}
       style={
         verticalHeightPx
-          ? { height: `min(${verticalHeightPx}px, calc(100vh - 40px))` }
+          ? { height: `min(${verticalHeightPx}px, calc(100vh - 56px))` }
           : undefined
       }
       className={`relative w-full ${verticalHeightPx ? "" : verticalHeightClass}`}
@@ -1395,7 +1397,9 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
                   className={`max-h-24 h-7 min-h-[26px] flex-1 resize-none bg-transparent py-0.5 text-[13.5px] leading-6 outline-none ${
                     isLight
                       ? "text-[#0F172A] placeholder:text-[#475569]/75"
-                      : "text-[#F3F4F6] placeholder:text-[#94A3B8]"
+                      : scheme === "liquid"
+                        ? "text-white placeholder:text-[#CBD5E1]/90"
+                        : "text-[#F3F4F6] placeholder:text-[#94A3B8]"
                   }`}
                 />
 

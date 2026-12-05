@@ -536,7 +536,7 @@ pub fn selection_fingerprint(sw: &SwTargetV2Payload) -> String {
 /// Returns true if `hwnd` is a floating dropdown / cascading popup menu window (e.g. `#32768`,
 /// SolidWorks BCGP/MFC `Afx:` popup menu, or small frameless `WS_POPUP` menu) rather than the main frame.
 pub fn is_popup_menu_hwnd(hwnd: HWND, root_hwnd: HWND, cls_lower: &str) -> bool {
-    if cls_lower == "#32768" || cls_lower.contains("popup") || cls_lower.contains("bcgppopup") {
+    if crate::pick::is_popup_window_class(cls_lower) {
         return true;
     }
     if hwnd == root_hwnd {

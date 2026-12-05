@@ -544,6 +544,7 @@ pub fn probe_hover_reactive_button(
                     source: HitMapSource::StaticVisual,
                     is_expandable: false,
                     trigger_pt: None,
+                    default_action: String::new(),
                 }],
             );
         }

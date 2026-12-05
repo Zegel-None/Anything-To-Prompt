@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   clampAnchorOffsetToViewport,
   collectActiveHitRectsFromSpecs,
+  computeEffectiveVerticalHeight,
   computeUnionHitRect,
   computeVerticalHeightResize,
   computeWidthResize,
@@ -526,5 +527,41 @@ test("isPointerInTopHandleProximity triggers only near top-center handle halo", 
   assert.equal(isPointerInTopHandleProximity(860, 414, win), false);
   // More than 22px above the bar stays hidden
   assert.equal(isPointerInTopHandleProximity(860, 372, win), false);
+});
+
+test("computeEffectiveVerticalHeight preserves 860px on 1080p@100% and clamps cleanly on 1080p@125% secondary monitor", () => {
+  const primary = computeEffectiveVerticalHeight(
+    860,
+    1080,
+    { top: 0, bottom: 48, left: 0, right: 0 },
+    12,
+  );
+  assert.equal(primary, 860);
+
+  // 1920x1080 @ 125% DPI => 1536x864 DIP, taskbar 48 DIP => workH=816 DIP.
+  // Must leave >= 48px clearance (top 3-section handle + bottom resize handle above taskbar).
+  const secondary = computeEffectiveVerticalHeight(
+    860,
+    864,
+    { top: 0, bottom: 48, left: 0, right: 0 },
+    12,
+  );
+  assert.equal(secondary, 768);
+  assert.ok(secondary <= 864 - 48 - 48);
+
+  // Dragging bottom edge upward from clamped 768px shrinks 1:1 without jumping
+  const shrunk = computeVerticalHeightResize({
+    edge: "floating",
+    side: "bottom",
+    dy: -80,
+    startH: secondary,
+    startOffsetY: 0,
+    minH: 320,
+    maxH: 860,
+    workH: 816,
+    gapPx: 12,
+  });
+  assert.equal(shrunk.height, 688);
+  assert.equal(shrunk.offsetY, -40);
 });
 

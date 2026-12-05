@@ -64,6 +64,9 @@ pub struct HitMapEntry {
     /// Safe trigger coordinate (chevron / menu header / submenu row center) for drawer exploration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_pt: Option<(i32, i32)>,
+    /// Optional MSAA/UIA default action verb (e.g., "Press", "Open", "Check").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_action: String,
 }
 
 #[derive(Debug, Clone)]
@@ -337,13 +340,63 @@ pub fn invalidate_visual_hitmaps_only() {
 /// Fast `<0.1ms` read-only lookup across ALL cached Hit-Map sources for `(hwnd_raw, x, y)`.
 /// Prefers woken `ExternalBoxProvider` (OmniParser / Hover-Diff) while preserving native MSAA/Win32
 /// labels/descriptions, and NEVER lets tiny `StaticVisual` fragments override a compact OmniParser button!
+/// Universal geometric sanity filter for external visual / OmniParser / static-visual boxes.
+/// Rejects degenerate micro-fragments, scrollbar/splitter vertical slivers (e.g. 20x83, 26x83, 33x83),
+/// razor-thin horizontal dividers, and giant backdrop shells (>80% of container area).
+pub fn is_plausible_visual_control_rect(rect: ScreenRect, container_rect: ScreenRect) -> bool {
+    if rect.w < 8 || rect.h < 8 {
+        return false;
+    }
+    // Narrow vertical slivers (scrollbars, splitters, grid borders e.g. 20x83, 26x83, 33x83):
+    // require h >= 72 and aspect ratio > 2.5 so legitimate compact vertical buttons (e.g. 28x64) survive.
+    if rect.w <= 36 && rect.h >= 72 && (rect.h as i64) * 10 > (rect.w as i64) * 25 {
+        return false;
+    }
+    // Razor-thin horizontal dividers / rules
+    if rect.h <= 12 && rect.w > rect.h * 8 {
+        return false;
+    }
+    if container_rect.w > 0 && container_rect.h > 0 {
+        let c_area = (container_rect.w as i64) * (container_rect.h as i64);
+        let r_area = (rect.w as i64) * (rect.h as i64);
+        if c_area >= 40_000 && r_area * 100 >= c_area * 80 {
+            return false;
+        }
+    }
+    true
+}
+
+fn get_cached_entries_with_container(
+    hwnd_raw: isize,
+    source: HitMapSource,
+) -> Option<(ScreenRect, Vec<HitMapEntry>)> {
+    let g = cache_lock().lock().ok()?;
+    let m = g.get(&(hwnd_raw, source))?;
+    if m.built_at.elapsed() > HITMAP_TTL {
+        return None;
+    }
+    Some((m.container_rect, m.entries.clone()))
+}
+
 pub fn lookup_cached_any_source(hwnd_raw: isize, x: i32, y: i32) -> Option<HitMapEntry> {
-    let ext = get_cached_entries(hwnd_raw, HitMapSource::ExternalBoxProvider)
-        .and_then(|v| find_entry_at(&v, x, y));
+    let ext = get_cached_entries_with_container(hwnd_raw, HitMapSource::ExternalBoxProvider)
+        .and_then(|(cr, v)| {
+            let filtered: Vec<HitMapEntry> = v
+                .into_iter()
+                .filter(|e| is_plausible_visual_control_rect(e.rect, cr))
+                .collect();
+            find_entry_at(&filtered, x, y)
+        });
     let msaa = get_cached_entries(hwnd_raw, HitMapSource::MsaaSnapshot)
         .and_then(|v| find_entry_at(&v, x, y));
-    let stat = get_cached_entries(hwnd_raw, HitMapSource::StaticVisual)
-        .and_then(|v| find_entry_at(&v, x, y));
+    let stat = get_cached_entries_with_container(hwnd_raw, HitMapSource::StaticVisual)
+        .and_then(|(cr, v)| {
+            let filtered: Vec<HitMapEntry> = v
+                .into_iter()
+                .filter(|e| is_plausible_visual_control_rect(e.rect, cr))
+                .collect();
+            find_entry_at(&filtered, x, y)
+        });
 
     let mut best = ext.or(msaa.clone()).or(stat.clone())?;
     for cand in [msaa, stat].into_iter().flatten() {
@@ -355,13 +408,16 @@ pub fn lookup_cached_any_source(hwnd_raw: isize, x: i32, y: i32) -> Option<HitMa
         let can_split = !best_is_compact_ext && best_area >= cand_area * 4;
         if can_split {
             best = cand;
-        } else {
-            // Additive semantic preservation: borrow native label/description without altering geometry!
+        } else if crate::pick::fusion::should_borrow_semantic_label(best.rect, cand.rect) {
+            // Additive semantic preservation guarded by fusion IoU/containment: never alter geometry!
             if best.label.is_empty() && !cand.label.is_empty() {
                 best.label = cand.label;
             }
             if best.description.is_empty() && !cand.description.is_empty() {
                 best.description = cand.description;
+            }
+            if best.default_action.is_empty() && !cand.default_action.is_empty() {
+                best.default_action = cand.default_action;
             }
             if !best.is_expandable && cand.is_expandable {
                 best.is_expandable = true;
@@ -382,7 +438,7 @@ pub fn get_cached_entries(hwnd_raw: isize, source: HitMapSource) -> Option<Vec<H
 }
 
 fn rect_contains_pt(r: ScreenRect, x: i32, y: i32, pad: i32) -> bool {
-    x >= r.x - pad && x <= r.x + r.w + pad && y >= r.y - pad && y <= r.y + r.h + pad
+    crate::pick::uia_logic::rect_contains_point_padded(r, x, y, pad)
 }
 
 /// Picks the tightest (smallest-area) entry containing `(x, y)`.
@@ -476,18 +532,74 @@ pub fn merge_entries_into_hitmap(
         });
         entry.container_rect = container_rect;
         entry.built_at = Instant::now();
+        let is_visual_src = matches!(
+            source,
+            HitMapSource::ExternalBoxProvider | HitMapSource::StaticVisual
+        );
         for ne in new_entries {
-            let dup = entry.entries.iter().any(|ex| {
-                (ex.rect.x - ne.rect.x).abs() <= 4
-                    && (ex.rect.y - ne.rect.y).abs() <= 4
-                    && (ex.rect.w - ne.rect.w).abs() <= 6
-                    && (ex.rect.h - ne.rect.h).abs() <= 6
-            });
-            if !dup {
+            if is_visual_src && !is_plausible_visual_control_rect(ne.rect, container_rect) {
+                continue;
+            }
+            if let Some(ex) = entry.entries.iter_mut().find(|ex| {
+                crate::pick::fusion::rect_iou(ex.rect, ne.rect)
+                    >= crate::pick::fusion::VISUAL_NMS_IOU_THRESHOLD
+            }) {
+                if ex.label.is_empty() && !ne.label.is_empty() {
+                    ex.label = ne.label;
+                }
+                if ex.description.is_empty() && !ne.description.is_empty() {
+                    ex.description = ne.description;
+                }
+                if ex.default_action.is_empty() && !ne.default_action.is_empty() {
+                    ex.default_action = ne.default_action;
+                }
+            } else {
                 entry.entries.push(ne);
             }
         }
     }
+}
+
+/// Collects cached visual / OmniParser entries whose rectangles intersect `region` and fall inside
+/// `win_rect` (read-only, zero Win32 calls) for multimodal UIA+Visual fusion in Blue Selection.
+pub fn collect_cached_visual_entries_in_rect(
+    root_hwnd_raw: isize,
+    win_rect: ScreenRect,
+    region: ScreenRect,
+) -> Vec<HitMapEntry> {
+    let Ok(g) = cache_lock().lock() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for ((hwnd_raw, src), map) in g.iter() {
+        if !matches!(
+            src,
+            HitMapSource::ExternalBoxProvider | HitMapSource::StaticVisual
+        ) {
+            continue;
+        }
+        if map.built_at.elapsed() > HITMAP_TTL {
+            continue;
+        }
+        let belongs_to_win = *hwnd_raw == root_hwnd_raw
+            || crate::pick::fusion::rect_containment_ratio(map.container_rect, win_rect) >= 0.50;
+        if !belongs_to_win
+            || crate::pick::fusion::rect_intersection_area_i64(map.container_rect, region) <= 0
+        {
+            continue;
+        }
+        for e in &map.entries {
+            if !is_plausible_visual_control_rect(e.rect, map.container_rect) {
+                continue;
+            }
+            if crate::pick::fusion::rect_intersection_area_i64(e.rect, region) > 0
+                && crate::pick::fusion::rect_containment_ratio(e.rect, win_rect) >= 0.50
+            {
+                out.push(e.clone());
+            }
+        }
+    }
+    out
 }
 
 fn lookup_cached(
@@ -584,6 +696,7 @@ pub fn build_msaa_entries(container_hwnd: HWND, container_rect: ScreenRect) -> V
                 source: HitMapSource::MsaaSnapshot,
                 is_expandable,
                 trigger_pt,
+                default_action: it.default_action,
             }
         })
         .collect()
@@ -1104,6 +1217,7 @@ pub fn segment_horizontal_ribbon_entries(
                                 source: HitMapSource::StaticVisual,
                                 is_expandable: false,
                                 trigger_pt: None,
+                                default_action: String::new(),
                             });
                         }
                     }
@@ -1151,6 +1265,7 @@ pub fn segment_horizontal_ribbon_entries(
                                     source: HitMapSource::StaticVisual,
                                     is_expandable: false,
                                     trigger_pt: None,
+                                    default_action: String::new(),
                                 });
                             }
                         }
@@ -1202,6 +1317,7 @@ pub fn segment_horizontal_ribbon_entries(
                         source: HitMapSource::StaticVisual,
                         is_expandable,
                         trigger_pt,
+                        default_action: String::new(),
                     });
                 }
             }
@@ -1294,6 +1410,7 @@ pub fn segment_vertical_icon_strip_entries(
                             source: HitMapSource::StaticVisual,
                             is_expandable: false,
                             trigger_pt: None,
+                            default_action: String::new(),
                         });
                     }
                 }
@@ -1323,6 +1440,7 @@ pub fn segment_vertical_icon_strip_entries(
                     source: HitMapSource::StaticVisual,
                     is_expandable: false,
                     trigger_pt: None,
+                    default_action: String::new(),
                 });
             }
         }
@@ -1479,6 +1597,7 @@ pub fn segment_tree_or_menu_rows_entries(
                 source: HitMapSource::StaticVisual,
                 is_expandable: has_submenu,
                 trigger_pt,
+                default_action: String::new(),
             });
         }
     }
@@ -1615,6 +1734,7 @@ pub fn segment_icon_card_grid_entries(
                                 source: HitMapSource::StaticVisual,
                                 is_expandable: false,
                                 trigger_pt: None,
+                                default_action: String::new(),
                             });
                         }
                     }
@@ -1646,6 +1766,7 @@ pub fn segment_icon_card_grid_entries(
                         source: HitMapSource::StaticVisual,
                         is_expandable: false,
                         trigger_pt: None,
+                        default_action: String::new(),
                     });
                 }
             }
@@ -1795,6 +1916,125 @@ pub fn lookup_or_build_static_visual(
         x,
         y,
     )
+}
+
+const SUBBAND_FAST_HIT_MS: u64 = 650;
+
+#[derive(Debug)]
+enum SubbandCacheDecision {
+    FreshServe(Option<HitMapEntry>),
+    VerifyHash {
+        prev_hash: u64,
+        prev_entries: Vec<HitMapEntry>,
+    },
+    Rebuild,
+}
+
+fn classify_subband_cache_decision(
+    cached: Option<&ContainerHitMap>,
+    subband_rect: ScreenRect,
+    x: i32,
+    y: i32,
+) -> SubbandCacheDecision {
+    let Some(m) = cached else {
+        return SubbandCacheDecision::Rebuild;
+    };
+    if m.container_rect != subband_rect {
+        return SubbandCacheDecision::Rebuild;
+    }
+    let elapsed = m.built_at.elapsed();
+    if elapsed > HITMAP_TTL {
+        return SubbandCacheDecision::Rebuild;
+    }
+    if elapsed <= Duration::from_millis(SUBBAND_FAST_HIT_MS) {
+        return SubbandCacheDecision::FreshServe(find_entry_at(&m.entries, x, y));
+    }
+    SubbandCacheDecision::VerifyHash {
+        prev_hash: m.visual_hash,
+        prev_entries: m.entries.clone(),
+    }
+}
+
+pub fn lookup_or_build_static_visual_subband(
+    root_hwnd: HWND,
+    cache_key_id: isize,
+    subband_rect: ScreenRect,
+    class_hint: &str,
+    forced_layout: ContainerLayoutKind,
+    x: i32,
+    y: i32,
+) -> Option<HitMapEntry> {
+    if subband_rect.w < 16 || subband_rect.h < 16 {
+        return None;
+    }
+    let decision = if let Ok(g) = cache_lock().lock() {
+        let cached = g.get(&(cache_key_id, HitMapSource::StaticVisual));
+        classify_subband_cache_decision(cached, subband_rect, x, y)
+    } else {
+        SubbandCacheDecision::Rebuild
+    };
+    let verify_state = match decision {
+        SubbandCacheDecision::FreshServe(hit) => return hit,
+        SubbandCacheDecision::VerifyHash {
+            prev_hash,
+            prev_entries,
+        } => Some((prev_hash, prev_entries)),
+        SubbandCacheDecision::Rebuild => None,
+    };
+
+    let fallback_snap = crate::pick::scout::current_fallback_snapshot();
+    let (img, ox, oy) = match crate::pick::scout::capture_clean_region_no_overlay(
+        root_hwnd,
+        subband_rect,
+        fallback_snap.as_deref(),
+    ) {
+        Some(triple) => triple,
+        None => {
+            let cap = capture_screen_rect_rgba(
+                subband_rect.x,
+                subband_rect.y,
+                subband_rect.w,
+                subband_rect.h,
+            )
+            .ok()?;
+            (cap.image, cap.origin_x, cap.origin_y)
+        }
+    };
+    let vhash = compute_image_sample_hash(&img);
+
+    if let Some((prev_hash, prev_entries)) = verify_state {
+        if prev_hash == vhash {
+            let hit = find_entry_at(&prev_entries, x, y);
+            store_hitmap(ContainerHitMap {
+                container_hwnd: cache_key_id,
+                container_rect: subband_rect,
+                visual_hash: vhash,
+                entries: prev_entries,
+                built_at: Instant::now(),
+                source: HitMapSource::StaticVisual,
+            });
+            return hit;
+        }
+    }
+
+    let (_layout, entries) = segment_container_auto_in_rgba(
+        &img,
+        ox,
+        oy,
+        class_hint,
+        false,
+        forced_layout,
+    );
+    let hit = find_entry_at(&entries, x, y);
+    store_hitmap(ContainerHitMap {
+        container_hwnd: cache_key_id,
+        container_rect: subband_rect,
+        visual_hash: vhash,
+        entries,
+        built_at: Instant::now(),
+        source: HitMapSource::StaticVisual,
+    });
+    hit
 }
 
 #[cfg(test)]
@@ -2012,6 +2252,7 @@ mod tests {
                 source: HitMapSource::StaticVisual,
                 is_expandable: false,
                 trigger_pt: None,
+                default_action: String::new(),
             }],
             built_at: Instant::now(),
             source: HitMapSource::StaticVisual,
@@ -2123,5 +2364,69 @@ mod tests {
             .is_some(),
             "button with right-edge ▸ must trigger"
         );
+    }
+
+    #[test]
+    fn visual_control_rect_guard_drops_narrow_slivers_and_backdrops_keeps_real_buttons() {
+        let win = ScreenRect { x: 0, y: 0, w: 1920, h: 1080 };
+        // Scrollbar / divider slivers seen in real dumps (20x83, 26x83, 33x83) -> rejected
+        assert!(!is_plausible_visual_control_rect(ScreenRect { x: 100, y: 200, w: 20, h: 83 }, win));
+        assert!(!is_plausible_visual_control_rect(ScreenRect { x: 100, y: 200, w: 26, h: 83 }, win));
+        assert!(!is_plausible_visual_control_rect(ScreenRect { x: 100, y: 200, w: 33, h: 83 }, win));
+        // Razor-thin horizontal divider & micro-fragment -> rejected
+        assert!(!is_plausible_visual_control_rect(ScreenRect { x: 0, y: 50, w: 400, h: 6 }, win));
+        assert!(!is_plausible_visual_control_rect(ScreenRect { x: 0, y: 50, w: 6, h: 6 }, win));
+        // Giant backdrop (>80% of container) -> rejected
+        assert!(!is_plausible_visual_control_rect(ScreenRect { x: 0, y: 0, w: 1900, h: 1000 }, win));
+        // Legitimate toolbar / icon / text buttons -> accepted
+        assert!(is_plausible_visual_control_rect(ScreenRect { x: 643, y: 85, w: 24, h: 24 }, win));
+        assert!(is_plausible_visual_control_rect(ScreenRect { x: 1212, y: 85, w: 68, h: 52 }, win));
+        assert!(is_plausible_visual_control_rect(ScreenRect { x: 200, y: 100, w: 120, h: 34 }, win));
+        // Legitimate compact vertical button (28x64) must survive
+        assert!(is_plausible_visual_control_rect(ScreenRect { x: 10, y: 200, w: 28, h: 64 }, win));
+    }
+
+    #[test]
+    fn subband_cache_decision_handles_gaps_resize_and_hash_revalidation() {
+        let band = ScreenRect { x: 0, y: 70, w: 1920, h: 80 };
+        let btn = HitMapEntry {
+            rect: ScreenRect { x: 40, y: 80, w: 50, h: 56 },
+            label: "粘贴".to_string(),
+            description: String::new(),
+            default_action: String::new(),
+            role: "Button".to_string(),
+            source: HitMapSource::StaticVisual,
+            is_expandable: false,
+            trigger_pt: None,
+        };
+        let fresh_map = ContainerHitMap {
+            container_hwnd: -999,
+            container_rect: band,
+            visual_hash: 0x1234,
+            entries: vec![btn],
+            built_at: Instant::now(),
+            source: HitMapSource::StaticVisual,
+        };
+        match classify_subband_cache_decision(Some(&fresh_map), band, 60, 100) {
+            SubbandCacheDecision::FreshServe(Some(e)) => assert_eq!(e.label, "粘贴"),
+            other => panic!("expected FreshServe(Some), got {other:?}"),
+        }
+        match classify_subband_cache_decision(Some(&fresh_map), band, 15, 100) {
+            SubbandCacheDecision::FreshServe(None) => {}
+            other => panic!("expected FreshServe(None) on gap, got {other:?}"),
+        }
+        let resized = ScreenRect { x: 100, y: 70, w: 1600, h: 80 };
+        match classify_subband_cache_decision(Some(&fresh_map), resized, 120, 100) {
+            SubbandCacheDecision::Rebuild => {}
+            other => panic!("expected Rebuild on resize, got {other:?}"),
+        }
+        let aged = ContainerHitMap {
+            built_at: Instant::now() - Duration::from_millis(SUBBAND_FAST_HIT_MS + 100),
+            ..fresh_map.clone()
+        };
+        match classify_subband_cache_decision(Some(&aged), band, 60, 100) {
+            SubbandCacheDecision::VerifyHash { prev_hash, .. } => assert_eq!(prev_hash, 0x1234),
+            other => panic!("expected VerifyHash after 650ms, got {other:?}"),
+        }
     }
 }

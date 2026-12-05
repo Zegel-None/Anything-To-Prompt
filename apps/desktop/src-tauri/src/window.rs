@@ -9,8 +9,9 @@ use windows::Win32::Graphics::Dwm::{
     DwmFlush, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
 };
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
-    MonitorFromWindow, SetWindowRgn, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST, RGN_AND, RGN_OR,
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW,
+    MonitorFromPoint, MonitorFromWindow, RedrawWindow, SetWindowRgn, HRGN, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, RDW_ALLCHILDREN, RDW_FRAME, RDW_INVALIDATE, RGN_AND, RGN_OR,
 };
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
@@ -1947,6 +1948,17 @@ pub fn sync_stage_geometry_hwnd(hwnd: HWND) -> bool {
                 phys_h,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            if full_stage {
+                // Force full DirectComposition/WebView2 child-surface invalidation across
+                // cross-DPI monitor moves (same physical size, different DPI) to eliminate
+                // Chromium partial-swap ghost strips.
+                let _ = RedrawWindow(
+                    Some(hwnd),
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME,
+                );
+            }
         }
         invalidate_stage_hit_rects();
     }
@@ -2033,22 +2045,90 @@ pub struct DesktopBackdropPayload {
     pub stage_height_dip: i32,
 }
 
+#[derive(Debug, Default)]
+struct BarAffinityState {
+    user_hide: bool,
+    temp_count: usize,
+}
+
+static BAR_AFFINITY_STATE: Mutex<BarAffinityState> = Mutex::new(BarAffinityState {
+    user_hide: false,
+    temp_count: 0,
+});
+
 #[inline]
 fn needs_temporary_capture_exclusion(current_affinity: u32) -> bool {
     current_affinity != WDA_EXCLUDEFROMCAPTURE.0
 }
 
-struct TemporaryExcludeFromCaptureGuard {
+#[inline]
+fn resolve_effective_bar_capture_exclusion(user_hide: bool, temp_exclusion_count: usize) -> bool {
+    user_hide || temp_exclusion_count > 0
+}
+
+pub(crate) fn is_user_hide_from_capture() -> bool {
+    BAR_AFFINITY_STATE.lock().map(|st| st.user_hide).unwrap_or(false)
+}
+
+pub(crate) struct TemporaryExcludeFromCaptureGuard {
     hwnd: HWND,
-    prev_affinity: WINDOW_DISPLAY_AFFINITY,
 }
 
 impl Drop for TemporaryExcludeFromCaptureGuard {
     fn drop(&mut self) {
+        let Ok(mut st) = BAR_AFFINITY_STATE.lock() else {
+            return;
+        };
+        st.temp_count = st.temp_count.saturating_sub(1);
+        let effective = resolve_effective_bar_capture_exclusion(st.user_hide, st.temp_count);
+        let affinity = if effective {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        };
         unsafe {
-            let _ = SetWindowDisplayAffinity(self.hwnd, self.prev_affinity);
+            let _ = SetWindowDisplayAffinity(self.hwnd, affinity);
         }
     }
+}
+
+pub(crate) fn acquire_temporary_capture_exclusion(
+    hwnd: HWND,
+    flush_frames: u8,
+) -> Option<TemporaryExcludeFromCaptureGuard> {
+    let need_flush = {
+        let Ok(mut st) = BAR_AFFINITY_STATE.lock() else {
+            return None;
+        };
+        let mut cur_aff: u32 = WDA_NONE.0;
+        unsafe {
+            let _ = GetWindowDisplayAffinity(hwnd, &mut cur_aff);
+        }
+        if st.temp_count == 0 && !needs_temporary_capture_exclusion(cur_aff) {
+            st.user_hide = true;
+        }
+        let need_set = needs_temporary_capture_exclusion(cur_aff);
+        if need_set {
+            if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_err() {
+                return None;
+            }
+        }
+        st.temp_count = st.temp_count.saturating_add(1);
+        need_set
+    };
+    if need_flush && flush_frames > 0 {
+        let mut flushed = true;
+        for _ in 0..flush_frames {
+            if unsafe { DwmFlush() }.is_err() {
+                flushed = false;
+                break;
+            }
+        }
+        if !flushed {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+    }
+    Some(TemporaryExcludeFromCaptureGuard { hwnd })
 }
 
 /// Captures the live desktop behind the full-stage Bar window (temporarily applying
@@ -2094,23 +2174,7 @@ pub fn capture_stage_desktop_backdrop(
     // the full-stage Bar HWND has `WDA_NONE`. Temporarily apply `WDA_EXCLUDEFROMCAPTURE` ONLY for the
     // BitBlt desktop capture window and flush two DWM composition frames so desktop pixels underneath
     // are clean without any visible flicker on the user's physical display.
-    let capture_exclusion_guard = hwnd.and_then(|h| unsafe {
-        let mut cur_aff: u32 = WDA_NONE.0;
-        let _ = GetWindowDisplayAffinity(h, &mut cur_aff);
-        if needs_temporary_capture_exclusion(cur_aff)
-            && SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE).is_ok()
-        {
-            if DwmFlush().is_err() || DwmFlush().is_err() {
-                std::thread::sleep(std::time::Duration::from_millis(16));
-            }
-            Some(TemporaryExcludeFromCaptureGuard {
-                hwnd: h,
-                prev_affinity: WINDOW_DISPLAY_AFFINITY(cur_aff),
-            })
-        } else {
-            None
-        }
-    });
+    let capture_exclusion_guard = hwnd.and_then(|h| acquire_temporary_capture_exclusion(h, 2));
 
     let raw = crate::captures::capture_screen_rect_rgba(left, top, phys_w, phys_h)
         .map_err(|e| format!("桌面背景截图失败: {e}"))?;
@@ -2140,6 +2204,257 @@ pub fn capture_stage_desktop_backdrop(
         stage_width_dip,
         stage_height_dip,
     })
+}
+
+static STAGE_BACKDROP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static STAGE_BACKDROP_REFRESH_STARTED: AtomicBool = AtomicBool::new(false);
+static STAGE_BACKDROP_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_stage_backdrop_active(active: bool) {
+    STAGE_BACKDROP_ACTIVE.store(active, Ordering::Release);
+    if active {
+        STAGE_BACKDROP_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn is_stage_backdrop_active() -> bool {
+    STAGE_BACKDROP_ACTIVE.load(Ordering::Acquire)
+}
+
+pub(crate) fn stage_backdrop_epoch() -> u64 {
+    STAGE_BACKDROP_EPOCH.load(Ordering::Acquire)
+}
+
+pub(crate) fn is_pick_overlay_visible() -> bool {
+    let overlay_raw = OVERLAY_HWND_RAW.load(Ordering::Acquire);
+    overlay_raw != 0
+        && unsafe { IsWindowVisible(HWND(overlay_raw as usize as *mut _)).as_bool() }
+}
+
+pub(crate) fn stage_hit_rects_union_dip() -> Option<HitRectDip> {
+    STAGE_HIT_RECTS
+        .lock()
+        .ok()
+        .and_then(|rects| compute_hit_rects_union_dip(&rects))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopBackgroundSignature {
+    pub fg_hwnd: isize,
+    pub fg_rect: (i32, i32, i32, i32),
+    pub fg_title_hash: u64,
+    pub behind_hwnd: isize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackdropRefreshAction {
+    None,
+    CaptureLive,
+    CaptureSettle,
+}
+
+#[derive(Debug, Clone)]
+pub struct StageBackdropRefreshTracker {
+    last_sig: Option<DesktopBackgroundSignature>,
+    live_until_ms: u64,
+    last_motion_ms: u64,
+    last_frame_ms: u64,
+    pending_live_at_ms: Option<u64>,
+    pending_settle_at_ms: Option<u64>,
+    needs_settle_after_live: bool,
+    prev_external_lbtn_down: bool,
+}
+
+impl StageBackdropRefreshTracker {
+    const LIVE_FRAME_INTERVAL_MS: u64 = 28;
+    const LIVE_HOLD_AFTER_MOTION_MS: u64 = 260;
+    const LIVE_MAX_STATIC_HOLD_MS: u64 = 900;
+    const DISCRETE_FAST_MS: u64 = 25;
+    const DISCRETE_SETTLE_MS: u64 = 260;
+
+    pub fn new() -> Self {
+        Self {
+            last_sig: None,
+            live_until_ms: 0,
+            last_motion_ms: 0,
+            last_frame_ms: 0,
+            pending_live_at_ms: None,
+            pending_settle_at_ms: None,
+            needs_settle_after_live: false,
+            prev_external_lbtn_down: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.last_sig = None;
+        self.live_until_ms = 0;
+        self.last_motion_ms = 0;
+        self.pending_live_at_ms = None;
+        self.pending_settle_at_ms = None;
+        self.needs_settle_after_live = false;
+        self.prev_external_lbtn_down = false;
+    }
+
+    pub fn is_live_motion(&self, now_ms: u64) -> bool {
+        now_ms < self.live_until_ms
+    }
+
+    pub fn notify_pixels_changed(&mut self, now_ms: u64) {
+        self.last_motion_ms = now_ms;
+        if self.live_until_ms > 0 {
+            self.live_until_ms = self.live_until_ms.max(now_ms + Self::LIVE_HOLD_AFTER_MOTION_MS);
+            self.needs_settle_after_live = true;
+        }
+    }
+
+    pub fn step(
+        &mut self,
+        now_ms: u64,
+        active: bool,
+        dragging_bar: bool,
+        sig: DesktopBackgroundSignature,
+        external_lbtn_down: bool,
+    ) -> BackdropRefreshAction {
+        if !active {
+            self.reset();
+            return BackdropRefreshAction::None;
+        }
+        if dragging_bar {
+            self.live_until_ms = 0;
+            self.pending_live_at_ms = None;
+            self.pending_settle_at_ms = None;
+            self.needs_settle_after_live = false;
+            self.prev_external_lbtn_down = false;
+            self.last_sig = Some(sig);
+            return BackdropRefreshAction::None;
+        }
+        let Some(prev) = self.last_sig.clone() else {
+            self.last_sig = Some(sig);
+            self.last_frame_ms = now_ms;
+            self.prev_external_lbtn_down = external_lbtn_down;
+            return BackdropRefreshAction::None;
+        };
+
+        let fg_switched = sig.fg_hwnd != 0 && sig.fg_hwnd != prev.fg_hwnd;
+        let behind_switched = sig.behind_hwnd != prev.behind_hwnd;
+        let rect_changed =
+            sig.fg_hwnd != 0 && sig.fg_hwnd == prev.fg_hwnd && sig.fg_rect != prev.fg_rect;
+        let title_changed = sig.fg_hwnd != 0
+            && sig.fg_hwnd == prev.fg_hwnd
+            && sig.fg_title_hash != prev.fg_title_hash;
+        let external_drag_started = !self.prev_external_lbtn_down && external_lbtn_down;
+        let external_drag_ended = self.prev_external_lbtn_down && !external_lbtn_down;
+
+        if rect_changed || external_drag_started {
+            self.last_motion_ms = now_ms;
+            self.live_until_ms = now_ms + Self::LIVE_HOLD_AFTER_MOTION_MS;
+            self.needs_settle_after_live = true;
+            self.pending_settle_at_ms = None;
+        } else if external_lbtn_down
+            && now_ms.saturating_sub(self.last_motion_ms) <= Self::LIVE_MAX_STATIC_HOLD_MS
+        {
+            self.live_until_ms = self.live_until_ms.max(now_ms + Self::LIVE_HOLD_AFTER_MOTION_MS);
+        } else if external_drag_ended && self.live_until_ms > now_ms {
+            self.live_until_ms = now_ms + 120;
+        }
+
+        if fg_switched || behind_switched || title_changed {
+            self.pending_live_at_ms = Some(match self.pending_live_at_ms {
+                Some(t) => t.min(now_ms + Self::DISCRETE_FAST_MS),
+                None => now_ms + Self::DISCRETE_FAST_MS,
+            });
+            self.pending_settle_at_ms = Some(now_ms + Self::DISCRETE_SETTLE_MS);
+        }
+
+        let merged_sig = if sig.fg_hwnd == 0 {
+            DesktopBackgroundSignature {
+                fg_hwnd: prev.fg_hwnd,
+                fg_rect: prev.fg_rect,
+                fg_title_hash: prev.fg_title_hash,
+                behind_hwnd: sig.behind_hwnd,
+            }
+        } else {
+            sig
+        };
+        self.last_sig = Some(merged_sig);
+        self.prev_external_lbtn_down = external_lbtn_down;
+
+        if now_ms < self.live_until_ms {
+            if now_ms.saturating_sub(self.last_frame_ms) >= Self::LIVE_FRAME_INTERVAL_MS {
+                self.last_frame_ms = now_ms;
+                self.pending_live_at_ms = None;
+                return BackdropRefreshAction::CaptureLive;
+            }
+            return BackdropRefreshAction::None;
+        }
+        if self.needs_settle_after_live {
+            self.needs_settle_after_live = false;
+            self.pending_live_at_ms = None;
+            self.pending_settle_at_ms = None;
+            self.last_frame_ms = now_ms;
+            return BackdropRefreshAction::CaptureSettle;
+        }
+        if let Some(due) = self.pending_live_at_ms {
+            if now_ms >= due {
+                self.pending_live_at_ms = None;
+                self.last_frame_ms = now_ms;
+                return BackdropRefreshAction::CaptureLive;
+            }
+        }
+        if let Some(due) = self.pending_settle_at_ms {
+            if now_ms >= due {
+                self.pending_settle_at_ms = None;
+                self.last_frame_ms = now_ms;
+                return BackdropRefreshAction::CaptureSettle;
+            }
+        }
+        BackdropRefreshAction::None
+    }
+}
+
+pub fn compute_roi_pixel_bounds(
+    union_dip: Option<HitRectDip>,
+    stage_w_dip: i32,
+    stage_h_dip: i32,
+    dst_w: u32,
+    dst_h: u32,
+) -> (u32, u32, u32, u32) {
+    let sw = stage_w_dip.max(1) as f64;
+    let sh = stage_h_dip.max(1) as f64;
+    let Some(u) = union_dip else {
+        return (0, 0, dst_w, dst_h);
+    };
+    let margin = 24;
+    let x0 = (((u.x - margin).max(0) as f64 / sw) * (dst_w as f64)).floor() as i64;
+    let y0 = (((u.y - margin).max(0) as f64 / sh) * (dst_h as f64)).floor() as i64;
+    let x1 = (((u.x + u.w + margin).min(stage_w_dip) as f64 / sw) * (dst_w as f64)).ceil() as i64;
+    let y1 = (((u.y + u.h + margin).min(stage_h_dip) as f64 / sh) * (dst_h as f64)).ceil() as i64;
+    let cx0 = x0.clamp(0, dst_w.saturating_sub(1) as i64) as u32;
+    let cy0 = y0.clamp(0, dst_h.saturating_sub(1) as i64) as u32;
+    let cx1 = x1.clamp((cx0 + 1) as i64, dst_w as i64) as u32;
+    let cy1 = y1.clamp((cy0 + 1) as i64, dst_h as i64) as u32;
+    (cx0, cy0, cx1, cy1)
+}
+
+pub fn push_stage_backdrop_to_webview(
+    bar_win: &WebviewWindow,
+    shot: &DesktopBackdropPayload,
+) {
+    let url_css = format!("url(\"{}\")", shot.data_url);
+    if let Ok(url_json) = serde_json::to_string(&url_css) {
+        let js = format!(
+            "(function(){{ var r = document.documentElement; if (!r || r.getAttribute('data-atp-has-backdrop') !== '1') return; r.style.setProperty('--atp-backdrop-url', {url_json}); r.style.setProperty('--atp-stage-w', '{}px'); r.style.setProperty('--atp-stage-h', '{}px'); }})();",
+            shot.stage_width_dip, shot.stage_height_dip
+        );
+        let _ = bar_win.eval(&js);
+    }
+}
+
+pub fn start_stage_backdrop_refresher(app: AppHandle) {
+    if STAGE_BACKDROP_REFRESH_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    crate::backdrop_stream::start_realtime_backdrop_stream(app);
 }
 
 static BAR_LIFECYCLE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -2220,6 +2535,7 @@ pub fn focus_bar_window_foreground(bar_win: &WebviewWindow) {
 /// dragging/resizing never drops pointer capture mid-drag.
 pub fn start_stage_hit_poller(app: AppHandle) {
     let _ = STAGE_APP_HANDLE.set(app.clone());
+    start_stage_backdrop_refresher(app.clone());
     if STAGE_POLLER_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -2376,6 +2692,23 @@ pub fn init_overlay_window(overlay_win: &WebviewWindow, exclude_from_capture: bo
 }
 
 pub fn apply_capture_affinity(hwnd: HWND, exclude: bool) {
+    let overlay_raw = OVERLAY_HWND_RAW.load(Ordering::Acquire);
+    let is_bar = overlay_raw == 0 || overlay_raw != (hwnd.0 as usize as u64);
+    if is_bar {
+        if let Ok(mut st) = BAR_AFFINITY_STATE.lock() {
+            st.user_hide = exclude;
+            let effective = resolve_effective_bar_capture_exclusion(st.user_hide, st.temp_count);
+            let affinity: WINDOW_DISPLAY_AFFINITY = if effective {
+                WDA_EXCLUDEFROMCAPTURE
+            } else {
+                WDA_NONE
+            };
+            unsafe {
+                let _ = SetWindowDisplayAffinity(hwnd, affinity);
+            }
+        }
+        return;
+    }
     unsafe {
         let affinity: WINDOW_DISPLAY_AFFINITY = if exclude {
             WDA_EXCLUDEFROMCAPTURE
@@ -3742,6 +4075,10 @@ mod tests {
     fn temporary_capture_exclusion_only_toggles_when_not_already_excluded() {
         assert!(needs_temporary_capture_exclusion(WDA_NONE.0));
         assert!(!needs_temporary_capture_exclusion(WDA_EXCLUDEFROMCAPTURE.0));
+        assert!(!resolve_effective_bar_capture_exclusion(false, 0));
+        assert!(resolve_effective_bar_capture_exclusion(true, 0));
+        assert!(resolve_effective_bar_capture_exclusion(false, 1));
+        assert!(resolve_effective_bar_capture_exclusion(true, 1));
     }
 
     #[test]
@@ -3752,5 +4089,35 @@ mod tests {
         assert!(is_native_modal_suppress_topmost());
         set_native_modal_suppress_topmost(false);
         assert!(!is_native_modal_suppress_topmost());
+    }
+
+    #[test]
+    fn stage_backdrop_refresh_tracker_streams_30fps_during_drag_and_settles_to_idle() {
+        let mut t = StageBackdropRefreshTracker::new();
+        let sig_a = DesktopBackgroundSignature { fg_hwnd: 100, fg_rect: (100, 100, 900, 700), fg_title_hash: 111, behind_hwnd: 100 };
+        assert_eq!(t.step(1000, true, false, sig_a.clone(), false), BackdropRefreshAction::None);
+        let sig_d1 = DesktopBackgroundSignature { fg_rect: (120, 100, 920, 700), ..sig_a.clone() };
+        assert_eq!(t.step(1100, true, false, sig_d1.clone(), true), BackdropRefreshAction::CaptureLive);
+        assert!(t.is_live_motion(1100));
+        assert_eq!(t.step(1116, true, false, sig_d1.clone(), true), BackdropRefreshAction::None);
+        let sig_d2 = DesktopBackgroundSignature { fg_rect: (145, 100, 945, 700), ..sig_a.clone() };
+        assert_eq!(t.step(1134, true, false, sig_d2.clone(), true), BackdropRefreshAction::CaptureLive);
+        assert_eq!(t.step(1170, true, false, sig_d2.clone(), false), BackdropRefreshAction::CaptureLive);
+        assert_eq!(t.step(1450, true, false, sig_d2.clone(), false), BackdropRefreshAction::CaptureSettle);
+        assert!(!t.is_live_motion(1450));
+        assert_eq!(t.step(1600, true, false, sig_d2, false), BackdropRefreshAction::None);
+        let sig_b = DesktopBackgroundSignature { fg_hwnd: 200, fg_rect: (0, 0, 1920, 1080), fg_title_hash: 222, behind_hwnd: 200 };
+        assert_eq!(t.step(2000, true, false, sig_b.clone(), false), BackdropRefreshAction::None);
+        assert_eq!(t.step(2030, true, false, sig_b.clone(), false), BackdropRefreshAction::CaptureLive);
+        assert_eq!(t.step(2270, true, false, sig_b, false), BackdropRefreshAction::CaptureSettle);
+    }
+
+    #[test]
+    fn compute_roi_pixel_bounds_maps_bar_union_into_downscaled_surface() {
+        let u = Some(HitRectDip { x: 640, y: 980, w: 740, h: 168 });
+        let (x0, y0, x1, y1) = compute_roi_pixel_bounds(u, 2048, 1152, 480, 270);
+        assert!(x0 > 130 && x1 < 350 && x1 > x0);
+        assert!(y0 > 210 && y1 <= 270 && y1 > y0);
+        assert_eq!(compute_roi_pixel_bounds(None, 2048, 1152, 480, 270), (0, 0, 480, 270));
     }
 }

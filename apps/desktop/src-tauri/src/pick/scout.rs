@@ -444,7 +444,7 @@ fn run_dose0_stealth_scout(
     on_refresh: &(dyn Fn(i32, i32) + Send + Sync),
 ) {
     let (root_hwnd, target_pid, _win_title, _win_class) = crate::pick::resolve_root_window_at(x, y);
-    if target_pid == 0 || (own_pid != 0 && target_pid == own_pid) {
+    if target_pid == 0 || (own_pid != 0 && target_pid == own_pid && !crate::pick::allow_self_pick()) {
         return;
     }
     let target_exe = office::fast_exe_basename_for_pid(target_pid);
@@ -479,8 +479,33 @@ fn run_dose0_stealth_scout(
         .lock()
         .map(|s| vision::sidecar_client::is_gpu_auto_wake_permitted(&s.cached_vision_cfg))
         .unwrap_or(false);
-    let scheme_b_auto_wake =
-        gpu_auto_ok && profile::should_auto_wake_omniparser(&target_exe, &cls_lower);
+    let mut uia_healthy =
+        prof.uia_policy == UiaPolicy::Preferred && is_uia_proven_healthy(&target_exe);
+    let mut scheme_b_auto_wake =
+        gpu_auto_ok && !uia_healthy && profile::should_auto_wake_omniparser(&target_exe, &cls_lower);
+    // Cold-start defense: before a stale on-disk `auto_wake_omniparser: true` flag can hijack a
+    // `UiaPolicy::Preferred` app on the first 1-2 hovers after launch, run a single fast 150ms
+    // UIA check. If UIA returns a concrete non-root control, heal the disk profile and skip wake.
+    if scheme_b_auto_wake && prof.uia_policy == UiaPolicy::Preferred {
+        if let crate::pick::uia_fast::FastUiaOutcome::Hit(info) =
+            crate::pick::uia_fast::inspect_point_cached_outcome(
+                crate::pick::uia_fast::UiaBudget::Hover,
+                root_hwnd,
+                target_pid,
+                x,
+                y,
+                false,
+            )
+        {
+            if !info.is_root_or_empty {
+                record_uia_native_hit(&target_exe);
+                record_uia_native_hit(&target_exe);
+                uia_healthy = true;
+                scheme_b_auto_wake = false;
+            }
+        }
+    }
+    let _ = uia_healthy;
 
     if prof.uia_policy == UiaPolicy::Preferred && !scheme_b_auto_wake && !is_popup {
         return;
@@ -554,6 +579,7 @@ fn run_dose0_stealth_scout(
                                 source: HitMapSource::ExternalBoxProvider,
                                 is_expandable: trig.is_some(),
                                 trigger_pt: trig,
+                                default_action: String::new(),
                             }
                         })
                         .collect();
@@ -693,6 +719,7 @@ fn spawn_dose1_wake(
                                         source: HitMapSource::ExternalBoxProvider,
                                         is_expandable: trig.is_some(),
                                         trigger_pt: trig,
+                                        default_action: String::new(),
                                     }
                                 })
                                 .collect();
@@ -755,6 +782,7 @@ fn spawn_dose1_wake(
                                         source: HitMapSource::ExternalBoxProvider,
                                         is_expandable: false,
                                         trigger_pt: None,
+                                        default_action: String::new(),
                                     }],
                                 );
                                 newly_added += 1;
@@ -764,6 +792,7 @@ fn spawn_dose1_wake(
                 }
 
                 // 3. Deep UIA sibling/descendant pass for modern UIA apps (NEVER on SolidWorks!)
+                let mut deep_uia_count = 0usize;
                 if ctrl().session_gen.load(Ordering::Acquire) == gen
                     && prof.uia_policy == UiaPolicy::Preferred
                     && !solidworks::is_solidworks_exe(&target_exe)
@@ -776,6 +805,7 @@ fn spawn_dose1_wake(
                         x,
                         y,
                     );
+                    deep_uia_count = deep_uia.len();
                     if !deep_uia.is_empty() {
                         newly_added += deep_uia.len();
                         hitmap::merge_entries_into_hitmap(
@@ -788,9 +818,15 @@ fn spawn_dose1_wake(
                 }
 
                 // 4. Scheme B strategy persistence (NO coordinates! Only `(exe, container_class)`!)
-                if omni_count >= 3
-                    && omni_count > static_count
-                    && !target_exe.is_empty()
+                // Never hijack UIA-healthy native apps (Edge/WPS/Explorer/Electron) with permanent
+                // OmniParser auto-wake just because of a transient hover miss.
+                if should_learn_scheme_b_auto_wake(
+                    prof.uia_policy,
+                    deep_uia_count,
+                    uia_native_hit_count(&target_exe),
+                    omni_count,
+                    static_count,
+                ) && !target_exe.is_empty()
                     && !cls_lower.is_empty()
                 {
                     let _ =
@@ -1034,6 +1070,7 @@ fn spawn_dose2_boost(
                                         source: HitMapSource::ExternalBoxProvider,
                                         is_expandable: false,
                                         trigger_pt: None,
+                                        default_action: String::new(),
                                     })
                                     .collect();
                                 hitmap::merge_entries_into_hitmap(
@@ -1075,5 +1112,81 @@ fn spawn_dose2_boost(
         if let Ok(mut st) = c.state.lock() {
             st.shake.revert_dose_inflight(cell);
         }
+    }
+}
+
+static UIA_HEALTHY_HITS: OnceLock<Mutex<std::collections::HashMap<String, u32>>> = OnceLock::new();
+
+/// Records a concrete native UIA foreground element hit for `exe_name` so Scout Scheme B
+/// recognizes UIA-healthy applications and self-heals any stale on-disk `auto_wake_omniparser`.
+pub fn record_uia_native_hit(exe_name: &str) {
+    let key = exe_name.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    let map = UIA_HEALTHY_HITS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let new_count = if let Ok(mut g) = map.lock() {
+        let c = g.entry(key.clone()).or_insert(0);
+        *c = c.saturating_add(1);
+        *c
+    } else {
+        0
+    };
+    if new_count == 2 {
+        if profile::clear_auto_wake_omniparser(&key) {
+            log::info!(
+                "[SCOUT-SCHEME-B] self-healed stale auto_wake_omniparser for UIA-healthy exe={}",
+                key
+            );
+        }
+    }
+}
+
+pub fn uia_native_hit_count(exe_name: &str) -> u32 {
+    let key = exe_name.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return 0;
+    }
+    UIA_HEALTHY_HITS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.get(&key).copied())
+        .unwrap_or(0)
+}
+
+pub fn is_uia_proven_healthy(exe_name: &str) -> bool {
+    uia_native_hit_count(exe_name) >= 2
+}
+
+/// Pure decision rule for whether Dose 1 should permanently learn `auto_wake_omniparser`.
+/// Blocks Scheme B hijacking when a `UiaPolicy::Preferred` app already proves healthy native UIA.
+pub fn should_learn_scheme_b_auto_wake(
+    uia_policy: UiaPolicy,
+    deep_uia_count: usize,
+    uia_healthy_hits: u32,
+    omni_count: usize,
+    static_count: usize,
+) -> bool {
+    if uia_policy == UiaPolicy::Preferred && (deep_uia_count >= 2 || uia_healthy_hits >= 2) {
+        return false;
+    }
+    omni_count >= 3 && omni_count > static_count
+}
+
+#[cfg(test)]
+mod phase2_tests {
+    use super::*;
+
+    #[test]
+    fn scheme_b_does_not_hijack_uia_healthy_native_apps() {
+        // Native UIA app with proven UIA hits or deep UIA results -> blocked!
+        assert!(!should_learn_scheme_b_auto_wake(UiaPolicy::Preferred, 5, 0, 12, 2));
+        assert!(!should_learn_scheme_b_auto_wake(UiaPolicy::Preferred, 0, 3, 12, 2));
+        // Custom/Canvas app with zero UIA hits -> allowed
+        assert!(should_learn_scheme_b_auto_wake(UiaPolicy::Preferred, 0, 0, 8, 2));
+        // UIA-forbidden app (e.g. Blender/CAD) -> allowed
+        assert!(should_learn_scheme_b_auto_wake(UiaPolicy::Forbidden, 0, 5, 8, 2));
+        // Too few omni boxes -> blocked
+        assert!(!should_learn_scheme_b_auto_wake(UiaPolicy::Forbidden, 0, 0, 2, 0));
     }
 }

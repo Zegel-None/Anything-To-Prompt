@@ -773,7 +773,9 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
         pointerX: e.clientX,
         pointerY: e.clientY,
         startWidth: widthPx,
-        startHeight: Math.round(heightPx ?? measuredH),
+        startHeight: Math.round(
+          measuredH > 0 ? Math.min(liveHeightPx, measuredH) : liveHeightPx,
+        ),
         startOffsetX: anchorOffset.x,
         startOffsetY: anchorOffset.y,
         stageW,
@@ -927,15 +929,32 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   const disableTransition =
     isDragging || isResizing !== null || edgeJustSwitched;
 
+  // Tear down the promoted GPU layer (`visibility: hidden`, `willChange: auto`) once the
+  // dismiss/retract transition finishes so Chromium DirectComposition can never leave a
+  // partial-swap ghost tile behind on cross-DPI monitor switches.
+  const [settledHidden, setSettledHidden] = useState<boolean>(() => !expanded);
+  useEffect(() => {
+    if (expanded) {
+      setSettledHidden(false);
+      return;
+    }
+    const delay = disableTransition
+      ? 16
+      : Math.max(durationMs, opacityDurationMs) + 48;
+    const timer = window.setTimeout(() => setSettledHidden(true), delay);
+    return () => window.clearTimeout(timer);
+  }, [expanded, disableTransition, durationMs, opacityDurationMs]);
+
   const windowMotionStyle: CSSProperties = {
     ...anchorStyle,
     transform: expanded ? expandedTransform : collapsedTransform,
     opacity: expanded ? 1 : 0,
+    visibility: !expanded && settledHidden ? "hidden" : "visible",
     pointerEvents: expanded ? "auto" : "none",
     transition: disableTransition
       ? "none"
       : `transform ${durationMs}ms ${easing}, opacity ${opacityDurationMs}ms ease`,
-    willChange: "transform, opacity",
+    willChange: expanded || !settledHidden ? "transform, opacity" : "auto",
   };
 
   /* ===== Collapsed Screen-Edge Hit Zone & Visual Handle Rules ===== */

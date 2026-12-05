@@ -1,5 +1,5 @@
 // Anything-to-Prompt — Click-through Selection Overlay Canvas
-// (Restrained Blue Light Trail + Apple-Blue Glow Hover + 0.5s Background Dwell Ring + Stroke)
+// (Restrained Blue Light Trail + Apple-Blue Glow Hover + 1s Background Dwell Ring + Stroke)
 (function () {
   const canvas = document.getElementById('cv');
   const ctx = canvas.getContext('2d');
@@ -8,8 +8,8 @@
   const TRAIL_TTL_MS = 95; // Short, restrained silky trail
   const MAX_TRAIL_POINTS = 12;
 
-  const BG_DWELL_MS = 500; // 0.5s stationary dwell required to unlock background/desktop
-  const BG_RING_SHOW_AFTER_MS = 75; // Filter quick cursor sweeps between foreground elements
+  const BG_DWELL_MS = 1000; // 1s stationary dwell required before showing background blue box
+  const BG_RING_SHOW_AFTER_MS = 100; // Filter quick cursor sweeps between foreground elements
   const BG_DWELL_JITTER_SQ = 100; // 10px physical tolerance for natural hand micro-tremor
 
   const state = {
@@ -521,7 +521,7 @@
       }
     }
 
-    // 2. Hover feedback: immediate for foreground elements; 0.5s dwell ring -> highlight for backgrounds/desktop
+    // 2. Hover feedback: immediate blue box for foreground elements; 1s dwell ring -> blue box for backgrounds/desktop
     if (state.liveStroke.length === 0 && !state.liveDrag && state.hover) {
       const kind = state.hover.kind || (state.hover.ok ? 'element' : 'none');
       if (kind === 'element' && state.hover.rect) {

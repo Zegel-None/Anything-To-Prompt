@@ -590,6 +590,32 @@ export interface VerticalHeightResizeInput {
  * Computes next height and anchor Y offset during vertical sidebar top/bottom edge resizing (#3):
  * - Single-sided: opposite edge remains anchored in place.
  */
+/**
+ * Clamps a persisted vertical sidebar height preference to the live monitor's usable work area,
+ * always reserving clearance for the top 3-section handle (>= 28px) and bottom resize edge above
+ * the taskbar so switching from a 100% primary monitor to a 125%/150% secondary monitor never
+ * pushes the top/bottom resize handles off-screen.
+ */
+export function computeEffectiveVerticalHeight(
+  preferredHeightPx: number,
+  stageHeight: number,
+  insets: TaskbarInsetsDip,
+  gapPx: number,
+  minH = 320,
+  maxH = 860,
+): number {
+  const topInset = Math.max(0, insets.top ?? 0);
+  const bottomInset = Math.max(0, insets.bottom ?? 0);
+  const workH = Math.max(minH, stageHeight - topInset - bottomInset);
+  const topClearance = Math.max(gapPx, 28);
+  const bottomClearance = Math.max(gapPx, 12);
+  const maxFit = Math.max(
+    minH,
+    Math.min(maxH, Math.floor(workH - topClearance - bottomClearance - 8)),
+  );
+  return Math.round(Math.max(minH, Math.min(maxFit, preferredHeightPx)));
+}
+
 export function computeVerticalHeightResize(input: VerticalHeightResizeInput): {
   height: number;
   offsetY: number;
@@ -597,7 +623,12 @@ export function computeVerticalHeightResize(input: VerticalHeightResizeInput): {
   const { edge, side, dy, startH, startOffsetY, minH, maxH, workH, gapPx } =
     input;
   const rawDelta = side === "bottom" ? dy : -dy;
-  const hardMax = Math.max(minH, Math.min(maxH, workH - 2 * gapPx - 20));
+  const topClearance = Math.max(gapPx, 28);
+  const bottomClearance = Math.max(gapPx, 12);
+  const hardMax = Math.max(
+    minH,
+    Math.min(maxH, Math.floor(workH - topClearance - bottomClearance - 8)),
+  );
   const nextH = Math.round(
     Math.max(minH, Math.min(hardMax, startH + rawDelta)),
   );
@@ -605,9 +636,11 @@ export function computeVerticalHeightResize(input: VerticalHeightResizeInput): {
   if (edge === "top" || edge === "bottom") {
     return { height: nextH, offsetY: 0 };
   }
-  const nextOffsetY = Math.round(
+  const maxOffY = Math.max(0, Math.floor((workH - nextH) / 2 - Math.max(gapPx, 12)));
+  const rawOffsetY = Math.round(
     startOffsetY + (side === "bottom" ? appliedDelta / 2 : -appliedDelta / 2),
   );
+  const nextOffsetY = Math.max(-maxOffY, Math.min(maxOffY, rawOffsetY));
   return { height: nextH, offsetY: nextOffsetY };
 }
 

@@ -731,3 +731,9 @@ export async function getMonitorMetrics(): Promise<MonitorMetricsDip | null> {
 export async function captureDesktopBackdrop(): Promise<DesktopBackdropDto | null> {
   return invokeTauri<DesktopBackdropDto>("bar_capture_desktop_backdrop");
 }
+
+export async function setBackdropStreamActive(active: boolean): Promise<void> {
+  await invokeTauri<DesktopBackdropDto | null>("bar_capture_desktop_backdrop", {
+    active,
+  });
+}

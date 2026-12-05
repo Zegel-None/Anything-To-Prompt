@@ -345,3 +345,168 @@ export function computeVolumetricLightScale(
     scaleY: (safeH * 2.6) / 900,
   };
 }
+
+export const BACKDROP_FRAME_HEADER_BYTES = 36;
+export const BACKDROP_FRAME_VERSION = 1;
+
+export interface BackdropFrameHeader {
+  version: number;
+  flags: number;
+  isDxgi: boolean;
+  seq: number;
+  roiXDip: number;
+  roiYDip: number;
+  roiWDip: number;
+  roiHDip: number;
+  pixelW: number;
+  pixelH: number;
+}
+
+export interface BackdropFramePacket {
+  header: BackdropFrameHeader;
+  rgba: Uint8ClampedArray;
+}
+
+export interface CanvasSliceBlitRect {
+  sx: number;
+  sy: number;
+  sw: number;
+  sh: number;
+  dx: number;
+  dy: number;
+  dw: number;
+  dh: number;
+}
+
+/**
+ * Parses an ATPB v1 binary backdrop frame (36-byte LE header + tightly packed RGBA8888).
+ * Returns a zero-copy Uint8ClampedArray view over the underlying ArrayBuffer.
+ */
+export function parseBackdropFramePacket(
+  buffer: ArrayBuffer,
+): BackdropFramePacket | null {
+  if (buffer.byteLength < BACKDROP_FRAME_HEADER_BYTES) return null;
+  const bytes = new Uint8Array(buffer, 0, 4);
+  if (
+    bytes[0] !== 0x41 ||
+    bytes[1] !== 0x54 ||
+    bytes[2] !== 0x50 ||
+    bytes[3] !== 0x42
+  ) {
+    return null;
+  }
+  const dv = new DataView(buffer);
+  const version = dv.getUint16(4, true);
+  if (version !== BACKDROP_FRAME_VERSION) return null;
+  const flags = dv.getUint16(6, true);
+  const seqLo = dv.getUint32(8, true);
+  const seqHi = dv.getUint32(12, true);
+  const seq = seqHi * 4294967296 + seqLo;
+  const roiXDip = dv.getInt32(16, true);
+  const roiYDip = dv.getInt32(20, true);
+  const roiWDip = dv.getInt32(24, true);
+  const roiHDip = dv.getInt32(28, true);
+  const pixelW = dv.getUint16(32, true);
+  const pixelH = dv.getUint16(34, true);
+  if (roiWDip <= 0 || roiHDip <= 0 || pixelW <= 0 || pixelH <= 0) return null;
+  const rgbaLen = pixelW * pixelH * 4;
+  if (buffer.byteLength < BACKDROP_FRAME_HEADER_BYTES + rgbaLen) return null;
+  return {
+    header: {
+      version,
+      flags,
+      isDxgi: (flags & 1) !== 0,
+      seq,
+      roiXDip,
+      roiYDip,
+      roiWDip,
+      roiHDip,
+      pixelW,
+      pixelH,
+    },
+    rgba: new Uint8ClampedArray(buffer, BACKDROP_FRAME_HEADER_BYTES, rgbaLen),
+  };
+}
+
+/**
+ * Maps a glass element viewport rect (DIP) onto the ROI-cropped shared backdrop canvas
+ * and clamps out-of-bounds edges cleanly to prevent Canvas IndexSizeError.
+ */
+export function computeCanvasSliceSourceRect(
+  elemRect: { left: number; top: number; width: number; height: number },
+  header: Pick<
+    BackdropFrameHeader,
+    'roiXDip' | 'roiYDip' | 'roiWDip' | 'roiHDip' | 'pixelW' | 'pixelH'
+  >,
+  dstW: number,
+  dstH: number,
+): CanvasSliceBlitRect | null {
+  if (
+    elemRect.width <= 0 ||
+    elemRect.height <= 0 ||
+    header.roiWDip <= 0 ||
+    header.roiHDip <= 0 ||
+    header.pixelW <= 0 ||
+    header.pixelH <= 0 ||
+    dstW <= 0 ||
+    dstH <= 0
+  ) {
+    return null;
+  }
+  const ix0 = Math.max(elemRect.left, header.roiXDip);
+  const iy0 = Math.max(elemRect.top, header.roiYDip);
+  const ix1 = Math.min(elemRect.left + elemRect.width, header.roiXDip + header.roiWDip);
+  const iy1 = Math.min(elemRect.top + elemRect.height, header.roiYDip + header.roiHDip);
+  if (ix1 <= ix0 || iy1 <= iy0) return null;
+
+  const sx = Math.max(0, Math.min(header.pixelW - 1, ((ix0 - header.roiXDip) / header.roiWDip) * header.pixelW));
+  const sy = Math.max(0, Math.min(header.pixelH - 1, ((iy0 - header.roiYDip) / header.roiHDip) * header.pixelH));
+  const sw = Math.max(1e-3, Math.min(header.pixelW - sx, ((ix1 - ix0) / header.roiWDip) * header.pixelW));
+  const sh = Math.max(1e-3, Math.min(header.pixelH - sy, ((iy1 - iy0) / header.roiHDip) * header.pixelH));
+  const dx = ((ix0 - elemRect.left) / elemRect.width) * dstW;
+  const dy = ((iy0 - elemRect.top) / elemRect.height) * dstH;
+  const dw = ((ix1 - ix0) / elemRect.width) * dstW;
+  const dh = ((iy1 - iy0) / elemRect.height) * dstH;
+  return { sx, sy, sw, sh, dx, dy, dw, dh };
+}
+
+/**
+ * Single-concurrency latest-frame backpressure coordinator: never queues stale frames.
+ */
+export class BackdropStreamBackpressure {
+  private inFlight = false;
+  private pendingSeq = 0;
+  private renderedSeq = 0;
+
+  onPing(seq: number): number | null {
+    if (!Number.isFinite(seq) || seq <= this.renderedSeq) return null;
+    if (this.inFlight) {
+      if (seq > this.pendingSeq) this.pendingSeq = seq;
+      return null;
+    }
+    this.inFlight = true;
+    this.pendingSeq = 0;
+    return seq;
+  }
+
+  onFetchComplete(fetchedSeq: number, applied: boolean): number | null {
+    if (applied && fetchedSeq > this.renderedSeq) {
+      this.renderedSeq = fetchedSeq;
+    }
+    this.inFlight = false;
+    if (this.pendingSeq > this.renderedSeq) {
+      const next = this.pendingSeq;
+      this.pendingSeq = 0;
+      this.inFlight = true;
+      return next;
+    }
+    this.pendingSeq = 0;
+    return null;
+  }
+
+  reset(): void {
+    this.inFlight = false;
+    this.pendingSeq = 0;
+    this.renderedSeq = 0;
+  }
+}

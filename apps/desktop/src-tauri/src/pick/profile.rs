@@ -135,6 +135,8 @@ pub fn enforce_hard_invariants(profile: &mut AppUiProfile) {
             GroundingLayer::StaticVisualHitMap,
         ];
     }
+    profile.ignore_background =
+        crate::pick::should_ignore_background_for_app(&profile.exe_name, "");
 }
 
 pub fn default_unknown_profile(exe_name: &str) -> AppUiProfile {
@@ -695,6 +697,30 @@ pub fn record_auto_wake_omniparser(
             auto_wake_omniparser: true,
         },
     )
+}
+
+/// Self-heals stale on-disk Scheme B `auto_wake_omniparser = true` flags when a `UiaPolicy::Preferred`
+/// application proves healthy native UIA hits, preventing OmniParser from hijacking native apps on restart.
+pub fn clear_auto_wake_omniparser(exe_name: &str) -> bool {
+    let key = normalize_exe_key(exe_name);
+    if key.is_empty() {
+        return false;
+    }
+    let mut prof = get_effective_profile(&key);
+    if prof.uia_policy != UiaPolicy::Preferred {
+        return false;
+    }
+    let mut changed = false;
+    for r in &mut prof.learned_regions {
+        if r.auto_wake_omniparser {
+            r.auto_wake_omniparser = false;
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = save_learned_profile(prof);
+    }
+    changed
 }
 
 #[cfg(test)]

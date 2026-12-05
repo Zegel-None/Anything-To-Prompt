@@ -14,6 +14,7 @@ use crate::pick::adapters::solidworks;
 use crate::pick::hitmap::{self, HitMapSource};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -31,10 +32,12 @@ pub struct EnrichedBoxInfo {
 
 type EnrichCacheKey = (isize, i32, i32, i32, i32);
 
+const ENRICH_CACHE_TTL: Duration = Duration::from_secs(12);
+
 #[derive(Default)]
 struct EnrichCache {
-    /// `(hwnd_raw, x/4, y/4, w/4, h/4) -> (label, description)`
-    entries: HashMap<EnrichCacheKey, (String, String)>,
+    /// `(hwnd_raw, x.div_euclid(4), y.div_euclid(4), w/4, h/4) -> (label, description, stored_at)`
+    entries: HashMap<EnrichCacheKey, (String, String, Instant)>,
 }
 
 static ENRICH_CACHE: OnceLock<Mutex<EnrichCache>> = OnceLock::new();
@@ -50,7 +53,22 @@ pub fn clear_session_cache() {
 }
 
 fn rect_cache_key(hwnd_raw: isize, r: ScreenRect) -> EnrichCacheKey {
-    (hwnd_raw, r.x / 4, r.y / 4, r.w / 4, r.h / 4)
+    (
+        hwnd_raw,
+        r.x.div_euclid(4),
+        r.y.div_euclid(4),
+        r.w.div_euclid(4),
+        r.h.div_euclid(4),
+    )
+}
+
+/// Pure guard ensuring synchronous Tap OCR only runs on compact control-sized boxes
+/// (preventing slow half-screen OCR stalls and garbage labels on giant unnamed containers).
+pub fn is_ocr_eligible_control_rect(rect: ScreenRect) -> bool {
+    if !(10..=480).contains(&rect.w) || !(10..=160).contains(&rect.h) {
+        return false;
+    }
+    (rect.w as i64) * (rect.h as i64) <= 60_000
 }
 
 fn is_internal_detector_tag(s: &str) -> bool {
@@ -184,15 +202,17 @@ pub fn enrich_box_semantics(
     let cx = rect.x + rect.w / 2;
     let cy = rect.y + rect.h / 2;
 
-    // 0. Check session enrichment cache first (<0.01ms)
+    // 0. Check session enrichment cache first (<0.01ms, expires after 12s to avoid stale labels after scroll/tab switch)
     if let Ok(g) = cache().lock() {
-        if let Some((clbl, cdesc)) = g.entries.get(&ck) {
-            if out.label.is_empty() && !clbl.is_empty() {
-                out.label = clbl.clone();
-                out.source_note = "cache";
-            }
-            if out.description.is_empty() && !cdesc.is_empty() {
-                out.description = cdesc.clone();
+        if let Some((clbl, cdesc, stored_at)) = g.entries.get(&ck) {
+            if stored_at.elapsed() <= ENRICH_CACHE_TTL {
+                if out.label.is_empty() && !clbl.is_empty() {
+                    out.label = clbl.clone();
+                    out.source_note = "cache";
+                }
+                if out.description.is_empty() && !cdesc.is_empty() {
+                    out.description = cdesc.clone();
+                }
             }
         }
     }
@@ -242,8 +262,8 @@ pub fn enrich_box_semantics(
         }
     }
 
-    // 3. Built-in Windows OcrEngine (~10ms, 0 VRAM) when label is still empty and clean capture is available
-    if allow_ocr && out.label.is_empty() {
+    // 3. Built-in Windows OcrEngine (~10ms, 0 VRAM) when label is still empty, box is control-sized, and clean capture is available
+    if allow_ocr && out.label.is_empty() && is_ocr_eligible_control_rect(rect) {
         if let Some(raw) = clean_cap {
             if let Some(ocr_lbl) = solidworks::ocr_crop_from_raw_capture(raw, rect, (cx, cy), true) {
                 if !ocr_lbl.trim().is_empty() {
@@ -268,11 +288,58 @@ pub fn enrich_box_semantics(
                 g.entries.clear();
             }
             g.entries
-                .insert(ck, (out.label.clone(), out.description.clone()));
+                .insert(ck, (out.label.clone(), out.description.clone(), Instant::now()));
         }
     }
 
     out
+}
+
+/// Pure deterministic cascade for resolving a Tap pick's final label without ever emitting
+/// a stuck async placeholder (`"按钮 · 识别中…"`).
+/// Pure deterministic cascade returning `Some(label)` when any real semantic label
+/// (`existing_name` > `text_snippet` > `enriched_label`) is found, or `None` when empty.
+pub fn resolve_tap_label_non_empty(
+    existing_name: &str,
+    text_snippet: &str,
+    enriched_label: &str,
+) -> Option<String> {
+    let n = existing_name.trim();
+    if !n.is_empty() {
+        return Some(n.to_string());
+    }
+    if let Some(first_line) = text_snippet
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+    {
+        let compact: String = first_line.chars().take(32).collect();
+        if !compact.is_empty() {
+            return Some(compact);
+        }
+    }
+    let en = enriched_label.trim();
+    if !en.is_empty() {
+        return Some(en.to_string());
+    }
+    None
+}
+
+pub fn resolve_tap_label_cascade(
+    existing_name: &str,
+    text_snippet: &str,
+    enriched_label: &str,
+    fallback_role: &str,
+) -> String {
+    if let Some(found) = resolve_tap_label_non_empty(existing_name, text_snippet, enriched_label) {
+        return found;
+    }
+    let role = fallback_role.trim();
+    if !role.is_empty() {
+        role.to_string()
+    } else {
+        "图标按钮".to_string()
+    }
 }
 
 #[cfg(test)]
@@ -312,5 +379,43 @@ mod tests {
         assert_eq!(res.label, "拉伸凸台/基体");
         assert!(res.description.is_empty());
         assert_eq!(res.role, "Button");
+    }
+
+    #[test]
+    fn tap_label_cascade_prefers_name_then_snippet_then_ocr_never_placeholder() {
+        assert_eq!(
+            resolve_tap_label_cascade("导出", "ignored", "ocr", "Button"),
+            "导出"
+        );
+        assert_eq!(
+            resolve_tap_label_cascade("", "  合并居中\n更多说明", "ocr", "Group"),
+            "合并居中"
+        );
+        assert_eq!(
+            resolve_tap_label_cascade("", "", "自动换行", "Group"),
+            "自动换行"
+        );
+        assert_eq!(
+            resolve_tap_label_cascade("", "", "", "图标按钮"),
+            "图标按钮"
+        );
+    }
+
+    #[test]
+    fn ocr_size_guard_blocks_giant_containers_and_allows_controls() {
+        assert!(is_ocr_eligible_control_rect(ScreenRect { x: 10, y: 10, w: 68, h: 32 }));
+        assert!(is_ocr_eligible_control_rect(ScreenRect { x: 10, y: 10, w: 320, h: 120 }));
+        assert!(!is_ocr_eligible_control_rect(ScreenRect { x: 0, y: 0, w: 1200, h: 700 }));
+        assert!(!is_ocr_eligible_control_rect(ScreenRect { x: 0, y: 0, w: 480, h: 160 })); // area 76800 > 60000
+        assert!(!is_ocr_eligible_control_rect(ScreenRect { x: 0, y: 0, w: 6, h: 20 }));
+    }
+
+    #[test]
+    fn rect_cache_key_avoids_negative_zero_collision_and_non_empty_cascade_avoids_sentinel() {
+        let k_neg = rect_cache_key(1, ScreenRect { x: -3, y: 0, w: 24, h: 24 });
+        let k_pos = rect_cache_key(1, ScreenRect { x: 3, y: 0, w: 24, h: 24 });
+        assert_ne!(k_neg, k_pos);
+        assert_eq!(resolve_tap_label_non_empty("", "", ""), None);
+        assert_eq!(resolve_tap_label_non_empty("", "合并居中", "ocr"), Some("合并居中".to_string()));
     }
 }

@@ -568,6 +568,7 @@ pub fn sample_deep_uia_around_point(
                 source: HitMapSource::MsaaSnapshot,
                 is_expandable,
                 trigger_pt,
+                default_action: info.legacy_default_action,
             }
         })
         .collect();
@@ -640,6 +641,7 @@ fn collect_uia_nearby_siblings(
                         ancestors: Vec::new(),
                         is_root_or_empty: false,
                         affordance: None,
+                        ..Default::default()
                     };
                     if r.w <= 1280
                         && r.h <= 320
@@ -1012,6 +1014,7 @@ mod tests {
             source: HitMapSource::MsaaSnapshot,
             is_expandable: false,
             trigger_pt: None,
+            default_action: String::new(),
         };
         let items = vec![
             mk_txt(100, 100, 180, 22, "校验与部署"),

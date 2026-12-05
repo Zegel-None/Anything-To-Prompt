@@ -43,6 +43,7 @@ import { LiquidGlassSvgDefs } from "./components/LiquidGlassSvgDefs";
 import {
   cancelHarnessTurn,
   captureDesktopBackdrop,
+  setBackdropStreamActive,
   disposeHarnessSession,
   focusBarWindow,
   fromBackendHarness,
@@ -76,6 +77,7 @@ import {
   HIT_RECT_SYNC_DELAYS_MS,
   clampAnchorOffsetToViewport,
   collectActiveHitRectsFromSpecs,
+  computeEffectiveVerticalHeight,
   enforceEdgeRule,
   matchSessionModelAndEffort,
   normalizeTaskbarInsets,
@@ -243,6 +245,13 @@ export function DesktopBarApp() {
   const [taskbarInsets, setTaskbarInsets] = useState<TaskbarInsetsDip>(
     DEFAULT_TASKBAR_INSETS,
   );
+  const [stageViewport, setStageViewport] = useState<{ w: number; h: number }>(
+    () => ({
+      w: typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : 1920,
+      h: typeof window !== "undefined" && window.innerHeight > 0 ? window.innerHeight : 1080,
+    }),
+  );
+  const [stageFlushTick, setStageFlushTick] = useState<number>(0);
   const [workspaceModalOpen, setWorkspaceModalOpen] = useState<boolean>(false);
   const [workspaceModalHint, setWorkspaceModalHint] = useState<string>("");
   const [workspacePathInput, setWorkspacePathInput] = useState<string>("");
@@ -499,6 +508,17 @@ export function DesktopBarApp() {
     reportHitRectsNow();
   }, [expanded, pinned, reportHitRectsNow, tauriMode]);
 
+  // Track live viewport resize so vertical height clamping reacts immediately on DPI/monitor switch
+  useEffect(() => {
+    const onResize = () => {
+      if (window.innerWidth > 0 && window.innerHeight > 0) {
+        setStageViewport({ w: window.innerWidth, h: window.innerHeight });
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
   // Query real Windows monitor / taskbar metrics on mount
   useEffect(() => {
     if (!tauriMode) return;
@@ -508,6 +528,9 @@ export function DesktopBarApp() {
       setTaskbarInsets(
         normalizeTaskbarInsets(m, DEFAULT_MOTION_PARAMS.taskbarHeightPx),
       );
+      if (typeof m.widthDip === "number" && typeof m.heightDip === "number" && m.widthDip > 0 && m.heightDip > 0) {
+        setStageViewport({ w: m.widthDip, h: m.heightDip });
+      }
     });
     return () => {
       alive = false;
@@ -1104,7 +1127,7 @@ export function DesktopBarApp() {
           }
         case "stage-resynced": {
           // Rust just moved/resized the stage window (or taskbar changed) and cleared `STAGE_HIT_RECTS`.
-          // Update per-edge taskbar insets, clamp offset to the new monitor, and force hit-rect push!
+          // Update per-edge taskbar insets, live viewport, clamp vertical height + offset, and flush compositor!
           const m = rawPayload as Partial<MonitorMetricsDip> | undefined;
           const nextInsets = normalizeTaskbarInsets(
             m,
@@ -1112,18 +1135,29 @@ export function DesktopBarApp() {
           );
           setTaskbarInsets(nextInsets);
           setBackdropRefreshTick((n) => n + 1);
+          setStageFlushTick((n) => n + 1);
           if (
             m &&
             typeof m.widthDip === "number" &&
             typeof m.heightDip === "number"
           ) {
+            if (m.widthDip > 0 && m.heightDip > 0) {
+              setStageViewport({ w: m.widthDip, h: m.heightDip });
+            }
             const winW =
               orientationRef.current === "horizontal"
                 ? horizontalWidthRef.current
                 : verticalWidthRef.current;
             const winH =
               orientationRef.current === "vertical"
-                ? verticalHeightRef.current
+                ? computeEffectiveVerticalHeight(
+                    verticalHeightRef.current,
+                    m.heightDip,
+                    nextInsets,
+                    DEFAULT_MOTION_PARAMS.edgeGapPx,
+                    DEFAULT_MOTION_PARAMS.minVerticalHeightPx,
+                    DEFAULT_MOTION_PARAMS.maxVerticalHeightPx,
+                  )
                 : 92;
             setAnchorOffset((prev) =>
               clampAnchorOffsetToViewport(
@@ -1348,7 +1382,10 @@ export function DesktopBarApp() {
         leaveFallbackTimerRef.current = undefined;
       }
       setLockedOpen(true);
-      if (performance.now() - lastBackdropCaptureAtRef.current >= 400) {
+      if (
+        document.documentElement.getAttribute("data-atp-backdrop-stream") !== "1" &&
+        performance.now() - lastBackdropCaptureAtRef.current >= 400
+      ) {
         setBackdropRefreshTick((n) => n + 1);
       }
     }
@@ -1474,21 +1511,29 @@ export function DesktopBarApp() {
   useEffect(() => {
     const root = document.documentElement;
     if (!tauriMode || !expanded || scheme !== "liquid") {
+      root.removeAttribute("data-atp-backdrop-wanted");
       root.removeAttribute("data-atp-has-backdrop");
+      root.removeAttribute("data-atp-backdrop-stream");
       root.style.removeProperty("--atp-backdrop-url");
       root.style.removeProperty("--atp-stage-w");
       root.style.removeProperty("--atp-stage-h");
+      if (tauriMode) {
+        void setBackdropStreamActive(false).catch(() => {});
+      }
       return;
     }
     let cancelled = false;
+    root.setAttribute("data-atp-backdrop-wanted", "1");
     lastBackdropCaptureAtRef.current = performance.now();
-    void captureDesktopBackdrop().then((shot) => {
-      if (cancelled || !shot?.dataUrl) return;
-      root.style.setProperty("--atp-backdrop-url", `url("${shot.dataUrl}")`);
-      root.style.setProperty("--atp-stage-w", `${shot.stageWidthDip}px`);
-      root.style.setProperty("--atp-stage-h", `${shot.stageHeightDip}px`);
-      root.setAttribute("data-atp-has-backdrop", "1");
-    });
+    void captureDesktopBackdrop()
+      .then((shot) => {
+        if (cancelled || !shot?.dataUrl) return;
+        root.style.setProperty("--atp-backdrop-url", `url("${shot.dataUrl}")`);
+        root.style.setProperty("--atp-stage-w", `${shot.stageWidthDip}px`);
+        root.style.setProperty("--atp-stage-h", `${shot.stageHeightDip}px`);
+        root.setAttribute("data-atp-has-backdrop", "1");
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -2086,6 +2131,7 @@ export function DesktopBarApp() {
             collapseBar("stage-outside-click");
           }
         }}
+        data-stage-flush={stageFlushTick % 2}
         className="relative h-screen w-screen overflow-hidden bg-transparent select-none"
       >
         <LiquidGlassSvgDefs />
@@ -2098,7 +2144,14 @@ export function DesktopBarApp() {
           interactionLocked={interacting}
           unreadCount={unreadCount}
           widthPx={activeWidthPx}
-          heightPx={verticalHeight}
+          heightPx={computeEffectiveVerticalHeight(
+            verticalHeight,
+            stageViewport.h,
+            taskbarInsets,
+            DEFAULT_MOTION_PARAMS.edgeGapPx,
+            DEFAULT_MOTION_PARAMS.minVerticalHeightPx,
+            DEFAULT_MOTION_PARAMS.maxVerticalHeightPx,
+          )}
           anchorOffset={anchorOffset}
           harness={selection.harness}
           scheme={scheme}
@@ -2215,7 +2268,14 @@ export function DesktopBarApp() {
                 collapseBar("dismiss-button", { unpin: true });
               }}
               onInteractChange={setInteracting}
-              verticalHeightPx={verticalHeight}
+              verticalHeightPx={computeEffectiveVerticalHeight(
+                verticalHeight,
+                stageViewport.h,
+                taskbarInsets,
+                DEFAULT_MOTION_PARAMS.edgeGapPx,
+                DEFAULT_MOTION_PARAMS.minVerticalHeightPx,
+                DEFAULT_MOTION_PARAMS.maxVerticalHeightPx,
+              )}
             />
           )}
         </DockMotionShell>
