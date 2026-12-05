@@ -268,7 +268,6 @@ pub fn collect_live_dsh_launch_candidates(preferred_url: Option<&str>) -> Vec<(u
     if let Some(raw) = preferred_url.map(str::trim).filter(|s| !s.is_empty()) {
         push_if_reachable(raw, 180);
     }
-    drop(push_if_reachable);
     if out.is_empty() && dsh::is_port_listening(cfg.preferred_port, 200) {
         out.push((
             cfg.preferred_port,
@@ -878,7 +877,7 @@ pub(crate) fn parse_dsh_catalog_from_session_list_with_workspaces(
 
     let mut groups: Vec<ExternalWorkspaceGroup> = groups_map.into_values().collect();
     for g in &mut groups {
-        g.convs.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        g.convs.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
     }
     groups.sort_by(|a, b| {
         let a_ts = a.convs.first().map(|c| c.updated_at).unwrap_or(0);

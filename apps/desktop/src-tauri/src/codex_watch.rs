@@ -16,7 +16,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -42,9 +42,49 @@ pub enum CodexChange {
     WriterLocks,
 }
 
-static CHANGE_TX: OnceLock<Sender<CodexChange>> = OnceLock::new();
+const WATCH_BUF_BYTES: usize = 16 * 1024;
+const WATCH_BUF_WORDS: usize = WATCH_BUF_BYTES / std::mem::size_of::<u32>();
+const WATCH_EVENT_QUEUE_CAP: usize = 256;
+
+static CHANGE_TX: OnceLock<SyncSender<CodexChange>> = OnceLock::new();
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
+static FLUSH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static FLUSH_RERUN_NEEDED: AtomicBool = AtomicBool::new(false);
+
+fn missing_dir_retry_delay(attempt: u32) -> Duration {
+    match attempt {
+        0 => Duration::from_secs(5),
+        1 => Duration::from_secs(10),
+        _ => Duration::from_secs(20),
+    }
+}
+
+fn schedule_pending_codex_flush() {
+    // Dekker store-load ordering (SeqCst): mark rerun BEFORE checking in-flight, and worker
+    // clears in-flight BEFORE re-checking rerun so a trailing flush can never be dropped.
+    FLUSH_RERUN_NEEDED.store(true, Ordering::SeqCst);
+    if FLUSH_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("atp-codex-flush".into())
+        .spawn(|| loop {
+            while FLUSH_RERUN_NEEDED.swap(false, Ordering::SeqCst) {
+                crate::flush_pending_codex_settings();
+            }
+            FLUSH_IN_FLIGHT.store(false, Ordering::SeqCst);
+            if FLUSH_RERUN_NEEDED.load(Ordering::SeqCst)
+                && !FLUSH_IN_FLIGHT.swap(true, Ordering::SeqCst)
+            {
+                continue;
+            }
+            break;
+        });
+    if spawned.is_err() {
+        FLUSH_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
 
 /// Starts the watchers once. Safe to call repeatedly.
 pub fn start_codex_state_watcher(app: tauri::AppHandle) {
@@ -56,7 +96,7 @@ pub fn start_codex_state_watcher(app: tauri::AppHandle) {
         log::info!("[CODEX-WATCH] codex home not found; watcher disabled");
         return;
     };
-    let (tx, rx) = channel::<CodexChange>();
+    let (tx, rx) = sync_channel::<CodexChange>(WATCH_EVENT_QUEUE_CAP);
     if CHANGE_TX.set(tx.clone()).is_err() {
         return;
     }
@@ -69,11 +109,13 @@ pub fn start_codex_state_watcher(app: tauri::AppHandle) {
     let lock_dir = codex_dir.join("thread-writer-locks");
     if lock_dir.is_dir() {
         log::info!("[CODEX-WATCH] lock dir watched: {}", lock_dir.display());
-        spawn_dir_watcher(lock_dir, tx.clone(), DirKind::Locks);
     } else {
-        // The directory is created on first use; watch it once it exists rather than spinning.
-        log::info!("[CODEX-WATCH] thread-writer-locks missing yet; lock events inactive");
+        log::info!(
+            "[CODEX-WATCH] waiting for thread-writer-locks at {}",
+            lock_dir.display()
+        );
     }
+    spawn_dir_watcher(lock_dir, tx, DirKind::Locks);
 
     std::thread::spawn(move || {
         // Debounce: a single turn touches the WAL dozens of times. Coalesce bursts into one event
@@ -121,7 +163,7 @@ fn emit_change(change: CodexChange) {
         }
     }
     if change == CodexChange::WriterLocks {
-        crate::flush_pending_codex_settings();
+        schedule_pending_codex_flush();
     }
 }
 
@@ -134,21 +176,26 @@ enum DirKind {
     Locks,
 }
 
-fn spawn_dir_watcher(dir: PathBuf, tx: Sender<CodexChange>, kind: DirKind) {
+fn spawn_dir_watcher(dir: PathBuf, tx: SyncSender<CodexChange>, kind: DirKind) {
     std::thread::spawn(move || {
-        let mut buf = vec![0u8; 16 * 1024];
+        // DWORD-aligned buffer as required by Win32 ReadDirectoryChangesW.
+        let mut buf = vec![0u32; WATCH_BUF_WORDS];
+        let mut missing_attempts = 0u32;
         loop {
             let Some(handle) = open_dir_handle(&dir) else {
-                std::thread::sleep(Duration::from_secs(30));
+                let delay = missing_dir_retry_delay(missing_attempts);
+                missing_attempts = missing_attempts.saturating_add(1);
+                std::thread::sleep(delay);
                 continue;
             };
+            missing_attempts = 0;
             loop {
                 let mut returned = 0u32;
                 let ok = unsafe {
                     ReadDirectoryChangesW(
                         handle,
                         buf.as_mut_ptr() as *mut _,
-                        buf.len() as u32,
+                        WATCH_BUF_BYTES as u32,
                         false,
                         FILE_NOTIFY_CHANGE_FILE_NAME
                             | FILE_NOTIFY_CHANGE_LAST_WRITE
@@ -166,8 +213,12 @@ fn spawn_dir_watcher(dir: PathBuf, tx: Sender<CodexChange>, kind: DirKind) {
                     );
                     break;
                 }
-                for change in classify_notifications(&buf[..returned as usize], &kind) {
-                    let _ = tx.send(change);
+                let valid_bytes = (returned as usize).min(WATCH_BUF_BYTES);
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(buf.as_ptr() as *const u8, valid_bytes)
+                };
+                for change in classify_notifications(bytes, &kind) {
+                    let _ = tx.try_send(change);
                 }
             }
             unsafe {
@@ -179,6 +230,9 @@ fn spawn_dir_watcher(dir: PathBuf, tx: Sender<CodexChange>, kind: DirKind) {
 }
 
 fn open_dir_handle(dir: &Path) -> Option<HANDLE> {
+    if !dir.is_dir() {
+        return None;
+    }
     let wide: Vec<u16> = OsString::from(dir.as_os_str())
         .encode_wide()
         .chain(std::iter::once(0))
@@ -237,12 +291,20 @@ fn classify_notifications(buf: &[u8], kind: &DirKind) -> Vec<CodexChange> {
             buf[offset + 11],
         ]) as usize;
         let name_start = offset + 12;
-        let name_end = (name_start + name_len).min(buf.len());
+        let entry_limit = if next >= 12 {
+            offset.saturating_add(next).min(buf.len())
+        } else {
+            buf.len()
+        };
+        let name_end = name_start.saturating_add(name_len).min(entry_limit);
         if name_end > name_start {
-            let units: Vec<u16> = buf[name_start..name_end]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
+            let even_end = name_start + ((name_end - name_start) & !1);
+            let mut units = Vec::with_capacity((even_end - name_start) / 2);
+            let mut i = name_start;
+            while i + 1 < even_end {
+                units.push(u16::from_le_bytes([buf[i], buf[i + 1]]));
+                i += 2;
+            }
             let name = String::from_utf16_lossy(&units);
             if matches!(
                 action,
@@ -264,19 +326,124 @@ fn classify_notifications(buf: &[u8], kind: &DirKind) -> Vec<CodexChange> {
                             if !out.contains(&CodexChange::Settings) {
                                 out.push(CodexChange::Settings);
                             }
-                        } else if name.starts_with(".codex-global-state.json") {
-                            if !out.contains(&CodexChange::Catalog) {
-                                out.push(CodexChange::Catalog);
-                            }
+                        } else if name.starts_with(".codex-global-state.json")
+                            && !out.contains(&CodexChange::Catalog)
+                        {
+                            out.push(CodexChange::Catalog);
                         }
                     }
                 }
             }
         }
-        if next == 0 {
+        if next == 0 || next < 12 || !next.is_multiple_of(4) {
             break;
         }
-        offset += next;
+        let Some(next_offset) = offset.checked_add(next) else {
+            break;
+        };
+        if next_offset >= buf.len() {
+            break;
+        }
+        offset = next_offset;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_notify_chain(records: &[(u32, &str)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for (idx, &(action, file_name)) in records.iter().enumerate() {
+            let units: Vec<u16> = file_name.encode_utf16().collect();
+            let name_len = (units.len() * 2) as u32;
+            let raw_len = 12 + units.len() * 2;
+            let padded_len = (raw_len + 3) & !3;
+            let next_off = if idx + 1 < records.len() {
+                padded_len as u32
+            } else {
+                0u32
+            };
+            buf.extend_from_slice(&next_off.to_le_bytes());
+            buf.extend_from_slice(&action.to_le_bytes());
+            buf.extend_from_slice(&name_len.to_le_bytes());
+            for u in units {
+                buf.extend_from_slice(&u.to_le_bytes());
+            }
+            buf.resize(buf.len() + (padded_len - raw_len), 0);
+        }
+        buf
+    }
+
+    #[test]
+    fn classifies_codex_root_settings_and_catalog_and_ignores_unrelated() {
+        let chain = encode_notify_chain(&[
+            (FILE_ACTION_MODIFIED.0, "state_5.sqlite-wal"),
+            (FILE_ACTION_MODIFIED.0, "state_5.sqlite"),
+            (FILE_ACTION_MODIFIED.0, ".codex-global-state.json"),
+            (FILE_ACTION_ADDED.0, "debug.log"),
+        ]);
+        assert_eq!(
+            classify_notifications(&chain, &DirKind::Root),
+            vec![CodexChange::Settings, CodexChange::Catalog]
+        );
+
+        let unrelated = encode_notify_chain(&[(FILE_ACTION_ADDED.0, "tmp.txt")]);
+        assert!(classify_notifications(&unrelated, &DirKind::Root).is_empty());
+
+        let unknown_action = encode_notify_chain(&[(999, "state_5.sqlite")]);
+        assert!(classify_notifications(&unknown_action, &DirKind::Root).is_empty());
+    }
+
+    #[test]
+    fn classifies_codex_writer_locks_and_handles_empty_or_short_buffers() {
+        let locks = encode_notify_chain(&[
+            (FILE_ACTION_ADDED.0, "thread-a.lock"),
+            (FILE_ACTION_REMOVED.0, "thread-b.lock"),
+            (FILE_ACTION_MODIFIED.0, "notes.txt"),
+        ]);
+        assert_eq!(
+            classify_notifications(&locks, &DirKind::Locks),
+            vec![CodexChange::WriterLocks]
+        );
+
+        let non_lock = encode_notify_chain(&[(FILE_ACTION_MODIFIED.0, "notes.txt")]);
+        assert!(classify_notifications(&non_lock, &DirKind::Locks).is_empty());
+
+        assert!(classify_notifications(&[], &DirKind::Root).is_empty());
+        assert!(classify_notifications(&[0u8; 8], &DirKind::Root).is_empty());
+    }
+
+    #[test]
+    fn rs06_rs12_aligned_buffer_malformed_notify_and_retry_backoff_guards() {
+        let aligned = vec![0u32; WATCH_BUF_WORDS];
+        assert_eq!(aligned.len() * std::mem::size_of::<u32>(), WATCH_BUF_BYTES);
+        assert!((aligned.as_ptr() as usize).is_multiple_of(4));
+
+        // Malformed NextEntryOffset (<12, unaligned, or u32::MAX) and overflowing FileNameLength
+        for (bad_next, bad_name_len, expected) in [
+            (4u32, 28u32, vec![CodexChange::Settings]),
+            (14u32, 28u32, Vec::new()),
+            (u32::MAX, u32::MAX, vec![CodexChange::Settings]),
+            (0u32, u32::MAX, vec![CodexChange::Settings]),
+        ] {
+            let mut malformed = Vec::new();
+            malformed.extend_from_slice(&bad_next.to_le_bytes());
+            malformed.extend_from_slice(&FILE_ACTION_MODIFIED.0.to_le_bytes());
+            malformed.extend_from_slice(&bad_name_len.to_le_bytes());
+            for u in "state_5.sqlite".encode_utf16() {
+                malformed.extend_from_slice(&u.to_le_bytes());
+            }
+            let res = classify_notifications(&malformed, &DirKind::Root);
+            assert_eq!(res, expected);
+        }
+
+        // Progressive lazy-retry backoff for missing thread-writer-locks directory
+        assert_eq!(missing_dir_retry_delay(0), Duration::from_secs(5));
+        assert_eq!(missing_dir_retry_delay(1), Duration::from_secs(10));
+        assert_eq!(missing_dir_retry_delay(2), Duration::from_secs(20));
+        assert_eq!(missing_dir_retry_delay(99), Duration::from_secs(20));
+        assert!(open_dir_handle(Path::new(r"Z:\nonexistent-codex-watch-dir-999")).is_none());
+    }
 }

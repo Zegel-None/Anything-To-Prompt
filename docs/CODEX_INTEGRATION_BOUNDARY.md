@@ -103,9 +103,9 @@ Error: Connection for host ID local not found
 
 ---
 
-## 五、尚未解决的具体缺陷
+## 五、历史缺陷闭环状态
 
-见 [`BUG_REPORT_v0.12.9_codex_workspace_phantom.md`](BUG_REPORT_v0.12.9_codex_workspace_phantom.md)：ATP 读取工作区时用了 JSON 镜像，导致 Codex 中已删除的工作区仍然显示。修法是改读 `state_5.sqlite` 的 `projects` 表（纯读取，无风险）。
+原「幽灵工作区」缺陷（[`archive/bug-reports/BUG_REPORT_v0.12.9_codex_workspace_phantom.md`](archive/bug-reports/BUG_REPORT_v0.12.9_codex_workspace_phantom.md)）：ATP 早期读取工作区时使用 `.codex-global-state.json` 镜像导致 Codex 已删除工作区残留显示。**该缺陷已在 `v0.12.9` 经 `ADR-005` 修复**（`apps/desktop/src-tauri/src/harness/catalog.rs::load_codex_sqlite_projects` 改为纯只读查询 `state_5.sqlite` 的 `projects` 表，并隐藏 Codex 的「+ 添加工作区」入口）。
 
 ---
 

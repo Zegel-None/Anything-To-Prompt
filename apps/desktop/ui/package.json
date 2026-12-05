@@ -1,16 +1,16 @@
 {
   "name": "@anything-to-prompt/ui",
-  "version": "0.12.10",
+  "version": "0.13.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "build:single": "SINGLE_FILE=1 vite build"
+    "build:single": "node ../../../scripts/build-ui-bundle.mjs build-single"
   },
   "dependencies": {
-    "@assistant-ui/react": "latest",
-    "@assistant-ui/react-markdown": "latest",
+    "@assistant-ui/react": "^0.15.38",
+    "@assistant-ui/react-markdown": "^0.14.26",
     "@fontsource/ibm-plex-mono": "^5.3.0",
     "@fontsource/ibm-plex-sans": "^5.3.0",
     "@fontsource/jetbrains-mono": "^5.3.0",
@@ -29,6 +29,7 @@
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^4.4.1",
     "tailwindcss": "^4.1.4",
+    "tsx": "^4.23.15",
     "typescript": "^5.8.3",
     "vite": "^6.3.5",
     "vite-plugin-singlefile": "^2.2.0"

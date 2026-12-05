@@ -27,10 +27,11 @@ import type {
   SchemeId,
   ThemePolarity,
 } from "../commandMatrix";
-import type {
-  BarOrientation,
-  DockEdge,
-  DockMotionParams,
+import {
+  computeCollapsedHandleVisuals,
+  type BarOrientation,
+  type DockEdge,
+  type DockMotionParams,
 } from "../motionConfig";
 import {
   DRAG_MOVED_ENOUGH_PX,
@@ -102,8 +103,8 @@ interface DockMotionShellProps {
 
 /**
  * Production-grade Dock, Motion, QQ-Style Free-Position Drag & Width-Resize controller shell.
- * - Left / Right edges: 100% hidden when idle (invisible screen-edge hotzone only); subtle wallet-card peek strip only when unreadCount > 0.
- * - Top / Bottom edges: keeps full generous handle size (120px + 24px hit zone) with low-profile, low-attention translucent fill.
+ * - All four docked edges: always show an ultra-slim 2px low-profile hairline when idle for easy visual
+ *   location, paired with a generous invisible hover/click hit zone (22px top/bottom, 18px left/right).
  * - QQ-style seamless dragging: drag from top grip OR any empty bar rim; peel off docked edges live mid-drag with 0px jump;
  *   snap onto any allowed edge at the exact drop position without flashing, teleporting, or auto-hiding.
  * - Legacy state-machine parity: summoned / clicked / docked-after-drag windows stay open (lockedOpen) until outside-click or Single-Ctrl;
@@ -966,7 +967,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
       left: `calc(50% + ${centerShiftX + offX}px)`,
       transform: "translateX(-50%)",
       width: `${motion.handleLengthPx + 52}px`,
-      height: "24px",
+      height: "22px",
     };
   } else if (edge === "bottom") {
     handleHitStyle = {
@@ -974,7 +975,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
       left: `calc(50% + ${centerShiftX + offX}px)`,
       transform: "translateX(-50%)",
       width: `${motion.handleLengthPx + 52}px`,
-      height: "24px",
+      height: "22px",
     };
   } else if (edge === "left") {
     handleHitStyle = {
@@ -994,58 +995,48 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     };
   }
 
-  // Dual-contrast optical pill so the collapsed handle remains clearly visible against BOTH
-  // bright white windows AND dark desktop wallpapers regardless of ATP's internal theme polarity.
-  const tbThickness = handleHovered
-    ? motion.handleHoverThicknessPx
-    : motion.handleThicknessPx;
-  const tbLength = handleHovered
-    ? motion.handleLengthPx + 14
-    : motion.handleLengthPx;
+  const collapsedHandleTransition =
+    "width 180ms cubic-bezier(0.2, 0.8, 0.2, 1), height 180ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 180ms ease, box-shadow 180ms ease, opacity 180ms ease";
 
-  const dualContrastFill = handleHovered
-    ? isLight
-      ? "rgba(30, 41, 59, 0.68)"
-      : "rgba(241, 245, 249, 0.78)"
-    : isLight
-      ? "rgba(30, 41, 59, 0.44)"
-      : "rgba(226, 232, 240, 0.54)";
+  const collapsedVisuals =
+    edge !== "floating"
+      ? computeCollapsedHandleVisuals({
+          edge,
+          isLight,
+          hovered: handleHovered,
+          unreadCount,
+          accentColor: tokens.accentColor,
+          motion,
+        })
+      : null;
 
-  const dualContrastShadow = handleHovered
-    ? "0 2px 8px rgba(15, 23, 42, 0.36), 0 0 0 1px rgba(15, 23, 42, 0.28), inset 0 0 0 1px rgba(255, 255, 255, 0.65)"
-    : "0 1px 4px rgba(15, 23, 42, 0.28), 0 0 0 1px rgba(15, 23, 42, 0.22), inset 0 0 0 1px rgba(255, 255, 255, 0.52)";
+  const topBottomPillStyle: CSSProperties = collapsedVisuals
+    ? {
+        width: `${collapsedVisuals.widthPx}px`,
+        height: `${collapsedVisuals.heightPx}px`,
+        backgroundColor: collapsedVisuals.backgroundColor,
+        boxShadow: collapsedVisuals.boxShadow,
+        opacity: collapsedVisuals.opacity,
+        transition: collapsedHandleTransition,
+      }
+    : {};
 
-  const topBottomPillStyle: CSSProperties = {
-    width: `${tbLength}px`,
-    height: `${tbThickness}px`,
-    backgroundColor: unreadCount > 0 ? tokens.accentColor : dualContrastFill,
-    boxShadow:
-      unreadCount > 0
-        ? `0 0 12px 1px ${tokens.accentColor}66, inset 0 0 0 1px rgba(255,255,255,0.45)`
-        : dualContrastShadow,
-    opacity: unreadCount > 0 ? 0.92 : handleHovered ? 0.96 : 0.88,
-    transition:
-      "width 180ms cubic-bezier(0.2, 0.8, 0.2, 1), height 180ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 180ms ease, box-shadow 180ms ease, opacity 180ms ease",
-  };
-
-  const sideTabStyle: CSSProperties = {
-    width: unreadCount > 0 ? "7px" : handleHovered ? "6px" : "4px",
-    height: unreadCount > 0 ? "92px" : handleHovered ? "84px" : "64px",
-    backgroundColor: unreadCount > 0 ? tokens.accentColor : dualContrastFill,
-    boxShadow:
-      unreadCount > 0
-        ? `0 0 12px 1px ${tokens.accentColor}77, inset 0 0 0 1px rgba(255,255,255,0.45)`
-        : dualContrastShadow,
-    opacity: unreadCount > 0 ? 0.92 : handleHovered ? 0.95 : 0.82,
-    transition:
-      "width 180ms cubic-bezier(0.2, 0.8, 0.2, 1), height 180ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 180ms ease, box-shadow 180ms ease, opacity 180ms ease",
-  };
+  const sideTabStyle: CSSProperties = collapsedVisuals
+    ? {
+        width: `${collapsedVisuals.widthPx}px`,
+        height: `${collapsedVisuals.heightPx}px`,
+        backgroundColor: collapsedVisuals.backgroundColor,
+        boxShadow: collapsedVisuals.boxShadow,
+        opacity: collapsedVisuals.opacity,
+        transition: collapsedHandleTransition,
+      }
+    : {};
 
   const handleAlignCls =
     edge === "top"
-      ? "items-start justify-center pt-1.5"
+      ? "items-start justify-center pt-1"
       : edge === "bottom"
-        ? "items-end justify-center pb-1.5"
+        ? "items-end justify-center pb-1"
         : edge === "left"
           ? "items-center justify-start"
           : "items-center justify-end";
@@ -1079,13 +1070,13 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
           tabIndex={expanded ? -1 : 0}
           aria-label={
             isSideEdge
-              ? `${edge === "left" ? "左侧" : "右侧"}柔和唤出把手`
-              : `${edge === "top" ? "顶部" : "底部"}柔和唤出把手`
+              ? `${edge === "left" ? "左侧" : "右侧"}细线唤出把手`
+              : `${edge === "top" ? "顶部" : "底部"}细线唤出把手`
           }
           title={
             isSideEdge
-              ? `贴${edge === "left" ? "左" : "右"}停靠把手（悬停或点击即滑出${unreadCount > 0 ? ` · ${unreadCount} 条未读` : ""}）`
-              : `悬停 ${motion.hoverExpandDelayMs}ms 或点击展开（低存在感双对比度把手）`
+              ? `贴${edge === "left" ? "左" : "右"}停靠细线（悬停或点击即滑出${unreadCount > 0 ? ` · ${unreadCount} 条未读` : ""}）`
+              : `悬停 ${motion.hoverExpandDelayMs}ms 或点击展开（低存在感贴边细线）`
           }
           onMouseEnter={handleEdgeEnter}
           onMouseLeave={handleEdgeLeave}
@@ -1107,12 +1098,12 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
           }}
           className={`group/edge absolute z-30 flex cursor-pointer ${handleAlignCls}`}
         >
-          {/* Top / Bottom: Generous-sized dual-contrast translucent handle */}
+          {/* Top / Bottom: Ultra-slim 2px low-profile hairline with generous invisible hit zone */}
           {isHorizontalEdge && (
             <div className="relative flex items-center justify-center">
               <div
                 style={topBottomPillStyle}
-                className={`rounded-full backdrop-blur-sm ${
+                className={`rounded-full ${
                   unreadCount > 0 ? "animate-pulse" : ""
                 }`}
               />
@@ -1127,16 +1118,16 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
             </div>
           )}
 
-          {/* Left / Right: Refined dual-contrast edge handle tab (glows & pulses with dot on unread) */}
+          {/* Left / Right: Ultra-slim 2px low-profile hairline (soft accent pulse on unread) */}
           {isSideEdge && (
             <div
               style={sideTabStyle}
-              className={`flex items-center justify-center backdrop-blur-sm ${
+              className={`flex items-center justify-center ${
                 unreadCount > 0 ? "animate-pulse" : ""
               } ${edge === "left" ? "rounded-r-full" : "rounded-l-full"}`}
             >
               {unreadCount > 0 && (
-                <span className="size-1.5 rounded-full bg-white" />
+                <span className="size-[2.5px] rounded-full bg-white/85" />
               )}
             </div>
           )}

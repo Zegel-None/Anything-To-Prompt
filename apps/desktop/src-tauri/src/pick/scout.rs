@@ -5,29 +5,23 @@
 //!   Background Stealth Scout silently pre-warms `Win32 Native` + `MSAA` + `0ms StaticVisual`
 //!   around the cursor into `HITMAP_CACHE`. Screen stays completely clean — only the single box
 //!   under the cursor lights up.
-//!   (Exception — **Scheme B**: if `AppUiProfile` learned `auto_wake_omniparser` for this
-//!    `(exe, container_class)` AND GPU auto-wake is permitted by `VisionConfig`, the Stealth Scout
-//!    automatically pre-warms `OmniParser v2` silently in the background!)
 //! - **Dose 1 (Shake-to-Wake · >= 2 reversals within 650ms)**:
-//!   Emits a subtle amber cursor pulse, wakes `OmniParser v2` + `Hover-Diff` + Deep UIA on the
-//!   owning container / `768x384` overlapping grid tile using overlay-free `PrintWindow` (with
-//!   all-black-frame fallback), merges additively into `HITMAP_CACHE`, records Scheme B strategy
-//!   preference when OmniParser beats static segmentation, and immediately refreshes hover!
+//!   Emits a subtle amber cursor pulse, wakes `Hover-Diff` + Deep UIA (and any registered
+//!   `ExternalBoxProvider`) on the owning container / `768x384` overlapping grid tile using
+//!   overlay-free `PrintWindow` (with all-black-frame fallback), merges additively into
+//!   `HITMAP_CACHE`, and immediately refreshes hover!
 //! - **Dose 2 (Continued Shake after Dose 1 Result Landed)**:
-//!   Emits a violet-cyan boost pulse and dispatches smartly:
-//!   1. Expandable `▾`/`▸` menu trigger nearby -> safe multi-level drawer crawl (depth <= 4)
-//!   2. Natural photo / landscape region -> full-scene SAM 2.1 organic semantic matting
-//!   3. Stubborn custom UI (when `rebrush_vlm_audit` is enabled) -> additive VLM arbitration!
+//!   Emits a violet-cyan boost pulse and expands nearby `▾`/`▸` menu triggers via safe multi-level
+//!   drawer crawl (depth <= 4).
 
 use crate::captures::{
     capture_hwnd_via_print_window, capture_screen_rect_rgba, RawScreenCapture, ScreenRect,
 };
-use crate::config::{AppConfig, SegmentationBackend, VisionConfig, VlmBackend};
-use crate::pick::adapters::{office, solidworks};
+use crate::pick::adapters::{office, ppt_com, solidworks};
 use crate::pick::hitmap::{self, ContainerLayoutKind, HitMapEntry, HitMapSource};
 use crate::pick::profile::{self, UiaPolicy};
 use crate::pick::rebrush::{DoseCellKey, DoseEscalation, ShakeDoseDetector};
-use crate::pick::{brush_scan, enricher, hover_diff, self_heal, vision, win32_controls};
+use crate::pick::{brush_scan, enricher, hover_diff, self_heal, win32_controls};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -44,7 +38,6 @@ type ScoutJob = (AppHandle, u64, i32, i32, u32, Arc<dyn Fn(i32, i32) + Send + Sy
 struct ScoutState {
     active: bool,
     fallback_snapshot: Option<Arc<RawScreenCapture>>,
-    cached_vision_cfg: VisionConfig,
     scouted_tiles: HashSet<(isize, i32, i32)>,
     dose1_tiles: HashSet<(isize, i32, i32)>,
     shake: ShakeDoseDetector,
@@ -274,11 +267,9 @@ pub fn on_session_start(x: i32, y: i32) {
     brush_scan::reset_abort_flag();
     enricher::clear_session_cache();
     let snap = capture_monitor_snapshot_at(x, y);
-    let vision_cfg = AppConfig::load_or_create().vision;
     if let Ok(mut st) = c.state.lock() {
         st.active = true;
         st.fallback_snapshot = snap;
-        st.cached_vision_cfg = vision_cfg;
         st.scouted_tiles.clear();
         st.dose1_tiles.clear();
         st.shake.clear();
@@ -294,6 +285,8 @@ pub fn on_scroll_invalidate(app: &AppHandle) {
     enricher::clear_session_cache();
     hover_diff::on_selection_session_end();
     brush_scan::clear_revealed_cutouts(app);
+    ppt_com::invalidate_ppt_cache_all();
+    office::invalidate_ppt_hover_cache();
 
     let last_pt = if let Ok(mut st) = ctrl().state.lock() {
         st.scouted_tiles.clear();
@@ -474,15 +467,11 @@ fn run_dose0_stealth_scout(
         return;
     }
 
-    let gpu_auto_ok = ctrl()
-        .state
-        .lock()
-        .map(|s| vision::sidecar_client::is_gpu_auto_wake_permitted(&s.cached_vision_cfg))
-        .unwrap_or(false);
-    let mut uia_healthy =
+    let uia_healthy =
         prof.uia_policy == UiaPolicy::Preferred && is_uia_proven_healthy(&target_exe);
-    let mut scheme_b_auto_wake =
-        gpu_auto_ok && !uia_healthy && profile::should_auto_wake_omniparser(&target_exe, &cls_lower);
+    let mut scheme_b_auto_wake = hitmap::active_visual_box_provider_name().is_some()
+        && !uia_healthy
+        && profile::should_auto_wake_omniparser(&target_exe, &cls_lower);
     // Cold-start defense: before a stale on-disk `auto_wake_omniparser: true` flag can hijack a
     // `UiaPolicy::Preferred` app on the first 1-2 hovers after launch, run a single fast 150ms
     // UIA check. If UIA returns a concrete non-root control, heal the disk profile and skip wake.
@@ -500,12 +489,10 @@ fn run_dose0_stealth_scout(
             if !info.is_root_or_empty {
                 record_uia_native_hit(&target_exe);
                 record_uia_native_hit(&target_exe);
-                uia_healthy = true;
                 scheme_b_auto_wake = false;
             }
         }
     }
-    let _ = uia_healthy;
 
     if prof.uia_policy == UiaPolicy::Preferred && !scheme_b_auto_wake && !is_popup {
         return;
@@ -875,10 +862,8 @@ fn spawn_dose1_wake(
     }
 }
 
-/// Dose 2: User kept shaking AFTER Dose 1 results landed -> escalate to heavy specialists:
-/// 1. Nearby expandable `▾`/`▸` menu trigger -> safe multi-level drawer crawl
-/// 2. Natural photograph / landscape -> full-scene SAM 2.1 organic semantic matting
-/// 3. Stubborn custom UI (when `rebrush_vlm_audit` is enabled) -> VLM additive arbitration
+/// Dose 2: User kept shaking AFTER Dose 1 results landed -> expand nearby `▾`/`▸` menu trigger
+/// via safe multi-level drawer crawl.
 fn spawn_dose2_boost(
     app: &AppHandle,
     gen: u64,
@@ -888,8 +873,8 @@ fn spawn_dose2_boost(
     own_pid: u32,
     on_refresh: Arc<dyn Fn(i32, i32) + Send + Sync>,
 ) {
-    // SolidWorks 3D Viewport / FeatureTree are served by native COM probes — NEVER run SAM 2.1,
-    // drawer crawl, or VLM visual arbitration over them!
+    // SolidWorks 3D Viewport / FeatureTree are served by native COM probes — NEVER run
+    // drawer crawl over them!
     if let Some(sw_hit) = solidworks::detect_solidworks_at(x, y) {
         if matches!(
             solidworks::classify_solidworks_region_at(sw_hit.root_hwnd, x, y),
@@ -928,169 +913,45 @@ fn spawn_dose2_boost(
                 crate::pick::resolve_root_window_at(x, y);
             if target_pid != 0 && (own_pid == 0 || target_pid != own_pid) {
                 let target_exe = office::fast_exe_basename_for_pid(target_pid);
-                let win_rect = crate::pick::get_window_screen_rect_pub(root_hwnd);
-                let (child_hwnd, _child_class, child_rect) =
+                let (child_hwnd, _child_class, _child_rect) =
                     crate::pick::resolve_child_hwnd_at(root_hwnd, x, y);
                 let hwnd_raw = child_hwnd.0 as isize;
 
                 // Branch 2A: Expandable `▾`/`▸` trigger nearby -> safe multi-level drawer crawl!
-                let expandable_hit = hitmap::lookup_cached_any_source(hwnd_raw, x, y)
-                    .filter(|e| e.is_expandable && e.trigger_pt.is_some());
-                if let Some(exp) = expandable_hit {
-                    if let Some(tpt) = exp.trigger_pt {
-                        self_heal::emit_status_hint(
-                            &app_c,
-                            "续加剂量：正在展开多级子菜单…",
-                            Some(tpt),
-                            "working",
-                            2400,
-                        );
-                        brush_scan::expand_single_trigger_safe(
-                            &app_c,
-                            &target_exe,
-                            target_pid,
-                            tpt,
-                            exp.rect,
-                        );
-                        if ctrl().session_gen.load(Ordering::Acquire) == gen {
-                            if let Ok(mut st) = ctrl().state.lock() {
-                                st.shake.mark_dose2_complete(cell, Instant::now());
-                            }
-                            if let Some((cx, cy)) =
-                                ctrl().state.lock().ok().and_then(|s| s.last_cursor)
-                            {
-                                on_refresh(cx, cy);
-                            }
-                        }
-                        return;
-                    }
-                }
-
-                // Branch 2B: Natural photograph / landscape -> full-scene SAM 2.1 organic semantic matting!
-                let cfg = AppConfig::load_or_create().vision;
-                let photo_probe = ScreenRect {
-                    x: (x - 480).max(win_rect.x),
-                    y: (y - 320).max(win_rect.y),
-                    w: 960.min(win_rect.w.max(360)),
-                    h: 640.min(win_rect.h.max(280)),
-                };
-                let fallback = current_fallback_snapshot();
-                if cfg.auto_photo_matting
-                    && (cfg.segmentation_backend != SegmentationBackend::Disabled
-                        || cfg.vlm_backend != VlmBackend::Disabled)
-                {
-                    if let Some((crop, ox, oy)) = capture_clean_region_no_overlay(
-                        root_hwnd,
-                        photo_probe,
-                        fallback.as_deref(),
-                    ) {
-                        if vision::is_natural_photo_region(&crop) {
+                // Guarded by the explicit experimental Dose 2 opt-in (default false; #11 follow-up)
+                // so default read-only mode never flashes the status hint or invokes synthetic clicks.
+                if should_run_dose2_menu_expand_hint(
+                    brush_scan::is_experimental_dose2_auto_click_enabled(),
+                ) {
+                    let expandable_hit = hitmap::lookup_cached_any_source(hwnd_raw, x, y)
+                        .filter(|e| e.is_expandable && e.trigger_pt.is_some());
+                    if let Some(exp) = expandable_hit {
+                        if let Some(tpt) = exp.trigger_pt {
                             self_heal::emit_status_hint(
                                 &app_c,
-                                "续加剂量：正在对照片区域语义抠图…",
-                                Some((x, y)),
+                                "续加剂量：正在展开多级子菜单…",
+                                Some(tpt),
                                 "working",
-                                4500,
+                                2400,
                             );
-                            let local_pt = [
-                                (x - ox).clamp(0, crop.width() as i32 - 1),
-                                (y - oy).clamp(0, crop.height() as i32 - 1),
-                            ];
-                            let seg_res =
-                                vision::segment_natural_photo(&cfg, &crop, ox, oy, &[local_pt]);
-                            if ctrl().session_gen.load(Ordering::Acquire) != gen {
-                                return;
-                            }
-                            match seg_res {
-                                Ok(out) if !out.items.is_empty() => {
-                                    let cnt = out.items.len();
-                                    brush_scan::publish_photo_cutouts(&app_c, out.items);
-                                    let msg = format!(
-                                        "照片语义抠图完成：浮出 {cnt} 个轮廓（{}，{}ms）",
-                                        out.backend_used, out.latency_ms
-                                    );
-                                    self_heal::emit_status_hint(
-                                        &app_c,
-                                        &msg,
-                                        Some((x, y)),
-                                        "done",
-                                        2800,
-                                    );
+                            brush_scan::expand_single_trigger_safe(
+                                &app_c,
+                                &target_exe,
+                                target_pid,
+                                tpt,
+                                exp.rect,
+                            );
+                            if ctrl().session_gen.load(Ordering::Acquire) == gen {
+                                if let Ok(mut st) = ctrl().state.lock() {
+                                    st.shake.mark_dose2_complete(cell, Instant::now());
                                 }
-                                _ => {
-                                    self_heal::emit_status_hint(
-                                        &app_c,
-                                        "照片区未检出独立轮廓",
-                                        Some((x, y)),
-                                        "info",
-                                        1800,
-                                    );
+                                if let Some((cx, cy)) =
+                                    ctrl().state.lock().ok().and_then(|s| s.last_cursor)
+                                {
+                                    on_refresh(cx, cy);
                                 }
-                            }
-                            if let Ok(mut st) = ctrl().state.lock() {
-                                st.shake.mark_dose2_complete(cell, Instant::now());
                             }
                             return;
-                        }
-                    }
-                }
-
-                // Branch 2C: Stubborn custom UI -> VLM Additive Visual Arbitration (strictly gated on `rebrush_vlm_audit`!)
-                if cfg.rebrush_vlm_audit && cfg.vlm_backend != VlmBackend::Disabled {
-                    let vlm_crop = ScreenRect {
-                        x: (x - 240).max(win_rect.x),
-                        y: (y - 160).max(win_rect.y),
-                        w: 480.min(win_rect.w.max(180)),
-                        h: 320.min(win_rect.h.max(140)),
-                    };
-                    if let Some((crop, ox, oy)) =
-                        capture_clean_region_no_overlay(root_hwnd, vlm_crop, fallback.as_deref())
-                    {
-                        self_heal::emit_status_hint(
-                            &app_c,
-                            "续加剂量：正在调用 VLM 视觉仲裁…",
-                            Some((x, y)),
-                            "working",
-                            3500,
-                        );
-                        if let Ok(audit) = vision::audit_ui_region(&cfg, &crop, ox, oy, &[]) {
-                            if ctrl().session_gen.load(Ordering::Acquire) != gen {
-                                return;
-                            }
-                            if !audit.corrected_items.is_empty() {
-                                let cnt = audit.corrected_items.len();
-                                let entries: Vec<HitMapEntry> = audit
-                                    .corrected_items
-                                    .into_iter()
-                                    .map(|it| HitMapEntry {
-                                        rect: it.rect,
-                                        label: it.label,
-                                        description: String::new(),
-                                        role: it.role,
-                                        source: HitMapSource::ExternalBoxProvider,
-                                        is_expandable: false,
-                                        trigger_pt: None,
-                                        default_action: String::new(),
-                                    })
-                                    .collect();
-                                hitmap::merge_entries_into_hitmap(
-                                    hwnd_raw,
-                                    child_rect,
-                                    HitMapSource::ExternalBoxProvider,
-                                    entries,
-                                );
-                                let msg = format!(
-                                    "VLM 仲裁补齐 {cnt} 处（{}，{}ms）",
-                                    audit.backend_used, audit.latency_ms
-                                );
-                                self_heal::emit_status_hint(
-                                    &app_c,
-                                    &msg,
-                                    Some((x, y)),
-                                    "done",
-                                    2400,
-                                );
-                            }
                         }
                     }
                 }
@@ -1132,13 +993,11 @@ pub fn record_uia_native_hit(exe_name: &str) {
     } else {
         0
     };
-    if new_count == 2 {
-        if profile::clear_auto_wake_omniparser(&key) {
-            log::info!(
-                "[SCOUT-SCHEME-B] self-healed stale auto_wake_omniparser for UIA-healthy exe={}",
-                key
-            );
-        }
+    if new_count == 2 && profile::clear_auto_wake_omniparser(&key) {
+        log::info!(
+            "[SCOUT-SCHEME-B] self-healed stale auto_wake_omniparser for UIA-healthy exe={}",
+            key
+        );
     }
 }
 
@@ -1156,6 +1015,12 @@ pub fn uia_native_hit_count(exe_name: &str) -> u32 {
 
 pub fn is_uia_proven_healthy(exe_name: &str) -> bool {
     uia_native_hit_count(exe_name) >= 2
+}
+
+/// Pure guard deciding whether Dose 2 may emit the menu-expansion status hint and invoke
+/// the experimental synthetic auto-click crawler (disabled by default).
+pub const fn should_run_dose2_menu_expand_hint(experimental_dose2_enabled: bool) -> bool {
+    brush_scan::should_run_dose2_auto_click(experimental_dose2_enabled)
 }
 
 /// Pure decision rule for whether Dose 1 should permanently learn `auto_wake_omniparser`.
@@ -1188,5 +1053,15 @@ mod phase2_tests {
         assert!(should_learn_scheme_b_auto_wake(UiaPolicy::Forbidden, 0, 5, 8, 2));
         // Too few omni boxes -> blocked
         assert!(!should_learn_scheme_b_auto_wake(UiaPolicy::Forbidden, 0, 0, 2, 0));
+    }
+
+    #[test]
+    fn dose2_menu_expand_hint_is_blocked_by_default_experimental_gate() {
+        assert!(!should_run_dose2_menu_expand_hint(
+            brush_scan::DEFAULT_EXPERIMENTAL_DOSE2_AUTO_CLICK
+        ));
+        assert!(!should_run_dose2_menu_expand_hint(false));
+        assert!(should_run_dose2_menu_expand_hint(true));
+        assert!(!brush_scan::is_experimental_dose2_auto_click_enabled());
     }
 }

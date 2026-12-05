@@ -115,8 +115,8 @@ pub fn extract_hover_reactive_rect(
     }
 
     // Build 2x2 downsampled change grid for ultra-fast (<0.3ms) connected-component analysis
-    let gw = (rw + 1) / 2;
-    let gh = (rh + 1) / 2;
+    let gw = rw.div_ceil(2);
+    let gh = rh.div_ceil(2);
     let mut grid = vec![0u8; gw * gh];
     let mut total_changed_cells = 0usize;
 

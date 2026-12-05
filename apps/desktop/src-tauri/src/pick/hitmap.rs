@@ -2,13 +2,24 @@ use crate::captures::{capture_screen_rect_rgba, ScreenRect};
 use crate::pick::probe;
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 
-const HITMAP_TTL: Duration = Duration::from_secs(20);
+/// Short 4s TTL for Hit-Map entries (shortened from 20s) to prevent stale ghost boxes after
+/// window content changes or tab switches; visual caches also re-validate pixel fingerprints.
+pub const HITMAP_TTL: Duration = Duration::from_secs(4);
 const HITMAP_MAX_CONTAINERS: usize = 48;
+/// Fast-hit window (ms) during which cached visual Hit-Maps serve without re-sampling live
+/// screen pixels; between this window and `HITMAP_TTL`, a lightweight pixel fingerprint check
+/// immediately evicts stale tab-switch ghost boxes.
+pub const VISUAL_FINGERPRINT_FRESH_MS: u64 = 400;
+/// Hard wall-clock timeout for isolated STA MSAA snapshots (never blocks `dsb-uia-hover` MTA).
+pub const MSAA_STA_TIMEOUT: Duration = Duration::from_millis(200);
+const MSAA_MAX_CONCURRENT_WORKERS: usize = 2;
+const MSAA_SLOW_COOLDOWN: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,34 +84,33 @@ pub struct HitMapEntry {
 pub struct ContainerHitMap {
     pub container_hwnd: isize,
     pub container_rect: ScreenRect,
+    pub fingerprint_rect: ScreenRect,
     pub visual_hash: u64,
     pub entries: Vec<HitMapEntry>,
     pub built_at: Instant,
+    pub validated_at: Instant,
     pub source: HitMapSource,
 }
 
-/// Extension point for an optional, user-downloaded local UI box detector (e.g., ONNX/OmniParser).
-pub trait VisualBoxProvider: Send + Sync {
-    fn name(&self) -> &'static str;
-    fn detect_boxes(&self, image: &RgbaImage, origin_x: i32, origin_y: i32) -> Vec<ScreenRect>;
-}
-
-type BoxProviderSlot = Mutex<Option<Arc<dyn VisualBoxProvider>>>;
 type HitMapCacheKey = (isize, HitMapSource);
 
-static VISUAL_BOX_PROVIDER: OnceLock<BoxProviderSlot> = OnceLock::new();
 static HITMAP_CACHE: OnceLock<Mutex<HashMap<HitMapCacheKey, ContainerHitMap>>> = OnceLock::new();
 
 fn cache_lock() -> &'static Mutex<HashMap<HitMapCacheKey, ContainerHitMap>> {
     HITMAP_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn register_visual_box_provider(provider: Option<Arc<dyn VisualBoxProvider>>) {
-    let slot = VISUAL_BOX_PROVIDER.get_or_init(|| Mutex::new(None));
-    if let Ok(mut g) = slot.lock() {
-        *g = provider;
-    }
-    invalidate_all_hitmaps();
+#[derive(Default)]
+struct MsaaAsyncTracker {
+    inflight: HashSet<isize>,
+    slow_cooldowns: HashMap<isize, Instant>,
+}
+
+static MSAA_TRACKER: OnceLock<Mutex<MsaaAsyncTracker>> = OnceLock::new();
+static MSAA_WORKERS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+fn msaa_tracker() -> &'static Mutex<MsaaAsyncTracker> {
+    MSAA_TRACKER.get_or_init(|| Mutex::new(MsaaAsyncTracker::default()))
 }
 
 /// Inspects a single detected UI button rect inside `img` (origin `ox, oy`) to determine whether it
@@ -234,7 +244,7 @@ pub fn detect_expandable_trigger_in_rgba(
         None
     };
 
-    // 1. Standalone narrow chevron button detected by OmniParser (e.g., `▾` strip beside New/Save/Fillet)
+    // 1. Standalone narrow chevron button (e.g., `▾` strip beside New/Save/Fillet)
     //    MUST contain ONLY a compact chevron glyph (never a regular 20x20 toolbar icon!)
     if (10..=24).contains(&rw) && (14..=44).contains(&rh) {
         if let Some(pt) = is_compact_chevron(lx0 + 1, lx1 - 1, ly0 + 1, ly1 - 1, true) {
@@ -295,27 +305,20 @@ pub fn detect_expandable_trigger_in_rgba(
     None
 }
 
+/// Legacy compatibility stub: external OmniParser/ONNX `VisualBoxProvider` registry has been
+/// removed (always returns `None`).
 pub fn active_visual_box_provider_name() -> Option<String> {
-    let slot = VISUAL_BOX_PROVIDER.get_or_init(|| Mutex::new(None));
-    slot.lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|p| p.name().to_string()))
+    None
 }
 
+/// Legacy compatibility stub: external OmniParser/ONNX `VisualBoxProvider` registry has been
+/// removed (always returns empty).
 pub fn detect_with_registered_box_provider(
-    image: &RgbaImage,
-    origin_x: i32,
-    origin_y: i32,
+    _image: &RgbaImage,
+    _origin_x: i32,
+    _origin_y: i32,
 ) -> Vec<ScreenRect> {
-    let provider = VISUAL_BOX_PROVIDER
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
-    match provider {
-        Some(p) => p.detect_boxes(image, origin_x, origin_y),
-        None => Vec::new(),
-    }
+    Vec::new()
 }
 
 pub fn invalidate_all_hitmaps() {
@@ -337,53 +340,287 @@ pub fn invalidate_visual_hitmaps_only() {
     }
 }
 
-/// Fast `<0.1ms` read-only lookup across ALL cached Hit-Map sources for `(hwnd_raw, x, y)`.
-/// Prefers woken `ExternalBoxProvider` (OmniParser / Hover-Diff) while preserving native MSAA/Win32
-/// labels/descriptions, and NEVER lets tiny `StaticVisual` fragments override a compact OmniParser button!
-/// Universal geometric sanity filter for external visual / OmniParser / static-visual boxes.
-/// Rejects degenerate micro-fragments, scrollbar/splitter vertical slivers (e.g. 20x83, 26x83, 33x83),
-/// razor-thin horizontal dividers, and giant backdrop shells (>80% of container area).
-pub fn is_plausible_visual_control_rect(rect: ScreenRect, container_rect: ScreenRect) -> bool {
-    if rect.w < 8 || rect.h < 8 {
-        return false;
-    }
-    // Narrow vertical slivers (scrollbars, splitters, grid borders e.g. 20x83, 26x83, 33x83):
-    // require h >= 72 and aspect ratio > 2.5 so legitimate compact vertical buttons (e.g. 28x64) survive.
-    if rect.w <= 36 && rect.h >= 72 && (rect.h as i64) * 10 > (rect.w as i64) * 25 {
-        return false;
-    }
-    // Razor-thin horizontal dividers / rules
-    if rect.h <= 12 && rect.w > rect.h * 8 {
+/// Iron Law 4 (anti-speckle & sliver gate) with explicit per-monitor `dpi_scale`.
+/// Rejects `< 14x14dip` micro-fragments, scrollbar/splitter vertical slivers, razor-thin
+/// horizontal dividers, extreme aspect-ratio strips, and giant backdrop shells (>80% container).
+pub fn is_plausible_visual_control_rect_with_dpi(
+    rect: ScreenRect,
+    container_rect: ScreenRect,
+    dpi_scale: f64,
+) -> bool {
+    if !crate::pick::fusion::is_valid_visual_atom_rect(rect, dpi_scale) {
         return false;
     }
     if container_rect.w > 0 && container_rect.h > 0 {
+        let scale = crate::pick::grounding::sanitize_dpi_scale(dpi_scale);
+        let min_container_area = (40_000.0 * scale * scale).round() as i64;
         let c_area = (container_rect.w as i64) * (container_rect.h as i64);
         let r_area = (rect.w as i64) * (rect.h as i64);
-        if c_area >= 40_000 && r_area * 100 >= c_area * 80 {
+        if c_area >= min_container_area && r_area * 100 >= c_area * 80 {
             return false;
         }
     }
     true
 }
 
+/// Universal geometric sanity filter for visual / static-visual Hit-Map boxes at `1.0x` DPI
+/// (`>= 14x14px` floor, sliver rejection, and giant backdrop shell rejection).
+pub fn is_plausible_visual_control_rect(rect: ScreenRect, container_rect: ScreenRect) -> bool {
+    is_plausible_visual_control_rect_with_dpi(rect, container_rect, 1.0)
+}
+
+#[inline]
+fn dpi_scale_for_rect(rect: ScreenRect) -> f64 {
+    crate::pick::grounding::dpi_scale_for_point(
+        rect.x.saturating_add(rect.w / 2),
+        rect.y.saturating_add(rect.h / 2),
+    )
+}
+
+/// Lightweight read-only visual card border / elevated-surface detector over an `RgbaImage`.
+/// Samples 8 evenly spaced points along each of the 4 sides of `card_rect` (comparing 3px outside
+/// vs border stroke & 5px interior fill) and returns `true` when at least 3 sides exhibit a crisp
+/// border or elevated card fill, enabling `uia_logic::resolve_padded_card_whitespace` on unnamed
+/// Tailwind/React cards without false-locking blank spacers or single divider lines.
+pub fn has_visual_card_border_in_rgba(
+    img: &RgbaImage,
+    origin_x: i32,
+    origin_y: i32,
+    card_rect: ScreenRect,
+) -> bool {
+    if card_rect.w < 24 || card_rect.h < 24 {
+        return false;
+    }
+    let iw = img.width() as i32;
+    let ih = img.height() as i32;
+    if iw < 16 || ih < 16 {
+        return false;
+    }
+    let lx0 = card_rect.x - origin_x;
+    let ly0 = card_rect.y - origin_y;
+    let lx1 = lx0 + card_rect.w;
+    let ly1 = ly0 + card_rect.h;
+    if lx1 <= 0 || ly1 <= 0 || lx0 >= iw || ly0 >= ih {
+        return false;
+    }
+
+    let pix_diff_strong = |ax: i32, ay: i32, bx: i32, by: i32| -> Option<bool> {
+        if ax < 0 || ay < 0 || ax >= iw || ay >= ih || bx < 0 || by < 0 || bx >= iw || by >= ih {
+            return None;
+        }
+        let a = img.get_pixel(ax as u32, ay as u32).0;
+        let b = img.get_pixel(bx as u32, by as u32).0;
+        let dr = (a[0] as i32 - b[0] as i32).abs();
+        let dg = (a[1] as i32 - b[1] as i32).abs();
+        let db = (a[2] as i32 - b[2] as i32).abs();
+        let max_ch = dr.max(dg).max(db);
+        let l1 = dr + dg + db;
+        Some(max_ch >= 12 || l1 >= 24)
+    };
+
+    const SAMPLES: i32 = 8;
+    let x_span = (card_rect.w * 8 / 10).max(8);
+    let x_start = lx0 + (card_rect.w - x_span) / 2;
+    let y_span = (card_rect.h * 8 / 10).max(8);
+    let y_start = ly0 + (card_rect.h - y_span) / 2;
+    let mut bordered_sides = 0usize;
+
+    // Top & bottom edges
+    for (out_y, edge_y, in_y) in [
+        (ly0 - 3, ly0, ly0 + 5),
+        (ly1 + 2, ly1 - 1, ly1 - 6),
+    ] {
+        let mut valid = 0usize;
+        let mut hits = 0usize;
+        for i in 0..SAMPLES {
+            let sx = x_start + (x_span * i) / (SAMPLES - 1).max(1);
+            let edge_hit = pix_diff_strong(sx, out_y, sx, edge_y);
+            let fill_hit = pix_diff_strong(sx, out_y, sx, in_y);
+            if edge_hit.is_some() || fill_hit.is_some() {
+                valid += 1;
+                if edge_hit == Some(true) || fill_hit == Some(true) {
+                    hits += 1;
+                }
+            }
+        }
+        if valid >= 4 && hits * 10 >= valid * 6 {
+            bordered_sides += 1;
+        }
+    }
+
+    // Left & right edges
+    for (out_x, edge_x, in_x) in [
+        (lx0 - 3, lx0, lx0 + 5),
+        (lx1 + 2, lx1 - 1, lx1 - 6),
+    ] {
+        let mut valid = 0usize;
+        let mut hits = 0usize;
+        for i in 0..SAMPLES {
+            let sy = y_start + (y_span * i) / (SAMPLES - 1).max(1);
+            let edge_hit = pix_diff_strong(out_x, sy, edge_x, sy);
+            let fill_hit = pix_diff_strong(out_x, sy, in_x, sy);
+            if edge_hit.is_some() || fill_hit.is_some() {
+                valid += 1;
+                if edge_hit == Some(true) || fill_hit == Some(true) {
+                    hits += 1;
+                }
+            }
+        }
+        if valid >= 4 && hits * 10 >= valid * 6 {
+            bordered_sides += 1;
+        }
+    }
+
+    bordered_sides >= 3
+}
+
+/// Freshness state of a cached `ContainerHitMap` under the 4s `HITMAP_TTL` and lightweight
+/// region pixel fingerprint validation policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitMapFingerprintStatus {
+    /// Within `VISUAL_FINGERPRINT_FRESH_MS` (or unhashed MSAA snapshot within `HITMAP_TTL`).
+    Fresh,
+    /// Past `VISUAL_FINGERPRINT_FRESH_MS` and within `HITMAP_TTL`: re-verify `probe_rect` pixels
+    /// against `expected_hash` before serving cached boxes.
+    NeedsFingerprintCheck {
+        probe_rect: ScreenRect,
+        expected_hash: u64,
+    },
+    /// Past `HITMAP_TTL` (4s) or container geometry changed — evict and rebuild.
+    StaleOrExpired,
+}
+
+/// Computes a bounded representative probe rectangle inside `region` (at most `512x160`) for
+/// sub-millisecond read-only BitBlt pixel fingerprint validation.
+pub fn compute_fingerprint_probe_rect(region: ScreenRect) -> ScreenRect {
+    if region.w <= 0 || region.h <= 0 {
+        return region;
+    }
+    if region.w <= 512 && region.h <= 160 {
+        return region;
+    }
+    let pw = region.w.min(512);
+    let ph = region.h.min(160);
+    let px = region.x + (region.w - pw) / 2;
+    let py = region.y + (region.h - ph) / 3;
+    ScreenRect {
+        x: px,
+        y: py,
+        w: pw,
+        h: ph,
+    }
+}
+
+/// Pure freshness classifier for a cached `ContainerHitMap`.
+pub fn evaluate_hitmap_freshness(
+    map: &ContainerHitMap,
+    expected_rect: Option<ScreenRect>,
+    now: Instant,
+) -> HitMapFingerprintStatus {
+    if let Some(rc) = expected_rect {
+        if map.container_rect != rc {
+            return HitMapFingerprintStatus::StaleOrExpired;
+        }
+    }
+    if now.saturating_duration_since(map.built_at) > HITMAP_TTL {
+        return HitMapFingerprintStatus::StaleOrExpired;
+    }
+    if map.visual_hash != 0
+        && map.fingerprint_rect.w >= 8
+        && map.fingerprint_rect.h >= 8
+        && now.saturating_duration_since(map.validated_at)
+            > Duration::from_millis(VISUAL_FINGERPRINT_FRESH_MS)
+    {
+        return HitMapFingerprintStatus::NeedsFingerprintCheck {
+            probe_rect: map.fingerprint_rect,
+            expected_hash: map.visual_hash,
+        };
+    }
+    HitMapFingerprintStatus::Fresh
+}
+
+/// Pure fingerprint match predicate: returns `false` (evict ghost boxes!) when both cached and
+/// live region pixel fingerprints are present and differ.
+pub fn is_region_fingerprint_valid(cached_hash: u64, live_hash: u64) -> bool {
+    cached_hash == 0 || live_hash == 0 || cached_hash == live_hash
+}
+
+fn sample_live_region_fingerprint(probe_rect: ScreenRect) -> Option<u64> {
+    if probe_rect.w < 8 || probe_rect.h < 8 {
+        return None;
+    }
+    let cap = capture_screen_rect_rgba(probe_rect.x, probe_rect.y, probe_rect.w, probe_rect.h).ok()?;
+    let h = compute_region_pixel_fingerprint_in_rect(
+        &cap.image,
+        cap.origin_x,
+        cap.origin_y,
+        probe_rect,
+    );
+    if h == 0 {
+        None
+    } else {
+        Some(h)
+    }
+}
+
 fn get_cached_entries_with_container(
     hwnd_raw: isize,
     source: HitMapSource,
 ) -> Option<(ScreenRect, Vec<HitMapEntry>)> {
-    let g = cache_lock().lock().ok()?;
-    let m = g.get(&(hwnd_raw, source))?;
+    let now = Instant::now();
+    let check_req = {
+        let mut g = cache_lock().lock().ok()?;
+        let status = {
+            let m = g.get(&(hwnd_raw, source))?;
+            evaluate_hitmap_freshness(m, None, now)
+        };
+        match status {
+            HitMapFingerprintStatus::Fresh => {
+                let m = g.get(&(hwnd_raw, source))?;
+                return Some((m.container_rect, m.entries.clone()));
+            }
+            HitMapFingerprintStatus::StaleOrExpired => {
+                g.remove(&(hwnd_raw, source));
+                return None;
+            }
+            HitMapFingerprintStatus::NeedsFingerprintCheck {
+                probe_rect,
+                expected_hash,
+            } => (probe_rect, expected_hash),
+        }
+    };
+
+    // Perform lightweight read-only DWM BitBlt fingerprint check OUTSIDE the cache lock.
+    let (probe_rect, expected_hash) = check_req;
+    let live_hash = sample_live_region_fingerprint(probe_rect);
+
+    let mut g = cache_lock().lock().ok()?;
+    let m = g.get_mut(&(hwnd_raw, source))?;
     if m.built_at.elapsed() > HITMAP_TTL {
+        g.remove(&(hwnd_raw, source));
         return None;
     }
+    if let Some(lh) = live_hash {
+        if !is_region_fingerprint_valid(expected_hash, lh) {
+            // Content under this HWND changed (e.g., tab switch) -> immediately evict ghost boxes!
+            g.remove(&(hwnd_raw, source));
+            return None;
+        }
+    }
+    m.validated_at = Instant::now();
     Some((m.container_rect, m.entries.clone()))
 }
 
+/// Fast read-only lookup across cached Hit-Map sources for `(hwnd_raw, x, y)`.
+/// Enforces the 4s `HITMAP_TTL` and lightweight region pixel fingerprint validation on visual
+/// caches while preserving native MSAA/Win32 semantic labels via `fusion`.
 pub fn lookup_cached_any_source(hwnd_raw: isize, x: i32, y: i32) -> Option<HitMapEntry> {
+    let dpi_scale = crate::pick::grounding::dpi_scale_for_point(x, y);
     let ext = get_cached_entries_with_container(hwnd_raw, HitMapSource::ExternalBoxProvider)
         .and_then(|(cr, v)| {
             let filtered: Vec<HitMapEntry> = v
                 .into_iter()
-                .filter(|e| is_plausible_visual_control_rect(e.rect, cr))
+                .filter(|e| is_plausible_visual_control_rect_with_dpi(e.rect, cr, dpi_scale))
                 .collect();
             find_entry_at(&filtered, x, y)
         });
@@ -393,7 +630,7 @@ pub fn lookup_cached_any_source(hwnd_raw: isize, x: i32, y: i32) -> Option<HitMa
         .and_then(|(cr, v)| {
             let filtered: Vec<HitMapEntry> = v
                 .into_iter()
-                .filter(|e| is_plausible_visual_control_rect(e.rect, cr))
+                .filter(|e| is_plausible_visual_control_rect_with_dpi(e.rect, cr, dpi_scale))
                 .collect();
             find_entry_at(&filtered, x, y)
         });
@@ -429,12 +666,7 @@ pub fn lookup_cached_any_source(hwnd_raw: isize, x: i32, y: i32) -> Option<HitMa
 }
 
 pub fn get_cached_entries(hwnd_raw: isize, source: HitMapSource) -> Option<Vec<HitMapEntry>> {
-    let g = cache_lock().lock().ok()?;
-    let m = g.get(&(hwnd_raw, source))?;
-    if m.built_at.elapsed() > HITMAP_TTL {
-        return None;
-    }
-    Some(m.entries.clone())
+    get_cached_entries_with_container(hwnd_raw, source).map(|(_, entries)| entries)
 }
 
 fn rect_contains_pt(r: ScreenRect, x: i32, y: i32, pad: i32) -> bool {
@@ -461,27 +693,69 @@ pub fn find_entry_at(entries: &[HitMapEntry], x: i32, y: i32) -> Option<HitMapEn
     None
 }
 
-fn compute_image_sample_hash(img: &RgbaImage) -> u64 {
-    let (w, h) = (img.width(), img.height());
-    if w == 0 || h == 0 {
+/// Lightweight quantized 16x8 RGB FNV-1a pixel fingerprint over `target_rect` clipped inside
+/// `img` (origin `(origin_x, origin_y)`). Used to detect tab switches / content mutations and
+/// immediately invalidate stale visual Hit-Map ghost boxes.
+pub fn compute_region_pixel_fingerprint_in_rect(
+    img: &RgbaImage,
+    origin_x: i32,
+    origin_y: i32,
+    target_rect: ScreenRect,
+) -> u64 {
+    let iw = img.width() as i32;
+    let ih = img.height() as i32;
+    if iw <= 0 || ih <= 0 || target_rect.w <= 0 || target_rect.h <= 0 {
+        return 0;
+    }
+    let lx0 = (target_rect.x - origin_x).clamp(0, iw);
+    let ly0 = (target_rect.y - origin_y).clamp(0, ih);
+    let lx1 = (target_rect.x + target_rect.w - origin_x).clamp(lx0, iw);
+    let ly1 = (target_rect.y + target_rect.h - origin_y).clamp(ly0, ih);
+    let cw = (lx1 - lx0) as u32;
+    let ch = (ly1 - ly0) as u32;
+    if cw == 0 || ch == 0 {
         return 0;
     }
     let mut hash: u64 = 0xcbf29ce484222325;
-    let step_x = (w / 16).max(1);
-    let step_y = (h / 8).max(1);
-    let mut y = step_y / 2;
-    while y < h {
-        let mut x = step_x / 2;
-        while x < w {
-            let p = img.get_pixel(x, y);
+    hash ^= ((cw as u64) << 32) | (ch as u64);
+    hash = hash.wrapping_mul(0x100000001b3);
+    let step_x = (cw / 16).max(1);
+    let step_y = (ch / 8).max(1);
+    let mut dy = step_y / 2;
+    while dy < ch {
+        let mut dx = step_x / 2;
+        while dx < cw {
+            let p = img.get_pixel(lx0 as u32 + dx, ly0 as u32 + dy);
             let q = ((p[0] as u64 >> 3) << 10) | ((p[1] as u64 >> 3) << 5) | (p[2] as u64 >> 3);
             hash ^= q;
             hash = hash.wrapping_mul(0x100000001b3);
-            x += step_x;
+            dx += step_x;
         }
-        y += step_y;
+        dy += step_y;
     }
-    hash
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+pub fn compute_region_pixel_fingerprint(img: &RgbaImage) -> u64 {
+    compute_region_pixel_fingerprint_in_rect(
+        img,
+        0,
+        0,
+        ScreenRect {
+            x: 0,
+            y: 0,
+            w: img.width() as i32,
+            h: img.height() as i32,
+        },
+    )
+}
+
+fn compute_image_sample_hash(img: &RgbaImage) -> u64 {
+    compute_region_pixel_fingerprint(img)
 }
 
 fn store_hitmap(map: ContainerHitMap) {
@@ -508,6 +782,24 @@ pub fn merge_entries_into_hitmap(
     source: HitMapSource,
     new_entries: Vec<HitMapEntry>,
 ) {
+    merge_entries_into_hitmap_with_fingerprint(
+        hwnd_raw,
+        container_rect,
+        compute_fingerprint_probe_rect(container_rect),
+        0,
+        source,
+        new_entries,
+    );
+}
+
+fn merge_entries_into_hitmap_with_fingerprint(
+    hwnd_raw: isize,
+    container_rect: ScreenRect,
+    fingerprint_rect: ScreenRect,
+    visual_hash: u64,
+    source: HitMapSource,
+    new_entries: Vec<HitMapEntry>,
+) {
     if new_entries.is_empty() {
         return;
     }
@@ -522,22 +814,33 @@ pub fn merge_entries_into_hitmap(
                 g.remove(&oldest_key);
             }
         }
+        let now = Instant::now();
         let entry = g.entry(key).or_insert_with(|| ContainerHitMap {
             container_hwnd: hwnd_raw,
             container_rect,
-            visual_hash: 0,
+            fingerprint_rect,
+            visual_hash,
             entries: Vec::new(),
-            built_at: Instant::now(),
+            built_at: now,
+            validated_at: now,
             source,
         });
         entry.container_rect = container_rect;
-        entry.built_at = Instant::now();
+        if visual_hash != 0 {
+            entry.fingerprint_rect = fingerprint_rect;
+            entry.visual_hash = visual_hash;
+        }
+        entry.built_at = now;
+        entry.validated_at = now;
         let is_visual_src = matches!(
             source,
             HitMapSource::ExternalBoxProvider | HitMapSource::StaticVisual
         );
+        let dpi_scale = dpi_scale_for_rect(container_rect);
         for ne in new_entries {
-            if is_visual_src && !is_plausible_visual_control_rect(ne.rect, container_rect) {
+            if is_visual_src
+                && !is_plausible_visual_control_rect_with_dpi(ne.rect, container_rect, dpi_scale)
+            {
                 continue;
             }
             if let Some(ex) = entry.entries.iter_mut().find(|ex| {
@@ -560,7 +863,7 @@ pub fn merge_entries_into_hitmap(
     }
 }
 
-/// Collects cached visual / OmniParser entries whose rectangles intersect `region` and fall inside
+/// Collects cached visual Hit-Map entries whose rectangles intersect `region` and fall inside
 /// `win_rect` (read-only, zero Win32 calls) for multimodal UIA+Visual fusion in Blue Selection.
 pub fn collect_cached_visual_entries_in_rect(
     root_hwnd_raw: isize,
@@ -570,6 +873,7 @@ pub fn collect_cached_visual_entries_in_rect(
     let Ok(g) = cache_lock().lock() else {
         return Vec::new();
     };
+    let dpi_scale = dpi_scale_for_rect(region);
     let mut out = Vec::new();
     for ((hwnd_raw, src), map) in g.iter() {
         if !matches!(
@@ -589,7 +893,7 @@ pub fn collect_cached_visual_entries_in_rect(
             continue;
         }
         for e in &map.entries {
-            if !is_plausible_visual_control_rect(e.rect, map.container_rect) {
+            if !is_plausible_visual_control_rect_with_dpi(e.rect, map.container_rect, dpi_scale) {
                 continue;
             }
             if crate::pick::fusion::rect_intersection_area_i64(e.rect, region) > 0
@@ -625,54 +929,25 @@ pub enum MsaaLookup {
     Unsupported,
 }
 
-/// L2: Container-level one-shot MSAA snapshot (`AccessibleChildren`) cached as an immutable Hit-Map.
-pub fn lookup_or_build_msaa(
-    container_hwnd: HWND,
+fn filter_probe_msaa_items(
+    items: Vec<probe::ProbeMsaaItem>,
     container_rect: ScreenRect,
-    x: i32,
-    y: i32,
-) -> MsaaLookup {
-    let hwnd_raw = container_hwnd.0 as isize;
-    if let Some(cached) = lookup_cached(hwnd_raw, container_rect, HitMapSource::MsaaSnapshot) {
-        if cached.entries.is_empty() {
-            return MsaaLookup::Unsupported;
-        }
-        return match find_entry_at(&cached.entries, x, y) {
-            Some(e) => MsaaLookup::Hit(e),
-            None => MsaaLookup::EmptyMargin,
-        };
-    }
-
-    let entries = build_msaa_entries(container_hwnd, container_rect);
-    let hit = find_entry_at(&entries, x, y);
-    let has_any = !entries.is_empty();
-    store_hitmap(ContainerHitMap {
-        container_hwnd: hwnd_raw,
-        container_rect,
-        visual_hash: 0,
-        entries,
-        built_at: Instant::now(),
-        source: HitMapSource::MsaaSnapshot,
-    });
-    if !has_any {
-        MsaaLookup::Unsupported
-    } else if let Some(e) = hit {
-        MsaaLookup::Hit(e)
-    } else {
-        MsaaLookup::EmptyMargin
-    }
-}
-
-pub fn build_msaa_entries(container_hwnd: HWND, container_rect: ScreenRect) -> Vec<HitMapEntry> {
-    let (items, _count, _elapsed) =
-        probe::probe_container_msaa_children(container_hwnd, container_rect);
+) -> Vec<HitMapEntry> {
+    let dpi_scale = dpi_scale_for_rect(container_rect);
+    let min_px = crate::pick::grounding::dip_to_px(
+        crate::pick::fusion::MIN_VISUAL_ATOM_DIM_DIP,
+        dpi_scale,
+    )
+    .max(1);
+    let max_w_px = crate::pick::grounding::dip_to_px(620, dpi_scale);
+    let max_h_px = crate::pick::grounding::dip_to_px(220, dpi_scale);
     items
         .into_iter()
         .filter(|it| {
-            it.rect.w >= 12
-                && it.rect.h >= 12
-                && it.rect.w <= 620
-                && it.rect.h <= 220
+            it.rect.w >= min_px
+                && it.rect.h >= min_px
+                && it.rect.w <= max_w_px
+                && it.rect.h <= max_h_px
                 && it.rect.x >= container_rect.x - 4
                 && it.rect.y >= container_rect.y - 4
                 && it.rect.x + it.rect.w <= container_rect.x + container_rect.w + 4
@@ -702,6 +977,182 @@ pub fn build_msaa_entries(container_hwnd: HWND, container_rect: ScreenRect) -> V
         .collect()
 }
 
+/// Executes potentially blocking STA/MSAA work on an isolated worker thread with a hard
+/// wall-clock timeout so the caller thread (especially `dsb-uia-hover` MTA) is NEVER stalled
+/// and its COM apartment mode is NEVER switched to `COINIT_APARTMENTTHREADED`.
+pub fn run_isolated_sta_with_timeout<T: Send + 'static>(
+    thread_name: &str,
+    timeout: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    if timeout.is_zero() {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    let spawn_res = std::thread::Builder::new()
+        .name(thread_name.to_string())
+        .spawn(move || {
+            let res = work();
+            let _ = tx.send(res);
+        });
+    if spawn_res.is_err() {
+        return None;
+    }
+    rx.recv_timeout(timeout).ok()
+}
+
+/// Schedules a deduplicated, bounded-concurrency STA background MSAA probe for `container_hwnd`.
+/// Returns immediately (`< 0.05ms`) — NEVER calls MSAA synchronously or switches COM apartment on
+/// the `dsb-uia-hover` MTA thread.
+fn schedule_async_msaa_snapshot(container_hwnd: HWND, container_rect: ScreenRect) {
+    let hwnd_raw = container_hwnd.0 as isize;
+    if hwnd_raw == 0 {
+        return;
+    }
+    let now = Instant::now();
+    {
+        let Ok(mut tr) = msaa_tracker().lock() else {
+            return;
+        };
+        tr.slow_cooldowns
+            .retain(|_, ts| now.saturating_duration_since(*ts) < MSAA_SLOW_COOLDOWN);
+        if tr.inflight.contains(&hwnd_raw) || tr.slow_cooldowns.contains_key(&hwnd_raw) {
+            return;
+        }
+        if MSAA_WORKERS_ACTIVE.fetch_add(1, Ordering::AcqRel) >= MSAA_MAX_CONCURRENT_WORKERS {
+            MSAA_WORKERS_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        tr.inflight.insert(hwnd_raw);
+    }
+
+    let spawn_res = std::thread::Builder::new()
+        .name("atp-msaa-sta".to_string())
+        .spawn(move || {
+            struct MsaaSlotGuard(isize);
+            impl Drop for MsaaSlotGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut tr) = msaa_tracker().lock() {
+                        tr.inflight.remove(&self.0);
+                    }
+                    MSAA_WORKERS_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let _guard = MsaaSlotGuard(hwnd_raw);
+            let t0 = Instant::now();
+            let hw = HWND(hwnd_raw as *mut std::ffi::c_void);
+            let (items, _count, _elapsed) =
+                probe::probe_container_msaa_children(hw, container_rect);
+            if t0.elapsed() > MSAA_STA_TIMEOUT {
+                if let Ok(mut tr) = msaa_tracker().lock() {
+                    tr.slow_cooldowns.insert(hwnd_raw, Instant::now());
+                }
+                return;
+            }
+            let entries = filter_probe_msaa_items(items, container_rect);
+            let done_at = Instant::now();
+            store_hitmap(ContainerHitMap {
+                container_hwnd: hwnd_raw,
+                container_rect,
+                fingerprint_rect: ScreenRect {
+                    x: 0,
+                    y: 0,
+                    w: 0,
+                    h: 0,
+                },
+                visual_hash: 0,
+                entries,
+                built_at: done_at,
+                validated_at: done_at,
+                source: HitMapSource::MsaaSnapshot,
+            });
+        });
+
+    if spawn_res.is_err() {
+        if let Ok(mut tr) = msaa_tracker().lock() {
+            tr.inflight.remove(&hwnd_raw);
+        }
+        MSAA_WORKERS_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// L2: Non-blocking hover lookup into the cached MSAA Hit-Map.
+/// STRICTLY NEVER invokes untimeouted MSAA synchronously on the caller thread (`dsb-uia-hover`
+/// MTA) and NEVER calls `CoInitializeEx(COINIT_APARTMENTTHREADED)` on `dsb-uia-hover`. On cache
+/// miss, schedules a deduplicated background STA task and returns immediately so hover falls
+/// through to 0ms `StaticVisualHitMap` with zero stall.
+pub fn lookup_or_build_msaa(
+    container_hwnd: HWND,
+    container_rect: ScreenRect,
+    x: i32,
+    y: i32,
+) -> MsaaLookup {
+    let hwnd_raw = container_hwnd.0 as isize;
+    if hwnd_raw == 0 {
+        return MsaaLookup::Unsupported;
+    }
+    if let Some(cached) = lookup_cached(hwnd_raw, container_rect, HitMapSource::MsaaSnapshot) {
+        if cached.entries.is_empty() {
+            return MsaaLookup::Unsupported;
+        }
+        return match find_entry_at(&cached.entries, x, y) {
+            Some(e) => MsaaLookup::Hit(e),
+            None => MsaaLookup::EmptyMargin,
+        };
+    }
+
+    schedule_async_msaa_snapshot(container_hwnd, container_rect);
+    MsaaLookup::Unsupported
+}
+
+/// Builds container MSAA entries inside an isolated dedicated STA worker thread with a hard
+/// `MSAA_STA_TIMEOUT` (200ms) ceiling so callers (including MTA threads) never change COM
+/// apartment mode and never block indefinitely on hung legacy windows.
+pub fn build_msaa_entries(container_hwnd: HWND, container_rect: ScreenRect) -> Vec<HitMapEntry> {
+    let hwnd_raw = container_hwnd.0 as isize;
+    if hwnd_raw == 0 {
+        return Vec::new();
+    }
+    let now = Instant::now();
+    {
+        let Ok(mut tr) = msaa_tracker().lock() else {
+            return Vec::new();
+        };
+        tr.slow_cooldowns
+            .retain(|_, ts| now.saturating_duration_since(*ts) < MSAA_SLOW_COOLDOWN);
+        if tr.slow_cooldowns.contains_key(&hwnd_raw) {
+            return Vec::new();
+        }
+        if MSAA_WORKERS_ACTIVE.fetch_add(1, Ordering::AcqRel) >= MSAA_MAX_CONCURRENT_WORKERS {
+            MSAA_WORKERS_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+            return Vec::new();
+        }
+    }
+
+    let res = run_isolated_sta_with_timeout("atp-msaa-sta", MSAA_STA_TIMEOUT, move || {
+        struct ActiveGuard;
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                MSAA_WORKERS_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let _guard = ActiveGuard;
+        let hw = HWND(hwnd_raw as *mut std::ffi::c_void);
+        let (items, _count, _elapsed) = probe::probe_container_msaa_children(hw, container_rect);
+        filter_probe_msaa_items(items, container_rect)
+    });
+
+    match res {
+        Some(entries) => entries,
+        None => {
+            if let Ok(mut tr) = msaa_tracker().lock() {
+                tr.slow_cooldowns.insert(hwnd_raw, Instant::now());
+            }
+            Vec::new()
+        }
+    }
+}
+
 #[inline]
 fn channel_diff_rgb(p: &[u8; 4], bg: (u8, u8, u8)) -> i32 {
     (p[0] as i32 - bg.0 as i32)
@@ -710,12 +1161,15 @@ fn channel_diff_rgb(p: &[u8; 4], bg: (u8, u8, u8)) -> i32 {
         .max((p[2] as i32 - bg.2 as i32).abs())
 }
 
+type BgColorBins = HashMap<(u8, u8, u8), (u32, u64, u64, u64)>;
+type PairedColumnSpan = (usize, usize, Option<Vec<(usize, usize)>>);
+
 fn estimate_row_backgrounds(img: &RgbaImage) -> Vec<(u8, u8, u8)> {
     let w = img.width();
     let h = img.height();
     let step_x = (w / 320).clamp(1, 4);
     let mut row_bg = Vec::with_capacity(h as usize);
-    let mut bins: HashMap<(u8, u8, u8), (u32, u64, u64, u64)> = HashMap::new();
+    let mut bins: BgColorBins = HashMap::new();
     for y in 0..h {
         bins.clear();
         let mut x = 0u32;
@@ -744,7 +1198,7 @@ fn estimate_col_backgrounds(img: &RgbaImage) -> Vec<(u8, u8, u8)> {
     let h = img.height();
     let step_y = (h / 240).clamp(1, 4);
     let mut col_bg = Vec::with_capacity(w as usize);
-    let mut bins: HashMap<(u8, u8, u8), (u32, u64, u64, u64)> = HashMap::new();
+    let mut bins: BgColorBins = HashMap::new();
     for x in 0..w {
         bins.clear();
         let mut y = 0u32;
@@ -1140,7 +1594,7 @@ pub fn segment_horizontal_ribbon_entries(
             }
         }
 
-        let mut paired: Vec<(usize, usize, Option<Vec<(usize, usize)>>)> = Vec::new();
+        let mut paired: Vec<PairedColumnSpan> = Vec::new();
         let mut idx = 0usize;
         while idx < raw_cols.len() {
             let (c0, c1) = raw_cols[idx];
@@ -1500,8 +1954,8 @@ pub fn segment_tree_or_menu_rows_entries(
     let mut in_r = false;
     let mut rs = 0usize;
     let mut gap = 0usize;
-    for y in 2..h.saturating_sub(2) {
-        if row_ink[y] >= 3 {
+    for (y, &ink) in row_ink.iter().enumerate().take(h.saturating_sub(2)).skip(2) {
+        if ink >= 3 {
             if !in_r {
                 rs = y;
                 in_r = true;
@@ -1812,6 +2266,40 @@ pub fn segment_container_auto_in_rgba(
     (layout, entries)
 }
 
+/// Captures live, overlay-free pixels for `rect` without sending synchronous `PrintWindow` to
+/// non-allowlisted external applications. Because the ATP overlay carries `WDA_EXCLUDEFROMCAPTURE`,
+/// lock-free DWM screen `BitBlt` reads fresh live UI pixels immediately (preventing stale session
+/// snapshots from hiding tab switches).
+fn capture_live_clean_region(
+    root_hwnd: HWND,
+    rect: ScreenRect,
+) -> Option<(RgbaImage, i32, i32)> {
+    if rect.w < 16 || rect.h < 16 {
+        return None;
+    }
+    if crate::captures::is_print_window_unsafe_hwnd(root_hwnd) {
+        if let Ok(cap) = capture_screen_rect_rgba(rect.x, rect.y, rect.w, rect.h) {
+            return Some((cap.image, cap.origin_x, cap.origin_y));
+        }
+        let fallback_snap = crate::pick::scout::current_fallback_snapshot();
+        return crate::pick::scout::capture_clean_region_no_overlay(
+            root_hwnd,
+            rect,
+            fallback_snap.as_deref(),
+        );
+    }
+    let fallback_snap = crate::pick::scout::current_fallback_snapshot();
+    if let Some(triple) = crate::pick::scout::capture_clean_region_no_overlay(
+        root_hwnd,
+        rect,
+        fallback_snap.as_deref(),
+    ) {
+        return Some(triple);
+    }
+    let cap = capture_screen_rect_rgba(rect.x, rect.y, rect.w, rect.h).ok()?;
+    Some((cap.image, cap.origin_x, cap.origin_y))
+}
+
 /// L3: Static visual Hit-Map lookup/builder for any container (all 4 layouts supported).
 pub fn lookup_or_build_static_visual_with_hint(
     container_hwnd: HWND,
@@ -1823,14 +2311,13 @@ pub fn lookup_or_build_static_visual_with_hint(
     y: i32,
 ) -> Option<HitMapEntry> {
     let hwnd_raw = container_hwnd.0 as isize;
-    // Always prefer already-woken OmniParser / Hover-Diff cache (<0.1ms, 0 VRAM!) when present!
+    // Serve from fresh, fingerprint-validated cache (<0.1ms) when still valid.
     if let Some(hit) = lookup_cached_any_source(hwnd_raw, x, y) {
         return Some(hit);
     }
 
-    // Dose 0 Lightweight Default: NEVER synchronously block normal hover on cold GPU OmniParser!
-    // Use 0ms 4-Layout Static Visual segmentation on an overlay-free capture (or screen fallback)
-    // and cache BOTH compact containers AND large-container tiles via `merge_entries_into_hitmap`!
+    // Lightweight 4-Layout Static Visual segmentation on a live overlay-free BitBlt region
+    // (caching both compact containers and large-container tiles with pixel fingerprints).
     let cap_rect = if (container_rect.w <= 2600 && container_rect.h <= 480)
         || (container_rect.w <= 640 && container_rect.h <= 1600)
         || is_popup_menu
@@ -1854,8 +2341,6 @@ pub fn lookup_or_build_static_visual_with_hint(
         return None;
     }
 
-    // Capture overlay-free PrintWindow / clean session snapshot first so blue hover boxes & trails
-    // NEVER pollute StaticVisual segmentation; fall back to screen capture only if needed.
     let root_hwnd = unsafe {
         let r = windows::Win32::UI::WindowsAndMessaging::GetAncestor(
             container_hwnd,
@@ -1863,20 +2348,10 @@ pub fn lookup_or_build_static_visual_with_hint(
         );
         if r.0.is_null() { container_hwnd } else { r }
     };
-    let fallback_snap = crate::pick::scout::current_fallback_snapshot();
-    let (img, ox, oy) = match crate::pick::scout::capture_clean_region_no_overlay(
-        root_hwnd,
-        cap_rect,
-        fallback_snap.as_deref(),
-    ) {
-        Some(triple) => triple,
-        None => {
-            let cap = capture_screen_rect_rgba(cap_rect.x, cap_rect.y, cap_rect.w, cap_rect.h).ok()?;
-            (cap.image, cap.origin_x, cap.origin_y)
-        }
-    };
-    let vhash = compute_image_sample_hash(&img);
-    let (_layout, entries) = segment_container_auto_in_rgba(
+    let (img, ox, oy) = capture_live_clean_region(root_hwnd, cap_rect)?;
+    let fp_rect = compute_fingerprint_probe_rect(cap_rect);
+    let vhash = compute_region_pixel_fingerprint_in_rect(&img, ox, oy, fp_rect);
+    let (_layout, raw_entries) = segment_container_auto_in_rgba(
         &img,
         ox,
         oy,
@@ -1884,19 +2359,34 @@ pub fn lookup_or_build_static_visual_with_hint(
         is_popup_menu,
         forced_layout,
     );
+    let dpi_scale = crate::pick::grounding::dpi_scale_for_point(x, y);
+    let entries: Vec<HitMapEntry> = raw_entries
+        .into_iter()
+        .filter(|e| is_plausible_visual_control_rect_with_dpi(e.rect, container_rect, dpi_scale))
+        .collect();
 
     let hit = find_entry_at(&entries, x, y);
+    let now = Instant::now();
     if cap_rect == container_rect {
         store_hitmap(ContainerHitMap {
             container_hwnd: hwnd_raw,
             container_rect,
+            fingerprint_rect: fp_rect,
             visual_hash: vhash,
             entries,
-            built_at: Instant::now(),
+            built_at: now,
+            validated_at: now,
             source: HitMapSource::StaticVisual,
         });
     } else if !entries.is_empty() {
-        merge_entries_into_hitmap(hwnd_raw, container_rect, HitMapSource::StaticVisual, entries);
+        merge_entries_into_hitmap_with_fingerprint(
+            hwnd_raw,
+            container_rect,
+            fp_rect,
+            vhash,
+            HitMapSource::StaticVisual,
+            entries,
+        );
     }
     hit
 }
@@ -1918,13 +2408,14 @@ pub fn lookup_or_build_static_visual(
     )
 }
 
-const SUBBAND_FAST_HIT_MS: u64 = 650;
+const SUBBAND_FAST_HIT_MS: u64 = VISUAL_FINGERPRINT_FRESH_MS;
 
 #[derive(Debug)]
 enum SubbandCacheDecision {
     FreshServe(Option<HitMapEntry>),
     VerifyHash {
         prev_hash: u64,
+        prev_built_at: Instant,
         prev_entries: Vec<HitMapEntry>,
     },
     Rebuild,
@@ -1942,15 +2433,15 @@ fn classify_subband_cache_decision(
     if m.container_rect != subband_rect {
         return SubbandCacheDecision::Rebuild;
     }
-    let elapsed = m.built_at.elapsed();
-    if elapsed > HITMAP_TTL {
+    if m.built_at.elapsed() > HITMAP_TTL {
         return SubbandCacheDecision::Rebuild;
     }
-    if elapsed <= Duration::from_millis(SUBBAND_FAST_HIT_MS) {
+    if m.validated_at.elapsed() <= Duration::from_millis(SUBBAND_FAST_HIT_MS) {
         return SubbandCacheDecision::FreshServe(find_entry_at(&m.entries, x, y));
     }
     SubbandCacheDecision::VerifyHash {
         prev_hash: m.visual_hash,
+        prev_built_at: m.built_at,
         prev_entries: m.entries.clone(),
     }
 }
@@ -1977,47 +2468,34 @@ pub fn lookup_or_build_static_visual_subband(
         SubbandCacheDecision::FreshServe(hit) => return hit,
         SubbandCacheDecision::VerifyHash {
             prev_hash,
+            prev_built_at,
             prev_entries,
-        } => Some((prev_hash, prev_entries)),
+        } => Some((prev_hash, prev_built_at, prev_entries)),
         SubbandCacheDecision::Rebuild => None,
     };
 
-    let fallback_snap = crate::pick::scout::current_fallback_snapshot();
-    let (img, ox, oy) = match crate::pick::scout::capture_clean_region_no_overlay(
-        root_hwnd,
-        subband_rect,
-        fallback_snap.as_deref(),
-    ) {
-        Some(triple) => triple,
-        None => {
-            let cap = capture_screen_rect_rgba(
-                subband_rect.x,
-                subband_rect.y,
-                subband_rect.w,
-                subband_rect.h,
-            )
-            .ok()?;
-            (cap.image, cap.origin_x, cap.origin_y)
-        }
-    };
+    let (img, ox, oy) = capture_live_clean_region(root_hwnd, subband_rect)?;
+    let fp_rect = compute_fingerprint_probe_rect(subband_rect);
     let vhash = compute_image_sample_hash(&img);
 
-    if let Some((prev_hash, prev_entries)) = verify_state {
+    if let Some((prev_hash, prev_built_at, prev_entries)) = verify_state {
         if prev_hash == vhash {
             let hit = find_entry_at(&prev_entries, x, y);
             store_hitmap(ContainerHitMap {
                 container_hwnd: cache_key_id,
                 container_rect: subband_rect,
+                fingerprint_rect: fp_rect,
                 visual_hash: vhash,
                 entries: prev_entries,
-                built_at: Instant::now(),
+                built_at: prev_built_at,
+                validated_at: Instant::now(),
                 source: HitMapSource::StaticVisual,
             });
             return hit;
         }
     }
 
-    let (_layout, entries) = segment_container_auto_in_rgba(
+    let (_layout, raw_entries) = segment_container_auto_in_rgba(
         &img,
         ox,
         oy,
@@ -2025,13 +2503,21 @@ pub fn lookup_or_build_static_visual_subband(
         false,
         forced_layout,
     );
+    let dpi_scale = crate::pick::grounding::dpi_scale_for_point(x, y);
+    let entries: Vec<HitMapEntry> = raw_entries
+        .into_iter()
+        .filter(|e| is_plausible_visual_control_rect_with_dpi(e.rect, subband_rect, dpi_scale))
+        .collect();
     let hit = find_entry_at(&entries, x, y);
+    let now = Instant::now();
     store_hitmap(ContainerHitMap {
         container_hwnd: cache_key_id,
         container_rect: subband_rect,
+        fingerprint_rect: fp_rect,
         visual_hash: vhash,
         entries,
-        built_at: Instant::now(),
+        built_at: now,
+        validated_at: now,
         source: HitMapSource::StaticVisual,
     });
     hit
@@ -2232,17 +2718,21 @@ mod tests {
         let rc = ScreenRect { x: 0, y: 0, w: 800, h: 80 };
         invalidate_hitmap_for_hwnd(hwnd);
 
+        let now = Instant::now();
         store_hitmap(ContainerHitMap {
             container_hwnd: hwnd,
             container_rect: rc,
+            fingerprint_rect: rc,
             visual_hash: 0,
             entries: vec![],
-            built_at: Instant::now(),
+            built_at: now,
+            validated_at: now,
             source: HitMapSource::MsaaSnapshot,
         });
         store_hitmap(ContainerHitMap {
             container_hwnd: hwnd,
             container_rect: rc,
+            fingerprint_rect: rc,
             visual_hash: 42,
             entries: vec![HitMapEntry {
                 rect: ScreenRect { x: 10, y: 5, w: 60, h: 70 },
@@ -2254,7 +2744,8 @@ mod tests {
                 trigger_pt: None,
                 default_action: String::new(),
             }],
-            built_at: Instant::now(),
+            built_at: now,
+            validated_at: now,
             source: HitMapSource::StaticVisual,
         });
 
@@ -2399,12 +2890,15 @@ mod tests {
             is_expandable: false,
             trigger_pt: None,
         };
+        let now = Instant::now();
         let fresh_map = ContainerHitMap {
             container_hwnd: -999,
             container_rect: band,
+            fingerprint_rect: compute_fingerprint_probe_rect(band),
             visual_hash: 0x1234,
             entries: vec![btn],
-            built_at: Instant::now(),
+            built_at: now,
+            validated_at: now,
             source: HitMapSource::StaticVisual,
         };
         match classify_subband_cache_decision(Some(&fresh_map), band, 60, 100) {
@@ -2420,13 +2914,195 @@ mod tests {
             SubbandCacheDecision::Rebuild => {}
             other => panic!("expected Rebuild on resize, got {other:?}"),
         }
+        let aged_ts = Instant::now() - Duration::from_millis(SUBBAND_FAST_HIT_MS + 100);
         let aged = ContainerHitMap {
-            built_at: Instant::now() - Duration::from_millis(SUBBAND_FAST_HIT_MS + 100),
+            built_at: aged_ts,
+            validated_at: aged_ts,
             ..fresh_map.clone()
         };
         match classify_subband_cache_decision(Some(&aged), band, 60, 100) {
             SubbandCacheDecision::VerifyHash { prev_hash, .. } => assert_eq!(prev_hash, 0x1234),
-            other => panic!("expected VerifyHash after 650ms, got {other:?}"),
+            other => panic!("expected VerifyHash after fresh window, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn hitmap_short_ttl_and_region_fingerprint_evict_stale_tab_switch_ghosts() {
+        assert_eq!(HITMAP_TTL, Duration::from_secs(4));
+        assert!(active_visual_box_provider_name().is_none());
+
+        let tab_a = make_synthetic_toolbar(false);
+        let mut tab_b = make_synthetic_toolbar(false);
+        // Simulate switching ribbon tabs: alter pixels inside the sampled region
+        for y in 12..52u32 {
+            for x in 150..260u32 {
+                tab_b.put_pixel(x, y, Rgba([220, 60, 40, 255]));
+            }
+        }
+        let region = ScreenRect { x: 100, y: 50, w: 420, h: 104 };
+        let fp_rect = compute_fingerprint_probe_rect(region);
+        let hash_a = compute_region_pixel_fingerprint_in_rect(&tab_a, 100, 50, fp_rect);
+        let hash_b = compute_region_pixel_fingerprint_in_rect(&tab_b, 100, 50, fp_rect);
+        assert_ne!(hash_a, 0);
+        assert_ne!(hash_a, hash_b, "tab switch must alter lightweight region pixel fingerprint");
+        assert!(is_region_fingerprint_valid(hash_a, hash_a));
+        assert!(!is_region_fingerprint_valid(hash_a, hash_b));
+
+        let now = Instant::now();
+        let fresh = ContainerHitMap {
+            container_hwnd: -777,
+            container_rect: region,
+            fingerprint_rect: fp_rect,
+            visual_hash: hash_a,
+            entries: vec![],
+            built_at: now,
+            validated_at: now,
+            source: HitMapSource::StaticVisual,
+        };
+        assert_eq!(
+            evaluate_hitmap_freshness(&fresh, Some(region), now),
+            HitMapFingerprintStatus::Fresh
+        );
+
+        let needs_check_at = now + Duration::from_millis(VISUAL_FINGERPRINT_FRESH_MS + 50);
+        assert_eq!(
+            evaluate_hitmap_freshness(&fresh, Some(region), needs_check_at),
+            HitMapFingerprintStatus::NeedsFingerprintCheck {
+                probe_rect: fp_rect,
+                expected_hash: hash_a,
+            }
+        );
+
+        let expired_at = now + HITMAP_TTL + Duration::from_millis(1);
+        assert_eq!(
+            evaluate_hitmap_freshness(&fresh, Some(region), expired_at),
+            HitMapFingerprintStatus::StaleOrExpired
+        );
+    }
+
+    #[test]
+    fn msaa_isolation_enforces_timeout_and_never_blocks_hover_on_cache_miss() {
+        // Isolated STA runner returns fast results cleanly
+        let fast = run_isolated_sta_with_timeout("test-msaa-fast", Duration::from_millis(200), || 42);
+        assert_eq!(fast, Some(42));
+
+        // Isolated STA runner enforces hard timeout when worker stalls
+        let t0 = Instant::now();
+        let slow = run_isolated_sta_with_timeout("test-msaa-slow", Duration::from_millis(30), || {
+            std::thread::sleep(Duration::from_millis(180));
+            99
+        });
+        assert_eq!(slow, None);
+        assert!(t0.elapsed() < Duration::from_millis(150));
+
+        // Hover lookup on null/uncached HWND returns immediately without blocking
+        let t1 = Instant::now();
+        let res = lookup_or_build_msaa(
+            HWND::default(),
+            ScreenRect { x: 0, y: 0, w: 200, h: 40 },
+            50,
+            20,
+        );
+        assert!(matches!(res, MsaaLookup::Unsupported));
+        assert!(t1.elapsed() < Duration::from_millis(20));
+    }
+
+    #[test]
+    fn visual_control_rect_guard_enforces_14dip_floor_and_sliver_rejection_across_dpi() {
+        let win_1x = ScreenRect { x: 0, y: 0, w: 1920, h: 1080 };
+        let win_4k = ScreenRect { x: 0, y: 0, w: 3840, h: 2160 };
+
+        // 1.0x DPI: 13x13 speckle rejected, 14x14 minimum passes
+        assert!(!is_plausible_visual_control_rect_with_dpi(
+            ScreenRect { x: 100, y: 100, w: 13, h: 13 },
+            win_1x,
+            1.0
+        ));
+        assert!(!is_plausible_visual_control_rect_with_dpi(
+            ScreenRect { x: 100, y: 100, w: 10, h: 28 },
+            win_1x,
+            1.0
+        ));
+        assert!(is_plausible_visual_control_rect_with_dpi(
+            ScreenRect { x: 100, y: 100, w: 14, h: 14 },
+            win_1x,
+            1.0
+        ));
+
+        // 1.5x DPI: 14dip == 21px -> 20x20 rejected, 22x22 accepted
+        assert!(!is_plausible_visual_control_rect_with_dpi(
+            ScreenRect { x: 100, y: 100, w: 20, h: 20 },
+            win_4k,
+            1.5
+        ));
+        assert!(is_plausible_visual_control_rect_with_dpi(
+            ScreenRect { x: 100, y: 100, w: 22, h: 22 },
+            win_4k,
+            1.5
+        ));
+
+        // 2.0x DPI: 14dip == 28px -> 24x24 (12x12dip) rejected, 28x28 accepted
+        assert!(!is_plausible_visual_control_rect_with_dpi(
+            ScreenRect { x: 100, y: 100, w: 24, h: 24 },
+            win_4k,
+            2.0
+        ));
+        assert!(is_plausible_visual_control_rect_with_dpi(
+            ScreenRect { x: 100, y: 100, w: 28, h: 28 },
+            win_4k,
+            2.0
+        ));
+
+        // Thin horizontal divider (240x14 at 1x) & thin vertical scrollbar (18x180 at 1x) rejected
+        assert!(!is_plausible_visual_control_rect_with_dpi(
+            ScreenRect { x: 100, y: 100, w: 240, h: 14 },
+            win_1x,
+            1.0
+        ));
+        assert!(!is_plausible_visual_control_rect_with_dpi(
+            ScreenRect { x: 100, y: 100, w: 18, h: 180 },
+            win_1x,
+            1.0
+        ));
+    }
+
+    #[test]
+    fn visual_card_border_detector_distinguishes_cards_from_blank_spacers() {
+        let page_bg = Rgba([243, 244, 246, 255]);
+        let white = Rgba([255, 255, 255, 255]);
+        let border = Rgba([208, 213, 221, 255]);
+
+        // 1. Uniform blank background -> no visual border
+        let blank = RgbaImage::from_pixel(300, 200, white);
+        let card = ScreenRect { x: 40, y: 30, w: 180, h: 120 };
+        assert!(!has_visual_card_border_in_rgba(&blank, 0, 0, card));
+
+        // 2. Single top horizontal divider only (1/4 sides) -> NOT a bordered card
+        let mut single_line = blank.clone();
+        for x in 40..220u32 {
+            single_line.put_pixel(x, 30, border);
+        }
+        assert!(!has_visual_card_border_in_rgba(&single_line, 0, 0, card));
+
+        // 3. 1px bordered white card on white page -> detected
+        let mut bordered = blank.clone();
+        for x in 40..220u32 {
+            bordered.put_pixel(x, 30, border);
+            bordered.put_pixel(x, 149, border);
+        }
+        for y in 30..150u32 {
+            bordered.put_pixel(40, y, border);
+            bordered.put_pixel(219, y, border);
+        }
+        assert!(has_visual_card_border_in_rgba(&bordered, 0, 0, card));
+
+        // 4. Borderless white card on subtle #f3f4f6 gray surface -> detected
+        let mut elevated = RgbaImage::from_pixel(300, 200, page_bg);
+        for y in 30..150u32 {
+            for x in 40..220u32 {
+                elevated.put_pixel(x, y, white);
+            }
+        }
+        assert!(has_visual_card_border_in_rgba(&elevated, 0, 0, card));
     }
 }

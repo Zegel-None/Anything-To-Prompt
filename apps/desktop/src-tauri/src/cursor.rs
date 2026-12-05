@@ -20,6 +20,7 @@ const HOTSPOT_X: u32 = 16;
 const HOTSPOT_Y: u32 = 16;
 const IBEAM_HOTSPOT_X: u32 = 32;
 const IBEAM_HOTSPOT_Y: u32 = 32;
+const SDF_BOUNDARY_EPS: f32 = 1e-4;
 
 const BREATH_RISE_MS: u64 = 240;
 const BREATH_HOLD_END_MS: u64 = 920;
@@ -113,32 +114,36 @@ pub fn render_tech_cursor_bgra(size: usize) -> Vec<u8> {
 }
 
 /// Renders a 64x64 32-bit BGRA arrow interpolated smoothly between:
-/// - `intensity = 0.0`: classic Windows 11 crisp white arrow with fine dark outline (zero glow)
-/// - `intensity = 1.0`: selection-mode translucent dark-glass core, pure white luminous rim,
-///   and tight electric-blue outer Gaussian halo (`sdf > 0`, fading cleanly by ~6.5px)
+/// - `intensity = 0.0`: classic Windows 11 crisp white arrow with fine inner dark outline (zero glow)
+/// - `intensity = 1.0`: selection-mode translucent dark-glass core, pure white luminous inner rim
+///   strictly confined to `sdf <= 0`, and tight electric-blue outer Gaussian halo (`sdf > 0`, fading
+///   cleanly by ~6.5px) so visual tip `(16, 16)` aligns 1:1 with `HOTSPOT_X/Y`.
 pub fn render_tech_cursor_bgra_with_intensity(size: usize, intensity: f32) -> Vec<u8> {
     let t = intensity.clamp(0.0, 1.0);
     let mut buf = vec![0u8; size * size * 4];
 
     for y in 0..size {
         for x in 0..size {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-            let sdf = default_arrow_sdf(px, py) - 0.35;
+            // Sample on integer pixel coordinates so bitmap pixel (HOTSPOT_X, HOTSPOT_Y) = (16, 16)
+            // maps 1:1 onto the polygon tip (16.0, 16.0) with zero outer expansion bias.
+            let px = x as f32;
+            let py = y as f32;
+            let sdf = default_arrow_sdf(px, py);
 
             let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
 
-            if sdf < 0.0 {
-                let dist_in = -sdf;
+            if sdf <= SDF_BOUNDARY_EPS {
+                let dist_in = (-sdf).max(0.0);
                 // Blend body from opaque white Windows arrow (t=0) to translucent dark-glass core (t=1)
                 r = lerp(255.0, 16.0, t);
                 g = lerp(255.0, 22.0, t);
                 b = lerp(255.0, 34.0, t);
                 a = lerp(1.0, 0.24, t);
 
-                // Inner contour blends from crisp dark outline (t=0) to luminous pure-white rim (t=1)
-                let rim_width = lerp(1.15, 1.65, t);
-                let rim_cov = (rim_width - dist_in).clamp(0.0, 1.0);
+                // Tight inner-only contour strictly inside `sdf <= 0`:
+                // crisp dark outline (t=0) to luminous pure-white rim (t=1).
+                let rim_width = lerp(1.15, 1.35, t);
+                let rim_cov = ((rim_width - dist_in) / 0.55).clamp(0.0, 1.0);
                 if rim_cov > 0.0 {
                     let rim_r = lerp(28.0, 255.0, t);
                     let rim_g = lerp(30.0, 255.0, t);
@@ -150,26 +155,16 @@ pub fn render_tech_cursor_bgra_with_intensity(size: usize, intensity: f32) -> Ve
                     a = out_a;
                 }
             } else if sdf < 7.0 {
-                // Outer edge anti-alias blends from subtle dark edge (t=0) to crisp white rim (t=1)
-                let edge_cov = (1.0 - sdf / 0.85).clamp(0.0, 1.0);
-                let edge_r = lerp(28.0, 255.0, t);
-                let edge_g = lerp(30.0, 255.0, t);
-                let edge_b = lerp(36.0, 255.0, t);
-
-                // Tight electric-blue outer Gaussian halo scales smoothly with `t` (0 at rest, 0.72 at peak)
-                let sigma = lerp(1.55, 2.05, t);
+                // Exterior (`sdf > 0`) carries ONLY the tight electric-blue Gaussian halo
+                // (zero outer dark/white rim spillover; completely extinguished at `t = 0`).
+                let sigma = lerp(1.45, 1.95, t);
                 let glow = (-(sdf * sdf) / (2.0 * sigma * sigma)).exp() * 0.72 * t;
-                let color_t = (sdf / 3.2).clamp(0.0, 1.0);
-                let gr = lerp(135.0, 0.0, color_t);
-                let gg = lerp(228.0, 136.0, color_t);
-                let gb = 255.0;
-
-                let out_a = edge_cov + glow * (1.0 - edge_cov);
-                if out_a > 1e-4 {
-                    r = (edge_r * edge_cov + gr * glow * (1.0 - edge_cov)) / out_a;
-                    g = (edge_g * edge_cov + gg * glow * (1.0 - edge_cov)) / out_a;
-                    b = (edge_b * edge_cov + gb * glow * (1.0 - edge_cov)) / out_a;
-                    a = out_a;
+                if glow > 1e-4 {
+                    let color_t = (sdf / 3.2).clamp(0.0, 1.0);
+                    r = lerp(135.0, 0.0, color_t);
+                    g = lerp(228.0, 136.0, color_t);
+                    b = 255.0;
+                    a = glow;
                 }
             }
 
@@ -186,12 +181,15 @@ pub fn render_tech_cursor_bgra_with_intensity(size: usize, intensity: f32) -> Ve
     buf
 }
 
-/// Signed distance to a crisp 20px-tall text I-beam cursor centered at `(32.0, 32.0)`.
+/// Signed distance to a crisp 20px-tall text I-beam cursor centered at
+/// `(IBEAM_HOTSPOT_X, IBEAM_HOTSPOT_Y) = (32.0, 32.0)`.
 fn ibeam_sdf(px: f32, py: f32) -> f32 {
-    let d_stem = dist_to_segment(px, py, 32.0, 22.0, 32.0, 42.0);
-    let d_top = dist_to_segment(px, py, 28.0, 22.0, 36.0, 22.0);
-    let d_bot = dist_to_segment(px, py, 28.0, 42.0, 36.0, 42.0);
-    d_stem.min(d_top).min(d_bot) - 1.05
+    let cx = IBEAM_HOTSPOT_X as f32;
+    let cy = IBEAM_HOTSPOT_Y as f32;
+    let d_stem = dist_to_segment(px, py, cx, cy - 10.0, cx, cy + 10.0);
+    let d_top = dist_to_segment(px, py, cx - 4.0, cy - 10.0, cx + 4.0, cy - 10.0);
+    let d_bot = dist_to_segment(px, py, cx - 4.0, cy + 10.0, cx + 4.0, cy + 10.0);
+    d_stem.min(d_top).min(d_bot) - 0.85
 }
 
 /// Renders a matching 64x64 32-bit BGRA text I-beam cursor with razor-crisp white core
@@ -205,13 +203,15 @@ pub fn render_tech_ibeam_bgra_with_intensity(size: usize, intensity: f32) -> Vec
     let mut buf = vec![0u8; size * size * 4];
     for y in 0..size {
         for x in 0..size {
-            let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
+            // Sample on integer pixel coordinates so bitmap pixel (32, 32) sits symmetrically
+            // on `ibeam_sdf`'s `(IBEAM_HOTSPOT_X, IBEAM_HOTSPOT_Y)` center.
+            let px = x as f32;
+            let py = y as f32;
             let sdf = ibeam_sdf(px, py);
             let (mut r, mut g, mut b, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-            if sdf < 0.0 {
+            if sdf <= SDF_BOUNDARY_EPS {
                 // Crisp dark-bordered white I-beam readable on both white Word pages and dark themes
-                let dist_in = -sdf;
+                let dist_in = (-sdf).max(0.0);
                 r = lerp(24.0, 255.0, t);
                 g = lerp(24.0, 255.0, t);
                 b = lerp(28.0, 255.0, t);
@@ -243,7 +243,13 @@ pub fn render_tech_ibeam_bgra_with_intensity(size: usize, intensity: f32) -> Vec
     buf
 }
 
+const EXPECTED_CURSOR_BGRA_BYTES: usize = CURSOR_SIZE * CURSOR_SIZE * 4;
+
 fn create_hcursor_from_bgra(pixels: &[u8], hotspot_x: u32, hotspot_y: u32) -> Option<HCURSOR> {
+    if pixels.len() != EXPECTED_CURSOR_BGRA_BYTES {
+        log::warn!("create_hcursor_from_bgra rejected buffer len {} != {}", pixels.len(), EXPECTED_CURSOR_BGRA_BYTES);
+        return None;
+    }
     unsafe {
         let mut bi = BITMAPV5HEADER {
             bV5Size: std::mem::size_of::<BITMAPV5HEADER>() as u32,
@@ -326,6 +332,34 @@ fn create_tech_ibeam_hcursor() -> Option<HCURSOR> {
     create_tech_ibeam_hcursor_with_intensity(1.0)
 }
 
+fn install_copied_cursor<T: Copy, E>(
+    copy: Result<T, E>,
+    set_cursor: impl FnOnce(T) -> Result<(), E>,
+    destroy_icon: impl FnOnce(T),
+) -> bool {
+    let Ok(handle) = copy else {
+        return false;
+    };
+    if set_cursor(handle).is_err() {
+        destroy_icon(handle);
+        return false;
+    }
+    true
+}
+
+/// Copies `src` and installs the copy into system cursor `slot`.
+/// Per MSDN, `SetSystemCursor` destroys the passed cursor ONLY on success;
+/// on failure the caller must destroy the copy to avoid leaking `HICON` handles.
+unsafe fn set_system_cursor_from_copy(src: HCURSOR, slot: SYSTEM_CURSOR_ID) -> bool {
+    install_copied_cursor(
+        CopyIcon(HICON(src.0)),
+        |copy| SetSystemCursor(HCURSOR(copy.0), slot),
+        |copy| {
+            let _ = DestroyIcon(copy);
+        },
+    )
+}
+
 fn apply_breath_frame(intensity: f32, gen: u64) -> bool {
     if TECH_CURSOR_ACTIVE.load(Ordering::Acquire)
         || BREATH_GENERATION.load(Ordering::Acquire) != gen
@@ -352,14 +386,10 @@ fn apply_breath_frame(intensity: f32, gen: u64) -> bool {
     const BREATH_ARROW_SLOTS: &[SYSTEM_CURSOR_ID] = &[OCR_NORMAL, OCR_HAND, OCR_APPSTARTING];
     unsafe {
         for &slot in BREATH_ARROW_SLOTS {
-            if let Ok(copy) = CopyIcon(HICON(arrow_cur.0)) {
-                let _ = SetSystemCursor(HCURSOR(copy.0), slot);
-            }
+            let _ = set_system_cursor_from_copy(arrow_cur, slot);
         }
         if let Some(ib) = ibeam_cur {
-            if let Ok(copy) = CopyIcon(HICON(ib.0)) {
-                let _ = SetSystemCursor(HCURSOR(copy.0), OCR_IBEAM);
-            }
+            let _ = set_system_cursor_from_copy(ib, OCR_IBEAM);
             let _ = DestroyIcon(HICON(ib.0));
         }
         let _ = DestroyIcon(HICON(arrow_cur.0));
@@ -441,17 +471,13 @@ pub fn enable_tech_cursor() {
 
     unsafe {
         for &slot in ARROW_SLOTS {
-            if let Ok(copy) = CopyIcon(HICON(base_cursor.0)) {
-                let _ = SetSystemCursor(HCURSOR(copy.0), slot);
-            }
+            let _ = set_system_cursor_from_copy(base_cursor, slot);
         }
         if let Some(ib) = ibeam_cursor {
-            if let Ok(copy) = CopyIcon(HICON(ib.0)) {
-                let _ = SetSystemCursor(HCURSOR(copy.0), OCR_IBEAM);
-            }
+            let _ = set_system_cursor_from_copy(ib, OCR_IBEAM);
             let _ = DestroyIcon(HICON(ib.0));
-        } else if let Ok(copy) = CopyIcon(HICON(base_cursor.0)) {
-            let _ = SetSystemCursor(HCURSOR(copy.0), OCR_IBEAM);
+        } else {
+            let _ = set_system_cursor_from_copy(base_cursor, OCR_IBEAM);
         }
         let _ = DestroyIcon(HICON(base_cursor.0));
     }
@@ -474,9 +500,7 @@ pub fn set_ibeam_override(enable: bool) {
     };
     if let Some(cur) = next {
         unsafe {
-            if let Ok(copy) = CopyIcon(HICON(cur.0)) {
-                let _ = SetSystemCursor(HCURSOR(copy.0), OCR_NORMAL);
-            }
+            let _ = set_system_cursor_from_copy(cur, OCR_NORMAL);
             let _ = DestroyIcon(HICON(cur.0));
         }
     }
@@ -547,5 +571,162 @@ mod tests {
         assert_eq!(rest[core_idx + 2], 255);
         let bloom_idx = (25 * CURSOR_SIZE + 13) * 4;
         assert_eq!(rest[bloom_idx + 3], 0);
+    }
+
+    #[test]
+    fn create_hcursor_from_bgra_rejects_mismatched_buffer_lengths() {
+        assert!(create_hcursor_from_bgra(&[], HOTSPOT_X, HOTSPOT_Y).is_none());
+        assert!(create_hcursor_from_bgra(&vec![0u8; EXPECTED_CURSOR_BGRA_BYTES - 4], HOTSPOT_X, HOTSPOT_Y).is_none());
+        assert!(create_hcursor_from_bgra(&vec![0u8; EXPECTED_CURSOR_BGRA_BYTES + 4], HOTSPOT_X, HOTSPOT_Y).is_none());
+    }
+
+    #[test]
+    fn install_copied_cursor_destroys_copy_only_on_set_failure() {
+        let mut destroyed: Vec<u32> = Vec::new();
+        assert!(!install_copied_cursor(Ok::<u32, ()>(42), |_| Err(()), |h| destroyed.push(h)));
+        assert_eq!(destroyed, vec![42]);
+        assert!(install_copied_cursor(Ok::<u32, ()>(99), |_| Ok(()), |h| destroyed.push(h)));
+        assert_eq!(destroyed, vec![42]);
+        let mut set_called = false;
+        assert!(!install_copied_cursor(Err::<u32, ()>(()), |_| { set_called = true; Ok(()) }, |h| destroyed.push(h)));
+        assert!(!set_called);
+        assert_eq!(destroyed, vec![42]);
+    }
+
+    fn pixel_bgra(buf: &[u8], size: usize, x: usize, y: usize) -> (u8, u8, u8, u8) {
+        let idx = (y * size + x) * 4;
+        (buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3])
+    }
+
+    #[test]
+    fn default_arrow_tip_hotspot_is_exact_alpha_peak_without_outer_expansion() {
+        let hx = HOTSPOT_X as usize;
+        let hy = HOTSPOT_Y as usize;
+
+        // SDF tip anchors strictly at (HOTSPOT_X, HOTSPOT_Y) with zero outward bias
+        assert!(default_arrow_sdf(hx as f32, hy as f32).abs() <= SDF_BOUNDARY_EPS);
+        assert!(default_arrow_sdf((hx - 1) as f32, (hy - 1) as f32) >= 1.0);
+        assert!(default_arrow_sdf(hx as f32, (hy - 1) as f32) >= 1.0);
+        assert!(default_arrow_sdf((hx - 1) as f32, hy as f32) >= 1.0);
+
+        // Selection mode (t = 1.0): (16, 16) is the topmost-leftmost alpha peak (255, pure white)
+        let active = render_tech_cursor_bgra(CURSOR_SIZE);
+        let tip = pixel_bgra(&active, CURSOR_SIZE, hx, hy);
+        assert_eq!(tip, (255, 255, 255, 255));
+
+        let mut max_alpha = 0u8;
+        let mut topmost_peak = (CURSOR_SIZE, CURSOR_SIZE);
+        for y in 0..CURSOR_SIZE {
+            for x in 0..CURSOR_SIZE {
+                let a = pixel_bgra(&active, CURSOR_SIZE, x, y).3;
+                if a > max_alpha {
+                    max_alpha = a;
+                    topmost_peak = (x, y);
+                } else if a == max_alpha && (y, x) < (topmost_peak.1, topmost_peak.0) {
+                    topmost_peak = (x, y);
+                }
+            }
+        }
+        assert_eq!(max_alpha, 255);
+        assert_eq!(topmost_peak, (hx, hy));
+
+        // On row y=16, hotspot (16, 16) strictly dominates both left (15, 16) and right (17, 16)
+        assert!(tip.3 > pixel_bgra(&active, CURSOR_SIZE, hx - 1, hy).3);
+        assert!(tip.3 > pixel_bgra(&active, CURSOR_SIZE, hx + 1, hy).3);
+
+        // Exterior pixels above/left of tip carry ONLY soft electric-blue halo (no solid outer rim)
+        for &(ox, oy) in &[(hx - 1, hy - 1), (hx, hy - 1), (hx - 1, hy), (hx - 1, 25)] {
+            let (b, _g, r, a) = pixel_bgra(&active, CURSOR_SIZE, ox, oy);
+            assert!(
+                a < 180,
+                "exterior ({ox}, {oy}) should not have solid outer rim expansion, got alpha={a}"
+            );
+            assert!(
+                b > r + 60,
+                "exterior ({ox}, {oy}) should be pure electric-blue glow, got B={b} R={r}"
+            );
+        }
+
+        // Rest mode (t = 0.0): zero dark outer expansion anywhere above or left of (16, 16)
+        let rest = render_tech_cursor_bgra_with_intensity(CURSOR_SIZE, 0.0);
+        assert_eq!(pixel_bgra(&rest, CURSOR_SIZE, hx, hy).3, 255);
+        let mut first_opaque = None;
+        for y in 0..CURSOR_SIZE {
+            for x in 0..CURSOR_SIZE {
+                let a = pixel_bgra(&rest, CURSOR_SIZE, x, y).3;
+                if a > 0 {
+                    first_opaque = Some((x, y));
+                    break;
+                }
+            }
+            if first_opaque.is_some() {
+                break;
+            }
+        }
+        assert_eq!(first_opaque, Some((hx, hy)));
+        for y in 0..CURSOR_SIZE {
+            for x in 0..CURSOR_SIZE {
+                if y < hy || x < hx {
+                    assert_eq!(
+                        pixel_bgra(&rest, CURSOR_SIZE, x, y).3,
+                        0,
+                        "rest arrow must have zero dark outer bleed at ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ibeam_sdf_and_rendered_pixels_center_strictly_on_hotspot() {
+        let cx = IBEAM_HOTSPOT_X as usize;
+        let cy = IBEAM_HOTSPOT_Y as usize;
+
+        assert!(ibeam_sdf(cx as f32, cy as f32) < 0.0);
+        for dy in 0..=14 {
+            for dx in 0..=8 {
+                let a = ibeam_sdf((cx - dx) as f32, (cy - dy) as f32);
+                let b = ibeam_sdf((cx + dx) as f32, (cy + dy) as f32);
+                let c = ibeam_sdf((cx - dx) as f32, (cy + dy) as f32);
+                let d = ibeam_sdf((cx + dx) as f32, (cy - dy) as f32);
+                assert!((a - b).abs() < 1e-5 && (a - c).abs() < 1e-5 && (a - d).abs() < 1e-5);
+            }
+        }
+
+        for intensity in [1.0f32, 0.0f32] {
+            let bgra = render_tech_ibeam_bgra_with_intensity(CURSOR_SIZE, intensity);
+            let center = pixel_bgra(&bgra, CURSOR_SIZE, cx, cy);
+            assert_eq!(center.3, 255);
+            // Unique horizontal peak on the center row y=32
+            assert!(center.3 > pixel_bgra(&bgra, CURSOR_SIZE, cx - 1, cy).3);
+            assert!(center.3 > pixel_bgra(&bgra, CURSOR_SIZE, cx + 1, cy).3);
+
+            // Exact 4-way mirror symmetry around (32, 32)
+            for dy in 0..=20 {
+                for dx in 0..=14 {
+                    let tl = pixel_bgra(&bgra, CURSOR_SIZE, cx - dx, cy - dy);
+                    let tr = pixel_bgra(&bgra, CURSOR_SIZE, cx + dx, cy - dy);
+                    let bl = pixel_bgra(&bgra, CURSOR_SIZE, cx - dx, cy + dy);
+                    let br = pixel_bgra(&bgra, CURSOR_SIZE, cx + dx, cy + dy);
+                    assert_eq!(tl, tr, "horizontal asymmetry at dx={dx} dy={dy} t={intensity}");
+                    assert_eq!(tl, bl, "vertical asymmetry at dx={dx} dy={dy} t={intensity}");
+                    assert_eq!(tl, br, "diagonal asymmetry at dx={dx} dy={dy} t={intensity}");
+                }
+            }
+
+            // Alpha-weighted centroid lands strictly at (IBEAM_HOTSPOT_X, IBEAM_HOTSPOT_Y)
+            let (mut sum_x, mut sum_y, mut sum_a) = (0.0f64, 0.0f64, 0.0f64);
+            for y in 0..CURSOR_SIZE {
+                for x in 0..CURSOR_SIZE {
+                    let a = pixel_bgra(&bgra, CURSOR_SIZE, x, y).3 as f64;
+                    sum_x += x as f64 * a;
+                    sum_y += y as f64 * a;
+                    sum_a += a;
+                }
+            }
+            assert!(sum_a > 0.0);
+            assert!((sum_x / sum_a - cx as f64).abs() < 1e-6);
+            assert!((sum_y / sum_a - cy as f64).abs() < 1e-6);
+        }
     }
 }

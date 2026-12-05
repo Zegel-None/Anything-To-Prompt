@@ -11,6 +11,7 @@
 //! - Deterministic reading-order row clustering (`12px` Y tolerance) assigns 1-based `som_id`.
 
 use crate::captures::ScreenRect;
+use crate::pick::grounding::{dip_to_px, dpi_scale_for_point, sanitize_dpi_scale};
 use serde::{Deserialize, Serialize};
 
 /// Suppress visual supplement boxes when their IoU with any native UIA/MSAA box reaches this level.
@@ -23,8 +24,19 @@ pub const VISUAL_CONTAINMENT_SUPPRESS_THRESHOLD: f64 = 0.85;
 pub const COMPACT_NATIVE_AREA_RATIO_MAX: f64 = 1.5;
 /// Minimum IoU required for an unnamed native box to borrow a semantic label from a visual/OCR box.
 pub const LABEL_BORROW_IOU_THRESHOLD: f64 = 0.50;
-/// Row clustering Y-axis tolerance (in physical pixels) for reading-order sorting.
+/// Row clustering Y-axis tolerance (in logical DIPs) for reading-order sorting.
 pub const READING_ORDER_ROW_TOLERANCE_PX: i32 = 12;
+
+/// Iron Law 4 (anti-speckle): minimum visual control width & height in logical DIPs (`14x14dip`).
+pub const MIN_VISUAL_ATOM_DIM_DIP: i32 = 14;
+/// Vertical scrollbar/splitter sliver width ceiling in logical DIPs.
+pub const MAX_VERTICAL_SLIVER_W_DIP: i32 = 36;
+/// Vertical scrollbar/splitter sliver height floor in logical DIPs (keeps compact `28x64dip` buttons).
+pub const MIN_VERTICAL_SLIVER_H_DIP: i32 = 72;
+/// Horizontal divider/underline sliver height ceiling in logical DIPs.
+pub const MAX_HORIZONTAL_SLIVER_H_DIP: i32 = 16;
+/// Thin strip thickness ceiling (in logical DIPs) for extreme aspect ratio (`> 16:1`) noise rejection.
+pub const MAX_EXTREME_SLIVER_THICKNESS_DIP: i32 = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -61,6 +73,39 @@ pub fn rect_area_i64(r: ScreenRect) -> i64 {
         return 0;
     }
     (r.w as i64).saturating_mul(r.h as i64)
+}
+
+/// Iron Law 4 (anti-speckle & sliver noise gate): returns `true` when `rect` meets the
+/// `>= 14x14dip` minimum size floor and is NOT a degenerate scrollbar/splitter/divider sliver
+/// under `dpi_scale` (converted via M1 `grounding::dip_to_px`).
+pub fn is_valid_visual_atom_rect(rect: ScreenRect, dpi_scale: f64) -> bool {
+    let scale = sanitize_dpi_scale(dpi_scale);
+    let min_px = dip_to_px(MIN_VISUAL_ATOM_DIM_DIP, scale).max(1);
+    if rect.w < min_px || rect.h < min_px {
+        return false;
+    }
+    let max_vsliver_w = dip_to_px(MAX_VERTICAL_SLIVER_W_DIP, scale);
+    let min_vsliver_h = dip_to_px(MIN_VERTICAL_SLIVER_H_DIP, scale);
+    // Reject narrow vertical scrollbars / splitters / grid borders (e.g. 20x83, 26x83, 33x83 at 1x)
+    // while preserving legitimate compact vertical buttons (e.g. 28x64dip).
+    if rect.w <= max_vsliver_w
+        && rect.h >= min_vsliver_h
+        && (rect.h as i64) * 10 > (rect.w as i64) * 25
+    {
+        return false;
+    }
+    let max_hsliver_h = dip_to_px(MAX_HORIZONTAL_SLIVER_H_DIP, scale);
+    // Reject razor-thin horizontal dividers / tab underlines (e.g. 200x14, 400x16 at 1x).
+    if rect.h <= max_hsliver_h && (rect.w as i64) > (rect.h as i64) * 10 {
+        return false;
+    }
+    let short_side = rect.w.min(rect.h);
+    let long_side = rect.w.max(rect.h);
+    let extreme_thick_px = dip_to_px(MAX_EXTREME_SLIVER_THICKNESS_DIP, scale);
+    if short_side <= extreme_thick_px && (long_side as i64) > (short_side as i64) * 16 {
+        return false;
+    }
+    true
 }
 
 /// Safe `i64` intersection area; returns `0` when disjoint or either rectangle is invalid.
@@ -129,16 +174,18 @@ pub fn should_borrow_semantic_label(target_rect: ScreenRect, donor_rect: ScreenR
         && (donor_area as f64) <= (target_area as f64) * COMPACT_NATIVE_AREA_RATIO_MAX
 }
 
-/// Same-source visual Non-Maximum Suppression (NMS):
-/// keeps higher-confidence (or more compact) boxes when `IoU >= iou_threshold`,
-/// borrowing any missing label from suppressed duplicates without shifting geometry.
-pub fn nms_visual_candidates(
+/// Same-source visual Non-Maximum Suppression (NMS) with Iron Law 4 `>= 14x14dip` & sliver
+/// filtering under `dpi_scale`: keeps higher-confidence (or more compact) boxes when
+/// `IoU >= iou_threshold`, borrowing any missing label from suppressed duplicates without shifting
+/// geometry.
+pub fn nms_visual_candidates_with_dpi(
     visuals: &[FusionCandidate],
     iou_threshold: f64,
+    dpi_scale: f64,
 ) -> Vec<FusionCandidate> {
     let mut ordered: Vec<FusionCandidate> = visuals
         .iter()
-        .filter(|c| rect_area_i64(c.rect) > 0)
+        .filter(|c| is_valid_visual_atom_rect(c.rect, dpi_scale))
         .cloned()
         .collect();
 
@@ -173,13 +220,25 @@ pub fn nms_visual_candidates(
     kept
 }
 
+/// Same-source visual Non-Maximum Suppression (NMS) at `1.0x` DPI scale (`>= 14x14px` floor).
+pub fn nms_visual_candidates(
+    visuals: &[FusionCandidate],
+    iou_threshold: f64,
+) -> Vec<FusionCandidate> {
+    nms_visual_candidates_with_dpi(visuals, iou_threshold, 1.0)
+}
+
 /// Sorts candidates into deterministic visual reading order by clustering rows within
-/// `READING_ORDER_ROW_TOLERANCE_PX` (`12px`) along Y and sorting each row left-to-right by X,
-/// then assigns 1-based `som_id` values (`1, 2, ...`).
-pub fn sort_reading_order_and_assign_som_ids(items: &mut [FusionCandidate]) {
+/// `READING_ORDER_ROW_TOLERANCE_PX` (`12dip`, scaled by `dpi_scale`) along Y and sorting each row
+/// left-to-right by X, then assigns 1-based `som_id` values (`1, 2, ...`).
+pub fn sort_reading_order_and_assign_som_ids_with_dpi(
+    items: &mut [FusionCandidate],
+    dpi_scale: f64,
+) {
     if items.is_empty() {
         return;
     }
+    let row_tol_px = dip_to_px(READING_ORDER_ROW_TOLERANCE_PX, sanitize_dpi_scale(dpi_scale)).max(1);
     items.sort_by(|a, b| {
         a.rect
             .y
@@ -193,7 +252,7 @@ pub fn sort_reading_order_and_assign_som_ids(items: &mut [FusionCandidate]) {
         let anchor_y = items[row_start].rect.y;
         let mut row_end = row_start + 1;
         while row_end < items.len()
-            && items[row_end].rect.y.saturating_sub(anchor_y) <= READING_ORDER_ROW_TOLERANCE_PX
+            && items[row_end].rect.y.saturating_sub(anchor_y) <= row_tol_px
         {
             row_end += 1;
         }
@@ -212,18 +271,25 @@ pub fn sort_reading_order_and_assign_som_ids(items: &mut [FusionCandidate]) {
     }
 }
 
-/// Fuses native UIA/MSAA candidates with visual detections (OmniParser / StaticVisual):
+/// Sorts candidates into deterministic visual reading order at `1.0x` DPI scale.
+pub fn sort_reading_order_and_assign_som_ids(items: &mut [FusionCandidate]) {
+    sort_reading_order_and_assign_som_ids_with_dpi(items, 1.0);
+}
+
+/// Fuses native UIA/MSAA candidates with visual detections under explicit `dpi_scale`:
 /// 1. Preserves all valid `Native` boxes unchanged in geometry.
-/// 2. Deduplicates visual boxes via same-source NMS (`IoU >= 0.65`).
+/// 2. Drops `< 14x14dip` visual speckles & extreme slivers (Iron Law 4) and deduplicates via NMS (`IoU >= 0.65`).
 /// 3. For unnamed native boxes with a high-overlap (`IoU >= 0.50`) labeled visual match,
 ///    borrows ONLY the label/description without altering the native `rect`.
 /// 4. Appends visual blind-spot boxes (`VisualSupplement`) ONLY when `IoU < 0.30` against
 ///    every native box AND not contained (`>= 0.85`) inside a compact (`<= 1.5x`) native box.
-/// 5. Sorts deterministically in reading order (`12px` row tolerance) and assigns 1-based `som_id`.
-pub fn fuse_uia_and_visual_candidates(
+/// 5. Sorts deterministically in reading order (`12dip` row tolerance) and assigns 1-based `som_id`.
+pub fn fuse_uia_and_visual_candidates_with_dpi(
     native: &[FusionCandidate],
     visual: &[FusionCandidate],
+    dpi_scale: f64,
 ) -> Vec<FusionCandidate> {
+    let scale = sanitize_dpi_scale(dpi_scale);
     let mut fused_native: Vec<FusionCandidate> = native
         .iter()
         .enumerate()
@@ -238,7 +304,7 @@ pub fn fuse_uia_and_visual_candidates(
         })
         .collect();
 
-    let dedup_visual = nms_visual_candidates(visual, VISUAL_NMS_IOU_THRESHOLD);
+    let dedup_visual = nms_visual_candidates_with_dpi(visual, VISUAL_NMS_IOU_THRESHOLD, scale);
 
     let mut supplements: Vec<FusionCandidate> = Vec::new();
     for mut v in dedup_visual {
@@ -292,8 +358,29 @@ pub fn fuse_uia_and_visual_candidates(
     }
 
     fused_native.extend(supplements);
-    sort_reading_order_and_assign_som_ids(&mut fused_native);
+    sort_reading_order_and_assign_som_ids_with_dpi(&mut fused_native, scale);
     fused_native
+}
+
+/// Pure `1.0x`-DPI fusion entry point (deterministic across host monitor DPI settings).
+pub fn fuse_uia_and_visual_candidates(
+    native: &[FusionCandidate],
+    visual: &[FusionCandidate],
+) -> Vec<FusionCandidate> {
+    fuse_uia_and_visual_candidates_with_dpi(native, visual, 1.0)
+}
+
+/// Live-screen convenience wrapper querying per-monitor DPI via `grounding::dpi_scale_for_point`.
+pub fn fuse_uia_and_visual_candidates_auto_dpi(
+    native: &[FusionCandidate],
+    visual: &[FusionCandidate],
+) -> Vec<FusionCandidate> {
+    let dpi_scale = native
+        .first()
+        .or_else(|| visual.first())
+        .map(|c| dpi_scale_for_point(c.rect.x + c.rect.w / 2, c.rect.y + c.rect.h / 2))
+        .unwrap_or(1.0);
+    fuse_uia_and_visual_candidates_with_dpi(native, visual, dpi_scale)
 }
 
 #[cfg(test)]
@@ -420,5 +507,50 @@ mod tests {
         let zoom_in = kept.iter().find(|c| c.rect.x == 200).expect("kept high-conf box");
         assert_eq!(zoom_in.label, "Zoom In");
         assert!((zoom_in.confidence - 0.95).abs() < 1e-6);
+    }
+
+    #[test]
+    fn anti_speckle_filter_drops_sub_14dip_fragments_and_extreme_slivers_across_dpi() {
+        // 1.0x DPI: < 14x14px speckles dropped, 14x14px survives.
+        assert!(!is_valid_visual_atom_rect(ScreenRect { x: 10, y: 10, w: 13, h: 13 }, 1.0));
+        assert!(!is_valid_visual_atom_rect(ScreenRect { x: 10, y: 10, w: 13, h: 24 }, 1.0));
+        assert!(!is_valid_visual_atom_rect(ScreenRect { x: 10, y: 10, w: 24, h: 12 }, 1.0));
+        assert!(is_valid_visual_atom_rect(ScreenRect { x: 10, y: 10, w: 14, h: 14 }, 1.0));
+
+        // 2.0x DPI (4K): 14dip == 28px -> 24x24px (12x12dip) speckle dropped, 28x28px survives.
+        assert!(!is_valid_visual_atom_rect(ScreenRect { x: 10, y: 10, w: 24, h: 24 }, 2.0));
+        assert!(!is_valid_visual_atom_rect(ScreenRect { x: 10, y: 10, w: 27, h: 40 }, 2.0));
+        assert!(is_valid_visual_atom_rect(ScreenRect { x: 10, y: 10, w: 28, h: 28 }, 2.0));
+
+        // Extreme thin slivers rejected (vertical scrollbar & horizontal divider)
+        assert!(!is_valid_visual_atom_rect(ScreenRect { x: 50, y: 50, w: 18, h: 180 }, 1.0));
+        assert!(!is_valid_visual_atom_rect(ScreenRect { x: 50, y: 50, w: 240, h: 14 }, 1.0));
+        assert!(!is_valid_visual_atom_rect(ScreenRect { x: 50, y: 50, w: 400, h: 18 }, 1.0));
+        // Legitimate toolbar button & compact vertical button survive
+        assert!(is_valid_visual_atom_rect(ScreenRect { x: 50, y: 50, w: 28, h: 64 }, 1.0));
+        assert!(is_valid_visual_atom_rect(ScreenRect { x: 50, y: 50, w: 120, h: 32 }, 1.0));
+    }
+
+    #[test]
+    fn fusion_with_dpi_drops_speckle_visual_supplements_and_keeps_valid_atoms() {
+        let native = vec![mk_cand(100, 100, 120, 44, "Run", CandidateSource::Native, 1.0)];
+        let visuals = vec![
+            // 10x10px micro-speckle -> dropped at 1x and 2x
+            mk_cand(300, 100, 10, 10, "Dot", CandidateSource::VisualSupplement, 0.99),
+            // 24x24px -> 12x12dip at 2.0x -> dropped at 2x, kept at 1x
+            mk_cand(350, 100, 24, 24, "SmallIcon", CandidateSource::VisualSupplement, 0.90),
+            // 32x32px -> 16x16dip at 2.0x -> kept at both 1x and 2x
+            mk_cand(420, 100, 32, 32, "Brush", CandidateSource::VisualSupplement, 0.88),
+            // Thin horizontal hairline divider (300x14 at 1x) -> dropped
+            mk_cand(100, 200, 300, 14, "Divider", CandidateSource::VisualSupplement, 0.85),
+        ];
+
+        let fused_1x = fuse_uia_and_visual_candidates_with_dpi(&native, &visuals, 1.0);
+        let labels_1x: Vec<&str> = fused_1x.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels_1x, vec!["Run", "SmallIcon", "Brush"]);
+
+        let fused_2x = fuse_uia_and_visual_candidates_with_dpi(&native, &visuals, 2.0);
+        let labels_2x: Vec<&str> = fused_2x.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels_2x, vec!["Run", "Brush"]);
     }
 }

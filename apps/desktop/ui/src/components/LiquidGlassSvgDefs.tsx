@@ -29,6 +29,72 @@ const PILL_PRESS_SHADOW_LIGHT =
 const PILL_PRESS_SHADOW_DARK =
   "0 2px 4px rgba(0,0,0,0.36), inset 0 -8px 18px rgba(0,0,0,0.26), 0 0 18px 4px rgba(255,255,255,0.45), 0 0 42px 10px rgba(255,255,255,0.20), inset 0 0 14px 2px rgba(255,255,255,0.34)";
 
+export interface CachedDisplacementEntry {
+  dataUrl: string;
+  filterScale: string;
+}
+
+export function makeDisplacementCacheKey(
+  role: LiquidGlassRole,
+  cssW: number,
+  cssH: number,
+  strength: number,
+): string {
+  return `${role}:${cssW}x${cssH}:${strength.toFixed(2)}`;
+}
+
+export class DisplacementMapCache {
+  private readonly map = new Map<string, CachedDisplacementEntry>();
+  private readonly maxEntries: number;
+  constructor(maxEntries = 32) {
+    this.maxEntries = Math.max(4, maxEntries);
+  }
+  get(key: string): CachedDisplacementEntry | undefined {
+    const hit = this.map.get(key);
+    if (!hit) return undefined;
+    this.map.delete(key);
+    this.map.set(key, hit);
+    return hit;
+  }
+  set(key: string, value: CachedDisplacementEntry): void {
+    this.map.delete(key);
+    this.map.set(key, value);
+    if (this.map.size > this.maxEntries) {
+      const oldest = this.map.keys().next().value;
+      if (oldest !== undefined) this.map.delete(oldest);
+    }
+  }
+  get size(): number { return this.map.size; }
+  clear(): void { this.map.clear(); }
+}
+
+export class PositionPumpController {
+  private idleFrames = 0;
+  private readonly maxIdleFrames: number;
+  constructor(maxIdleFrames = 2) {
+    this.maxIdleFrames = Math.max(1, maxIdleFrames);
+  }
+  wake(): void { this.idleFrames = 0; }
+  shouldContinueAfterTick(moved: boolean, hasActiveMotion: boolean): boolean {
+    if (moved || hasActiveMotion) { this.idleFrames = 0; return true; }
+    this.idleFrames += 1;
+    return this.idleFrames < this.maxIdleFrames;
+  }
+  getIdleFrames(): number { return this.idleFrames; }
+}
+
+export class DelegatedPointerTracker<T> {
+  private active: T | null = null;
+  activate(target: T): void { this.active = target; }
+  current(): T | null { return this.active; }
+  release(target?: T): T | null {
+    if (target !== undefined && this.active !== target) return null;
+    const prev = this.active;
+    this.active = null;
+    return prev;
+  }
+}
+
 interface GlassBinding {
   id: string;
   filterId: string;
@@ -108,7 +174,10 @@ function prefersReducedMotion(): boolean {
  * Emits elliptical 2.6x silhouette volumetric light from a pressed glass pill/button
  * (docs-算法与参数.md §2). Completely pointer-events: none and self-cleans after 1450ms.
  */
-function emitVolumetricLight(el: HTMLElement): void {
+function emitVolumetricLight(
+  el: HTMLElement,
+  registerCleanup?: (cleanup: () => void) => () => void,
+): void {
   if (prefersReducedMotion() || isLowSpecActive(el)) return;
   const r = el.getBoundingClientRect();
   if (r.width < 12 || r.height < 12) return;
@@ -130,13 +199,18 @@ function emitVolumetricLight(el: HTMLElement): void {
   wrap.appendChild(rays);
   document.body.appendChild(wrap);
 
-  requestAnimationFrame(() => {
-    wrap.classList.add("is-playing");
-  });
-
-  window.setTimeout(() => {
+  let playRafId: number | null = null;
+  let removeTimerId: number | null = null;
+  let unregister = () => {};
+  const cleanup = () => {
+    if (playRafId !== null) { cancelAnimationFrame(playRafId); playRafId = null; }
+    if (removeTimerId !== null) { window.clearTimeout(removeTimerId); removeTimerId = null; }
     wrap.remove();
-  }, 1480);
+    unregister();
+  };
+  if (registerCleanup) unregister = registerCleanup(cleanup);
+  playRafId = requestAnimationFrame(() => { playRafId = null; wrap.classList.add("is-playing"); });
+  removeTimerId = window.setTimeout(() => { removeTimerId = null; cleanup(); }, 1480);
 }
 
 /**
@@ -157,6 +231,17 @@ export const LiquidGlassSvgDefs: React.FC = () => {
     if (!defs) return;
 
     const bindings = new Map<HTMLElement, GlassBinding>();
+    const displacementCache = new DisplacementMapCache(32);
+    const pointerTracker = new DelegatedPointerTracker<GlassBinding>();
+    const posPump = new PositionPumpController(2);
+    const activeVolumetricCleanups = new Set<() => void>();
+    const registerVolumetricCleanup = (fn: () => void) => {
+      activeVolumetricCleanups.add(fn);
+      return () => {
+        activeVolumetricCleanups.delete(fn);
+      };
+    };
+    let urlBackdropSupported: boolean | null = null;
     let nextUid = 0;
 
     const setLit = (binding: GlassBinding, cx: number, cy: number, intensity: number) => {
@@ -203,7 +288,7 @@ export const LiquidGlassSvgDefs: React.FC = () => {
     };
 
     const rasterizeBinding = (binding: GlassBinding, force = false) => {
-      const { el, filterEl, feImageEl, feDispEl, canvas, ctx, backdropEl } = binding;
+      const { el, filterEl, feImageEl, feDispEl, canvas, ctx } = binding;
       if (!el.isConnected) return;
 
       if (isLowSpecActive(el)) {
@@ -237,30 +322,40 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       binding.lastRole = binding.role;
 
       const params = LIQUID_GLASS_ROLE_PARAMS[binding.role];
-      const map = generateDisplacementMap(cssW, cssH, {
-        rad: params.rad,
-        edge: params.edge,
-        ref: params.ref,
-        strength: binding.strength,
-      });
+      const cacheKey = makeDisplacementCacheKey(binding.role, cssW, cssH, binding.strength);
+      let cached = displacementCache.get(cacheKey);
+      if (!cached) {
+        const map = generateDisplacementMap(cssW, cssH, {
+          rad: params.rad,
+          edge: params.edge,
+          ref: params.ref,
+          strength: binding.strength,
+        });
+        let dataUrl = "";
+        if (ctx) {
+          canvas.width = map.width;
+          canvas.height = map.height;
+          const imgData = ctx.createImageData(map.width, map.height);
+          imgData.data.set(map.data);
+          ctx.putImageData(imgData, 0, 0);
+          dataUrl = canvas.toDataURL("image/png");
+        }
+        cached = { dataUrl, filterScale: map.filterScale.toFixed(3) };
+        if (dataUrl) {
+          displacementCache.set(cacheKey, cached);
+        }
+      }
 
-      canvas.width = map.width;
-      canvas.height = map.height;
-
-      if (ctx) {
-        const imgData = ctx.createImageData(map.width, map.height);
-        imgData.data.set(map.data);
-        ctx.putImageData(imgData, 0, 0);
-        const dataUrl = canvas.toDataURL("image/png");
-        feImageEl.setAttribute("href", dataUrl);
-        feImageEl.setAttributeNS(XLINK_NS, "href", dataUrl);
+      if (cached.dataUrl) {
+        feImageEl.setAttribute("href", cached.dataUrl);
+        feImageEl.setAttributeNS(XLINK_NS, "href", cached.dataUrl);
       }
 
       filterEl.setAttribute("width", String(cssW));
       filterEl.setAttribute("height", String(cssH));
       feImageEl.setAttribute("width", String(cssW));
       feImageEl.setAttribute("height", String(cssH));
-      feDispEl.setAttribute("scale", map.filterScale.toFixed(3));
+      feDispEl.setAttribute("scale", cached.filterScale);
 
       const hasDesktopBackdrop =
         document.documentElement.getAttribute("data-atp-has-backdrop") === "1";
@@ -280,17 +375,26 @@ export const LiquidGlassSvgDefs: React.FC = () => {
         );
       } else {
         // Same-page preview mode (or fallback before desktop snapshot arrives):
-        // Apply SVG `feDisplacementMap` directly via `backdrop-filter: url(#...)`, with automatic
-        // runtime fallback to `buildSafeBackdropFilterCss` if the browser drops `url()` to `"none"`.
+        // Apply SVG `feDisplacementMap` directly via `backdrop-filter: url(#...)`, with cached
+        // engine capability check to avoid per-element forced reflow via `getComputedStyle`.
         binding.sliceEl.style.removeProperty("filter");
-        const fullCss = buildBackdropFilterCss(binding.filterId, params);
-        el.style.backdropFilter = fullCss;
-        el.style.setProperty("-webkit-backdrop-filter", fullCss);
-        const computed = window.getComputedStyle(el).backdropFilter;
-        if (!computed || computed === "none") {
+        if (urlBackdropSupported === false) {
           const safeCss = buildSafeBackdropFilterCss(params);
           el.style.backdropFilter = safeCss;
           el.style.setProperty("-webkit-backdrop-filter", safeCss);
+        } else {
+          const fullCss = buildBackdropFilterCss(binding.filterId, params);
+          el.style.backdropFilter = fullCss;
+          el.style.setProperty("-webkit-backdrop-filter", fullCss);
+          if (urlBackdropSupported === null) {
+            const computed = window.getComputedStyle(el).backdropFilter;
+            urlBackdropSupported = Boolean(computed && computed !== "none");
+            if (!urlBackdropSupported) {
+              const safeCss = buildSafeBackdropFilterCss(params);
+              el.style.backdropFilter = safeCss;
+              el.style.setProperty("-webkit-backdrop-filter", safeCss);
+            }
+          }
         }
       }
       el.setAttribute("data-lg-filter", binding.filterId);
@@ -336,6 +440,52 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       };
 
       binding.jellyRafId = requestAnimationFrame(step);
+      wakePosLoop();
+    };
+
+    const finishPointerInteraction = (binding: GlassBinding) => {
+      if (!binding.pointerActive) return;
+      binding.pointerActive = false;
+      binding.strength = 1.0;
+      scheduleRasterize(binding, true);
+      clearAllIllumination();
+
+      if (binding.isPill) {
+        binding.el.style.removeProperty("box-shadow");
+        runJellyBack(binding, binding.lastK);
+      }
+    };
+
+    const onWindowPointerMove = (e: PointerEvent) => {
+      if (e.buttons !== 0) {
+        wakePosLoop();
+      }
+      const binding = pointerTracker.current();
+      if (!binding || !binding.pointerActive || isLowSpecActive(binding.el)) return;
+      wakePosLoop();
+      illuminateNeighbors(
+        binding.el,
+        e.clientX,
+        e.clientY,
+        binding.isPill ? 720 : 480,
+        binding.isPill ? 0.9 : 0.4,
+      );
+      if (binding.isPill && !prefersReducedMotion()) {
+        const stretch = computePressStretch(
+          e.clientX - binding.startX,
+          e.clientY - binding.startY,
+        );
+        binding.lastK = stretch.k;
+        binding.el.style.transformOrigin = `${stretch.originX.toFixed(1)}% ${stretch.originY.toFixed(1)}%`;
+        binding.el.style.transform = `translate(${stretch.translateX.toFixed(2)}px, ${stretch.translateY.toFixed(2)}px) scale(${stretch.scaleX.toFixed(4)}, ${stretch.scaleY.toFixed(4)})`;
+      }
+    };
+
+    const onWindowPointerEnd = () => {
+      const binding = pointerTracker.release();
+      if (binding) {
+        finishPointerInteraction(binding);
+      }
     };
 
     const attachElement = (el: HTMLElement) => {
@@ -452,10 +602,16 @@ export const LiquidGlassSvgDefs: React.FC = () => {
 
       const onPointerDown = (e: PointerEvent) => {
         if (isLowSpecActive(el)) return;
+        const prevActive = pointerTracker.release();
+        if (prevActive && prevActive !== binding) {
+          finishPointerInteraction(prevActive);
+        }
         binding.pointerActive = true;
         binding.startX = e.clientX;
         binding.startY = e.clientY;
         binding.lastK = 0;
+        pointerTracker.activate(binding);
+        wakePosLoop();
 
         // Press thickening: exact docs-算法与参数.md §1.2 (1.3 on pills, 1.2 on bar/panel)
         binding.strength = binding.isPill ? 1.3 : 1.18;
@@ -481,57 +637,19 @@ export const LiquidGlassSvgDefs: React.FC = () => {
             : PILL_PRESS_SHADOW_LIGHT;
           el.style.transformOrigin = "50% 50%";
           el.style.transform = "scale(1.05, 0.93)";
-          emitVolumetricLight(el);
-        }
-      };
-
-      const onPointerMove = (e: PointerEvent) => {
-        if (!binding.pointerActive || isLowSpecActive(el)) return;
-        illuminateNeighbors(
-          el,
-          e.clientX,
-          e.clientY,
-          binding.isPill ? 720 : 480,
-          binding.isPill ? 0.9 : 0.4,
-        );
-        if (binding.isPill && !prefersReducedMotion()) {
-          const stretch = computePressStretch(
-            e.clientX - binding.startX,
-            e.clientY - binding.startY,
-          );
-          binding.lastK = stretch.k;
-          el.style.transformOrigin = `${stretch.originX.toFixed(1)}% ${stretch.originY.toFixed(1)}%`;
-          el.style.transform = `translate(${stretch.translateX.toFixed(2)}px, ${stretch.translateY.toFixed(2)}px) scale(${stretch.scaleX.toFixed(4)}, ${stretch.scaleY.toFixed(4)})`;
-        }
-      };
-
-      const onPointerEnd = () => {
-        if (!binding.pointerActive) return;
-        binding.pointerActive = false;
-        binding.strength = 1.0;
-        scheduleRasterize(binding, true);
-        clearAllIllumination();
-
-        if (binding.isPill) {
-          el.style.removeProperty("box-shadow");
-          runJellyBack(binding, binding.lastK);
+          emitVolumetricLight(el, registerVolumetricCleanup);
         }
       };
 
       el.addEventListener("pointerdown", onPointerDown, { passive: true });
-      window.addEventListener("pointermove", onPointerMove, { passive: true });
-      window.addEventListener("pointerup", onPointerEnd, { passive: true });
-      window.addEventListener("pointercancel", onPointerEnd, { passive: true });
 
       binding.cleanupListeners = () => {
         el.removeEventListener("pointerdown", onPointerDown);
-        window.removeEventListener("pointermove", onPointerMove);
-        window.removeEventListener("pointerup", onPointerEnd);
-        window.removeEventListener("pointercancel", onPointerEnd);
       };
 
       const ro = new ResizeObserver(() => {
         scheduleRasterize(binding, false);
+        wakePosLoop();
         if (sharedHeader) {
           scheduleStreamBlit();
         }
@@ -547,6 +665,7 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       const binding = bindings.get(el);
       if (!binding) return;
       bindings.delete(el);
+      pointerTracker.release(binding);
 
       if (binding.rafId !== null) cancelAnimationFrame(binding.rafId);
       if (binding.jellyRafId !== null) cancelAnimationFrame(binding.jellyRafId);
@@ -689,10 +808,11 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       }
     };
 
-    const syncBackdropPositions = () => {
+    const syncBackdropPositions = (): boolean => {
       if (document.documentElement.getAttribute("data-atp-has-backdrop") !== "1") {
-        return;
+        return false;
       }
+      let anyMoved = false;
       bindings.forEach((b) => {
         if (!b.el.isConnected) return;
         const r = b.el.getBoundingClientRect();
@@ -702,6 +822,7 @@ export const LiquidGlassSvgDefs: React.FC = () => {
           Math.abs(r.width - b.lastRectW) > 0.4 ||
           Math.abs(r.height - b.lastRectH) > 0.4;
         if (posMoved || (sharedHeader && sizeMoved)) {
+          anyMoved = true;
           b.lastLeft = r.left;
           b.lastTop = r.top;
           b.lastRectW = r.width;
@@ -713,27 +834,45 @@ export const LiquidGlassSvgDefs: React.FC = () => {
           }
         }
       });
+      return anyMoved;
+    };
+
+    const hasActiveGlassMotion = (): boolean => {
+      if (pointerTracker.current() !== null) return true;
+      for (const b of bindings.values()) {
+        if (b.jellyRafId !== null) return true;
+      }
+      return false;
     };
 
     let posRaf: number | null = null;
     const tickPositions = () => {
       posRaf = null;
       if (
-        bindings.size > 0 &&
-        document.documentElement.getAttribute("data-atp-has-backdrop") === "1"
+        disposed ||
+        bindings.size === 0 ||
+        document.documentElement.getAttribute("data-atp-has-backdrop") !== "1"
       ) {
-        syncBackdropPositions();
+        return;
+      }
+      const moved = syncBackdropPositions();
+      if (posPump.shouldContinueAfterTick(moved, hasActiveGlassMotion())) {
         posRaf = requestAnimationFrame(tickPositions);
       }
     };
     const ensurePosLoop = () => {
       if (
+        !disposed &&
         posRaf === null &&
         bindings.size > 0 &&
         document.documentElement.getAttribute("data-atp-has-backdrop") === "1"
       ) {
         posRaf = requestAnimationFrame(tickPositions);
       }
+    };
+    const wakePosLoop = () => {
+      posPump.wake();
+      ensurePosLoop();
     };
 
     const syncAll = () => {
@@ -758,8 +897,15 @@ export const LiquidGlassSvgDefs: React.FC = () => {
         }
       });
       syncBackdropPositions();
-      ensurePosLoop();
+      wakePosLoop();
     };
+
+    window.addEventListener("pointermove", onWindowPointerMove, { passive: true });
+    window.addEventListener("pointerup", onWindowPointerEnd, { passive: true });
+    window.addEventListener("pointercancel", onWindowPointerEnd, { passive: true });
+    window.addEventListener("resize", wakePosLoop, { passive: true });
+    window.addEventListener("transitionrun", wakePosLoop, true);
+    window.addEventListener("animationstart", wakePosLoop, true);
 
     syncAll();
 
@@ -824,7 +970,7 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       if (sharedHeader) {
         scheduleStreamBlit();
       }
-      ensurePosLoop();
+      wakePosLoop();
     });
     htmlMo.observe(document.documentElement, {
       attributes: true,
@@ -837,6 +983,20 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       if (streamBlitRaf !== null) cancelAnimationFrame(streamBlitRaf);
       if (syncRaf !== null) cancelAnimationFrame(syncRaf);
       if (posRaf !== null) cancelAnimationFrame(posRaf);
+      window.removeEventListener("pointermove", onWindowPointerMove);
+      window.removeEventListener("pointerup", onWindowPointerEnd);
+      window.removeEventListener("pointercancel", onWindowPointerEnd);
+      window.removeEventListener("resize", wakePosLoop);
+      window.removeEventListener("transitionrun", wakePosLoop, true);
+      window.removeEventListener("animationstart", wakePosLoop, true);
+      Array.from(activeVolumetricCleanups).forEach((fn) => fn());
+      activeVolumetricCleanups.clear();
+      pointerTracker.release();
+      displacementCache.clear();
+      sharedImageData = null;
+      sharedHeader = null;
+      sharedCanvas.width = 0;
+      sharedCanvas.height = 0;
       mo.disconnect();
       htmlMo.disconnect();
       Array.from(bindings.keys()).forEach((el) => detachElement(el));

@@ -5,8 +5,8 @@ use std::path::Path;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_LISTEN,
-    TCP_TABLE_OWNER_PID_LISTENER,
+    GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+    MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE_LISTEN, TCP_TABLE_OWNER_PID_LISTENER,
 };
 use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 use windows::Win32::Storage::FileSystem::{
@@ -137,6 +137,58 @@ struct VersionStrings {
     company_name: String,
 }
 
+fn safe_unicode_string_u16_len(byte_len: u16, max_bytes: u16) -> Option<(usize, usize)> {
+    if byte_len == 0 || byte_len > max_bytes {
+        return None;
+    }
+    let u16_count = (byte_len as usize) / 2;
+    if u16_count == 0 {
+        return None;
+    }
+    Some((u16_count, u16_count * 2))
+}
+
+fn bounded_tcp_row_count(
+    buf_bytes: usize,
+    table_offset: usize,
+    row_size: usize,
+    claimed_entries: u32,
+) -> usize {
+    if row_size == 0 || buf_bytes <= table_offset {
+        return 0;
+    }
+    let max_rows = (buf_bytes - table_offset) / row_size;
+    (claimed_entries as usize).min(max_rows)
+}
+
+unsafe fn read_ver_u16_units(
+    buf_base: *const u8,
+    buf_bytes: usize,
+    ptr: *const c_void,
+    requested_u16: usize,
+) -> Option<Vec<u16>> {
+    if ptr.is_null() || requested_u16 == 0 {
+        return None;
+    }
+    let base = buf_base as usize;
+    let end = base.checked_add(buf_bytes)?;
+    let start = ptr as usize;
+    if start < base || start >= end {
+        return None;
+    }
+    let max_u16 = (end - start) / std::mem::size_of::<u16>();
+    let count = requested_u16.min(max_u16);
+    if count == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    let src = ptr as *const u16;
+    for i in 0..count {
+        out.push(std::ptr::read_unaligned(src.add(i)));
+    }
+    Some(out)
+}
+
 fn query_version_strings(exe_path: &str) -> VersionStrings {
     if exe_path.is_empty() {
         return VersionStrings::default();
@@ -148,7 +200,9 @@ fn query_version_strings(exe_path: &str) -> VersionStrings {
         if size == 0 {
             return VersionStrings::default();
         }
-        let mut data = vec![0u8; size as usize];
+        let words = (size as usize).div_ceil(std::mem::size_of::<u32>());
+        let mut data = vec![0u32; words];
+        let data_bytes = (size as usize).min(words * std::mem::size_of::<u32>());
         if GetFileVersionInfoW(
             PCWSTR(path_w.as_ptr()),
             Some(0),
@@ -159,6 +213,7 @@ fn query_version_strings(exe_path: &str) -> VersionStrings {
         {
             return VersionStrings::default();
         }
+        let data_base = data.as_ptr() as *const u8;
 
         // Read VarFileInfo\Translation if present
         let mut lang_codes = Vec::new();
@@ -175,8 +230,11 @@ fn query_version_strings(exe_path: &str) -> VersionStrings {
             && !trans_ptr.is_null()
             && trans_len >= 4
         {
-            let pair = *(trans_ptr as *const [u16; 2]);
-            lang_codes.push(format!("{:04x}{:04x}", pair[0], pair[1]));
+            if let Some(pair) = read_ver_u16_units(data_base, data_bytes, trans_ptr, 2) {
+                if let [lang, cp] = pair.as_slice() {
+                    lang_codes.push(format!("{lang:04x}{cp:04x}"));
+                }
+            }
         }
         lang_codes.push("040904b0".to_string());
         lang_codes.push("080404b0".to_string());
@@ -198,11 +256,14 @@ fn query_version_strings(exe_path: &str) -> VersionStrings {
                     && !val_ptr.is_null()
                     && val_len > 0
                 {
-                    let slice = std::slice::from_raw_parts(val_ptr as *const u16, val_len as usize);
-                    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-                    let s = String::from_utf16_lossy(&slice[..end]).trim().to_string();
-                    if !s.is_empty() {
-                        return s;
+                    if let Some(units) =
+                        read_ver_u16_units(data_base, data_bytes, val_ptr, val_len as usize)
+                    {
+                        let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+                        let s = String::from_utf16_lossy(&units[..end]).trim().to_string();
+                        if !s.is_empty() {
+                            return s;
+                        }
                     }
                 }
             }
@@ -334,13 +395,17 @@ pub fn read_process_cwd(pid: u32) -> Option<String> {
             return None;
         }
 
-        let u16_count = (dos_path.length as usize) / 2;
+        let Some((u16_count, read_bytes)) = safe_unicode_string_u16_len(dos_path.length, 2048)
+        else {
+            let _ = CloseHandle(proc_handle);
+            return None;
+        };
         let mut str_buf = vec![0u16; u16_count];
         let ok = ReadProcessMemory(
             proc_handle,
             dos_path.buffer as *const c_void,
             str_buf.as_mut_ptr() as *mut c_void,
-            dos_path.length as usize,
+            read_bytes,
             None,
         )
         .is_ok();
@@ -377,7 +442,9 @@ pub fn find_listening_pid_for_tcp_port(target_port: u16) -> Option<u32> {
             0,
         );
         if size > 0 {
-            let mut buf = vec![0u8; size as usize];
+            let words = (size as usize).div_ceil(std::mem::size_of::<u32>());
+            let mut buf = vec![0u32; words];
+            let cap_bytes = words * std::mem::size_of::<u32>();
             if GetExtendedTcpTable(
                 Some(buf.as_mut_ptr() as *mut c_void),
                 &mut size,
@@ -387,14 +454,32 @@ pub fn find_listening_pid_for_tcp_port(target_port: u16) -> Option<u32> {
                 0,
             ) == 0
             {
-                let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-                let rows =
-                    std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
-                for row in rows {
-                    if row.dwState == MIB_TCP_STATE_LISTEN.0 as u32 {
-                        let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
-                        if port == target_port && row.dwOwningPid != 0 {
-                            return Some(row.dwOwningPid);
+                let valid_bytes = (size as usize).min(cap_bytes);
+                if valid_bytes >= std::mem::size_of::<u32>() {
+                    let table_offset = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+                    let row_count = bounded_tcp_row_count(
+                        valid_bytes,
+                        table_offset,
+                        std::mem::size_of::<MIB_TCPROW_OWNER_PID>(),
+                        buf[0],
+                    );
+                    let rows = if row_count > 0 {
+                        let rows_ptr = (buf.as_ptr() as *const u8).add(table_offset)
+                            as *const MIB_TCPROW_OWNER_PID;
+                        if rows_ptr.is_aligned() {
+                            std::slice::from_raw_parts(rows_ptr, row_count)
+                        } else {
+                            &[]
+                        }
+                    } else {
+                        &[]
+                    };
+                    for row in rows {
+                        if row.dwState == MIB_TCP_STATE_LISTEN.0 as u32 {
+                            let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+                            if port == target_port && row.dwOwningPid != 0 {
+                                return Some(row.dwOwningPid);
+                            }
                         }
                     }
                 }
@@ -412,7 +497,9 @@ pub fn find_listening_pid_for_tcp_port(target_port: u16) -> Option<u32> {
             0,
         );
         if size6 > 0 {
-            let mut buf6 = vec![0u8; size6 as usize];
+            let words6 = (size6 as usize).div_ceil(std::mem::size_of::<u32>());
+            let mut buf6 = vec![0u32; words6];
+            let cap_bytes6 = words6 * std::mem::size_of::<u32>();
             if GetExtendedTcpTable(
                 Some(buf6.as_mut_ptr() as *mut c_void),
                 &mut size6,
@@ -422,14 +509,32 @@ pub fn find_listening_pid_for_tcp_port(target_port: u16) -> Option<u32> {
                 0,
             ) == 0
             {
-                let table6 = &*(buf6.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
-                let rows6 =
-                    std::slice::from_raw_parts(table6.table.as_ptr(), table6.dwNumEntries as usize);
-                for row in rows6 {
-                    if row.dwState == MIB_TCP_STATE_LISTEN.0 as u32 {
-                        let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
-                        if port == target_port && row.dwOwningPid != 0 {
-                            return Some(row.dwOwningPid);
+                let valid_bytes6 = (size6 as usize).min(cap_bytes6);
+                if valid_bytes6 >= std::mem::size_of::<u32>() {
+                    let table_offset6 = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+                    let row_count6 = bounded_tcp_row_count(
+                        valid_bytes6,
+                        table_offset6,
+                        std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>(),
+                        buf6[0],
+                    );
+                    let rows6 = if row_count6 > 0 {
+                        let rows_ptr6 = (buf6.as_ptr() as *const u8).add(table_offset6)
+                            as *const MIB_TCP6ROW_OWNER_PID;
+                        if rows_ptr6.is_aligned() {
+                            std::slice::from_raw_parts(rows_ptr6, row_count6)
+                        } else {
+                            &[]
+                        }
+                    } else {
+                        &[]
+                    };
+                    for row in rows6 {
+                        if row.dwState == MIB_TCP_STATE_LISTEN.0 as u32 {
+                            let port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
+                            if port == target_port && row.dwOwningPid != 0 {
+                                return Some(row.dwOwningPid);
+                            }
                         }
                     }
                 }
@@ -472,4 +577,119 @@ pub fn list_child_processes(parent_pid: u32) -> Vec<(u32, String)> {
         let _ = CloseHandle(snap);
     }
     children
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn lookup_source_map_and_guess_framework_contracts() {
+        let mut map = HashMap::new();
+        map.insert("Code.exe".to_string(), r"D:\src\vscode".to_string());
+        map.insert(" ".to_string(), r"D:\ignored".to_string());
+        map.insert(r"custom\tool.exe".to_string(), r"D:\src\tool".to_string());
+
+        assert_eq!(
+            lookup_source_map(&map, "code.exe", r"C:\Apps\Code.exe").as_deref(),
+            Some(r"D:\src\vscode")
+        );
+        assert_eq!(
+            lookup_source_map(&map, "tool.exe", r"C:\Apps\Custom\Tool.exe").as_deref(),
+            Some(r"D:\src\tool")
+        );
+        assert_eq!(
+            lookup_source_map(&map, "notepad.exe", r"C:\Windows\notepad.exe"),
+            None
+        );
+
+        assert_eq!(guess_framework("", "app.exe", ""), "Unknown");
+        assert_eq!(
+            guess_framework(r"C:\nonexistent\python.exe", "python.exe", r"C:\nonexistent"),
+            "Python"
+        );
+        assert_eq!(
+            guess_framework(r"C:\nonexistent\idea64.exe", "idea64.exe", r"C:\nonexistent"),
+            "JVM / JetBrains"
+        );
+        assert_eq!(
+            guess_framework(r"C:\nonexistent\app.exe", "app.exe", r"C:\nonexistent"),
+            "Win32 / Native"
+        );
+    }
+
+    #[test]
+    fn process_zero_and_current_process_peb_cwd_contracts() {
+        let zero = inspect_process(0, &HashMap::new());
+        assert_eq!(zero.pid, 0);
+        assert!(zero.exe_name.is_empty());
+        assert!(zero.cwd.is_none());
+        assert!(list_child_processes(0).is_empty());
+
+        let self_pid = std::process::id();
+        let exe = query_exe_path(self_pid).expect("query_exe_path(self)");
+        assert!(!exe.is_empty());
+
+        let cwd = read_process_cwd(self_pid).expect("read_process_cwd(self)");
+        let expected = std::env::current_dir()
+            .expect("current_dir")
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .to_string();
+        assert_eq!(
+            cwd.trim_start_matches(r"\\?\").to_ascii_lowercase(),
+            expected.trim_start_matches(r"\\?\").to_ascii_lowercase()
+        );
+    }
+
+    #[test]
+    fn find_listening_pid_resolves_local_ipv4_and_ipv6_listeners() {
+        let self_pid = std::process::id();
+        let v4 = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+        let v4_port = v4.local_addr().expect("v4 local_addr").port();
+        assert_eq!(find_listening_pid_for_tcp_port(v4_port), Some(self_pid));
+
+        if let Ok(v6) = TcpListener::bind("[::1]:0") {
+            let v6_port = v6.local_addr().expect("v6 local_addr").port();
+            assert_eq!(find_listening_pid_for_tcp_port(v6_port), Some(self_pid));
+        }
+
+        assert_eq!(find_listening_pid_for_tcp_port(0), None);
+    }
+
+    #[test]
+    fn rs01_unicode_odd_length_tcp_bounds_and_version_slice_guards() {
+        assert_eq!(safe_unicode_string_u16_len(0, 2048), None);
+        assert_eq!(safe_unicode_string_u16_len(1, 2048), None);
+        assert_eq!(safe_unicode_string_u16_len(5, 2048), Some((2, 4)));
+        assert_eq!(safe_unicode_string_u16_len(6, 2048), Some((3, 6)));
+        assert_eq!(safe_unicode_string_u16_len(2049, 2048), None);
+
+        let row_sz = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+        let row6_sz = std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+        let off4 = std::mem::offset_of!(MIB_TCPTABLE_OWNER_PID, table);
+        let off6 = std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table);
+        assert_eq!(bounded_tcp_row_count(4, off4, row_sz, 0), 0);
+        assert_eq!(bounded_tcp_row_count(4, off4, row_sz, 10), 0);
+        assert_eq!(bounded_tcp_row_count(4, off6, row6_sz, 0), 0);
+        assert_eq!(bounded_tcp_row_count(off4 + row_sz * 2, off4, row_sz, 999), 2);
+        assert_eq!(bounded_tcp_row_count(off4 + row_sz * 5, off4, row_sz, 3), 3);
+        assert_eq!(bounded_tcp_row_count(2, off4, row_sz, 1), 0);
+
+        let raw: [u8; 7] = [0, 0x41, 0x00, 0x42, 0x00, 0x09, 0x04];
+        unsafe {
+            // Unaligned offset (+1) truncated to remaining buffer length
+            let units = read_ver_u16_units(raw.as_ptr(), raw.len(), raw.as_ptr().add(1).cast(), 10)
+                .expect("unaligned bounded read");
+            assert_eq!(units, vec![0x0041, 0x0042, 0x0409]);
+            // Tail with only 2 bytes left truncates to 1 u16; `[lang, cp]` pattern avoids panic
+            let tail_one = read_ver_u16_units(raw.as_ptr(), raw.len(), raw.as_ptr().add(5).cast(), 2)
+                .expect("single trailing u16");
+            assert_eq!(tail_one, vec![0x0409]);
+            assert!(!matches!(tail_one.as_slice(), [_, _]));
+            assert!(read_ver_u16_units(raw.as_ptr(), raw.len(), raw.as_ptr().add(7).cast(), 1).is_none());
+            assert!(read_ver_u16_units(raw.as_ptr(), raw.len(), std::ptr::null(), 1).is_none());
+        }
+    }
 }

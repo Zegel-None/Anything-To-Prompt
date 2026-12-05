@@ -54,14 +54,22 @@ export interface HarnessSyncPushPayload {
   updatedAtMs: number;
 }
 
+export interface DockStatePushPayload {
+  edge: string;
+  collapsed: boolean;
+  vertical: boolean;
+  unread: boolean;
+}
+
 declare global {
   interface Window {
     __TAURI__?: TauriGlobal;
     __DSB_HARNESS_EVENT__?: (evt: HarnessStreamEventPayload) => void;
     __DSB_HARNESS_SYNC__?: (payload: HarnessSyncPushPayload) => void;
-    __DSB_DOCK_STATE__?: (edge: string, collapsed: boolean, vertical: boolean, unread: boolean) => void;
+    __DSB_DOCK_STATE__?: (state: DockStatePushPayload) => void;
     __ATP_LIFECYCLE__?: (msg: BarLifecycleMessage) => void;
     __ATP_PENDING_LIFECYCLE__?: BarLifecycleMessage[];
+    __ATP_BACKDROP_PING__?: (seq: number) => void;
   }
 }
 
@@ -230,12 +238,18 @@ export function fromBackendHarness(raw: string): CompanyHarnessId {
   return "deepseek";
 }
 
+function getTauriInvoke(): TauriCoreApi["invoke"] | null {
+  if (typeof window === "undefined") return null;
+  const fn = window.__TAURI__?.core?.invoke;
+  return typeof fn === "function" ? fn : null;
+}
+
 async function invokeTauri<T>(
   cmd: string,
   args?: Record<string, unknown>,
 ): Promise<T | null> {
-  const fn = window.__TAURI__?.core?.invoke;
-  if (typeof fn !== "function") return null;
+  const fn = getTauriInvoke();
+  if (!fn) return null;
   try {
     return await fn<T>(cmd, args);
   } catch (err) {
@@ -478,8 +492,8 @@ export async function syncHarnessPrefs(
     mode?: string;
   },
 ): Promise<{ ok: boolean; state?: HarnessSessionStateDto; error?: string }> {
-  const fn = window.__TAURI__?.core?.invoke;
-  if (typeof fn !== "function") return { ok: false, error: "not-tauri" };
+  const fn = getTauriInvoke();
+  if (!fn) return { ok: false, error: "not-tauri" };
   try {
     const state = await fn<HarnessSessionStateDto>("harness_sync_prefs", {
       harness: toBackendHarness(id),
@@ -507,8 +521,8 @@ export async function registerHarnessWorkspace(
   id: CompanyHarnessId,
   path: string,
 ): Promise<{ ok: boolean; error?: string }> {
-  const fn = window.__TAURI__?.core?.invoke;
-  if (typeof fn !== "function") return { ok: false, error: "not-tauri" };
+  const fn = getTauriInvoke();
+  if (!fn) return { ok: false, error: "not-tauri" };
   try {
     await fn("harness_register_workspace", {
       harness: toBackendHarness(id),
@@ -525,8 +539,8 @@ export async function createHarnessSession(
   cwd?: string,
   opts?: { workspaceId?: string; model?: string; effort?: string; title?: string },
 ): Promise<{ ok: boolean; sessionId?: string; error?: string }> {
-  const fn = window.__TAURI__?.core?.invoke;
-  if (typeof fn !== "function") return { ok: false, error: "not-tauri" };
+  const fn = getTauriInvoke();
+  if (!fn) return { ok: false, error: "not-tauri" };
   try {
     const sessionId = await fn<string>("harness_create_session", {
       harness: toBackendHarness(id),
@@ -547,8 +561,8 @@ export async function disposeHarnessSession(
   sessionId: string,
   action: "archive" | "delete",
 ): Promise<{ ok: boolean; error?: string }> {
-  const fn = window.__TAURI__?.core?.invoke;
-  if (typeof fn !== "function") return { ok: false, error: "not-tauri" };
+  const fn = getTauriInvoke();
+  if (!fn) return { ok: false, error: "not-tauri" };
   try {
     await fn("harness_dispose_session", {
       harness: toBackendHarness(id),
@@ -594,8 +608,8 @@ export async function sendHarnessPrompt(params: {
   prompt: string;
   attachments: { kind: string; path: string; name: string }[];
 }): Promise<{ ok: boolean; error?: string }> {
-  const fn = window.__TAURI__?.core?.invoke;
-  if (typeof fn !== "function") {
+  const fn = getTauriInvoke();
+  if (!fn) {
     return { ok: false, error: "not-tauri" };
   }
   try {
@@ -736,4 +750,97 @@ export async function setBackdropStreamActive(active: boolean): Promise<void> {
   await invokeTauri<DesktopBackdropDto | null>("bar_capture_desktop_backdrop", {
     active,
   });
+}
+
+export type SearchEntryKind = "app" | "dir" | "file";
+export type QuickSearchFilterKind = "all" | SearchEntryKind;
+
+export interface SearchHitDto {
+  kind: SearchEntryKind;
+  name: string;
+  path: string;
+  parentDisplay: string;
+  ext: string;
+  score: number;
+}
+
+export interface QuickSearchPageDto {
+  items: SearchHitDto[];
+  total: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+  engineMode: string;
+  indexing: boolean;
+}
+
+export interface SearchIndexStatusDto {
+  ready: boolean;
+  indexing: boolean;
+  entryCount: number;
+  lastBuildMs: number;
+  engineMode: string;
+  drives: string[];
+}
+
+export interface QuickSearchCapsuleDto {
+  summaryLabel: string;
+  summaryTitle: string;
+  summaryDetail: string;
+  summaryBody: string;
+  text: string;
+}
+
+export async function quickSearchQuery(
+  query: string,
+  opts?: {
+    offset?: number;
+    limit?: number;
+    kind?: QuickSearchFilterKind | null;
+  },
+): Promise<QuickSearchPageDto | null> {
+  const kindParam = opts?.kind && opts.kind !== "all" ? opts.kind : null;
+  return invokeTauri<QuickSearchPageDto>("quick_search_query", {
+    query,
+    offset: typeof opts?.offset === "number" ? opts.offset : 0,
+    limit: typeof opts?.limit === "number" ? opts.limit : 20,
+    kind: kindParam,
+  });
+}
+
+export async function quickSearchStatus(): Promise<SearchIndexStatusDto | null> {
+  return invokeTauri<SearchIndexStatusDto>("quick_search_status");
+}
+
+export async function quickSearchBuildCapsule(
+  path: string,
+  name: string,
+  kind: SearchEntryKind,
+): Promise<QuickSearchCapsuleDto | null> {
+  return invokeTauri<QuickSearchCapsuleDto>("quick_search_build_capsule", {
+    path,
+    name,
+    kind,
+  });
+}
+
+export async function quickSearchOpenPath(
+  path: string,
+  reveal?: boolean,
+): Promise<{ ok: boolean; error?: string }> {
+  const fn = getTauriInvoke();
+  if (!fn) return { ok: false, error: "not-tauri" };
+  try {
+    await fn("quick_search_open_path", {
+      path,
+      reveal: Boolean(reveal),
+    });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+export async function quickSearchRefresh(): Promise<void> {
+  await invokeTauri("quick_search_refresh");
 }

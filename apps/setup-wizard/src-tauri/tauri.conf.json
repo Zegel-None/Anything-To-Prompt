@@ -1,0 +1,54 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ATP Setup Wizard",
+  "version": "0.13.0",
+  "identifier": "io.anythingtoprompt.setupwizard",
+  "build": {
+    "frontendDist": "../src"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Anything-to-Prompt 安装引导",
+        "width": 860,
+        "height": 640,
+        "resizable": true,
+        "center": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "nsis",
+    "publisher": "Anything-to-Prompt Contributors",
+    "category": "DeveloperTool",
+    "shortDescription": "Anything-to-Prompt 双模式引导安装向导",
+    "longDescription": "Anything-to-Prompt 独立轻量双模式引导安装器：支持极简核心安装与开箱全能生态组件配置，全程与主程序解耦并自动备份客户端配置。",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../../../scripts/setup-modules/": "scripts/setup-modules/"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "SimpChinese",
+          "English"
+        ],
+        "displayLanguageSelector": false,
+        "startMenuFolder": "Anything-to-Prompt",
+        "installerHooks": "../nsis/installer-hooks.nsi"
+      }
+    }
+  }
+}

@@ -1,20 +1,30 @@
-//! Pure-logic UIA precision refinement algorithms (Stage 2, zero Win32/COM dependencies).
+//! Pure-logic UIA precision refinement algorithms (Stage 2 + Wave M3, zero Win32/COM deps
+//! in core logic; DPI convenience wrappers reuse M1 `grounding::dpi_scale_for_point` / `dip_to_px`).
 //!
-//! Covers 4 deterministic, unit-tested algorithms:
-//! - Algorithm A: Logical depth drill budget (`is_transparent_wrapper` & `DrillBudget`)
-//!   so deeply nested Electron/React anonymous `Group`/`Pane`/`Custom` wrappers do not
-//!   exhaust the 16-level logical cap (hard physical cap = 48).
-//! - Algorithm B: Interactive Promotion (`evaluate_interactive_promotion`)
-//!   promoting leaf `Text`/`Image`/`Group`/`Custom` nodes inside compact interactive
-//!   ancestors (`Button`, `Hyperlink`, `MenuItem`, etc.) while rejecting large cards
-//!   and preserving leaf labels when the parent button is unnamed.
+//! Covers deterministic, unit-tested algorithms:
+//! - Algorithm A: Logical depth drill budget & anonymous layout wrapper stripping
+//!   (`is_transparent_wrapper`, `is_anonymous_layout_wrapper_info`, `strip_anonymous_layout_wrappers`,
+//!   `classify_functional_atom`, `DrillBudget`) inspired by `cua-driver` so deeply nested
+//!   Electron/React anonymous `Group`/`Pane`/`Custom`/`Generic` wrappers are stripped cleanly.
+//! - Algorithm B (Iron Law 1): Interactive Promotion (`evaluate_interactive_promotion` &
+//!   `evaluate_interactive_promotion_with_dpi`) with 8-hop depth and DIP-scaled `600x200dip` bounds
+//!   so deep icons + text + badges inside `Button`/`MenuItem`/`TabItem`/`SplitButton` always
+//!   cluster into one interactive atom, while Iron Law 2 keeps canvas work atoms granular.
 //! - Algorithm C: Viewport/monitor intersection clipping (`clip_element_rect`) and
 //!   Chromium/Electron `IsOffscreen` false-positive exemption (`is_effectively_offscreen`).
 //! - Algorithm D: Cursor shape interactivity signal (`CursorInteractivitySignal` &
-//!   `should_promote_background_by_cursor`) promoting compact custom controls under
-//!   `IDC_HAND` / `IDC_IBEAM` without turning full-canvas drag surfaces into elements.
+//!   `should_promote_background_by_cursor`) + Padded-Card Whitespace Locking
+//!   (`resolve_padded_card_whitespace` & `resolve_padded_card_from_ancestors`) so hovering
+//!   inside bounded card margins locks the whole card without penetrating to window background.
+//! - Algorithm E (Iron Law 3): Reading-flow inline `Text`/`span` natural paragraph & whole-`Image`
+//!   card coalescing (`merge_reading_flow_atoms`, `merge_same_line_text_snapshots`).
 
 use crate::captures::ScreenRect;
+use crate::pick::grounding::{
+    dip_to_px, dpi_scale_for_point, is_likely_dynamic_id, sanitize_dpi_scale,
+    select_stable_class_token,
+};
+use crate::pick::types::HoverTargetKind;
 use crate::pick::uia_fast::{CachedPatternFlags, CachedUiaSnapshot};
 use crate::pick::{is_desktop_window_class, truncate_chars, UiaElementInfo};
 
@@ -25,18 +35,31 @@ pub const MAX_LOGICAL_DEPTH: usize = 16;
 /// Maximum siblings scanned per level during containment drill.
 pub const MAX_SIBLINGS_PER_LEVEL: usize = 120;
 
-/// Maximum upward parent hops checked for Interactive Promotion.
-pub const MAX_PROMOTION_ANCESTOR_HOPS: usize = 3;
-/// Maximum promoted parent width in physical pixels (blocks full-width cards/lists).
+/// Maximum upward parent hops checked for Interactive Promotion (Iron Law 1: 3 -> 8 hops).
+pub const MAX_PROMOTION_ANCESTOR_HOPS: usize = 8;
+/// Maximum promoted parent width in logical DIPs (blocks full-width cards/lists).
 pub const MAX_PROMOTION_PARENT_W: i32 = 600;
-/// Maximum promoted parent height in physical pixels (blocks tall cards/forms).
+/// Alias clarifying `MAX_PROMOTION_PARENT_W` is expressed in logical DIPs.
+pub const MAX_PROMOTION_PARENT_W_DIP: i32 = MAX_PROMOTION_PARENT_W;
+/// Maximum promoted parent height in logical DIPs (blocks tall cards/forms).
 pub const MAX_PROMOTION_PARENT_H: i32 = 200;
-/// Maximum parent-to-leaf area ratio unless the parent is a compact icon button.
+/// Alias clarifying `MAX_PROMOTION_PARENT_H` is expressed in logical DIPs.
+pub const MAX_PROMOTION_PARENT_H_DIP: i32 = MAX_PROMOTION_PARENT_H;
+/// Maximum parent-to-leaf area ratio for non-button containers unless compact icon button.
 pub const MAX_PROMOTION_AREA_RATIO: i64 = 12;
-/// Compact icon-button width exemption for small icons centered inside standard buttons.
+/// Compact icon-button width exemption in logical DIPs for small icons centered inside buttons.
 pub const COMPACT_ICON_BUTTON_MAX_W: i32 = 180;
-/// Compact icon-button height exemption for small icons centered inside standard buttons.
+/// Compact icon-button height exemption in logical DIPs for small icons centered inside buttons.
 pub const COMPACT_ICON_BUTTON_MAX_H: i32 = 64;
+
+/// Maximum percentage of target window area eligible for padded-card whitespace locking (< 50%).
+pub const MAX_CARD_WHITESPACE_AREA_PCT: i64 = 50;
+/// Maximum percentage of target window width eligible for padded-card whitespace locking (< 75%).
+pub const MAX_CARD_WHITESPACE_WIDTH_PCT: i64 = 75;
+/// Maximum percentage of target window height eligible for padded-card whitespace locking (< 60%).
+pub const MAX_CARD_WHITESPACE_HEIGHT_PCT: i64 = 60;
+/// Minimum card width/height in logical DIPs for padded-card whitespace locking.
+pub const MIN_CARD_WHITESPACE_DIM_DIP: i32 = 24;
 
 /// Minimum visible width/height (in physical pixels) for a non-degenerate UI element rectangle.
 pub const MIN_VISIBLE_RECT_PX: i32 = 2;
@@ -60,11 +83,22 @@ pub const INTERACTIVE_PROMOTION_ROLES: &[&str] = &[
     "CheckBox",
     "RadioButton",
     "SplitButton",
+    "ToggleButton",
     "ComboBox",
     "ListItem",
     "TreeItem",
     "Slider",
     "Spinner",
+];
+
+/// Core atomic action controls whose deep icons, labels, and badges ALWAYS cluster into one atom
+/// whenever the control fits within `MAX_PROMOTION_PARENT_W_DIP x MAX_PROMOTION_PARENT_H_DIP`.
+const CORE_BUTTON_CLUSTER_ROLES: &[&str] = &[
+    "Button",
+    "MenuItem",
+    "TabItem",
+    "SplitButton",
+    "ToggleButton",
 ];
 
 /// Additional interactive roles considered when recovering a semantic label from ancestor strings.
@@ -99,8 +133,8 @@ pub fn has_promotion_pattern(flags: &CachedPatternFlags) -> bool {
     flags.invoke || flags.toggle || flags.expand_collapse || flags.selection_item
 }
 
-/// Identifies anonymous layout-only wrappers (`Group`/`Pane`/`Custom` with empty `name`,
-/// empty `automation_id`, no interactive patterns, and empty `legacy_default_action`).
+/// Identifies anonymous layout-only wrappers (`Group`/`Pane`/`Custom`/`Generic` with empty `name`,
+/// empty or dynamic `automation_id`, no interactive patterns, and empty `legacy_default_action`).
 /// Such wrappers consume `physical_depth` but NOT `logical_depth`.
 pub fn is_transparent_wrapper(
     control_type: &str,
@@ -109,11 +143,359 @@ pub fn is_transparent_wrapper(
     flags: &CachedPatternFlags,
     legacy_default_action: &str,
 ) -> bool {
-    matches!(control_type, "Group" | "Pane" | "Custom")
-        && name.trim().is_empty()
-        && automation_id.trim().is_empty()
+    let aid = automation_id.trim();
+    matches!(
+        control_type.trim(),
+        "Group" | "Pane" | "Custom" | "Generic" | ""
+    ) && name.trim().is_empty()
+        && (aid.is_empty() || is_likely_dynamic_id(aid))
         && !has_interactive_pattern(flags)
         && legacy_default_action.trim().is_empty()
+}
+
+/// Core functional atom taxonomy aligned with Component 4's 4 Iron Laws and `cua-driver`
+/// anonymous wrapper pruning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionalAtomKind {
+    /// Iron Law 1: Actionable UI controls (`Button`, `MenuItem`, `TabItem`, `SplitButton`, etc.)
+    /// whose inner icons/labels/badges promote into a single whole atom.
+    InteractiveControl,
+    /// Iron Law 2: Granular canvas / document / spreadsheet work items (`DataItem`, `HeaderItem`,
+    /// independent shapes, diagram nodes, canvas text boxes) that stay distinct and never merge
+    /// into the enclosing canvas.
+    CanvasObject,
+    /// Iron Law 3: Display / reading-flow content (`Text`, `Image`) that coalesces same-line
+    /// spans into natural paragraphs or consolidates whole `Image` cards.
+    ReadingContent,
+    /// Bounded semantic card / panel container eligible for padded-whitespace card locking.
+    SemanticCard,
+    /// Anonymous pure-layout `Group`/`Pane`/`Custom`/`Generic` nesting wrapper — stripped.
+    AnonymousWrapper,
+    /// Top-level `Window`/`Document` root or oversized window backdrop plate.
+    Backdrop,
+}
+
+fn has_interactive_affordance_info(info: &UiaElementInfo) -> bool {
+    if !info.legacy_default_action.trim().is_empty() {
+        return true;
+    }
+    let Some(aff) = info.affordance.as_ref() else {
+        return false;
+    };
+    if !aff.default_action.trim().is_empty() || aff.focusable {
+        return true;
+    }
+    aff.patterns.iter().any(|p| {
+        matches!(
+            p.as_str(),
+            "Invoke" | "Toggle" | "SelectionItem" | "ExpandCollapse" | "Value" | "RangeValue"
+        )
+    })
+}
+
+fn is_compact_button_class_hint(class_name: &str, rect: ScreenRect) -> bool {
+    let compact = rect.w > 0 && rect.h > 0 && rect.w <= 180 && rect.h <= 90;
+    if !compact {
+        return false;
+    }
+    let cls = class_name.trim().to_ascii_lowercase();
+    cls.contains("button")
+        || cls.contains("toolbtn")
+        || cls.contains("tab")
+        || cls.contains("menuitem")
+}
+
+/// Returns `true` when `info` is an anonymous, non-interactive pure-layout wrapper
+/// (`Group`/`Pane`/`Custom`/`Generic`) with no semantic label, no stable `automation_id`,
+/// no stable control class token, and no interactive affordance (`cua-driver` wrapper pruning).
+pub fn is_anonymous_layout_wrapper_info(info: &UiaElementInfo) -> bool {
+    if !matches!(
+        info.control_type.trim(),
+        "Group" | "Pane" | "Custom" | "Generic" | ""
+    ) {
+        return false;
+    }
+    if info.is_root_or_empty {
+        return false;
+    }
+    if !info.name.trim().is_empty()
+        || !info.help_text.trim().is_empty()
+        || !info.text_snippet.trim().is_empty()
+        || (!info.value.trim().is_empty() && info.value != "[PASSWORD_REDACTED]")
+    {
+        return false;
+    }
+    let aid = info.automation_id.trim();
+    if !aid.is_empty() && !is_likely_dynamic_id(aid) {
+        return false;
+    }
+    if has_interactive_affordance_info(info) {
+        return false;
+    }
+    if is_compact_button_class_hint(&info.class_name, info.rect)
+        || select_stable_class_token(&info.class_name).is_some()
+    {
+        return false;
+    }
+    true
+}
+
+/// Snapshot-level counterpart to `is_anonymous_layout_wrapper_info` for cached UIA walks.
+pub fn is_anonymous_layout_wrapper_snapshot(snap: &CachedUiaSnapshot) -> bool {
+    if !matches!(
+        snap.control_type.trim(),
+        "Group" | "Pane" | "Custom" | "Generic" | ""
+    ) {
+        return false;
+    }
+    let (resolved_name, resolved_help) = snap.resolved_name_and_help();
+    if !resolved_name.is_empty()
+        || !resolved_help.is_empty()
+        || !snap.raw_value.trim().is_empty()
+    {
+        return false;
+    }
+    let aid = snap.automation_id.trim();
+    if !aid.is_empty() && !is_likely_dynamic_id(aid) {
+        return false;
+    }
+    if has_interactive_pattern(&snap.pattern_flags)
+        || snap.is_keyboard_focusable
+        || !snap.legacy_default_action.trim().is_empty()
+    {
+        return false;
+    }
+    if is_compact_button_class_hint(&snap.class_name, snap.rect)
+        || select_stable_class_token(&snap.class_name).is_some()
+    {
+        return false;
+    }
+    true
+}
+
+/// Strips anonymous pure-layout `Group`/`Pane`/`Custom`/`Generic` wrappers from a UIA element list,
+/// preserving all interactive controls, canvas objects, reading-flow atoms, and semantic cards.
+pub fn strip_anonymous_layout_wrappers(elements: &[UiaElementInfo]) -> Vec<UiaElementInfo> {
+    elements
+        .iter()
+        .filter(|el| !is_anonymous_layout_wrapper_info(el))
+        .cloned()
+        .collect()
+}
+
+/// Strips anonymous pure-layout wrapper snapshots from a cached UIA node sequence.
+pub fn strip_anonymous_wrapper_snapshots(nodes: &[CachedUiaSnapshot]) -> Vec<CachedUiaSnapshot> {
+    nodes
+        .iter()
+        .filter(|n| !is_anonymous_layout_wrapper_snapshot(n))
+        .cloned()
+        .collect()
+}
+
+fn contains_canvas_container_keyword(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const KEYWORDS: &[&str] = &[
+        "canvas",
+        "artboard",
+        "whiteboard",
+        "diagram",
+        "slide",
+        "stage",
+        "figma",
+        "canva",
+        "xmind",
+        "miro",
+        "excalidraw",
+        "visio",
+        "drawing",
+        "worksheet",
+        "spreadsheet",
+    ];
+    KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+fn contains_canvas_object_keyword(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const KEYWORDS: &[&str] = &[
+        "shape",
+        "diagram-node",
+        "canvas-node",
+        "canvas-item",
+        "slide-item",
+        "artboard-item",
+        "connector",
+        "vector",
+        "svg",
+        "textbox",
+        "chart",
+        "cell",
+    ];
+    KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+/// Returns `true` when an ancestor snapshot represents a design/document/spreadsheet canvas
+/// container that must NOT absorb inner granular work items during Interactive Promotion (Iron Law 2).
+pub fn is_canvas_container_snapshot(snap: &CachedUiaSnapshot, win_rect: ScreenRect) -> bool {
+    if CORE_BUTTON_CLUSTER_ROLES.contains(&snap.control_type.as_str())
+        || matches!(
+            snap.control_type.as_str(),
+            "Hyperlink" | "CheckBox" | "RadioButton" | "ComboBox" | "Edit" | "Slider" | "Spinner"
+        )
+    {
+        return false;
+    }
+    let has_canvas_hint = contains_canvas_container_keyword(&snap.class_name)
+        || contains_canvas_container_keyword(&snap.automation_id)
+        || contains_canvas_container_keyword(&snap.name);
+    if !has_canvas_hint {
+        return false;
+    }
+    if win_rect.w <= 0 || win_rect.h <= 0 {
+        return true;
+    }
+    let el_area = (snap.rect.w.max(0) as i64) * (snap.rect.h.max(0) as i64);
+    let win_area = (win_rect.w as i64) * (win_rect.h as i64);
+    el_area * 100 >= win_area * 10 || snap.rect.w >= 240 || snap.rect.h >= 160
+}
+
+/// Iron Law 2 detector: returns `true` when `info` represents a granular work atom inside a
+/// design, diagram, slide, or spreadsheet canvas (independent text box, vector shape, or cell)
+/// that must remain separate rather than merging into the enclosing canvas or reading stream.
+pub fn is_canvas_work_atom(info: &UiaElementInfo, win_rect: ScreenRect) -> bool {
+    if info.is_root_or_empty || matches!(info.control_type.as_str(), "Window" | "Document") {
+        return false;
+    }
+    if matches!(info.control_type.as_str(), "DataItem" | "HeaderItem") {
+        return true;
+    }
+    if win_rect.w > 0 && win_rect.h > 0 {
+        let el_area = (info.rect.w.max(0) as i64) * (info.rect.h.max(0) as i64);
+        let win_area = (win_rect.w as i64) * (win_rect.h as i64);
+        if el_area * 100 >= win_area * MAX_CARD_WHITESPACE_AREA_PCT {
+            return false;
+        }
+    }
+    let self_is_canvas_obj = contains_canvas_object_keyword(&info.class_name)
+        || contains_canvas_object_keyword(&info.automation_id)
+        || contains_canvas_object_keyword(&info.name);
+    if self_is_canvas_obj {
+        return true;
+    }
+    let in_canvas_ancestor = info
+        .ancestors
+        .iter()
+        .any(|anc| contains_canvas_container_keyword(anc));
+    in_canvas_ancestor
+        && matches!(
+            info.control_type.as_str(),
+            "Text" | "Image" | "Custom" | "Group" | "Generic"
+        )
+        && !is_anonymous_layout_wrapper_info(info)
+}
+
+fn is_rect_within_card_bounds(rect: ScreenRect, win_rect: ScreenRect) -> bool {
+    if rect.w <= MIN_VISIBLE_RECT_PX
+        || rect.h <= MIN_VISIBLE_RECT_PX
+        || win_rect.w <= MIN_VISIBLE_RECT_PX
+        || win_rect.h <= MIN_VISIBLE_RECT_PX
+    {
+        return false;
+    }
+    let win_w = win_rect.w as i64;
+    let win_h = win_rect.h as i64;
+    let win_area = win_w * win_h;
+    let el_w = rect.w as i64;
+    let el_h = rect.h as i64;
+    let el_area = el_w * el_h;
+    el_area * 100 < win_area * MAX_CARD_WHITESPACE_AREA_PCT
+        && el_w * 100 < win_w * MAX_CARD_WHITESPACE_WIDTH_PCT
+        && el_h * 100 < win_h * MAX_CARD_WHITESPACE_HEIGHT_PCT
+}
+
+/// Classifies a `UiaElementInfo` into one of the core `FunctionalAtomKind` categories.
+pub fn classify_functional_atom(info: &UiaElementInfo, win_rect: ScreenRect) -> FunctionalAtomKind {
+    if info.is_root_or_empty || matches!(info.control_type.as_str(), "Window" | "Document") {
+        return FunctionalAtomKind::Backdrop;
+    }
+    if is_anonymous_layout_wrapper_info(info) {
+        return FunctionalAtomKind::AnonymousWrapper;
+    }
+    if is_canvas_work_atom(info, win_rect) {
+        return FunctionalAtomKind::CanvasObject;
+    }
+    let ct = info.control_type.as_str();
+    let is_atomic_interactive_role = matches!(
+        ct,
+        "Button"
+            | "Hyperlink"
+            | "MenuItem"
+            | "TabItem"
+            | "SplitButton"
+            | "ToggleButton"
+            | "CheckBox"
+            | "RadioButton"
+            | "ComboBox"
+            | "Edit"
+            | "Slider"
+            | "Spinner"
+            | "Thumb"
+            | "ListItem"
+            | "TreeItem"
+    );
+    if is_atomic_interactive_role {
+        return FunctionalAtomKind::InteractiveControl;
+    }
+    if matches!(ct, "Text" | "Image") {
+        return FunctionalAtomKind::ReadingContent;
+    }
+    if has_interactive_affordance_info(info) && is_rect_within_card_bounds(info.rect, win_rect) {
+        return FunctionalAtomKind::InteractiveControl;
+    }
+    if is_rect_within_card_bounds(info.rect, win_rect) {
+        FunctionalAtomKind::SemanticCard
+    } else {
+        FunctionalAtomKind::Backdrop
+    }
+}
+
+/// Snapshot-level counterpart to `classify_functional_atom`.
+pub fn classify_snapshot_atom(snap: &CachedUiaSnapshot, win_rect: ScreenRect) -> FunctionalAtomKind {
+    if matches!(snap.control_type.as_str(), "Window" | "Document") {
+        return FunctionalAtomKind::Backdrop;
+    }
+    if is_anonymous_layout_wrapper_snapshot(snap) {
+        return FunctionalAtomKind::AnonymousWrapper;
+    }
+    if matches!(snap.control_type.as_str(), "DataItem" | "HeaderItem")
+        || (!is_canvas_container_snapshot(snap, win_rect)
+            && (contains_canvas_object_keyword(&snap.class_name)
+                || contains_canvas_object_keyword(&snap.automation_id)))
+    {
+        return FunctionalAtomKind::CanvasObject;
+    }
+    let ct = snap.control_type.as_str();
+    if is_interactive_promotion_role(ct) || matches!(ct, "Edit" | "Thumb") {
+        return FunctionalAtomKind::InteractiveControl;
+    }
+    if matches!(ct, "Text" | "Image") {
+        return FunctionalAtomKind::ReadingContent;
+    }
+    if (has_interactive_pattern(&snap.pattern_flags) || !snap.legacy_default_action.trim().is_empty())
+        && is_rect_within_card_bounds(snap.rect, win_rect)
+    {
+        return FunctionalAtomKind::InteractiveControl;
+    }
+    if is_rect_within_card_bounds(snap.rect, win_rect) {
+        FunctionalAtomKind::SemanticCard
+    } else {
+        FunctionalAtomKind::Backdrop
+    }
 }
 
 /// Tracks both physical and logical drill depths for `drill_deepest_cached`.
@@ -172,7 +554,7 @@ impl DrillBudget {
 pub fn is_promotable_leaf(snap: &CachedUiaSnapshot) -> bool {
     matches!(
         snap.control_type.as_str(),
-        "Text" | "Image" | "Group" | "Custom"
+        "Text" | "Image" | "Group" | "Custom" | "Generic"
     ) && !has_interactive_pattern(&snap.pattern_flags)
         && snap.legacy_default_action.trim().is_empty()
 }
@@ -202,8 +584,10 @@ pub struct PromotionDecision {
     pub promoted_snapshot: CachedUiaSnapshot,
 }
 
-/// Evaluates whether a non-interactive leaf node (`Text`/`Image`/`Group`/`Custom`) should be
-/// promoted to a compact interactive ancestor within `MAX_PROMOTION_ANCESTOR_HOPS` (3) levels.
+/// Evaluates whether a non-interactive leaf node (`Text`/`Image`/`Group`/`Custom`/`Generic`)
+/// should be promoted to a compact interactive ancestor within `MAX_PROMOTION_ANCESTOR_HOPS` (8)
+/// levels, using the live per-monitor DPI scale at `cursor_pt` to convert `600x200dip` bounds
+/// into physical pixels (Iron Law 1 + Iron Law 2 canvas-granularity guard).
 pub fn evaluate_interactive_promotion(
     leaf: &CachedUiaSnapshot,
     ancestors_inner_to_outer: &[CachedUiaSnapshot],
@@ -211,9 +595,37 @@ pub fn evaluate_interactive_promotion(
     win_rect: ScreenRect,
     monitor_rect: Option<ScreenRect>,
 ) -> Option<PromotionDecision> {
+    let dpi_scale = dpi_scale_for_point(cursor_pt.0, cursor_pt.1);
+    evaluate_interactive_promotion_with_dpi(
+        leaf,
+        ancestors_inner_to_outer,
+        cursor_pt,
+        win_rect,
+        monitor_rect,
+        dpi_scale,
+    )
+}
+
+/// Deterministic DPI-parameterized implementation of `evaluate_interactive_promotion`.
+/// Converts `MAX_PROMOTION_PARENT_W` (600dip), `MAX_PROMOTION_PARENT_H` (200dip), and
+/// `COMPACT_ICON_BUTTON_MAX_W/H` (180x64dip) via `grounding::dip_to_px`.
+pub fn evaluate_interactive_promotion_with_dpi(
+    leaf: &CachedUiaSnapshot,
+    ancestors_inner_to_outer: &[CachedUiaSnapshot],
+    cursor_pt: (i32, i32),
+    win_rect: ScreenRect,
+    monitor_rect: Option<ScreenRect>,
+    dpi_scale: f64,
+) -> Option<PromotionDecision> {
     if !is_promotable_leaf(leaf) {
         return None;
     }
+
+    let scale = sanitize_dpi_scale(dpi_scale);
+    let max_parent_w_px = dip_to_px(MAX_PROMOTION_PARENT_W, scale);
+    let max_parent_h_px = dip_to_px(MAX_PROMOTION_PARENT_H, scale);
+    let compact_icon_w_px = dip_to_px(COMPACT_ICON_BUTTON_MAX_W, scale);
+    let compact_icon_h_px = dip_to_px(COMPACT_ICON_BUTTON_MAX_H, scale);
 
     let leaf_area = (leaf.rect.w.max(0) as i64) * (leaf.rect.h.max(0) as i64);
     let (leaf_name, leaf_help) = leaf.resolved_name_and_help();
@@ -226,8 +638,14 @@ pub fn evaluate_interactive_promotion(
         if is_promotion_barrier(&anc.control_type) {
             break;
         }
+        // Iron Law 2: never swallow independent canvas text/shape/image atoms into a canvas container.
+        if is_canvas_container_snapshot(anc, win_rect) {
+            break;
+        }
 
-        let is_interactive = is_interactive_promotion_role(&anc.control_type)
+        let is_core_button = CORE_BUTTON_CLUSTER_ROLES.contains(&anc.control_type.as_str());
+        let is_interactive = is_core_button
+            || is_interactive_promotion_role(&anc.control_type)
             || has_promotion_pattern(&anc.pattern_flags)
             || !anc.legacy_default_action.trim().is_empty();
         if !is_interactive {
@@ -237,14 +655,19 @@ pub fn evaluate_interactive_promotion(
         let Some(clipped) = clip_element_rect(anc.rect, win_rect, monitor_rect) else {
             continue;
         };
-        if clipped.w > MAX_PROMOTION_PARENT_W || clipped.h > MAX_PROMOTION_PARENT_H {
+        if clipped.w > max_parent_w_px || clipped.h > max_parent_h_px {
             continue;
         }
 
         let parent_area = (clipped.w as i64) * (clipped.h as i64);
         let is_compact_icon_btn =
-            clipped.w <= COMPACT_ICON_BUTTON_MAX_W && clipped.h <= COMPACT_ICON_BUTTON_MAX_H;
-        if leaf_area > 0 && !is_compact_icon_btn && parent_area > leaf_area * MAX_PROMOTION_AREA_RATIO
+            clipped.w <= compact_icon_w_px && clipped.h <= compact_icon_h_px;
+        // Core button/menu/tab/split-button roles always cluster their deep icons + text + tiny
+        // badges as one atom (Iron Law 1); non-button interactive containers still enforce area ratio.
+        if !is_core_button
+            && leaf_area > 0
+            && !is_compact_icon_btn
+            && parent_area > leaf_area * MAX_PROMOTION_AREA_RATIO
         {
             continue;
         }
@@ -540,22 +963,18 @@ pub fn is_light_transparent_wrapper(
     class_name: &str,
     rect: ScreenRect,
 ) -> bool {
-    if !matches!(control_type, "Pane" | "Custom" | "Group") {
+    if !matches!(
+        control_type.trim(),
+        "Pane" | "Custom" | "Group" | "Generic" | ""
+    ) {
         return false;
     }
-    if !name.trim().is_empty() || !automation_id.trim().is_empty() {
+    let aid = automation_id.trim();
+    if !name.trim().is_empty() || (!aid.is_empty() && !is_likely_dynamic_id(aid)) {
         return false;
     }
-    let compact = rect.w > 0 && rect.h > 0 && rect.w <= 180 && rect.h <= 90;
-    if compact {
-        let cls = class_name.trim().to_ascii_lowercase();
-        if cls.contains("button")
-            || cls.contains("toolbtn")
-            || cls.contains("tab")
-            || cls.contains("menuitem")
-        {
-            return false;
-        }
+    if is_compact_button_class_hint(class_name, rect) {
+        return false;
     }
     true
 }
@@ -578,9 +997,14 @@ pub fn is_semantic_leaf_or_control(meta: &DrillCandidateMeta) -> bool {
     if is_dead_end_render_shell(&meta.control_type, &meta.class_name, &meta.name, &meta.automation_id) {
         return false;
     }
-    !matches!(meta.control_type.as_str(), "Pane" | "Group" | "Custom" | "Window" | "Document")
-        || !meta.name.trim().is_empty()
-        || !meta.automation_id.trim().is_empty()
+    let aid = meta.automation_id.trim();
+    !matches!(
+        meta.control_type.as_str(),
+        "Pane" | "Group" | "Custom" | "Generic" | "Window" | "Document" | ""
+    ) || !meta.name.trim().is_empty()
+        || (!aid.is_empty() && !is_likely_dynamic_id(aid))
+        || is_compact_button_class_hint(&meta.class_name, meta.rect)
+        || select_stable_class_token(&meta.class_name).is_some()
 }
 
 /// Ranks children containing `(x, y)` for bounded-backtracking drill.
@@ -680,6 +1104,665 @@ pub fn should_promote_background_by_cursor(
     let win_area = (win_w * win_h).max(1);
     let el_area = (info.rect.w as i64) * (info.rect.h as i64);
     el_area * 100 < win_area * MAX_CURSOR_PROMOTION_AREA_PCT
+}
+
+/* ==================== Card Padded-Whitespace Locking (Component 4) ==================== */
+
+fn is_foreground_atom_role(control_type: &str) -> bool {
+    matches!(
+        control_type.trim(),
+        "Text"
+            | "Image"
+            | "Button"
+            | "Hyperlink"
+            | "Edit"
+            | "MenuItem"
+            | "TabItem"
+            | "ListItem"
+            | "TreeItem"
+            | "CheckBox"
+            | "RadioButton"
+            | "ComboBox"
+            | "DataItem"
+            | "HeaderItem"
+            | "Slider"
+            | "Spinner"
+            | "Thumb"
+            | "SplitButton"
+            | "ToggleButton"
+    )
+}
+
+fn is_card_container_role(control_type: &str) -> bool {
+    matches!(
+        control_type.trim(),
+        "Group" | "Pane" | "Custom" | "Generic" | "ListItem" | "TreeItem" | "List" | "Table" | "Tree" | "Tab"
+    )
+}
+
+/// Returns `true` when `card` carries genuine semantic identity (name, stable automation ID,
+/// stable class token, help text, non-redacted value, or default action).
+pub fn has_card_semantic_identity(card: &UiaElementInfo) -> bool {
+    let aid = card.automation_id.trim();
+    !card.name.trim().is_empty()
+        || (!aid.is_empty() && !is_likely_dynamic_id(aid))
+        || select_stable_class_token(&card.class_name).is_some()
+        || !card.help_text.trim().is_empty()
+        || (!card.value.trim().is_empty() && card.value != "[PASSWORD_REDACTED]")
+        || !card.legacy_default_action.trim().is_empty()
+}
+
+/// Returns `true` when any child descriptor in `children` is a concrete foreground text/button/
+/// interactive atom directly covering `cursor_pt` (so card-whitespace locking MUST yield to it).
+pub fn has_foreground_child_at(children: &[DrillCandidateMeta], cursor_pt: (i32, i32)) -> bool {
+    children.iter().any(|c| {
+        if c.rect.w <= MIN_VISIBLE_RECT_PX || c.rect.h <= MIN_VISIBLE_RECT_PX {
+            return false;
+        }
+        if !rect_contains_point(c.rect, cursor_pt.0, cursor_pt.1) {
+            return false;
+        }
+        if is_dead_end_render_shell(&c.control_type, &c.class_name, &c.name, &c.automation_id) {
+            return false;
+        }
+        is_foreground_atom_role(&c.control_type)
+            || is_compact_button_class_hint(&c.class_name, c.rect)
+    })
+}
+
+/// `UiaElementInfo` counterpart to `has_foreground_child_at`.
+pub fn has_foreground_element_at(children: &[UiaElementInfo], cursor_pt: (i32, i32)) -> bool {
+    children.iter().any(|c| {
+        if c.rect.w <= MIN_VISIBLE_RECT_PX || c.rect.h <= MIN_VISIBLE_RECT_PX {
+            return false;
+        }
+        if !rect_contains_point(c.rect, cursor_pt.0, cursor_pt.1) {
+            return false;
+        }
+        if is_dead_end_render_shell(&c.control_type, &c.class_name, &c.name, &c.automation_id) {
+            return false;
+        }
+        is_foreground_atom_role(&c.control_type) || has_interactive_affordance_info(c)
+    })
+}
+
+/// Card padded-whitespace locking rule (Component 4: "指零件锁零件、指留白锁整卡"):
+/// When the cursor lands on the interior padded whitespace of a finite-sized UI card container
+/// that carries semantic identity OR a detected visual border:
+/// - card area strictly `< 50%` of `win_rect` area,
+/// - card width strictly `< 75%` of `win_rect.w` AND height strictly `< 60%` of `win_rect.h`,
+/// - card is at least `24x24dip`, non-root, non-desktop, and not a dead-end GPU shell,
+/// - AND `has_deeper_foreground_under_cursor == false`.
+///
+/// Promotes the hover target to `Some(HoverTargetKind::Element)` so the entire card locks
+/// instead of penetrating through to the full-window background.
+pub fn resolve_padded_card_whitespace(
+    card: &UiaElementInfo,
+    cursor_pt: (i32, i32),
+    win_rect: ScreenRect,
+    win_class: &str,
+    has_visual_border: bool,
+    has_deeper_foreground_under_cursor: bool,
+) -> Option<HoverTargetKind> {
+    let dpi_scale = dpi_scale_for_point(cursor_pt.0, cursor_pt.1);
+    resolve_padded_card_whitespace_with_dpi(
+        card,
+        cursor_pt,
+        win_rect,
+        win_class,
+        has_visual_border,
+        has_deeper_foreground_under_cursor,
+        dpi_scale,
+    )
+}
+
+/// Deterministic DPI-parameterized implementation of `resolve_padded_card_whitespace`.
+pub fn resolve_padded_card_whitespace_with_dpi(
+    card: &UiaElementInfo,
+    cursor_pt: (i32, i32),
+    win_rect: ScreenRect,
+    win_class: &str,
+    has_visual_border: bool,
+    has_deeper_foreground_under_cursor: bool,
+    dpi_scale: f64,
+) -> Option<HoverTargetKind> {
+    if has_deeper_foreground_under_cursor {
+        return None;
+    }
+    if is_desktop_window_class(win_class) {
+        return None;
+    }
+    if card.is_root_or_empty || matches!(card.control_type.as_str(), "Window" | "Document") {
+        return None;
+    }
+    if !is_card_container_role(&card.control_type) {
+        return None;
+    }
+    if is_dead_end_render_shell(
+        &card.control_type,
+        &card.class_name,
+        &card.name,
+        &card.automation_id,
+    ) {
+        return None;
+    }
+    if !rect_contains_point(card.rect, cursor_pt.0, cursor_pt.1) {
+        return None;
+    }
+    let scale = sanitize_dpi_scale(dpi_scale);
+    let min_card_px = dip_to_px(MIN_CARD_WHITESPACE_DIM_DIP, scale).max(MIN_VISIBLE_RECT_PX + 1);
+    if card.rect.w < min_card_px || card.rect.h < min_card_px {
+        return None;
+    }
+    if !is_rect_within_card_bounds(card.rect, win_rect) {
+        return None;
+    }
+    if !(has_visual_border || has_card_semantic_identity(card)) {
+        return None;
+    }
+    Some(HoverTargetKind::Element)
+}
+
+/// Resolves padded-card locking when the direct UIA hit landed either on the card itself (`None`)
+/// or on an inner anonymous padding wrapper whose bounded card ancestor (`Some(idx)`) should lock.
+/// Stops upward walk immediately at `Window` / `Document` barriers.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_padded_card_from_ancestors(
+    leaf: &UiaElementInfo,
+    ancestors_inner_to_outer: &[UiaElementInfo],
+    cursor_pt: (i32, i32),
+    win_rect: ScreenRect,
+    win_class: &str,
+    has_visual_border: bool,
+    has_deeper_foreground_under_cursor: bool,
+    dpi_scale: f64,
+) -> Option<(Option<usize>, HoverTargetKind)> {
+    if let Some(kind) = resolve_padded_card_whitespace_with_dpi(
+        leaf,
+        cursor_pt,
+        win_rect,
+        win_class,
+        has_visual_border,
+        has_deeper_foreground_under_cursor,
+        dpi_scale,
+    ) {
+        return Some((None, kind));
+    }
+    if has_deeper_foreground_under_cursor || !is_anonymous_layout_wrapper_info(leaf) {
+        return None;
+    }
+    for (idx, anc) in ancestors_inner_to_outer
+        .iter()
+        .take(MAX_PROMOTION_ANCESTOR_HOPS)
+        .enumerate()
+    {
+        if anc.is_root_or_empty || matches!(anc.control_type.as_str(), "Window" | "Document") {
+            break;
+        }
+        if let Some(kind) = resolve_padded_card_whitespace_with_dpi(
+            anc,
+            cursor_pt,
+            win_rect,
+            win_class,
+            has_visual_border,
+            false,
+            dpi_scale,
+        ) {
+            return Some((Some(idx), kind));
+        }
+    }
+    None
+}
+
+/* ==================== Algorithm E (Iron Law 3): Reading-Flow Paragraph & Image Card Merge ==================== */
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0x3000..=0x303F
+            | 0xFF00..=0xFFEF
+    )
+}
+
+fn reading_text_of(el: &UiaElementInfo) -> &str {
+    let t = el.text_snippet.trim();
+    if !t.is_empty() {
+        t
+    } else {
+        el.name.trim()
+    }
+}
+
+fn is_mergeable_reading_span(el: &UiaElementInfo) -> bool {
+    if el.control_type != "Text" {
+        return false;
+    }
+    if has_interactive_affordance_info(el) {
+        return false;
+    }
+    let aid = el.automation_id.trim();
+    if !aid.is_empty() && !is_likely_dynamic_id(aid) {
+        return false;
+    }
+    if reading_text_of(el).is_empty() {
+        return false;
+    }
+    // Iron Law 2 guard: never merge independent canvas/diagram/spreadsheet text boxes.
+    let self_canvas = contains_canvas_object_keyword(&el.class_name)
+        || contains_canvas_object_keyword(&el.automation_id)
+        || el.ancestors.iter().any(|a| contains_canvas_container_keyword(a));
+    !self_canvas
+}
+
+fn reading_spans_share_paragraph_scope(a: &UiaElementInfo, b: &UiaElementInfo) -> bool {
+    if a.ancestors.is_empty() || b.ancestors.is_empty() {
+        return true;
+    }
+    // Compare nearest non-empty ancestor string so distinct cards/list rows never bleed together.
+    a.ancestors.first() == b.ancestors.first()
+}
+
+fn needs_inline_space(prev: &str, next: &str, gap_px: i32, dpi_scale: f64) -> bool {
+    let Some(last_ch) = prev.chars().last() else {
+        return false;
+    };
+    let Some(first_ch) = next.chars().next() else {
+        return false;
+    };
+    if last_ch.is_whitespace() || first_ch.is_whitespace() {
+        return false;
+    }
+    if matches!(last_ch, '（' | '(' | '「' | '『' | '【' | '[')
+        || matches!(
+            first_ch,
+            '）' | ')'
+                | '，'
+                | '。'
+                | '！'
+                | '？'
+                | '、'
+                | '：'
+                | '；'
+                | '」'
+                | '』'
+                | '】'
+                | ']'
+                | ','
+                | '.'
+                | '!'
+                | '?'
+                | ':'
+                | ';'
+        )
+    {
+        return false;
+    }
+    let subword_tol = dip_to_px(1, dpi_scale);
+    if gap_px <= subword_tol {
+        // Zero/1dip gap between sub-word splits (e.g. highlighted "Depl" + "oy" or CJK spans):
+        // join directly without injecting a spurious space.
+        return false;
+    }
+    let cjk_gap_tol = dip_to_px(2, dpi_scale);
+    if is_cjk_char(last_ch) && is_cjk_char(first_ch) && gap_px <= cjk_gap_tol {
+        return false;
+    }
+    let word_gap = dip_to_px(3, dpi_scale);
+    gap_px >= word_gap || (last_ch.is_ascii_alphanumeric() && first_ch.is_ascii_alphanumeric())
+}
+
+fn union_screen_rects(a: ScreenRect, b: ScreenRect) -> ScreenRect {
+    let min_x = a.x.min(b.x);
+    let min_y = a.y.min(b.y);
+    let max_r = (a.x + a.w).max(b.x + b.w);
+    let max_b = (a.y + a.h).max(b.y + b.h);
+    ScreenRect {
+        x: min_x,
+        y: min_y,
+        w: (max_r - min_x).max(0),
+        h: (max_b - min_y).max(0),
+    }
+}
+
+fn rect_overlap_ratio_inner(inner: ScreenRect, outer: ScreenRect) -> f64 {
+    if inner.w <= 0 || inner.h <= 0 || outer.w <= 0 || outer.h <= 0 {
+        return 0.0;
+    }
+    let ix1 = inner.x.max(outer.x) as i64;
+    let iy1 = inner.y.max(outer.y) as i64;
+    let ix2 = (inner.x + inner.w).min(outer.x + outer.w) as i64;
+    let iy2 = (inner.y + inner.h).min(outer.y + outer.h) as i64;
+    if ix2 <= ix1 || iy2 <= iy1 {
+        return 0.0;
+    }
+    let inter = (ix2 - ix1) * (iy2 - iy1);
+    let inner_area = ((inner.w as i64) * (inner.h as i64)).max(1);
+    (inter as f64) / (inner_area as f64)
+}
+
+/// Iron Law 3: Coalesces fragmented reading-flow `Text`/`span` atoms into natural lines &
+/// paragraphs and consolidates fragmented overlays/tiles inside whole `Image` cards.
+/// Leaves interactive controls (`Button`, `Edit`, etc.) and Iron Law 2 canvas work items untouched.
+pub fn merge_reading_flow_atoms(
+    mut elements: Vec<UiaElementInfo>,
+    dpi_scale: f64,
+) -> Vec<UiaElementInfo> {
+    if elements.len() <= 1 {
+        return elements;
+    }
+    let scale = sanitize_dpi_scale(dpi_scale);
+    let line_sort_min_tol = dip_to_px(6, scale).max(2);
+    let line_sort_max_tol = dip_to_px(14, scale).max(line_sort_min_tol);
+    let min_line_h = dip_to_px(12, scale).max(4);
+
+    // Reading-order sort (same visual line left-to-right, then top-to-bottom).
+    elements.sort_by(|a, b| {
+        let a_cy = a.rect.y + a.rect.h / 2;
+        let b_cy = b.rect.y + b.rect.h / 2;
+        let line_tol = (a.rect.h.min(b.rect.h).max(min_line_h) / 2)
+            .clamp(line_sort_min_tol, line_sort_max_tol);
+        if (a_cy - b_cy).abs() <= line_tol {
+            a.rect.x.cmp(&b.rect.x)
+        } else {
+            a.rect.y.cmp(&b.rect.y)
+        }
+    });
+
+    // Pass 1: Merge adjacent inline `Text`/`span` runs on the same visual line.
+    let same_line_y_tol = dip_to_px(8, scale).max(2);
+    let inline_gap_min = -dip_to_px(6, scale);
+    let inline_gap_max = dip_to_px(24, scale);
+    let mut line_merged: Vec<UiaElementInfo> = Vec::with_capacity(elements.len());
+    for el in elements {
+        if let Some(prev) = line_merged.last_mut() {
+            if is_mergeable_reading_span(prev)
+                && is_mergeable_reading_span(&el)
+                && reading_spans_share_paragraph_scope(prev, &el)
+            {
+                let prev_cy = prev.rect.y + prev.rect.h / 2;
+                let cur_cy = el.rect.y + el.rect.h / 2;
+                let max_h = prev.rect.h.max(el.rect.h).max(dip_to_px(16, scale));
+                let same_line = (prev.rect.y - el.rect.y).abs() <= same_line_y_tol
+                    && (prev_cy - cur_cy).abs() <= max_h / 2;
+                let gap = el.rect.x - (prev.rect.x + prev.rect.w);
+                if same_line && (inline_gap_min..=inline_gap_max).contains(&gap) {
+                    let prev_txt = reading_text_of(prev).to_string();
+                    let cur_txt = reading_text_of(&el).to_string();
+                    let mut combined = prev_txt;
+                    if needs_inline_space(&combined, &cur_txt, gap, scale) {
+                        combined.push(' ');
+                    }
+                    combined.push_str(&cur_txt);
+                    prev.name = combined.clone();
+                    if !prev.text_snippet.is_empty() || !el.text_snippet.is_empty() {
+                        prev.text_snippet = combined;
+                    }
+                    prev.rect = union_screen_rects(prev.rect, el.rect);
+                    continue;
+                }
+            }
+        }
+        line_merged.push(el);
+    }
+
+    // Pass 2: Merge tightly-spaced wrapped lines belonging to the same natural paragraph.
+    // Scan recent merged text lines (not only `last_mut`) so an inline right-side button
+    // on line 1 (e.g. a Copy button) does not break merging line 1 with wrapped line 2.
+    let para_vgap_min = -dip_to_px(4, scale);
+    let para_vgap_max_cap = dip_to_px(16, scale).max(6);
+    let para_vgap_min_cap = dip_to_px(10, scale).max(4);
+    let para_indent_tol = dip_to_px(48, scale);
+    let mut para_merged: Vec<UiaElementInfo> = Vec::with_capacity(line_merged.len());
+    for el in line_merged {
+        let mut merged_into_idx: Option<usize> = None;
+        if is_mergeable_reading_span(&el) {
+            for (idx, prev) in para_merged.iter().enumerate().rev().take(8) {
+                if !is_mergeable_reading_span(prev)
+                    || !reading_spans_share_paragraph_scope(prev, &el)
+                {
+                    continue;
+                }
+                let v_gap = el.rect.y - (prev.rect.y + prev.rect.h);
+                let line_h = prev.rect.h.min(el.rect.h).max(min_line_h);
+                let max_line_gap = line_h.clamp(para_vgap_min_cap, para_vgap_max_cap);
+                let horiz_overlap = (prev.rect.x + prev.rect.w).min(el.rect.x + el.rect.w)
+                    - prev.rect.x.max(el.rect.x);
+                let left_aligned = (prev.rect.x - el.rect.x).abs() <= para_indent_tol;
+                if (para_vgap_min..=max_line_gap).contains(&v_gap)
+                    && horiz_overlap > 0
+                    && left_aligned
+                {
+                    merged_into_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+        if let Some(idx) = merged_into_idx {
+            let prev = &mut para_merged[idx];
+            let prev_txt = reading_text_of(prev).to_string();
+            let cur_txt = reading_text_of(&el).to_string();
+            let combined = format!("{prev_txt}\n{cur_txt}");
+            prev.name = combined.clone();
+            if !prev.text_snippet.is_empty() || !el.text_snippet.is_empty() {
+                prev.text_snippet = combined;
+            }
+            prev.rect = union_screen_rects(prev.rect, el.rect);
+            continue;
+        }
+        para_merged.push(el);
+    }
+
+    // Pass 3: Whole `Image` card consolidation — absorb tiny decorative text badges/overlays
+    // contained inside an `Image` card and deduplicate overlapping `Image` tiles.
+    let mut images: Vec<usize> = Vec::new();
+    for (idx, el) in para_merged.iter().enumerate() {
+        if el.control_type == "Image" && el.rect.w > MIN_VISIBLE_RECT_PX && el.rect.h > MIN_VISIBLE_RECT_PX {
+            images.push(idx);
+        }
+    }
+    if images.is_empty() {
+        return para_merged;
+    }
+
+    let mut absorbed = vec![false; para_merged.len()];
+    let mut extra_captions: Vec<(usize, String)> = Vec::new();
+    for (idx, el) in para_merged.iter().enumerate() {
+        if absorbed[idx] {
+            continue;
+        }
+        let el_area = (el.rect.w.max(0) as i64) * (el.rect.h.max(0) as i64);
+        if el_area <= 0 {
+            continue;
+        }
+        for &img_idx in &images {
+            if img_idx == idx || absorbed[img_idx] {
+                continue;
+            }
+            let img = &para_merged[img_idx];
+            let img_area = (img.rect.w.max(0) as i64) * (img.rect.h.max(0) as i64);
+            if img_area <= 0 {
+                continue;
+            }
+            let contained = rect_overlap_ratio_inner(el.rect, img.rect);
+            if el.control_type == "Text"
+                && !has_interactive_affordance_info(el)
+                && contained >= 0.80
+                && el_area * 4 <= img_area
+            {
+                absorbed[idx] = true;
+                let txt = reading_text_of(el);
+                if !txt.is_empty() {
+                    extra_captions.push((img_idx, txt.to_string()));
+                }
+                break;
+            }
+            if el.control_type == "Image" && contained >= 0.85 && el_area <= img_area {
+                // Keep the larger enclosing whole Image card; tie-break by lower index.
+                if el_area < img_area || idx > img_idx {
+                    absorbed[idx] = true;
+                    let txt = reading_text_of(el);
+                    if !txt.is_empty() {
+                        extra_captions.push((img_idx, txt.to_string()));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    for (img_idx, cap) in extra_captions {
+        let img = &mut para_merged[img_idx];
+        if img.text_snippet.trim().is_empty() {
+            img.text_snippet = cap;
+        } else if !img.text_snippet.contains(&cap) {
+            img.text_snippet.push(' ');
+            img.text_snippet.push_str(&cap);
+        }
+    }
+
+    para_merged
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, el)| if absorbed[i] { None } else { Some(el) })
+        .collect()
+}
+
+/// Convenience wrapper for `merge_reading_flow_atoms` that queries per-monitor DPI scale
+/// from the first element's center via `grounding::dpi_scale_for_point`.
+pub fn merge_reading_flow_atoms_auto_dpi(elements: Vec<UiaElementInfo>) -> Vec<UiaElementInfo> {
+    let dpi_scale = elements
+        .first()
+        .map(|el| dpi_scale_for_point(el.rect.x + el.rect.w / 2, el.rect.y + el.rect.h / 2))
+        .unwrap_or(1.0);
+    merge_reading_flow_atoms(elements, dpi_scale)
+}
+
+/// Single-hover / tap helper (Iron Law 3): merges `target` (`Text` span) with adjacent sibling
+/// `Text` spans on the same visual line so hovering/clicking a split word or inline span selects
+/// the coherent line/run instead of half a word.
+pub fn merge_same_line_text_snapshots(
+    target: &CachedUiaSnapshot,
+    siblings: &[CachedUiaSnapshot],
+    dpi_scale: f64,
+) -> Option<CachedUiaSnapshot> {
+    if target.control_type != "Text"
+        || has_interactive_pattern(&target.pattern_flags)
+        || !target.legacy_default_action.trim().is_empty()
+    {
+        return None;
+    }
+    let scale = sanitize_dpi_scale(dpi_scale);
+    let same_line_y_tol = dip_to_px(8, scale).max(2);
+    let inline_gap_min = -dip_to_px(6, scale);
+    let inline_gap_max = dip_to_px(24, scale);
+    let min_h = dip_to_px(16, scale);
+
+    let mut line_spans: Vec<&CachedUiaSnapshot> = siblings
+        .iter()
+        .filter(|s| {
+            s.control_type == "Text"
+                && !has_interactive_pattern(&s.pattern_flags)
+                && s.legacy_default_action.trim().is_empty()
+                && s.rect.w > MIN_VISIBLE_RECT_PX
+                && s.rect.h > MIN_VISIBLE_RECT_PX
+                && !s.resolved_name_and_help().0.is_empty()
+        })
+        .collect();
+    // Ensure target itself is included once.
+    let target_present = line_spans.iter().any(|s| {
+        is_same_uia_element(
+            &s.runtime_id,
+            s.control_type_id,
+            s.rect,
+            s.native_window_handle,
+            &s.name,
+            &s.automation_id,
+            &target.runtime_id,
+            target.control_type_id,
+            target.rect,
+            target.native_window_handle,
+            &target.name,
+            &target.automation_id,
+        )
+    });
+    if !target_present {
+        line_spans.push(target);
+    }
+
+    let t_cy = target.rect.y + target.rect.h / 2;
+    line_spans.retain(|s| {
+        let s_cy = s.rect.y + s.rect.h / 2;
+        let max_h = target.rect.h.max(s.rect.h).max(min_h);
+        (target.rect.y - s.rect.y).abs() <= same_line_y_tol && (t_cy - s_cy).abs() <= max_h / 2
+    });
+    if line_spans.len() <= 1 {
+        return None;
+    }
+    line_spans.sort_by_key(|s| s.rect.x);
+
+    let target_idx = line_spans.iter().position(|s| {
+        is_same_uia_element(
+            &s.runtime_id,
+            s.control_type_id,
+            s.rect,
+            s.native_window_handle,
+            &s.name,
+            &s.automation_id,
+            &target.runtime_id,
+            target.control_type_id,
+            target.rect,
+            target.native_window_handle,
+            &target.name,
+            &target.automation_id,
+        )
+    })?;
+
+    // Expand left and right contiguously from `target_idx` within inline gap tolerance.
+    let mut left = target_idx;
+    while left > 0 {
+        let prev = line_spans[left - 1];
+        let cur = line_spans[left];
+        let gap = cur.rect.x - (prev.rect.x + prev.rect.w);
+        if (inline_gap_min..=inline_gap_max).contains(&gap) {
+            left -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut right = target_idx;
+    while right + 1 < line_spans.len() {
+        let cur = line_spans[right];
+        let next = line_spans[right + 1];
+        let gap = next.rect.x - (cur.rect.x + cur.rect.w);
+        if (inline_gap_min..=inline_gap_max).contains(&gap) {
+            right += 1;
+        } else {
+            break;
+        }
+    }
+    if left == right {
+        return None;
+    }
+
+    let mut merged = target.clone();
+    let mut combined_name = line_spans[left].resolved_name_and_help().0;
+    let mut union_rect = line_spans[left].rect;
+    for pair in line_spans[left..=right].windows(2) {
+        let prev = pair[0];
+        let cur = pair[1];
+        let gap = cur.rect.x - (prev.rect.x + prev.rect.w);
+        let cur_txt = cur.resolved_name_and_help().0;
+        if needs_inline_space(&combined_name, &cur_txt, gap, scale) {
+            combined_name.push(' ');
+        }
+        combined_name.push_str(&cur_txt);
+        union_rect = union_screen_rects(union_rect, cur.rect);
+    }
+    merged.name = combined_name;
+    merged.rect = union_rect;
+    Some(merged)
 }
 
 #[cfg(test)]
@@ -1199,5 +2282,564 @@ mod tests {
         assert!(!is_light_transparent_wrapper("Custom", "", "", "KPromeTab", btn_rc));
         assert!(is_light_transparent_wrapper("Pane", "", "", "Qt5QWindowIcon", panel_rc));
         assert!(is_light_transparent_wrapper("Group", "", "", "", btn_rc));
+        assert!(is_light_transparent_wrapper("Generic", "", ":r1:", "", btn_rc));
+    }
+
+    #[test]
+    fn iron_law1_eight_layer_nested_button_promotes_icon_text_and_badge_with_dip_scaling() {
+        assert_eq!(MAX_PROMOTION_ANCESTOR_HOPS, 8);
+
+        let win_1x = ScreenRect { x: 0, y: 0, w: 1920, h: 1080 };
+        // Deep 10x10 notification badge inside 7 anonymous wrappers inside a 260x44 Button (hop index 7 = 8th ancestor).
+        let badge_leaf = mk_snap("Text", "3", 380, 106, 10, 10);
+        let mut wrappers: Vec<CachedUiaSnapshot> = (0..7)
+            .map(|i| {
+                let role = match i % 3 {
+                    0 => "Generic",
+                    1 => "Group",
+                    _ => "Custom",
+                };
+                mk_snap(role, "", 160, 100, 260, 44)
+            })
+            .collect();
+        let mut outer_btn = mk_snap("Button", "保存并发布", 160, 100, 260, 44);
+        outer_btn.pattern_flags.invoke = true;
+        outer_btn.automation_id = "save-publish-btn".into();
+        wrappers.push(outer_btn.clone());
+
+        let decision = evaluate_interactive_promotion_with_dpi(
+            &badge_leaf,
+            &wrappers,
+            (384, 110),
+            win_1x,
+            Some(win_1x),
+            1.0,
+        )
+        .expect("8-layer nested badge inside Button must promote as one whole atom");
+        assert_eq!(decision.ancestor_index, 7);
+        assert_eq!(decision.promoted_snapshot.control_type, "Button");
+        assert_eq!(decision.promoted_snapshot.name, "保存并发布");
+        assert_eq!(decision.promoted_snapshot.rect, outer_btn.rect);
+
+        // 9th hop (8 wrappers before Button) exceeds MAX_PROMOTION_ANCESTOR_HOPS (8) -> not promoted.
+        let mut too_deep = vec![mk_snap("Group", "", 160, 100, 260, 44); 8];
+        too_deep.push(outer_btn.clone());
+        assert!(
+            evaluate_interactive_promotion_with_dpi(
+                &badge_leaf,
+                &too_deep,
+                (384, 110),
+                win_1x,
+                Some(win_1x),
+                1.0
+            )
+            .is_none()
+        );
+
+        // MenuItem / TabItem / SplitButton also cluster small icons/badges cleanly even when area ratio > 12x.
+        for role in ["MenuItem", "TabItem", "SplitButton"] {
+            let icon = mk_snap("Image", "", 212, 114, 14, 14);
+            let mut target = mk_snap(role, "导出", 200, 100, 320, 44);
+            target.pattern_flags.invoke = true;
+            let dec = evaluate_interactive_promotion_with_dpi(
+                &icon,
+                &[mk_snap("Generic", "", 200, 100, 320, 44), target.clone()],
+                (218, 120),
+                win_1x,
+                Some(win_1x),
+                1.0,
+            )
+            .unwrap_or_else(|| panic!("{role} should cluster inner 14x14 icon"));
+            assert_eq!(dec.promoted_snapshot.control_type, role);
+            assert_eq!(dec.promoted_snapshot.rect, target.rect);
+        }
+
+        // High-DPI (200% / 4K): 900x280px = 450x140dip (within 600x200dip) promotes at 2.0x, rejected at 1.0x.
+        let win_4k = ScreenRect { x: 0, y: 0, w: 3840, h: 2160 };
+        let hidpi_leaf = mk_snap("Text", "运行构建", 300, 200, 180, 40);
+        let mut hidpi_btn = mk_snap("Button", "运行构建", 200, 140, 900, 280);
+        hidpi_btn.pattern_flags.invoke = true;
+        assert!(
+            evaluate_interactive_promotion_with_dpi(
+                &hidpi_leaf,
+                std::slice::from_ref(&hidpi_btn),
+                (350, 220),
+                win_4k,
+                Some(win_4k),
+                1.0
+            )
+            .is_none(),
+            "900x280 exceeds 600x200dip at 1.0x DPI"
+        );
+        let promoted_2x = evaluate_interactive_promotion_with_dpi(
+            &hidpi_leaf,
+            &[hidpi_btn],
+            (350, 220),
+            win_4k,
+            Some(win_4k),
+            2.0,
+        )
+        .expect("900x280px == 450x140dip must promote at 2.0x DPI");
+        assert_eq!(promoted_2x.promoted_snapshot.rect.w, 900);
+        assert_eq!(promoted_2x.promoted_snapshot.rect.h, 280);
+
+        // Even at 2.0x DPI, 1300x420px (650x210dip > 600x200dip) MUST be rejected.
+        let mut oversized_2x = mk_snap("Button", "超大卡片", 200, 140, 1300, 420);
+        oversized_2x.pattern_flags.invoke = true;
+        assert!(
+            evaluate_interactive_promotion_with_dpi(
+                &hidpi_leaf,
+                &[oversized_2x],
+                (350, 220),
+                win_4k,
+                Some(win_4k),
+                2.0
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn resolve_padded_card_whitespace_locks_bounded_cards_and_rejects_oversized_or_occupied() {
+        let win = ScreenRect { x: 0, y: 0, w: 1920, h: 1080 };
+
+        // Positive 1: Bounded card with semantic identity (area ~5.3% < 50%, 21.8%W < 75%, 24.1%H < 60%)
+        let named_card = UiaElementInfo {
+            control_type: "Group".into(),
+            name: "部署状态卡片".into(),
+            class_name: "deploy-card".into(),
+            rect: ScreenRect { x: 100, y: 120, w: 420, h: 260 },
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_padded_card_whitespace_with_dpi(
+                &named_card,
+                (112, 132),
+                win,
+                "Chrome_WidgetWin_1",
+                false,
+                false,
+                1.0
+            ),
+            Some(HoverTargetKind::Element)
+        );
+        // Live convenience wrapper also locks the same bounded card.
+        assert_eq!(
+            resolve_padded_card_whitespace(
+                &named_card,
+                (112, 132),
+                win,
+                "Chrome_WidgetWin_1",
+                false,
+                false
+            ),
+            Some(HoverTargetKind::Element)
+        );
+
+        // Positive 2: Unnamed Tailwind card with dynamic ID locks when visual border is present.
+        let visual_border_card = UiaElementInfo {
+            control_type: "Generic".into(),
+            automation_id: ":r4:".into(),
+            class_name: "flex flex-col p-4 rounded-xl border".into(),
+            rect: ScreenRect { x: 600, y: 120, w: 360, h: 220 },
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_padded_card_whitespace_with_dpi(
+                &visual_border_card,
+                (612, 132),
+                win,
+                "Chrome_WidgetWin_1",
+                true,
+                false,
+                1.0
+            ),
+            Some(HoverTargetKind::Element)
+        );
+
+        // Negative 1: Same anonymous spacer WITHOUT visual border MUST NOT lock.
+        assert_eq!(
+            resolve_padded_card_whitespace_with_dpi(
+                &visual_border_card,
+                (612, 132),
+                win,
+                "Chrome_WidgetWin_1",
+                false,
+                false,
+                1.0
+            ),
+            None
+        );
+
+        // Negative 2: Deeper foreground button under cursor -> MUST yield (not lock whole card).
+        let child_btn = DrillCandidateMeta {
+            index: 0,
+            control_type: "Button".into(),
+            name: "立即部署".into(),
+            automation_id: "deploy-now".into(),
+            class_name: String::new(),
+            rect: ScreenRect { x: 140, y: 310, w: 96, h: 36 },
+            is_offscreen: false,
+        };
+        let has_fg_on_btn = has_foreground_child_at(std::slice::from_ref(&child_btn), (180, 328));
+        assert!(has_fg_on_btn);
+        assert_eq!(
+            resolve_padded_card_whitespace_with_dpi(
+                &named_card,
+                (180, 328),
+                win,
+                "Chrome_WidgetWin_1",
+                true,
+                has_fg_on_btn,
+                1.0
+            ),
+            None
+        );
+        // In card's top-left padding away from the button -> no deeper foreground -> locks!
+        let has_fg_in_margin = has_foreground_child_at(&[child_btn], (112, 132));
+        assert!(!has_fg_in_margin);
+        assert_eq!(
+            resolve_padded_card_whitespace_with_dpi(
+                &named_card,
+                (112, 132),
+                win,
+                "Chrome_WidgetWin_1",
+                false,
+                has_fg_in_margin,
+                1.0
+            ),
+            Some(HoverTargetKind::Element)
+        );
+
+        // Negative 3: Area >= 50% of window -> MUST NOT lock.
+        let huge_area_card = UiaElementInfo {
+            control_type: "Group".into(),
+            name: "超大容器".into(),
+            rect: ScreenRect { x: 50, y: 50, w: 1400, h: 800 },
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_padded_card_whitespace_with_dpi(
+                &huge_area_card,
+                (200, 200),
+                win,
+                "Chrome_WidgetWin_1",
+                true,
+                false,
+                1.0
+            ),
+            None
+        );
+
+        // Negative 4: Width >= 75%W (even when area < 50%) -> MUST NOT lock.
+        let wide_strip = UiaElementInfo {
+            control_type: "Group".into(),
+            name: "整行横幅".into(),
+            rect: ScreenRect { x: 20, y: 80, w: 1500, h: 200 },
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_padded_card_whitespace_with_dpi(
+                &wide_strip,
+                (100, 120),
+                win,
+                "Chrome_WidgetWin_1",
+                true,
+                false,
+                1.0
+            ),
+            None
+        );
+
+        // Negative 5: Height >= 60%H tall sidebar (even when area < 50%) -> MUST NOT lock.
+        let tall_sidebar = UiaElementInfo {
+            control_type: "Pane".into(),
+            name: "长侧边栏".into(),
+            rect: ScreenRect { x: 0, y: 40, w: 300, h: 700 },
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_padded_card_whitespace_with_dpi(
+                &tall_sidebar,
+                (40, 120),
+                win,
+                "Chrome_WidgetWin_1",
+                true,
+                false,
+                1.0
+            ),
+            None
+        );
+
+        // Negative 6: Desktop wallpaper & Document root never lock.
+        assert_eq!(
+            resolve_padded_card_whitespace_with_dpi(
+                &named_card,
+                (112, 132),
+                win,
+                "Progman",
+                true,
+                false,
+                1.0
+            ),
+            None
+        );
+        let doc = UiaElementInfo {
+            control_type: "Document".into(),
+            name: "Page".into(),
+            rect: ScreenRect { x: 100, y: 120, w: 420, h: 260 },
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_padded_card_whitespace_with_dpi(
+                &doc,
+                (112, 132),
+                win,
+                "Chrome_WidgetWin_1",
+                true,
+                false,
+                1.0
+            ),
+            None
+        );
+
+        // Positive 3: Inner anonymous padding wrapper resolves upward to bounded card ancestor.
+        let inner_pad = UiaElementInfo {
+            control_type: "Group".into(),
+            class_name: "p-4 flex".into(),
+            rect: ScreenRect { x: 100, y: 120, w: 420, h: 260 },
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_padded_card_from_ancestors(
+                &inner_pad,
+                &[named_card],
+                (112, 132),
+                win,
+                "Chrome_WidgetWin_1",
+                false,
+                false,
+                1.0
+            ),
+            Some((Some(0), HoverTargetKind::Element))
+        );
+    }
+
+    #[test]
+    fn anonymous_wrapper_stripping_and_functional_atom_classification() {
+        let win = ScreenRect { x: 0, y: 0, w: 1920, h: 1080 };
+        let anon_group = UiaElementInfo {
+            control_type: "Group".into(),
+            class_name: "flex items-center gap-2".into(),
+            rect: ScreenRect { x: 10, y: 10, w: 200, h: 40 },
+            ..Default::default()
+        };
+        let anon_generic_uuid = UiaElementInfo {
+            control_type: "Generic".into(),
+            automation_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+            rect: ScreenRect { x: 10, y: 10, w: 200, h: 40 },
+            ..Default::default()
+        };
+        let anon_pane = UiaElementInfo {
+            control_type: "Pane".into(),
+            automation_id: "react-id-99".into(),
+            rect: ScreenRect { x: 10, y: 10, w: 200, h: 40 },
+            ..Default::default()
+        };
+        let stable_card = UiaElementInfo {
+            control_type: "Group".into(),
+            class_name: "bili-dyn-item".into(),
+            rect: ScreenRect { x: 100, y: 100, w: 500, h: 320 },
+            ..Default::default()
+        };
+        let btn = UiaElementInfo {
+            control_type: "Button".into(),
+            name: "提交".into(),
+            rect: ScreenRect { x: 120, y: 360, w: 80, h: 32 },
+            ..Default::default()
+        };
+        let text = UiaElementInfo {
+            control_type: "Text".into(),
+            name: "正文段落".into(),
+            rect: ScreenRect { x: 120, y: 140, w: 300, h: 22 },
+            ..Default::default()
+        };
+        let cell = UiaElementInfo {
+            control_type: "DataItem".into(),
+            name: "E3".into(),
+            rect: ScreenRect { x: 400, y: 200, w: 80, h: 24 },
+            ..Default::default()
+        };
+        let root_doc = UiaElementInfo {
+            control_type: "Document".into(),
+            name: "App".into(),
+            rect: win,
+            ..Default::default()
+        };
+
+        let all = vec![
+            anon_group.clone(),
+            anon_generic_uuid.clone(),
+            anon_pane.clone(),
+            stable_card.clone(),
+            btn.clone(),
+            text.clone(),
+            cell.clone(),
+            root_doc.clone(),
+        ];
+        let stripped = strip_anonymous_layout_wrappers(&all);
+        assert_eq!(stripped.len(), 5);
+        assert!(stripped.iter().all(|e| !is_anonymous_layout_wrapper_info(e)));
+
+        assert_eq!(classify_functional_atom(&anon_group, win), FunctionalAtomKind::AnonymousWrapper);
+        assert_eq!(
+            classify_functional_atom(&anon_generic_uuid, win),
+            FunctionalAtomKind::AnonymousWrapper
+        );
+        assert_eq!(classify_functional_atom(&btn, win), FunctionalAtomKind::InteractiveControl);
+        assert_eq!(classify_functional_atom(&cell, win), FunctionalAtomKind::CanvasObject);
+        assert_eq!(classify_functional_atom(&text, win), FunctionalAtomKind::ReadingContent);
+        assert_eq!(classify_functional_atom(&stable_card, win), FunctionalAtomKind::SemanticCard);
+        assert_eq!(classify_functional_atom(&root_doc, win), FunctionalAtomKind::Backdrop);
+    }
+
+    #[test]
+    fn iron_law2_canvas_work_atoms_stay_granular_and_never_merge_into_canvas() {
+        let win = ScreenRect { x: 0, y: 0, w: 1920, h: 1080 };
+        let canvas_shape = mk_snap("Text", "节点A", 300, 220, 120, 36);
+        let mut figma_canvas = mk_snap("Group", "Figma Canvas", 100, 80, 560, 180);
+        figma_canvas.class_name = "figma-canvas-stage".into();
+        figma_canvas.pattern_flags.selection_item = true;
+
+        // Even though figma_canvas has selection_item and fits within 600x200dip,
+        // Iron Law 2 forbids swallowing inner canvas work items into the canvas container!
+        assert!(
+            evaluate_interactive_promotion_with_dpi(
+                &canvas_shape,
+                &[figma_canvas],
+                (340, 235),
+                win,
+                Some(win),
+                1.0
+            )
+            .is_none()
+        );
+
+        // Two adjacent text boxes inside a design canvas MUST remain separate atoms (no paragraph merge).
+        let node_a = UiaElementInfo {
+            control_type: "Text".into(),
+            name: "开始".into(),
+            rect: ScreenRect { x: 200, y: 200, w: 60, h: 24 },
+            ancestors: vec!["Custom(name=\"Design Artboard\", id=\"artboard-1\")".into()],
+            ..Default::default()
+        };
+        let node_b = UiaElementInfo {
+            control_type: "Text".into(),
+            name: "审批".into(),
+            rect: ScreenRect { x: 272, y: 200, w: 60, h: 24 },
+            ancestors: vec!["Custom(name=\"Design Artboard\", id=\"artboard-1\")".into()],
+            ..Default::default()
+        };
+        assert!(is_canvas_work_atom(&node_a, win));
+        assert!(is_canvas_work_atom(&node_b, win));
+        let merged = merge_reading_flow_atoms(vec![node_a, node_b], 1.0);
+        assert_eq!(merged.len(), 2, "canvas nodes must stay granular, not merge");
+    }
+
+    #[test]
+    fn iron_law3_reading_flow_merges_inline_spans_paragraphs_and_image_cards() {
+        // 1. Same-line sub-word split + inline code + CJK spans + wrapped 2nd line merge into 1 paragraph,
+        //    while a 2nd paragraph separated by a 32dip blank gap and an inline Button remain distinct.
+        let spans = vec![
+            UiaElementInfo {
+                control_type: "Text".into(),
+                name: "Depl".into(),
+                rect: ScreenRect { x: 100, y: 200, w: 32, h: 20 },
+                ..Default::default()
+            },
+            UiaElementInfo {
+                control_type: "Text".into(),
+                name: "oyCard".into(),
+                rect: ScreenRect { x: 132, y: 200, w: 48, h: 20 },
+                ..Default::default()
+            },
+            UiaElementInfo {
+                control_type: "Text".into(),
+                name: "组件".into(),
+                rect: ScreenRect { x: 184, y: 201, w: 30, h: 20 },
+                ..Default::default()
+            },
+            UiaElementInfo {
+                control_type: "Text".into(),
+                name: "已就绪。".into(),
+                rect: ScreenRect { x: 214, y: 200, w: 52, h: 20 },
+                ..Default::default()
+            },
+            // Wrapped second line of same paragraph (v_gap = 6px <= 16px)
+            UiaElementInfo {
+                control_type: "Text".into(),
+                name: "支持跨屏无缝定位。".into(),
+                rect: ScreenRect { x: 100, y: 226, w: 140, h: 20 },
+                ..Default::default()
+            },
+            // Separate second paragraph (v_gap = 34px > 16px)
+            UiaElementInfo {
+                control_type: "Text".into(),
+                name: "第二自然段内容。".into(),
+                rect: ScreenRect { x: 100, y: 280, w: 120, h: 20 },
+                ..Default::default()
+            },
+            // Interactive Button on same visual line MUST NOT merge into Text
+            UiaElementInfo {
+                control_type: "Button".into(),
+                name: "复制".into(),
+                rect: ScreenRect { x: 274, y: 196, w: 52, h: 28 },
+                ..Default::default()
+            },
+        ];
+
+        let merged = merge_reading_flow_atoms(spans, 1.0);
+        assert_eq!(merged.len(), 3, "expected 1st paragraph + Button + 2nd paragraph");
+        assert_eq!(merged[0].control_type, "Text");
+        assert_eq!(merged[0].name, "DeployCard 组件已就绪。\n支持跨屏无缝定位。");
+        assert_eq!(
+            merged[0].rect,
+            ScreenRect { x: 100, y: 200, w: 166, h: 46 }
+        );
+        assert_eq!(merged[1].control_type, "Button");
+        assert_eq!(merged[1].name, "复制");
+        assert_eq!(merged[2].control_type, "Text");
+        assert_eq!(merged[2].name, "第二自然段内容。");
+
+        // 2. Whole Image card absorbs small contained duration badge overlay without shrinking.
+        let media = vec![
+            UiaElementInfo {
+                control_type: "Image".into(),
+                name: "演示封面".into(),
+                rect: ScreenRect { x: 100, y: 400, w: 280, h: 160 },
+                ..Default::default()
+            },
+            UiaElementInfo {
+                control_type: "Text".into(),
+                name: "04:12".into(),
+                rect: ScreenRect { x: 332, y: 534, w: 40, h: 18 },
+                ..Default::default()
+            },
+        ];
+        let media_merged = merge_reading_flow_atoms(media, 1.0);
+        assert_eq!(media_merged.len(), 1);
+        assert_eq!(media_merged[0].control_type, "Image");
+        assert_eq!(media_merged[0].rect, ScreenRect { x: 100, y: 400, w: 280, h: 160 });
+        assert_eq!(media_merged[0].text_snippet, "04:12");
+
+        // 3. Single-hover snapshot sibling merge avoids selecting half a word.
+        let s1 = mk_snap("Text", "Anti", 100, 50, 32, 18);
+        let s2 = mk_snap("Text", "gravity", 132, 50, 48, 18);
+        let s3 = mk_snap("Text", "Engine", 185, 50, 46, 18);
+        let s_far = mk_snap("Text", "右侧栏", 420, 50, 48, 18);
+        let merged_snap = merge_same_line_text_snapshots(&s1, &[s1.clone(), s2, s3, s_far], 1.0)
+            .expect("adjacent inline spans should coalesce");
+        assert_eq!(merged_snap.name, "Antigravity Engine");
+        assert_eq!(merged_snap.rect, ScreenRect { x: 100, y: 50, w: 131, h: 18 });
     }
 }

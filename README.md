@@ -4,14 +4,14 @@
   <b>简体中文</b> | <a href="./README_EN.md">English</a>
 </p>
 
-> **桌面万物直通 AI Prompt —— 面向 Windows 11 的全屏透明舞台悬浮工作台、四大纯本地 Harness 统一控制面板、5 套皮肤（含真实桌面折射液态玻璃）、纯 `Ctrl` 蓝红双笔拾取与按需全盘瞬时搜索。**  
+> **桌面万物直通 AI Prompt —— 面向 Windows 11 的全屏透明舞台悬浮工作台、四大纯本地 Harness 统一控制面板、5 套皮肤（含真实桌面实时折射液态玻璃）、纯 `Ctrl` 蓝红双笔 UIA6 拾取与低内存常驻架构。**  
 > **Pick anything on your Windows desktop, straight into your AI prompt.**
 
 **Anything-to-Prompt** 基于 **Tauri v2 + Rust + React 19** 构建（Win32 / UI Automation / NTFS USN MFT / 中完整性 Broker）。它以无闪烁全屏透明舞台常驻 Windows 桌面，闲时 60Hz 热区点击穿透零打扰，按一下键盘 `Ctrl` 节奏即可完成 **唤出 → 点选 / 蓝线框圈选 / 红线涂鸦双图 / 瞬时搜文件 → 两级胶囊入框 → 发送到 DeepSeek Harness / Antigravity / Codex / Claude Code** 的完整工作流。
 
 ---
 
-## 核心特性（v0.12.9）
+## 核心特性（v0.12.10）
 
 ### 1. 四大纯本地 Harness 统一控制台与 6 列一致同步矩阵
 已在架构层彻底移除远端与沙盒连接代码，所有 Harness 均**仅直连本机环境**。点击左下角配置入口即可展开 **7 列横向 / 2 级竖向**面板，统一管理 **Harness、工作区、对话、模型、模型等级、授权等级** 与第 7 列**皮肤**：
@@ -29,10 +29,10 @@
 
 ### 2. 5 套视觉皮肤、液态玻璃真实桌面折射与紧凑停靠舞台
 - **5 套高辨识度皮肤**（各配独立浅色 / 深色极性）：`Daylight`、`Liquid Glass`、`Linear`、`Terminal`、`Neumorphism`。
-- **真实桌面折射液态玻璃**：`Liquid Glass` 展开时采集底层真实桌面快照（`BitBlt` + `DwmFlush`），经 SVG `feDisplacementMap` 与 `60fps` 屏幕坐标反向对齐切片渲染真实背景透视；拖拽面板时以节流采样实时刷新背后画面。
-- **全屏透明舞台 & 紧凑三段式把手**：
+- **真实桌面实时折射液态玻璃（方案 A）**：`Liquid Glass` 展开时通过 `DXGI Desktop Duplication` + `ZeroWdaMagnifier`（默认 `hideFromScreenCapture=false` 时对 OBS / 远程桌面可见且无自捕获鬼影）/ `GDI ROI` 兜底实时采集面板背后局部区域，经 `atpbackdrop://` 二进制流与共享 Canvas + SVG `feDisplacementMap` 以 45–60 FPS 实时渲染背景透视，静止时休眠近零 CPU 占用（未收到首帧或浏览器预览自动回退快照）。
+- **全屏透明舞台、`2px` 低存在感贴边细线 & 紧凑三段式把手**：
   - 支持自由悬浮或**上 / 下 / 左 / 右四边 QQ 式停靠**，实测各边真实任务栏几何避让（防多屏与高 DPI 偏移）；支持**横版悬浮条 / 竖版侧栏**切换及四边拖拽调尺寸。
-  - **三段式药丸把手平时完全隐藏**，仅当鼠标靠近条边顶部附近窄带（或展开交互期间）柔和渐显，展开态鼠标移出或点击外部即自动收起。
+  - **四边停靠收起态收敛为仅 `2px` 极细淡淡细线把手**（同时保留宽透明热区与悬停/新消息微亮反馈），常驻办公桌面几乎零视觉干扰；展开态的三段式药丸把手平时完全隐藏，仅当鼠标靠近条边顶部附近窄带（或展开交互期间）柔和渐显，鼠标移出或点击外部即自动收起。
   - 点击「添加工作区」等原生 `#32770` 对话框时，`NativeModalGuard` 自动将悬浮条暂降非置顶并启用穿透，彻底告别弹窗被压底。
 
 ---
@@ -43,23 +43,25 @@
   - **双击 `Ctrl` 不松手（首拍 `< 300ms`）**：进入全局拾取模式（单独长按 `Ctrl`、`Ctrl+C/V/A/Z/X`、`Ctrl+Click` 原样放行）；
   - **单击 `Ctrl` 或点击条外区域**：立即收起。
 - **窗口归属防自抢**：默认 `allowSelfPick = false`，拾取全过程自动跳过 ATP 自身全屏透明舞台，直达底层目标窗口；可开启 `hideBarDuringPick` 拾取时隐身。
-- **左键点选 / 蓝线框圈选 / 斜划选字**：单点拾取 UIA 控件、路径、URL 或 SolidWorks 3D 特征；对角拖拽呈蓝色矩形框选，途中拐弯/画圆 160ms 无缝切换为自由套索圈选；斜划段落通过 `TextPattern::RangeFromPoint` 直接提取选字区间。
+- **左键点选 / 蓝线框圈选 / 斜划选字**：采用原生 **UIA6 两阶段 1-RPC 接地内核**（`150ms` 悬停 / `1200ms` 点选事务超时 + 抗污染 HitMap + 1 秒背景驻留）单点拾取 UIA 控件、路径、URL、WPS/Office 选区或 SolidWorks 3D 特征；对角拖拽呈蓝色矩形框选，途中拐弯/画圆 160ms 无缝切换为自由套索圈选；斜划段落通过 `TextPattern::RangeFromPoint` 直接提取选字区间。
 - **右键红线涂鸦双图**：屏蔽系统右键菜单，同步保存「红线标注图 + 无遮挡原图」供多模态视觉模型对照读字。
 - **10 类两级胶囊**：默认紧凑显示 **`分类 #N`**（如 `红线 #1`、`选字 #2`、`控件 #3`、`三维模型 #4`），悬停展开完整定位摘要、截图预览与路径卡，且附带 **4 坐标系锚定**（`px` / `dip` / `norm1000` / `win_ratio`）。
-- **行业生态适配**：内置 SolidWorks 3D 特征树与射线拾取（配套 [`scripts/install-solidworks-mcp.ps1`](./scripts/install-solidworks-mcp.ps1)）及 MS Office 2016–2026 / WPS 单元格/划字专项增强（[`scripts/install-office-mcp.ps1`](./scripts/install-office-mcp.ps1)）。
+- **行业生态适配**：内置 SolidWorks 3D 特征树与射线拾取（配套 [`scripts/install-solidworks-mcp.ps1`](./scripts/install-solidworks-mcp.ps1)）及 MS Office 2016–2026 / WPS 悬停与单元格/划字专项增强（[`scripts/install-office-mcp.ps1`](./scripts/install-office-mcp.ps1)）。
 
 ---
 
-### 4. 低内存常驻与按需全盘瞬时搜索
-- **按需惰性索引**：`search.rs` 启动期**不执行主动全盘扫描**，仅在首次输入检索时按需激活 **Everything IPC → 高频目录 Tier 1 → NTFS USN MFT 增量索引**（结合 `nucleo-matcher` 与中文全拼/首字母匹配）。
-- **WebView2 目录合并**：主悬浮条与拾取遮罩共享单一 `strip-{tier}` WebView2 数据目录，显著压降空载内存与子进程树开销。
+### 4. Listary 风格全盘瞬时秒搜（真分页）与低内存常驻架构
+- **Listary 风格全盘秒搜**：悬浮条内置全盘秒搜面板，支持 **`Ctrl+K`** 或点击顶部搜索按钮一键唤出；底层采用 **Everything IPC → 高频目录 Tier 1 → NTFS USN MFT** 惰性索引（启动零全盘扫描，支持 `nucleo-matcher` 与中文全拼/首字母匹配）并支持后端**真分页**。
+  - **翻页与过滤**：支持分类 Tab（全部 / 应用 / 文件夹 / 文件）切换，以及**鼠标滚轮**与 **`PgDn` / `PgUp`** 真分页浏览海量结果；
+  - **快捷操作**：**`Enter`** 将选中项直接引用为胶囊插入 Prompt，**`Ctrl+Enter`** 中权打开文件/应用，**`Alt+Enter`** 在资源管理器中精准定位所在目录（完整兼容含空格路径）。
+- **EXE 启动自洁与 WebView2 目录合并**：直接双击新版 EXE 时自动清理残留旧实例、Broker、孤儿 MCP 与孤儿 WebView2 目录锁；主悬浮条与拾取遮罩共享单一 `strip-{tier}` WebView2 数据目录，压降空载内存与子进程树开销。
 
 ---
 
 ## 快速开始
 
 ### 方式一：下载 GitHub Releases 预编译版（推荐）
-前往 [GitHub Releases](https://github.com/Zegel-None/Anything-To-Prompt/releases) 下载最新版本（如 `v0.12.9`）的 **`anything-to-prompt.exe`**：
+前往 [GitHub Releases](https://github.com/Zegel-None/Anything-To-Prompt/releases) 下载最新版本（如 `v0.12.10`）的 **`anything-to-prompt.exe`**：
 1. 绿色单文件便携版，运行后自动镜像部署到 `%LOCALAPPDATA%\AnythingToPrompt\bin\anything-to-prompt.exe`，并为已安装的 DSH / Antigravity / Codex / Claude Code 注册伴随同步插件（也可单独运行 [`scripts/install-plugins.ps1`](./scripts/install-plugins.ps1)）。
 2. 就绪后鼠标光晕会温和呼吸闪烁一次；**双击 `Ctrl`** 即可唤出悬浮条。
 
@@ -67,13 +69,13 @@
 **环境要求**：Windows 11（含 Edge WebView2 运行时）、Node.js ≥ 20、Rust 工具链（`x86_64-pc-windows-msvc`）。
 
 ```powershell
-# 1. 安装前端依赖
-npm ci
+# 1. 安装前端依赖（仓库根目录无 package-lock.json，由跨平台脚本自动安装 apps/desktop/ui 依赖）
+npm run postinstall
 
-# 2. 编译单文件前端产物 (apps/desktop/src/bar-ui.html)
+# 2. 编译单文件前端产物 (apps/desktop/src/bar-ui.html，兼容 Windows cmd.exe 与 PowerShell)
 npm run build
 
-# 3. 运行每次完工强制门禁 (活文档校验 + 无死链 + TS + 前后端全部单测)
+# 3. 运行每次完工强制门禁 (活文档校验 + 无死链 + 双 tsconfig + 前后端全部单测)
 npm run gate
 
 # 4. 编译 Windows Release 可执行文件
@@ -108,8 +110,9 @@ cargo build --manifest-path .\apps\desktop\src-tauri\Cargo.toml --release
 
 - [CODEBASE_INDEX.md](./docs/CODEBASE_INDEX.md) — 30 秒按任务定位索引、目录地图、核心数据流与 IPC 契约
 - [HARNESS_SYNC_MATRIX.md](./docs/HARNESS_SYNC_MATRIX.md) — 四大 Harness × 6 列同步策略权威矩阵与一致前端规范
-- [ADR.md](./docs/ADR.md) — 核心架构决策记录（`ADR-001` ~ `ADR-011`）
+- [ADR.md](./docs/ADR.md) — 核心架构决策记录（`ADR-001` ~ `ADR-015`）
 - [FIX_HISTORY.md](./docs/FIX_HISTORY.md) — 版本级缺陷根因、修复符号与一键回滚命令
+- [ROADMAP_NEXT.md](./docs/ROADMAP_NEXT.md) — 下一阶段演进路线图、覆盖率计划与待业主决策清单
 - [CODEX_INTEGRATION_BOUNDARY.md](./docs/CODEX_INTEGRATION_BOUNDARY.md) — Codex 集成实测能力边界说明
 - [AGENTS.md](./AGENTS.md) — 工程交付、活文档与 Git 协作规范
 

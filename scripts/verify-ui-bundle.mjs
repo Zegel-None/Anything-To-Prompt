@@ -13,9 +13,17 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const uiSrcDir = path.join(rootDir, "apps", "desktop", "ui", "src");
+const uiDir = path.join(rootDir, "apps", "desktop", "ui");
+const uiSrcDir = path.join(uiDir, "src");
 const bundlePath = path.join(rootDir, "apps", "desktop", "src", "bar-ui.html");
 const skipMtime = process.argv.includes("--skip-mtime");
+
+const BUNDLE_SIZE_WARN_BYTES = 2 * 1024 * 1024;
+const EXTRA_MTIME_INPUTS = [
+  path.join(uiDir, "index.html"),
+  path.join(uiDir, "vite.config.ts"),
+  path.join(uiDir, "package.json"),
+];
 
 const REQUIRED_MARKERS = [
   // Three-section compact pill handle (REQUIREMENTS Req B + 085613b)
@@ -29,6 +37,11 @@ const REQUIRED_MARKERS = [
   // Transparent desktop window Liquid Glass backdrop refraction layer (BUG_REPORT skin_render_gap)
   "data-atp-desktop-backdrop",
   "liquid-refract-backdrop",
+  // Plan-A real-time backdrop binary stream contract (ADR-014)
+  "atpbackdrop",
+  "__ATP_BACKDROP_PING__",
+  // Session archive/delete UI contract (ADR-011)
+  "session-dispose-btn",
   // Self-pick guard toggle & Codex read-only UI boundaries
   "allow-self-pick-toggle",
   "codex-workspace-readonly-hint",
@@ -41,7 +54,7 @@ function collectFiles(dir) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       out.push(...collectFiles(full));
-    } else if (/\.(ts|tsx|css)$/.test(entry.name) && !entry.name.endsWith(".test.ts")) {
+    } else if (/\.(ts|tsx|css)$/.test(entry.name) && !/\.test\.(ts|tsx)$/.test(entry.name)) {
       out.push(full);
     }
   }
@@ -77,8 +90,12 @@ for (const marker of REQUIRED_MARKERS) {
 }
 
 if (!skipMtime) {
+  const mtimeInputs = [
+    ...srcFiles,
+    ...EXTRA_MTIME_INPUTS.filter((fp) => fs.existsSync(fp)),
+  ];
   let newestSrc = null;
-  for (const f of srcFiles) {
+  for (const f of mtimeInputs) {
     const st = fs.statSync(f);
     if (!newestSrc || st.mtimeMs > newestSrc.mtimeMs) {
       newestSrc = { file: f, mtimeMs: st.mtimeMs };
@@ -87,7 +104,7 @@ if (!skipMtime) {
   // Allow 1.5s filesystem timestamp granularity tolerance
   if (newestSrc && newestSrc.mtimeMs > bundleStat.mtimeMs + 1500) {
     failures.push(
-      `source file ${path.relative(rootDir, newestSrc.file)} is newer than apps/desktop/src/bar-ui.html — run \`npm run build\``,
+      `source/config file ${path.relative(rootDir, newestSrc.file)} is newer than apps/desktop/src/bar-ui.html — run \`npm run build\``,
     );
   }
 }
@@ -100,6 +117,12 @@ if (failures.length > 0) {
   process.exit(1);
 }
 
+if (bundleStat.size > BUNDLE_SIZE_WARN_BYTES) {
+  console.warn(
+    `[verify-ui-bundle] WARN: bundle size ${bundleStat.size} bytes exceeds budget (${BUNDLE_SIZE_WARN_BYTES} bytes)`,
+  );
+}
+
 console.log(
-  `[verify-ui-bundle] PASS (${REQUIRED_MARKERS.length} markers verified, bundle=${bundleStat.size} bytes)`,
+  `[verify-ui-bundle] PASS (${REQUIRED_MARKERS.length} markers verified, bundle=${bundleStat.size} bytes, budget=${BUNDLE_SIZE_WARN_BYTES} bytes)`,
 );

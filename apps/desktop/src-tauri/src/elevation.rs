@@ -71,6 +71,30 @@ fn quote_windows_arg(arg: &str) -> String {
     out
 }
 
+fn build_elevated_relaunch_args(current_pid: u32, extra_args: &[String]) -> Vec<String> {
+    let mut params_vec = vec![
+        "--elevated-relaunch".to_string(),
+        "--relaunch-from-pid".to_string(),
+        current_pid.to_string(),
+    ];
+    let mut skip_next = false;
+    for a in extra_args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--elevated-relaunch" {
+            continue;
+        }
+        if a == "--relaunch-from-pid" {
+            skip_next = true;
+            continue;
+        }
+        params_vec.push(a.clone());
+    }
+    params_vec
+}
+
 pub fn try_relaunch_elevated(extra_args: &[String]) -> bool {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
@@ -80,12 +104,7 @@ pub fn try_relaunch_elevated(extra_args: &[String]) -> bool {
         }
     };
 
-    let mut params_vec = vec!["--elevated-relaunch".to_string()];
-    for a in extra_args {
-        if a != "--elevated-relaunch" {
-            params_vec.push(a.clone());
-        }
-    }
+    let params_vec = build_elevated_relaunch_args(std::process::id(), extra_args);
     let joined = params_vec
         .iter()
         .map(|s| quote_windows_arg(s))
@@ -228,5 +247,34 @@ pub fn spawn_medium(exe: &Path, args: &[String], cwd: Option<&Path>, hidden: boo
         let _ = CloseHandle(pi.hThread);
         let _ = CloseHandle(pi.hProcess);
         Ok(pid)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_elevated_relaunch_args_includes_parent_pid_and_deduplicates_internal_flags() {
+        let extra = vec![
+            "--elevated-relaunch".to_string(),
+            "--relaunch-from-pid".to_string(),
+            "1111".to_string(),
+            "--no-elevate".to_string(),
+            "--launched-by".to_string(),
+            "explorer".to_string(),
+        ];
+        let built = build_elevated_relaunch_args(4242, &extra);
+        assert_eq!(
+            built,
+            vec![
+                "--elevated-relaunch",
+                "--relaunch-from-pid",
+                "4242",
+                "--no-elevate",
+                "--launched-by",
+                "explorer",
+            ]
+        );
     }
 }

@@ -6,7 +6,6 @@ computes per-pixel RGB similarity, within-tolerance overlap %, and 8x8 structura
 and writes 4-panel visual overlay composites: [Official | ATP | 50/50 Blend | Diff Heatmap].
 """
 import json
-import math
 import os
 import sys
 from PIL import Image, ImageChops, ImageDraw

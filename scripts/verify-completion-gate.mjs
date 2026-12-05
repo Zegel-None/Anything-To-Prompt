@@ -34,17 +34,30 @@ function record(id, name, ok, details = []) {
 }
 
 function runCmd(cmd, args, cwd = rootDir) {
-  const res = spawnSync(cmd, args, {
+  let exec = cmd;
+  let execArgs = args;
+  if (cmd === "node") {
+    exec = process.execPath;
+  } else if (isWin && cmd === "npm") {
+    const npmExec = process.env.npm_execpath;
+    if (npmExec && /\.(c|m)?js$/i.test(npmExec) && fs.existsSync(npmExec)) {
+      exec = process.execPath;
+      execArgs = [npmExec, ...args];
+    } else {
+      exec = process.env.ComSpec || "cmd.exe";
+      execArgs = ["/d", "/s", "/c", "npm", ...args];
+    }
+  }
+  const res = spawnSync(exec, execArgs, {
     cwd,
     encoding: "utf8",
-    shell: isWin,
     stdio: ["ignore", "pipe", "pipe"],
   });
   return {
-    ok: res.status === 0,
+    ok: !res.error && res.status === 0,
     status: res.status ?? 1,
     stdout: res.stdout ?? "",
-    stderr: res.stderr ?? "",
+    stderr: res.error ? `${res.error.message}\n${res.stderr ?? ""}` : (res.stderr ?? ""),
   };
 }
 
@@ -118,9 +131,24 @@ function collectChanges() {
 
   if (fs.existsSync(historyPath)) {
     const historyText = fs.readFileSync(historyPath, "utf8");
-    for (const heading of ["### 症状", "### 根因", "### 改动位置", "### 回滚方法"]) {
+    const requiredHeadings = ["### 症状", "### 根因", "### 改动位置", "### 回滚方法"];
+    for (const heading of requiredHeadings) {
       if (!historyText.includes(heading)) {
         errs.push(`docs/FIX_HISTORY.md missing section marker "${heading}"`);
+      }
+    }
+    // Enforce that the topmost entry strictly follows the 4-section Chinese rollback template.
+    const entryMatches = [...historyText.matchAll(/^##\s+.+$/gm)];
+    if (entryMatches.length === 0) {
+      errs.push("docs/FIX_HISTORY.md has no `## <version>` entry headings");
+    } else {
+      const topStart = entryMatches[0].index ?? 0;
+      const topEnd = entryMatches.length > 1 ? (entryMatches[1].index ?? historyText.length) : historyText.length;
+      const topEntry = historyText.slice(topStart, topEnd);
+      for (const heading of requiredHeadings) {
+        if (!topEntry.includes(heading)) {
+          errs.push(`docs/FIX_HISTORY.md top entry missing required Chinese section "${heading}"`);
+        }
       }
     }
   }
@@ -152,7 +180,14 @@ function collectChanges() {
   if (fs.existsSync(indexPath)) {
     const indexText = fs.readFileSync(indexPath, "utf8");
     const backtickSpans = [...indexText.matchAll(/`([^`\r\n]+)`/g)].map((m) => m[1].trim());
-    const prefixes = ["apps/", "scripts/", "docs/", "harnesses/", "packages/"];
+    const prefixes = [
+      "apps/",
+      "scripts/",
+      "docs/",
+      "harnesses/",
+      "packages/",
+      "tools/",
+    ];
     const checked = new Set();
     for (const span of backtickSpans) {
       if (!prefixes.some((p) => span.startsWith(p))) continue;
@@ -207,6 +242,7 @@ const changedPaths = new Set(changes.map((c) => c.path));
         c.path === "apps/desktop/src-tauri/Cargo.toml" ||
         c.path === "apps/desktop/src-tauri/build.rs" ||
         c.path.startsWith("apps/desktop/src-tauri/capabilities/") ||
+        c.path.startsWith("tools/") ||
         c.path.startsWith("scripts/") ||
         c.path.startsWith("packages/") ||
         c.path.startsWith("harnesses/"),
@@ -218,6 +254,7 @@ const changedPaths = new Set(changes.map((c) => c.path));
         isAddDelRename &&
         (c.path.startsWith("apps/desktop/ui/src/") ||
           c.path.startsWith("apps/desktop/src-tauri/src/") ||
+          c.path.startsWith("tools/") ||
           c.path.startsWith("scripts/") ||
           c.path.startsWith("docs/"))
       ) {
@@ -229,6 +266,8 @@ const changedPaths = new Set(changes.map((c) => c.path));
         c.path === "apps/desktop/src-tauri/build.rs" ||
         c.path.startsWith("apps/desktop/src-tauri/capabilities/") ||
         c.path === "apps/desktop/ui/src/tauriBridge.ts" ||
+        c.path === "apps/desktop/ui/tsconfig.json" ||
+        c.path === "apps/desktop/ui/tsconfig.test.json" ||
         c.path === "package.json"
       );
     });
@@ -269,17 +308,30 @@ const changedPaths = new Set(changes.map((c) => c.path));
 if (skipTests) {
   console.warn("[gate][G5] SKIPPED via `--skip-tests` — NOT valid for final task completion!");
 } else {
-  const tscRes = runCmd("node", [
+  const tscMainRes = runCmd("node", [
     "apps/desktop/ui/node_modules/typescript/bin/tsc",
     "-p",
     "apps/desktop/ui/tsconfig.json",
     "--noEmit",
   ]);
+  const tscTestRes = runCmd("node", [
+    "apps/desktop/ui/node_modules/typescript/bin/tsc",
+    "-p",
+    "apps/desktop/ui/tsconfig.test.json",
+    "--noEmit",
+  ]);
+  const tscErrors = [];
+  if (!tscMainRes.ok) {
+    tscErrors.push(`tsconfig.json: ${(tscMainRes.stderr || tscMainRes.stdout).trim().slice(0, 600)}`);
+  }
+  if (!tscTestRes.ok) {
+    tscErrors.push(`tsconfig.test.json: ${(tscTestRes.stderr || tscTestRes.stdout).trim().slice(0, 600)}`);
+  }
   record(
     "G5a",
-    "TypeScript type check (`tsc --noEmit`)",
-    tscRes.ok,
-    tscRes.ok ? [] : [(tscRes.stderr || tscRes.stdout).trim().slice(0, 800)],
+    "TypeScript type check (`tsconfig.json` + `tsconfig.test.json`)",
+    tscMainRes.ok && tscTestRes.ok,
+    tscErrors,
   );
 
   const uiTestRes = runCmd("npm", ["run", "test"]);
@@ -299,11 +351,19 @@ if (skipTests) {
   const summaryLine = (cargoRes.stdout + "\n" + cargoRes.stderr)
     .split(/\r?\n/)
     .find((l) => l.includes("test result:"));
+  const cargoFailDetails = [];
+  if (!cargoRes.ok) {
+    const failBlock = cargoRes.stdout.includes("failures:")
+      ? cargoRes.stdout.slice(cargoRes.stdout.indexOf("failures:")).trim()
+      : cargoRes.stdout.trim();
+    const combined = [failBlock, cargoRes.stderr.trim()].filter(Boolean).join("\n");
+    cargoFailDetails.push(combined.slice(-1000));
+  }
   record(
     "G5c",
     `Rust backend unit tests (${summaryLine ? summaryLine.trim() : "cargo test --lib"})`,
     cargoRes.ok,
-    cargoRes.ok ? [] : [(cargoRes.stderr || cargoRes.stdout).trim().slice(-800)],
+    cargoFailDetails,
   );
 }
 

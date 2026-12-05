@@ -1,8 +1,9 @@
 use crate::config::DockEdge;
+use crate::pick::grounding::{dpi_scale_for_point, sanitize_dpi_scale, MonitorSpace};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use windows::core::{BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -26,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsWindowVisible,
     SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SC_KEYMENU, STYLESTRUCT,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
     SW_SHOW,
     SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS, WINDOW_DISPLAY_AFFINITY,
     WM_DPICHANGED, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
@@ -3438,8 +3439,66 @@ pub fn hide_bar(bar_win: &WebviewWindow) {
     // desync WebView2's ICoreWebView2Controller visibility on subsequent ShowWindow calls.
 }
 
+static ACTIVE_OVERLAY_MONITOR: Mutex<Option<MonitorSpace>> = Mutex::new(None);
+
+#[inline]
+fn dpi_milli(scale: f64) -> u32 {
+    (sanitize_dpi_scale(scale) * 1000.0).round() as u32
+}
+
+/// Pure decision helper: determines whether the Overlay window needs to relocate to `target`
+/// given the cached active monitor space and the actual physical HWND rect (if known).
+pub fn should_relocate_overlay(
+    cached: Option<&MonitorSpace>,
+    actual_hwnd_rect: Option<(i32, i32, i32, i32)>,
+    target: &MonitorSpace,
+) -> bool {
+    let tw = target.width_px.max(1);
+    let th = target.height_px.max(1);
+    if let Some((l, t, r, b)) = actual_hwnd_rect {
+        if l != target.origin_x || t != target.origin_y || (r - l) != tw || (b - t) != th {
+            return true;
+        }
+    }
+    match cached {
+        Some(prev) => {
+            prev.origin_x != target.origin_x
+                || prev.origin_y != target.origin_y
+                || prev.width_px.max(1) != tw
+                || prev.height_px.max(1) != th
+                || dpi_milli(prev.dpi_scale) != dpi_milli(target.dpi_scale)
+        }
+        None => true,
+    }
+}
+
+/// Builds the canonical `pen:relocate` JSON payload carrying the authoritative monitor rect,
+/// DPI scale, `effectiveScale`, and cursor coordinates for `overlay.js`.
+pub fn build_overlay_relocate_payload(
+    mon: &MonitorSpace,
+    cursor: (i32, i32),
+) -> serde_json::Value {
+    let scale = sanitize_dpi_scale(mon.dpi_scale);
+    serde_json::json!({
+        "monitorRect": {
+            "x": mon.origin_x,
+            "y": mon.origin_y,
+            "w": mon.width_px.max(1),
+            "h": mon.height_px.max(1),
+        },
+        "scale": scale,
+        "effectiveScale": scale,
+        "monitorIndex": mon.index,
+        "cursor": { "x": cursor.0, "y": cursor.1 },
+    })
+}
+
 pub fn position_and_show_overlay(overlay_win: &WebviewWindow) -> (MonitorGeometry, f64) {
-    let mon = query_cursor_monitor_geometry(None);
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    let mon = query_monitor_geometry_at(pt, None);
     let w = (mon.monitor_right - mon.monitor_left).max(1) as u32;
     let h = (mon.monitor_bottom - mon.monitor_top).max(1) as u32;
 
@@ -3463,7 +3522,7 @@ pub fn position_and_show_overlay(overlay_win: &WebviewWindow) -> (MonitorGeometr
             mon.monitor_top,
             w as i32,
             h as i32,
-            SWP_NOACTIVATE,
+            SWP_NOACTIVATE | SWP_NOCOPYBITS,
         );
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         // Re-assert topmost AFTER ShowWindow so Overlay always renders strictly above Bar
@@ -3477,11 +3536,94 @@ pub fn position_and_show_overlay(overlay_win: &WebviewWindow) -> (MonitorGeometr
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
-    let scale = dpi_scale_for_hwnd(hwnd);
+    let space = MonitorSpace::for_point(pt.x, pt.y, hwnd);
+    let scale = sanitize_dpi_scale(space.dpi_scale);
+    if let Ok(mut guard) = ACTIVE_OVERLAY_MONITOR.lock() {
+        *guard = Some(space);
+    }
     (mon, scale)
 }
 
+/// Detects when the cursor moves onto a different display (or its DPI changes) during Selection Mode,
+/// flicker-free relocates the visible Overlay window to cover the target monitor, and emits
+/// `pen:relocate` with the latest `monitorRect`, `scale`, and `effectiveScale`.
+///
+/// Returns `Some(MonitorSpace)` when a relocation occurred, or `None` on the fast same-monitor path
+/// (or if the overlay window is missing/hidden). Safe to call on every `PenHover` tick.
+pub fn relocate_overlay_to_point(app: &AppHandle, x: i32, y: i32) -> Option<MonitorSpace> {
+    // Fast path: cursor remains inside the cached monitor bounds with unchanged DPI -> zero moves/IPC.
+    let cached = ACTIVE_OVERLAY_MONITOR.lock().ok().and_then(|g| *g);
+    if let Some(prev) = cached {
+        if prev.contains_point(x, y) && dpi_milli(prev.dpi_scale) == dpi_milli(dpi_scale_for_point(x, y))
+        {
+            return None;
+        }
+    }
+
+    let overlay_win = app.get_webview_window("overlay")?;
+    let hwnd = hwnd_of(&overlay_win)?;
+    OVERLAY_HWND_RAW.store(hwnd.0 as usize as u64, Ordering::Release);
+    if unsafe { !IsWindowVisible(hwnd).as_bool() } {
+        return None;
+    }
+
+    let target = MonitorSpace::for_point(x, y, hwnd);
+    let actual_rect = unsafe {
+        let mut rc = RECT::default();
+        GetWindowRect(hwnd, &mut rc)
+            .ok()
+            .map(|()| (rc.left, rc.top, rc.right, rc.bottom))
+    };
+    if !should_relocate_overlay(cached.as_ref(), actual_rect, &target) {
+        if let Ok(mut guard) = ACTIVE_OVERLAY_MONITOR.lock() {
+            *guard = Some(target);
+        }
+        return None;
+    }
+
+    let w = target.width_px.max(1) as u32;
+    let h = target.height_px.max(1) as u32;
+    // Update WebView2 controller bounds without hiding/re-showing or rewriting GWL_EXSTYLE (zero flicker).
+    let _ = overlay_win.set_position(tauri::PhysicalPosition::new(
+        target.origin_x,
+        target.origin_y,
+    ));
+    let _ = overlay_win.set_size(tauri::PhysicalSize::new(w, h));
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            target.origin_x,
+            target.origin_y,
+            w as i32,
+            h as i32,
+            SWP_NOACTIVATE | SWP_NOCOPYBITS,
+        );
+    }
+
+    if let Ok(mut guard) = ACTIVE_OVERLAY_MONITOR.lock() {
+        *guard = Some(target);
+    }
+    let payload = build_overlay_relocate_payload(&target, (x, y));
+    let _ = overlay_win.emit("pen:relocate", payload);
+    log::info!(
+        "[OVERLAY] relocated to monitor {} origin=({},{}) size={}x{} scale={:.2} cursor=({},{})",
+        target.index,
+        target.origin_x,
+        target.origin_y,
+        target.width_px,
+        target.height_px,
+        sanitize_dpi_scale(target.dpi_scale),
+        x,
+        y,
+    );
+    Some(target)
+}
+
 pub fn hide_overlay(overlay_win: &WebviewWindow) {
+    if let Ok(mut guard) = ACTIVE_OVERLAY_MONITOR.lock() {
+        *guard = None;
+    }
     if let Some(hwnd) = hwnd_of(overlay_win) {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -4119,5 +4261,78 @@ mod tests {
         assert!(x0 > 130 && x1 < 350 && x1 > x0);
         assert!(y0 > 210 && y1 <= 270 && y1 > y0);
         assert_eq!(compute_roi_pixel_bounds(None, 2048, 1152, 480, 270), (0, 0, 480, 270));
+    }
+
+    #[test]
+    fn overlay_relocate_detects_cross_monitor_dpi_and_rect_drift() {
+        let primary = MonitorSpace {
+            index: 0,
+            is_primary: true,
+            origin_x: 0,
+            origin_y: 0,
+            width_px: 1920,
+            height_px: 1080,
+            dpi_scale: 1.0,
+        };
+        let left_hidpi = MonitorSpace {
+            index: 1,
+            is_primary: false,
+            origin_x: -2560,
+            origin_y: 0,
+            width_px: 2560,
+            height_px: 1440,
+            dpi_scale: 1.5,
+        };
+
+        // Same monitor + matching physical HWND rect -> no relocation needed
+        assert!(!should_relocate_overlay(
+            Some(&primary),
+            Some((0, 0, 1920, 1080)),
+            &primary,
+        ));
+        // Crossing to left secondary HiDPI monitor -> must relocate
+        assert!(should_relocate_overlay(
+            Some(&primary),
+            Some((0, 0, 1920, 1080)),
+            &left_hidpi,
+        ));
+        // Same monitor origin/size but DPI changed dynamically (1.0 -> 1.5) -> must relocate/refresh
+        let primary_scaled = MonitorSpace { dpi_scale: 1.5, ..primary };
+        assert!(should_relocate_overlay(
+            Some(&primary),
+            Some((0, 0, 1920, 1080)),
+            &primary_scaled,
+        ));
+        // Cached matches target, but OS HWND rect drifted -> must relocate
+        assert!(should_relocate_overlay(
+            Some(&left_hidpi),
+            Some((0, 0, 1920, 1080)),
+            &left_hidpi,
+        ));
+        // Uninitialized cache -> must relocate
+        assert!(should_relocate_overlay(None, None, &primary));
+    }
+
+    #[test]
+    fn overlay_relocate_payload_carries_monitor_rect_and_effective_scale() {
+        let mon = MonitorSpace {
+            index: 1,
+            is_primary: false,
+            origin_x: -3840,
+            origin_y: -120,
+            width_px: 3840,
+            height_px: 2160,
+            dpi_scale: 2.0,
+        };
+        let payload = build_overlay_relocate_payload(&mon, (-1920, 960));
+        assert_eq!(payload["monitorRect"]["x"], -3840);
+        assert_eq!(payload["monitorRect"]["y"], -120);
+        assert_eq!(payload["monitorRect"]["w"], 3840);
+        assert_eq!(payload["monitorRect"]["h"], 2160);
+        assert_eq!(payload["scale"], 2.0);
+        assert_eq!(payload["effectiveScale"], 2.0);
+        assert_eq!(payload["monitorIndex"], 1);
+        assert_eq!(payload["cursor"]["x"], -1920);
+        assert_eq!(payload["cursor"]["y"], 960);
     }
 }

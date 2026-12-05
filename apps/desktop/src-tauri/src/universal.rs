@@ -6,7 +6,9 @@ use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND}
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -20,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const CF_UNICODETEXT_U32: u32 = 13;
+const MAX_CLIPBOARD_UTF16_UNITS: usize = 2_000_000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,6 +154,34 @@ pub fn is_target_hwnd_still_valid(raw_hwnd: isize) -> bool {
     unsafe { IsWindow(Some(hwnd)).as_bool() }
 }
 
+/// Decodes a NUL-terminated UTF-16 buffer bounded by `byte_size` (e.g. `GlobalSize(hglobal)`)
+/// and `max_units`, preventing out-of-bounds reads on malformed non-NUL-terminated buffers.
+unsafe fn decode_bounded_utf16_z(ptr: *const u16, byte_size: usize, max_units: usize) -> String {
+    if ptr.is_null() || byte_size < std::mem::size_of::<u16>() || max_units == 0 {
+        return String::new();
+    }
+    let limit = (byte_size / std::mem::size_of::<u16>()).min(max_units);
+    let mut len = 0usize;
+    if ptr.is_aligned() {
+        while len < limit && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        String::from_utf16_lossy(slice)
+    } else {
+        let mut units = Vec::new();
+        while len < limit {
+            let unit = ptr.add(len).read_unaligned();
+            if unit == 0 {
+                break;
+            }
+            units.push(unit);
+            len += 1;
+        }
+        String::from_utf16_lossy(&units)
+    }
+}
+
 pub fn read_clipboard_unicode_text() -> Option<String> {
     unsafe {
         if OpenClipboard(None).is_err() {
@@ -159,14 +190,10 @@ pub fn read_clipboard_unicode_text() -> Option<String> {
         let mut out = None;
         if let Ok(handle) = GetClipboardData(CF_UNICODETEXT_U32) {
             let hglobal = HGLOBAL(handle.0);
+            let byte_size = GlobalSize(hglobal);
             let ptr = GlobalLock(hglobal) as *const u16;
             if !ptr.is_null() {
-                let mut len = 0usize;
-                while *ptr.add(len) != 0 && len < 2_000_000 {
-                    len += 1;
-                }
-                let slice = std::slice::from_raw_parts(ptr, len);
-                out = Some(String::from_utf16_lossy(slice));
+                out = Some(decode_bounded_utf16_z(ptr, byte_size, MAX_CLIPBOARD_UTF16_UNITS));
                 let _ = GlobalUnlock(hglobal);
             }
         }
@@ -229,7 +256,7 @@ fn make_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
                     Default::default()
                 },
                 time: 0,
-                dwExtraInfo: 0,
+                dwExtraInfo: crate::hooks::DUMMY_EXTRA_INFO,
             },
         },
     }
@@ -348,5 +375,37 @@ mod tests {
         let formatted = format_target_label("Cursor", &long);
         assert!(formatted.starts_with("Cursor · "));
         assert!(formatted.ends_with('…'));
+    }
+
+    #[test]
+    fn decode_bounded_utf16_z_handles_unterminated_odd_size_and_unaligned_buffers() {
+        unsafe {
+            assert_eq!(decode_bounded_utf16_z(std::ptr::null(), 64, 16), "");
+            let nul_term: Vec<u16> = "你好ATP\0ignored".encode_utf16().collect();
+            assert_eq!(decode_bounded_utf16_z(nul_term.as_ptr(), nul_term.len() * 2, 100), "你好ATP");
+            let no_nul: Vec<u16> = "ABCXYZ".encode_utf16().collect();
+            assert_eq!(decode_bounded_utf16_z(no_nul.as_ptr(), 6, 100), "ABC");
+            assert_eq!(decode_bounded_utf16_z(no_nul.as_ptr(), 5, 100), "AB");
+            assert_eq!(decode_bounded_utf16_z(no_nul.as_ptr(), 1, 100), "");
+            assert_eq!(decode_bounded_utf16_z(no_nul.as_ptr(), 12, 2), "AB");
+            let mut raw = vec![0xAAu8];
+            for u in "Hi!".encode_utf16() {
+                raw.extend_from_slice(&u.to_ne_bytes());
+            }
+            assert_eq!(decode_bounded_utf16_z(raw.as_ptr().add(1) as *const u16, 6, 100), "Hi!");
+        }
+    }
+
+    #[test]
+    fn make_key_input_stamps_dummy_extra_info_for_hook_filtering() {
+        let (down, up) = (make_key_input(VK_CONTROL, false), make_key_input(VK_V, true));
+        unsafe {
+            assert_eq!(down.Anonymous.ki.dwExtraInfo, crate::hooks::DUMMY_EXTRA_INFO);
+            assert_eq!(down.Anonymous.ki.wVk, VK_CONTROL);
+            assert_eq!(down.Anonymous.ki.dwFlags, Default::default());
+            assert_eq!(up.Anonymous.ki.dwExtraInfo, crate::hooks::DUMMY_EXTRA_INFO);
+            assert_eq!(up.Anonymous.ki.wVk, VK_V);
+            assert_eq!(up.Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+        }
     }
 }

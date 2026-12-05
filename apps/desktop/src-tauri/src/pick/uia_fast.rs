@@ -20,10 +20,12 @@ use crate::pick::{
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, BOOL};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
     SAFEARRAY,
@@ -59,10 +61,10 @@ use windows::Win32::UI::Accessibility::{
     UIA_ValueValuePropertyId, UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetAncestor, GetClassNameW, GetCursorInfo, GetWindowThreadProcessId,
-    IsChild, LoadCursorW, SendMessageTimeoutW, CURSORINFO, CURSOR_SHOWING, GA_ROOT, GA_ROOTOWNER,
-    HTCLIENT, IDC_HAND, IDC_IBEAM, OBJID_CLIENT, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_GETOBJECT,
-    WM_NCHITTEST,
+    EnumChildWindows, GetAncestor, GetClassNameW, GetClientRect, GetCursorInfo,
+    GetWindowThreadProcessId, IsChild, LoadCursorW, SendMessageTimeoutW, CURSORINFO,
+    CURSOR_SHOWING, GA_ROOT, GA_ROOTOWNER, IDC_HAND, IDC_IBEAM, OBJID_CLIENT, SMTO_ABORTIFHUNG,
+    SMTO_BLOCK, WM_GETOBJECT,
 };
 
 /// SLA timeouts for native `IUIAutomation6` transactions & non-blocking Win32 probes (ms).
@@ -70,11 +72,17 @@ pub const HOVER_TRANSACTION_TIMEOUT_MS: u32 = 150;
 pub const TAP_TRANSACTION_TIMEOUT_MS: u32 = 1200;
 pub const HOVER_CONNECTION_TIMEOUT_MS: u32 = 150;
 pub const TAP_CONNECTION_TIMEOUT_MS: u32 = 800;
-pub const NCHITTEST_TIMEOUT_MS: u32 = 50;
+/// Client-area hit check now uses lock-free `GetClientRect` + `ClientToScreen` (0ms, zero
+/// cross-process `WM_NCHITTEST` messages) instead of synchronous 50ms `SendMessageTimeoutW`.
+pub const NCHITTEST_TIMEOUT_MS: u32 = 0;
 pub const CHROMIUM_WAKE_TIMEOUT_MS: u32 = 80;
+/// Hard overall wall-clock budget (ms) for a single Hover UIA lookup so fallbacks/drills never
+/// cascade multiple serial timeouts on `dsb-uia-hover`.
+pub const HOVER_WALL_BUDGET_MS: u64 = 180;
 pub const CHROMIUM_WAKE_COOLDOWN_SECS: u64 = 10;
 pub const CHROMIUM_WAKE_CACHE_MAX_ENTRIES: usize = 64;
 pub const CHROMIUM_MONOLITH_AREA_PCT: i64 = 60;
+const MAX_CONCURRENT_CHROMIUM_WAKES: usize = 2;
 
 /// Internal tree-walk / buffer guard ceilings.
 const CYCLE_GUARD_PREALLOC_CAP: usize = 64;
@@ -159,6 +167,64 @@ impl UiaBudget {
         match self {
             UiaBudget::Hover => HOVER_CONNECTION_TIMEOUT_MS,
             UiaBudget::Tap => TAP_CONNECTION_TIMEOUT_MS,
+        }
+    }
+
+    /// Whether full-subtree `TreeScope_Descendants` popup search is permitted under this budget.
+    /// Strictly `false` on `UiaBudget::Hover` (shallow `TreeScope_Children` only).
+    pub const fn allow_descendant_popup_scan(self) -> bool {
+        matches!(self, UiaBudget::Tap)
+    }
+
+    /// Whether synchronous `WM_GETOBJECT` Chromium wake + retry RPC is permitted under this budget.
+    /// Strictly `false` on `UiaBudget::Hover` (uses async fire-and-forget wake instead so hover
+    /// never stacks 80ms + 150ms serial timeouts).
+    pub const fn allow_sync_chromium_wake(self) -> bool {
+        matches!(self, UiaBudget::Tap)
+    }
+
+    /// Optional hard wall-clock budget (ms) for a single UIA inspection pass.
+    pub const fn wall_budget_ms(self) -> Option<u64> {
+        match self {
+            UiaBudget::Hover => Some(HOVER_WALL_BUDGET_MS),
+            UiaBudget::Tap => None,
+        }
+    }
+}
+
+/// Rich UIA point-inspection result carrying zero-extra-RPC hover metadata computed inside
+/// `drill_deepest_light` for padded-card whitespace locking (`resolve_padded_card_whitespace` /
+/// `resolve_padded_card_from_ancestors`).
+#[derive(Debug, Clone)]
+pub struct FastUiaHoverResult {
+    pub info: UiaElementInfo,
+    /// Computed via `uia_logic::has_foreground_child_at(&metas, (x, y))` during
+    /// `drill_deepest_light` without any extra UIA RPC.
+    pub has_foreground_child_under_cursor: bool,
+    /// Bounded inner->outer ancestor snapshots collected during drill (or bounded parent walk
+    /// when a direct hit lands on an anonymous layout wrapper). Used exclusively for
+    /// `resolve_padded_card_from_ancestors` — never exposed as a scroll/hierarchy stack.
+    pub card_ancestors: Vec<UiaElementInfo>,
+}
+
+struct LightDrillHit {
+    el: IUIAutomationElement,
+    snap: CachedUiaSnapshot,
+    has_foreground_child: bool,
+    ancestors_inner_to_outer: Vec<CachedUiaSnapshot>,
+}
+
+impl LightDrillHit {
+    fn leaf(
+        el: IUIAutomationElement,
+        snap: CachedUiaSnapshot,
+        has_foreground_child: bool,
+    ) -> Self {
+        Self {
+            el,
+            snap,
+            has_foreground_child,
+            ancestors_inner_to_outer: Vec::new(),
         }
     }
 }
@@ -704,7 +770,8 @@ fn build_popup_condition(automation: &IUIAutomation) -> Option<IUIAutomationCond
     acc
 }
 
-static WINDOW_TREE_PIDS_CACHE: OnceLock<Mutex<HashMap<isize, (Instant, Vec<u32>)>>> = OnceLock::new();
+type WindowTreePidsCache = OnceLock<Mutex<HashMap<isize, (Instant, Vec<u32>)>>>;
+static WINDOW_TREE_PIDS_CACHE: WindowTreePidsCache = OnceLock::new();
 
 fn collect_window_tree_pids_cached(root_hwnd: HWND, target_pid: u32) -> Vec<u32> {
     let key = root_hwnd.0 as isize;
@@ -1157,7 +1224,7 @@ impl FastUiaSession {
         target_pid: u32,
         x: i32,
         y: i32,
-    ) -> Option<(IUIAutomationElement, CachedUiaSnapshot)> {
+    ) -> Option<LightDrillHit> {
         if is_uia_forbidden_for_pid(target_pid) {
             return None;
         }
@@ -1181,7 +1248,12 @@ impl FastUiaSession {
             )
         };
         let light_req = &self.drill_light_cache_req;
-        let mut direct_window_fallback: Option<(IUIAutomationElement, CachedUiaSnapshot)> = None;
+        let deadline = self
+            .budget
+            .wall_budget_ms()
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
+        let budget_expired = |d: Option<Instant>| d.is_some_and(|dl| Instant::now() >= dl);
+        let mut direct_window_fallback: Option<LightDrillHit> = None;
 
         if let Ok(direct) = unsafe {
             self.automation
@@ -1189,70 +1261,92 @@ impl FastUiaSession {
         } {
             let mut cur_el = direct;
             let mut snap = Self::read_light_snapshot(&cur_el);
-            if !Self::is_overlay_snapshot(&snap) {
-                if belongs(&snap) {
-                    if is_chromium_monolith_shell(&snap, win_rc) {
-                        let root_cls = crate::window::get_hwnd_class_name(root_hwnd);
-                        if (is_chromium_render_class(&root_cls)
-                            || is_chromium_render_class(&snap.class_name))
-                            && try_wake_chromium_accessibility(root_hwnd, target_pid, &root_cls)
-                        {
-                            if let Ok(retry_el) = unsafe {
-                                self.automation
-                                    .ElementFromPointBuildCache(POINT { x, y }, light_req)
-                            } {
-                                let retry_snap = Self::read_light_snapshot(&retry_el);
-                                if !Self::is_overlay_snapshot(&retry_snap) && belongs(&retry_snap) {
-                                    cur_el = retry_el;
-                                    snap = retry_snap;
+            if !Self::is_overlay_snapshot(&snap) && belongs(&snap) {
+                if is_chromium_monolith_shell(&snap, win_rc) {
+                    let root_cls = crate::window::get_hwnd_class_name(root_hwnd);
+                    if is_chromium_render_class(&root_cls)
+                        || is_chromium_render_class(&snap.class_name)
+                    {
+                        if self.budget.allow_sync_chromium_wake() {
+                            if try_wake_chromium_accessibility(root_hwnd, target_pid, &root_cls) {
+                                if let Ok(retry_el) = unsafe {
+                                    self.automation
+                                        .ElementFromPointBuildCache(POINT { x, y }, light_req)
+                                } {
+                                    let retry_snap = Self::read_light_snapshot(&retry_el);
+                                    if !Self::is_overlay_snapshot(&retry_snap)
+                                        && belongs(&retry_snap)
+                                    {
+                                        cur_el = retry_el;
+                                        snap = retry_snap;
+                                    }
                                 }
                             }
+                        } else {
+                            // Hover hotpath: dispatch WM_GETOBJECT asynchronously (0ms wait, no
+                            // stacked retry RPC); subsequent hover frames pick up the woken DOM.
+                            try_wake_chromium_accessibility_async(
+                                root_hwnd,
+                                target_pid,
+                                &root_cls,
+                            );
                         }
                     }
+                }
 
-                    let bypass_shell = should_bypass_direct_hit_for_drill(
-                        is_own_bar,
-                        snap.control_type_id,
-                        &snap.class_name,
-                    );
-                    if bypass_shell {
-                        if !snap.class_name.eq_ignore_ascii_case("ApplicationFrameWindow") {
-                            let (drilled_el, drilled_snap) =
-                                self.drill_from_root_light(cur_el.clone(), snap.clone(), x, y);
-                            if !Self::snapshots_same_element(&drilled_snap, &snap)
-                                && !matches!(drilled_snap.control_type_id, CT_WINDOW | CT_DOCUMENT)
-                            {
-                                return Some((drilled_el, drilled_snap));
-                            }
-                        }
-                        if !(is_own_bar && matches!(snap.control_type_id, CT_WINDOW | CT_DOCUMENT)) {
-                            direct_window_fallback = Some((cur_el, snap));
-                        }
-                    } else if uia_logic::should_drill_from_direct_hit(
-                        snap.control_type_id,
-                        snap.rect,
-                        win_rc,
-                        &snap.name,
-                        &snap.automation_id,
-                    ) {
-                        let (drilled_el, drilled_snap) =
-                            self.drill_from_root_light(cur_el.clone(), snap.clone(), x, y);
-                        if !Self::snapshots_same_element(&drilled_snap, &snap)
-                            || !matches!(drilled_snap.control_type_id, CT_WINDOW | CT_DOCUMENT | CT_PANE)
+                let bypass_shell = should_bypass_direct_hit_for_drill(
+                    is_own_bar,
+                    snap.control_type_id,
+                    &snap.class_name,
+                );
+                if bypass_shell {
+                    if !snap.class_name.eq_ignore_ascii_case("ApplicationFrameWindow")
+                        && !budget_expired(deadline)
+                    {
+                        let drilled =
+                            self.drill_from_root_light(cur_el.clone(), snap.clone(), x, y, deadline);
+                        if !Self::snapshots_same_element(&drilled.snap, &snap)
+                            && !matches!(drilled.snap.control_type_id, CT_WINDOW | CT_DOCUMENT)
                         {
-                            return Some((drilled_el, drilled_snap));
+                            return Some(drilled);
                         }
+                    }
+                    if !(is_own_bar && matches!(snap.control_type_id, CT_WINDOW | CT_DOCUMENT)) {
+                        direct_window_fallback = Some(LightDrillHit::leaf(cur_el, snap, false));
+                    }
+                } else if uia_logic::should_drill_from_direct_hit(
+                    snap.control_type_id,
+                    snap.rect,
+                    win_rc,
+                    &snap.name,
+                    &snap.automation_id,
+                ) {
+                    if budget_expired(deadline) {
+                        return Some(LightDrillHit::leaf(cur_el, snap, true));
+                    }
+                    let drilled =
+                        self.drill_from_root_light(cur_el.clone(), snap.clone(), x, y, deadline);
+                    if !Self::snapshots_same_element(&drilled.snap, &snap)
+                        || !matches!(drilled.snap.control_type_id, CT_WINDOW | CT_DOCUMENT | CT_PANE)
+                    {
+                        return Some(drilled);
+                    }
+                    if !budget_expired(deadline) {
                         if let Some(rescued) =
-                            self.rescue_out_of_flow_popup_light(&cur_el, x, y, win_rc)
+                            self.rescue_out_of_flow_popup_light(&cur_el, x, y, win_rc, deadline)
                         {
                             return Some(rescued);
                         }
-                        return Some((drilled_el, drilled_snap));
-                    } else {
-                        return Some((cur_el, snap));
                     }
+                    return Some(drilled);
+                } else {
+                    return Some(LightDrillHit::leaf(cur_el, snap, false));
                 }
             }
+        }
+
+        if budget_expired(deadline) {
+            return direct_window_fallback;
         }
 
         let handle_drill = unsafe {
@@ -1263,34 +1357,39 @@ impl FastUiaSession {
         .map(|root_el| {
             let root_snap = Self::read_light_snapshot(&root_el);
             let root_class = root_snap.class_name.clone();
-            let (mut drilled_el, mut drilled_snap) =
-                self.drill_from_root_light(root_el.clone(), root_snap.clone(), x, y);
-            if matches!(drilled_snap.control_type_id, CT_WINDOW | CT_DOCUMENT | CT_PANE) {
-                if let Some((pop_el, pop_snap)) =
-                    self.rescue_out_of_flow_popup_light(&root_el, x, y, win_rc)
+            let mut drilled =
+                self.drill_from_root_light(root_el.clone(), root_snap.clone(), x, y, deadline);
+            if matches!(drilled.snap.control_type_id, CT_WINDOW | CT_DOCUMENT | CT_PANE)
+                && !budget_expired(deadline)
+            {
+                if let Some(pop_hit) =
+                    self.rescue_out_of_flow_popup_light(&root_el, x, y, win_rc, deadline)
                 {
-                    drilled_el = pop_el;
-                    drilled_snap = pop_snap;
+                    drilled = pop_hit;
                 }
             }
-            let stuck_at_root = drilled_snap.control_type_id == CT_WINDOW
-                && (Self::snapshots_same_element(&drilled_snap, &root_snap)
+            let stuck_at_root = drilled.snap.control_type_id == CT_WINDOW
+                && (Self::snapshots_same_element(&drilled.snap, &root_snap)
                     || root_class.eq_ignore_ascii_case("ApplicationFrameWindow"));
-            (drilled_el, drilled_snap, stuck_at_root)
+            (drilled, stuck_at_root)
         });
 
-        if let Some((drilled_el, drilled_snap, stuck_at_root)) = handle_drill {
-            if !stuck_at_root {
-                return Some((drilled_el, drilled_snap));
+        if let Some((drilled, stuck_at_root)) = handle_drill {
+            if !stuck_at_root || budget_expired(deadline) {
+                return Some(drilled);
             }
             if let Some((uwp_root, uwp_snap)) = self.walk_root_by_pid_light(target_pid, x, y) {
-                return Some(self.drill_from_root_light(uwp_root, uwp_snap, x, y));
+                return Some(self.drill_from_root_light(uwp_root, uwp_snap, x, y, deadline));
             }
-            return Some((drilled_el, drilled_snap));
+            return Some(drilled);
+        }
+
+        if budget_expired(deadline) {
+            return direct_window_fallback;
         }
 
         if let Some((uwp_root, uwp_snap)) = self.walk_root_by_pid_light(target_pid, x, y) {
-            return Some(self.drill_from_root_light(uwp_root, uwp_snap, x, y));
+            return Some(self.drill_from_root_light(uwp_root, uwp_snap, x, y, deadline));
         }
         direct_window_fallback
     }
@@ -1301,11 +1400,20 @@ impl FastUiaSession {
         root_snap: CachedUiaSnapshot,
         x: i32,
         y: i32,
-    ) -> (IUIAutomationElement, CachedUiaSnapshot) {
+        deadline: Option<Instant>,
+    ) -> LightDrillHit {
         let mut guard =
             RuntimeIdCycleGuard::new(uia_logic::MAX_PHYSICAL_DEPTH + DRILL_CYCLE_GUARD_SLACK);
         let _ = guard.visit(&root_snap.runtime_id);
-        self.drill_deepest_light(root_el, root_snap, x, y, DrillBudget::default(), &mut guard)
+        self.drill_deepest_light(
+            root_el,
+            root_snap,
+            x,
+            y,
+            DrillBudget::default(),
+            &mut guard,
+            deadline,
+        )
     }
 
     fn rescue_out_of_flow_popup_light(
@@ -1314,7 +1422,11 @@ impl FastUiaSession {
         x: i32,
         y: i32,
         win_rect: ScreenRect,
-    ) -> Option<(IUIAutomationElement, CachedUiaSnapshot)> {
+        deadline: Option<Instant>,
+    ) -> Option<LightDrillHit> {
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return None;
+        }
         // Stage 1 (O(children), safe on huge DOMs): check shallow direct children (and 1 hop under
         // a full-window root Pane) for Pane/List/Menu/Window/ToolTip portals.
         let direct = self.fetch_children_light(container_el);
@@ -1336,6 +1448,9 @@ impl FastUiaSession {
             }
         };
         for (el, cs) in direct {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                break;
+            }
             let is_shell_pane = cs.control_type_id == CT_PANE && uia_logic::rect_contains_point(cs.rect, x, y);
             if is_shell_pane {
                 for (sub_el, sub_cs) in self.fetch_children_light(&el) {
@@ -1346,10 +1461,14 @@ impl FastUiaSession {
         }
         if let Some(chosen_idx) = uia_logic::pick_best_out_of_flow_popup(&shallow_metas, x, y, win_rect) {
             let (pop_el, pop_snap) = shallow_items.swap_remove(chosen_idx);
-            return Some(self.drill_from_root_light(pop_el, pop_snap, x, y));
+            return Some(self.drill_from_root_light(pop_el, pop_snap, x, y, deadline));
         }
 
-        // Stage 2: lean TreeScope_Descendants restricted ONLY to rare Menu|Window|ToolTip roles.
+        // Stage 2: TreeScope_Descendants is STRICTLY FORBIDDEN on the Hover hotpath!
+        // Only run on Tap commit (`UiaBudget::Tap`) where deep popup search is budgeted.
+        if !self.budget.allow_descendant_popup_scan() {
+            return None;
+        }
         let popup_cond = self.popup_condition.as_ref()?;
         let arr = unsafe {
             container_el
@@ -1380,7 +1499,7 @@ impl FastUiaSession {
         }
         let chosen_idx = uia_logic::pick_best_out_of_flow_popup(&metas, x, y, win_rect)?;
         let (pop_el, pop_snap) = items.swap_remove(chosen_idx);
-        Some(self.drill_from_root_light(pop_el, pop_snap, x, y))
+        Some(self.drill_from_root_light(pop_el, pop_snap, x, y, deadline))
     }
 
     fn walk_root_by_pid_light(
@@ -1501,6 +1620,7 @@ impl FastUiaSession {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn drill_deepest_light(
         &self,
         el: IUIAutomationElement,
@@ -1509,13 +1629,17 @@ impl FastUiaSession {
         y: i32,
         budget: DrillBudget,
         guard: &mut RuntimeIdCycleGuard,
-    ) -> (IUIAutomationElement, CachedUiaSnapshot) {
+        deadline: Option<Instant>,
+    ) -> LightDrillHit {
         if !budget.can_descend() {
-            return (el, snap);
+            return LightDrillHit::leaf(el, snap, false);
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return LightDrillHit::leaf(el, snap, true);
         }
         let children = self.fetch_children_light(&el);
         if children.is_empty() {
-            return (el, snap);
+            return LightDrillHit::leaf(el, snap, false);
         }
         let metas: Vec<uia_logic::DrillCandidateMeta> = children
             .iter()
@@ -1530,12 +1654,25 @@ impl FastUiaSession {
                 is_offscreen: cs.is_offscreen,
             })
             .collect();
+        // Zero-extra-RPC check: evaluate directly over already-fetched child `metas`.
+        let has_fg_child = uia_logic::has_foreground_child_at(&metas, (x, y));
         let ranked = uia_logic::rank_drill_candidates(&metas, x, y);
         if ranked.is_empty() {
-            return (el, snap);
+            return LightDrillHit::leaf(el, snap, has_fg_child);
         }
-        let mut fallback: Option<(IUIAutomationElement, CachedUiaSnapshot)> = None;
+        let push_ancestor_if_eligible = |hit: &mut LightDrillHit, parent: &CachedUiaSnapshot| {
+            if hit.ancestors_inner_to_outer.len() < uia_logic::MAX_PROMOTION_ANCESTOR_HOPS
+                && !matches!(parent.control_type_id, CT_WINDOW | CT_DOCUMENT)
+                && !Self::snapshots_same_element(&hit.snap, parent)
+            {
+                hit.ancestors_inner_to_outer.push(parent.clone());
+            }
+        };
+        let mut fallback: Option<LightDrillHit> = None;
         for &cand_idx in ranked.iter().take(uia_logic::MAX_BACKTRACK_BRANCHES) {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                break;
+            }
             let (ref chosen, ref chosen_snap) = children[cand_idx];
             if !guard.visit(&chosen_snap.runtime_id) {
                 continue;
@@ -1548,33 +1685,36 @@ impl FastUiaSession {
                 chosen_snap.rect,
             );
             let next_budget = budget.advance(transparent);
-            let (res_el, res_snap) = self.drill_deepest_light(
+            let mut child_hit = self.drill_deepest_light(
                 chosen.clone(),
                 chosen_snap.clone(),
                 x,
                 y,
                 next_budget,
                 guard,
+                deadline,
             );
             let is_dead = uia_logic::is_dead_end_render_shell(
-                &res_snap.control_type,
-                &res_snap.class_name,
-                &res_snap.name,
-                &res_snap.automation_id,
+                &child_hit.snap.control_type,
+                &child_hit.snap.class_name,
+                &child_hit.snap.name,
+                &child_hit.snap.automation_id,
             );
             let is_meaningful = !is_dead
-                && (!matches!(res_snap.control_type_id, CT_PANE | CT_GROUP | CT_CUSTOM)
-                    || !res_snap.name.trim().is_empty()
-                    || !res_snap.automation_id.trim().is_empty()
-                    || !Self::snapshots_same_element(&res_snap, chosen_snap));
+                && (!matches!(child_hit.snap.control_type_id, CT_PANE | CT_GROUP | CT_CUSTOM)
+                    || !child_hit.snap.name.trim().is_empty()
+                    || !child_hit.snap.automation_id.trim().is_empty()
+                    || !Self::snapshots_same_element(&child_hit.snap, chosen_snap));
             if is_meaningful {
-                return (res_el, res_snap);
+                push_ancestor_if_eligible(&mut child_hit, &snap);
+                return child_hit;
             }
             if fallback.is_none() && !is_dead {
-                fallback = Some((res_el, res_snap));
+                push_ancestor_if_eligible(&mut child_hit, &snap);
+                fallback = Some(child_hit);
             }
         }
-        fallback.unwrap_or((el, snap))
+        fallback.unwrap_or_else(|| LightDrillHit::leaf(el, snap, has_fg_child))
     }
 
     fn hydrate_winner(
@@ -1601,7 +1741,34 @@ impl FastUiaSession {
         y: i32,
         include_ancestors_and_text: bool,
     ) -> Option<UiaElementInfo> {
-        let (light_el, light_snap) = self.find_target_light(root_hwnd, target_pid, x, y)?;
+        self.inspect_point_for_window_with_hover_meta(
+            root_hwnd,
+            target_pid,
+            x,
+            y,
+            include_ancestors_and_text,
+        )
+        .map(|r| r.info)
+    }
+
+    pub fn inspect_point_for_window_with_hover_meta(
+        &self,
+        root_hwnd: HWND,
+        target_pid: u32,
+        x: i32,
+        y: i32,
+        include_ancestors_and_text: bool,
+    ) -> Option<FastUiaHoverResult> {
+        let wall_deadline = self
+            .budget
+            .wall_budget_ms()
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
+        let LightDrillHit {
+            el: light_el,
+            snap: light_snap,
+            mut has_foreground_child,
+            mut ancestors_inner_to_outer,
+        } = self.find_target_light(root_hwnd, target_pid, x, y)?;
         let (mut el, mut snap) =
             self.hydrate_winner(light_el, light_snap, include_ancestors_and_text);
         let cache_req = self.cache_req_for(include_ancestors_and_text);
@@ -1651,6 +1818,42 @@ impl FastUiaSession {
             ) {
                 el = anc_els[decision.ancestor_index].clone();
                 snap = decision.promoted_snapshot;
+                has_foreground_child = false;
+                ancestors_inner_to_outer.clear();
+            }
+        }
+
+        // If the direct hit landed on an anonymous layout wrapper without descending from its
+        // enclosing card, collect a bounded parent chain (stopping immediately at Window/Document)
+        // so `resolve_padded_card_from_ancestors` can lock the enclosing card whitespace.
+        if ancestors_inner_to_outer.is_empty()
+            && !has_foreground_child
+            && uia_logic::is_anonymous_layout_wrapper_snapshot(&snap)
+        {
+            let mut card_guard = RuntimeIdCycleGuard::new(
+                uia_logic::MAX_PROMOTION_ANCESTOR_HOPS + PROMOTION_CYCLE_GUARD_SLACK,
+            );
+            let _ = card_guard.visit(&snap.runtime_id);
+            let mut cur = el.clone();
+            for _ in 0..uia_logic::MAX_PROMOTION_ANCESTOR_HOPS {
+                if wall_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    break;
+                }
+                let Ok(parent) = (unsafe {
+                    self.walker
+                        .GetParentElementBuildCache(&cur, &self.drill_light_cache_req)
+                }) else {
+                    break;
+                };
+                let psnap = Self::read_light_snapshot(&parent);
+                if !card_guard.visit(&psnap.runtime_id) {
+                    break;
+                }
+                if matches!(psnap.control_type_id, CT_WINDOW | CT_DOCUMENT) {
+                    break;
+                }
+                ancestors_inner_to_outer.push(psnap);
+                cur = parent;
             }
         }
 
@@ -1800,13 +2003,33 @@ impl FastUiaSession {
             }
         }
 
-        Some(snap.to_uia_element_info(
-            sibling_index,
-            ancestors,
-            text_snippet,
-            is_top_window,
-            include_ancestors_and_text,
-        ))
+        let card_ancestors: Vec<UiaElementInfo> = ancestors_inner_to_outer
+            .into_iter()
+            .filter_map(|mut asnap| {
+                if let Some(clipped) =
+                    uia_logic::clip_element_rect(asnap.rect, effective_clip_win, Some(monitor_rect))
+                {
+                    asnap.rect = clipped;
+                }
+                let is_anc_root = matches!(asnap.control_type_id, CT_WINDOW | CT_DOCUMENT);
+                if is_anc_root {
+                    return None;
+                }
+                Some(asnap.to_uia_element_info(0, Vec::new(), String::new(), false, false))
+            })
+            .collect();
+
+        Some(FastUiaHoverResult {
+            info: snap.to_uia_element_info(
+                sibling_index,
+                ancestors,
+                text_snippet,
+                is_top_window,
+                include_ancestors_and_text,
+            ),
+            has_foreground_child_under_cursor: has_foreground_child,
+            card_ancestors,
+        })
     }
 }
 
@@ -1868,6 +2091,31 @@ pub fn with_thread_local_session<T>(
     f: impl FnOnce(&FastUiaSession) -> Option<T>,
 ) -> Option<T> {
     with_thread_local_session_outcome(budget, f).into_option()
+}
+
+/// Outcome-aware entry point returning [`FastUiaHoverResult`] with zero-extra-RPC
+/// `has_foreground_child_under_cursor` and bounded `card_ancestors` for padded-card whitespace locking.
+pub fn inspect_point_hover_outcome(
+    budget: UiaBudget,
+    root_hwnd: HWND,
+    target_pid: u32,
+    x: i32,
+    y: i32,
+    include_ancestors_and_text: bool,
+) -> FastUiaOutcome<FastUiaHoverResult> {
+    // R1 hard invariant: never initialize or invoke UIA for SolidWorks or UiaPolicy::Forbidden.
+    if is_uia_forbidden_for_pid(target_pid) {
+        return FastUiaOutcome::EmptyOrFiltered;
+    }
+    with_thread_local_session_outcome(budget, |sess| {
+        sess.inspect_point_for_window_with_hover_meta(
+            root_hwnd,
+            target_pid,
+            x,
+            y,
+            include_ancestors_and_text,
+        )
+    })
 }
 
 /// Outcome-aware entry point for Hover & Tap UIA lookup via the native `IUIAutomation6` fast path.
@@ -1994,8 +2242,11 @@ fn find_chromium_render_child_hwnd(root_hwnd: HWND) -> Option<HWND> {
     ctx.found
 }
 
+static ACTIVE_CHROMIUM_WAKES: AtomicUsize = AtomicUsize::new(0);
+
 /// Sends a throttled (10s cooldown), non-blocking (80ms) `WM_GETOBJECT(OBJID_CLIENT)` ping to
-/// wake dormant Chromium/Electron DOM accessibility trees. Enforces R1 on line 1.
+/// wake dormant Chromium/Electron DOM accessibility trees (Tap-only synchronous path).
+/// Enforces R1 on line 1.
 fn try_wake_chromium_accessibility(root_hwnd: HWND, target_pid: u32, root_class: &str) -> bool {
     // R1 hard invariant: NEVER send WM_GETOBJECT to SolidWorks or UiaPolicy::Forbidden.
     if is_uia_forbidden_for_pid(target_pid) {
@@ -2026,6 +2277,57 @@ fn try_wake_chromium_accessibility(root_hwnd: HWND, target_pid: u32, root_class:
     ok.0 != 0
 }
 
+/// Fire-and-forget asynchronous Chromium `WM_GETOBJECT` wake for the Hover hotpath:
+/// 0ms wait on `dsb-uia-hover`, strictly throttled by the 10s per-HWND cooldown and a
+/// bounded concurrent worker cap (`MAX_CONCURRENT_CHROMIUM_WAKES`). Enforces R1 on line 1.
+fn try_wake_chromium_accessibility_async(root_hwnd: HWND, target_pid: u32, root_class: &str) {
+    if is_uia_forbidden_for_pid(target_pid) {
+        return;
+    }
+    let target_hwnd = find_chromium_render_child_hwnd(root_hwnd).unwrap_or(root_hwnd);
+    if target_hwnd.0.is_null() {
+        return;
+    }
+    if !is_chromium_render_class(root_class) && target_hwnd == root_hwnd {
+        return;
+    }
+    if !try_acquire_chromium_wake_slot(target_hwnd.0 as isize) {
+        return;
+    }
+    if ACTIVE_CHROMIUM_WAKES.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CHROMIUM_WAKES {
+        ACTIVE_CHROMIUM_WAKES.fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
+    let hwnd_raw = target_hwnd.0 as isize;
+    let spawn_res = std::thread::Builder::new()
+        .name("atp-chrome-wake".to_string())
+        .spawn(move || {
+            struct WakeGuard;
+            impl Drop for WakeGuard {
+                fn drop(&mut self) {
+                    ACTIVE_CHROMIUM_WAKES.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let _guard = WakeGuard;
+            let hw = HWND(hwnd_raw as *mut std::ffi::c_void);
+            let mut result: usize = 0;
+            unsafe {
+                let _ = SendMessageTimeoutW(
+                    hw,
+                    WM_GETOBJECT,
+                    WPARAM(0),
+                    LPARAM(OBJID_CLIENT.0 as isize),
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                    CHROMIUM_WAKE_TIMEOUT_MS,
+                    Some(&mut result),
+                );
+            }
+        });
+    if spawn_res.is_err() {
+        ACTIVE_CHROMIUM_WAKES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 static SYSTEM_INTERACTIVE_CURSORS: OnceLock<(isize, isize)> = OnceLock::new();
 
 fn system_interactive_cursors() -> (isize, isize) {
@@ -2040,9 +2342,46 @@ fn system_interactive_cursors() -> (isize, isize) {
     })
 }
 
+/// Pure helper testing whether screen point `(x, y)` lies inside half-open client bounds
+/// `[left, right) x [top, bottom)`.
+pub fn point_in_screen_rect_bounds(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    x: i32,
+    y: i32,
+) -> bool {
+    right > left && bottom > top && x >= left && x < right && y >= top && y < bottom
+}
+
+/// Lock-free, zero-message Win32 kernel check for whether `(x, y)` falls inside `hwnd`'s client
+/// area (`GetClientRect` + `ClientToScreen`, `< 0.01ms`, ZERO synchronous `WM_NCHITTEST`).
+fn is_point_in_client_area_nonblocking(hwnd: HWND, x: i32, y: i32) -> bool {
+    let mut rc = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_err() {
+        return false;
+    }
+    let mut tl = POINT {
+        x: rc.left,
+        y: rc.top,
+    };
+    let mut br = POINT {
+        x: rc.right,
+        y: rc.bottom,
+    };
+    unsafe {
+        if !ClientToScreen(hwnd, &mut tl).as_bool() || !ClientToScreen(hwnd, &mut br).as_bool() {
+            return false;
+        }
+    }
+    point_in_screen_rect_bounds(tl.x, tl.y, br.x, br.y, x, y)
+}
+
 /// Zero-latency OS cursor shape check (`GetCursorInfo` vs `IDC_HAND` / `IDC_IBEAM`, `< 0.05ms`)
-/// with an optional 50ms non-blocking `WM_NCHITTEST` confirmation.
-/// Enforces R1 on line 1: never sends synchronous messages to SolidWorks or `UiaPolicy::Forbidden`.
+/// paired with a lock-free `GetClientRect` + `ClientToScreen` client-area check (ZERO
+/// cross-process `WM_NCHITTEST` `SendMessageTimeoutW` stalls on the hover hotpath).
+/// Enforces R1 on line 1: never probes client area for SolidWorks or `UiaPolicy::Forbidden`.
 pub fn query_cursor_interactivity(
     hwnd: HWND,
     target_pid: u32,
@@ -2073,25 +2412,11 @@ pub fn query_cursor_interactivity(
         };
     }
 
-    let mut nchittest_client = true;
-    if (is_hand || is_ibeam) && !hwnd.0.is_null() {
-        let lparam_bits = (((y as i16) as u16 as usize) << 16) | ((x as i16) as u16 as usize);
-        let mut hit_res: usize = 0;
-        let ok = unsafe {
-            SendMessageTimeoutW(
-                hwnd,
-                WM_NCHITTEST,
-                WPARAM(0),
-                LPARAM(lparam_bits as isize),
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                NCHITTEST_TIMEOUT_MS,
-                Some(&mut hit_res),
-            )
-        };
-        if ok.0 != 0 {
-            nchittest_client = hit_res == HTCLIENT as usize;
-        }
-    }
+    let nchittest_client = if (is_hand || is_ibeam) && !hwnd.0.is_null() {
+        is_point_in_client_area_nonblocking(hwnd, x, y)
+    } else {
+        true
+    };
 
     CursorInteractivitySignal {
         is_hand,
@@ -2326,5 +2651,29 @@ mod tests {
         assert!(!is_chromium_render_class("Notepad"));
         assert!(!is_chromium_render_class("AfxFrameOrView140u"));
         assert!(!is_chromium_render_class(""));
+    }
+
+    #[test]
+    fn hover_budget_disables_descendant_scan_sync_wm_getobject_and_nchittest_stalls() {
+        // Hover hotpath MUST disable full-tree TreeScope_Descendants and sync WM_GETOBJECT
+        assert!(!UiaBudget::Hover.allow_descendant_popup_scan());
+        assert!(!UiaBudget::Hover.allow_sync_chromium_wake());
+        assert_eq!(UiaBudget::Hover.wall_budget_ms(), Some(HOVER_WALL_BUDGET_MS));
+        const { assert!(HOVER_WALL_BUDGET_MS <= 200) };
+        // Synchronous WM_NCHITTEST is completely replaced by 0ms GetClientRect+ClientToScreen
+        assert_eq!(NCHITTEST_TIMEOUT_MS, 0);
+
+        // Tap path retains deeper budgeted capabilities
+        assert!(UiaBudget::Tap.allow_descendant_popup_scan());
+        assert!(UiaBudget::Tap.allow_sync_chromium_wake());
+        assert_eq!(UiaBudget::Tap.wall_budget_ms(), None);
+
+        // Lock-free client bounds check handles primary & negative secondary monitor coordinates
+        assert!(point_in_screen_rect_bounds(100, 50, 900, 650, 100, 50));
+        assert!(point_in_screen_rect_bounds(100, 50, 900, 650, 899, 649));
+        assert!(!point_in_screen_rect_bounds(100, 50, 900, 650, 900, 650));
+        assert!(!point_in_screen_rect_bounds(100, 50, 900, 650, 100, 20)); // titlebar above client
+        assert!(point_in_screen_rect_bounds(-1920, 40, -100, 1080, -500, 200));
+        assert!(!point_in_screen_rect_bounds(100, 50, 100, 50, 100, 50)); // empty rect
     }
 }

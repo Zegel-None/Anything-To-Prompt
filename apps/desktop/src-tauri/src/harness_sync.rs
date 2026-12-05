@@ -1909,7 +1909,7 @@ pub fn run_antigravity_sidecar_cli() {
         // Spawn a worker per accepted connection so the accept loop immediately creates the next
         // listening pipe instance (prevents concurrent calls or rapid retries from hitting SIDE_OFFLINE).
         let raw_handle = handle.0 as isize;
-        let _ = std::thread::Builder::new()
+        let spawn_res = std::thread::Builder::new()
             .name("atp-ag-sidecar-req".to_string())
             .spawn(move || {
                 let h = HANDLE(raw_handle as *mut std::ffi::c_void);
@@ -1940,6 +1940,24 @@ pub fn run_antigravity_sidecar_cli() {
                 }
                 drop(file);
             });
+        close_pipe_handle_on_spawn_error(handle, spawn_res);
+    }
+}
+
+/// Ensures an accepted sidecar Named Pipe handle is disconnected and closed if spawning its worker thread fails.
+fn close_pipe_handle_on_spawn_error<T>(handle: HANDLE, spawn_res: std::io::Result<T>) -> bool {
+    match spawn_res {
+        Ok(_) => true,
+        Err(err) => {
+            log::warn!("[AG-SIDECAR] failed to spawn request worker thread: {err}");
+            if handle != INVALID_HANDLE_VALUE && !handle.0.is_null() {
+                unsafe {
+                    let _ = DisconnectNamedPipe(handle);
+                    let _ = CloseHandle(handle);
+                }
+            }
+            false
+        }
     }
 }
 
@@ -2200,5 +2218,29 @@ mod tests {
             normalize_antigravity_ls_base("http://127.0.0.1:1973"),
             "http://127.0.0.1:1973"
         );
+    }
+
+    #[test]
+    fn close_pipe_handle_on_spawn_error_closes_handle_on_failure_and_keeps_on_ok() {
+        let pipe_path = format!(
+            r"\\.\pipe\atp-sidecar-spawn-err-test-{}",
+            std::process::id()
+        );
+        let handle = create_duplex_user_pipe(&pipe_path).expect("create test duplex pipe");
+        let spawn_err: std::io::Result<()> = Err(std::io::Error::other("simulated thread spawn failure"));
+        assert!(!close_pipe_handle_on_spawn_error(handle, spawn_err));
+        // Once the sole server instance handle is closed, the named pipe object is destroyed
+        // immediately, so opening it must fail with NotFound (avoids UB from double CloseHandle).
+        let open_err = OpenOptions::new()
+            .read(true)
+            .open(&pipe_path)
+            .expect_err("named pipe must be destroyed after server handle is closed");
+        assert_eq!(
+            open_err.kind(),
+            std::io::ErrorKind::NotFound,
+            "expected NotFound after pipe handle closed, got: {open_err:?}"
+        );
+
+        assert!(close_pipe_handle_on_spawn_error(INVALID_HANDLE_VALUE, Ok(())));
     }
 }

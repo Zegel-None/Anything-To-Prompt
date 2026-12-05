@@ -1,21 +1,27 @@
 use crate::config::AppConfig;
+use crate::pick::types::CapturedGeometry;
 use crate::AppShared;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use image::{ImageFormat, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+};
+use windows::Win32::Storage::FileSystem::{
+    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowDisplayAffinity, GetWindowRect, GetWindowThreadProcessId, SetWindowDisplayAffinity,
@@ -28,6 +34,8 @@ extern "system" {
 }
 
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+static CAPTURE_INDEX_LOCK: Mutex<()> = Mutex::new(());
+static PRINT_WINDOW_AFFINITY_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenRect {
@@ -75,9 +83,46 @@ impl CaptureIndex {
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
         fs::create_dir_all(dir)?;
         let raw = serde_json::to_string_pretty(self)?;
-        fs::write(Self::index_path(dir), raw)?;
+        let target_path = Self::index_path(dir);
+        let tmp_path = dir.join(format!(
+            "index.json.tmp.{}.{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let write_res = (|| -> Result<()> {
+            let mut file = fs::File::create(&tmp_path).context("create temp index.json")?;
+            file.write_all(raw.as_bytes()).context("write temp index.json")?;
+            file.sync_all().context("sync temp index.json")
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        let src_w = crate::win32_util::to_wide(&tmp_path.to_string_lossy());
+        let dst_w = crate::win32_util::to_wide(&target_path.to_string_lossy());
+        let mut replace_res = Ok(());
+        for attempt in 0..8u64 {
+            replace_res = unsafe {
+                MoveFileExW(
+                    PCWSTR(src_w.as_ptr()),
+                    PCWSTR(dst_w.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+                .context("MoveFileExW failed for capture index.json")
+            };
+            if replace_res.is_ok() {
+                break;
+            }
+            // Windows AV/indexer minifilters can briefly hold a handle on the target file during rapid saves.
+            std::thread::sleep(Duration::from_millis(5 * (attempt + 1)));
+        }
+        if let Err(e) = replace_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -153,51 +198,238 @@ fn now_unix_millis() -> u128 {
         .unwrap_or(0)
 }
 
+fn update_capture_index_locked(
+    dir: &Path,
+    mutate: impl FnOnce(&mut CaptureIndex) -> Vec<String>,
+) -> Vec<String> {
+    let _guard = CAPTURE_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut idx = CaptureIndex::load(dir);
+    let evicted = mutate(&mut idx);
+    if let Err(e) = idx.save(dir) {
+        log::warn!("failed to persist capture index.json: {e:#}");
+    }
+    evicted
+}
+
 pub fn register_saved_capture(path: &Path, cfg: &AppConfig) {
     let dir = AppConfig::captures_dir();
-    let mut idx = CaptureIndex::load(&dir);
-    let evicted = idx.record_new_capture(
-        path.to_string_lossy().to_string(),
-        now_unix_secs(),
-        cfg.capture_keep_messages,
-        cfg.capture_orphan_ttl_minutes,
-    );
+    let evicted = update_capture_index_locked(&dir, |idx| {
+        idx.record_new_capture(
+            path.to_string_lossy().to_string(),
+            now_unix_secs(),
+            cfg.capture_keep_messages,
+            cfg.capture_orphan_ttl_minutes,
+        )
+    });
     for old in evicted {
         let _ = fs::remove_file(old);
     }
-    let _ = idx.save(&dir);
 }
 
 pub fn rotate_captures_on_send(cfg: &AppConfig) {
     let dir = AppConfig::captures_dir();
-    let mut idx = CaptureIndex::load(&dir);
-    let evicted = idx.on_message_sent(
-        now_unix_secs(),
-        cfg.capture_keep_messages,
-        cfg.capture_orphan_ttl_minutes,
-    );
+    let evicted = update_capture_index_locked(&dir, |idx| {
+        idx.on_message_sent(
+            now_unix_secs(),
+            cfg.capture_keep_messages,
+            cfg.capture_orphan_ttl_minutes,
+        )
+    });
     for old in evicted {
         let _ = fs::remove_file(old);
     }
-    let _ = idx.save(&dir);
 }
 
-/// Returns true for processes whose single-threaded STA UI / OpenGL message pump stalls
-/// when sent synchronous `PrintWindow(PW_RENDERFULLCONTENT)` (`WM_PRINT`) requests
-/// (notably SolidWorks `SLDWORKS.exe`, where `WM_PRINT` directly contends with out-of-proc COM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AffinityRestorePlan {
+    ApplyWindowState(bool),
+    RestoreRaw(WINDOW_DISPLAY_AFFINITY),
+}
+
+fn plan_print_window_affinity_restore(
+    was_user_hide: bool,
+    current_user_hide: bool,
+    prev_affinity: WINDOW_DISPLAY_AFFINITY,
+) -> AffinityRestorePlan {
+    if was_user_hide {
+        AffinityRestorePlan::ApplyWindowState(current_user_hide)
+    } else {
+        AffinityRestorePlan::RestoreRaw(prev_affinity)
+    }
+}
+
+struct PrintWindowAffinityGuard {
+    _lock: MutexGuard<'static, ()>,
+    hwnd: HWND,
+    restore: Option<(bool, WINDOW_DISPLAY_AFFINITY)>,
+}
+
+impl PrintWindowAffinityGuard {
+    unsafe fn relax_if_own_excluded(target_hwnd: HWND) -> Option<Self> {
+        let mut target_pid = 0u32;
+        GetWindowThreadProcessId(target_hwnd, Some(&mut target_pid));
+        if target_pid != std::process::id() {
+            return None;
+        }
+        let lock = PRINT_WINDOW_AFFINITY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cur_aff: u32 = 0;
+        let restore = if GetWindowDisplayAffinity(target_hwnd, &mut cur_aff).is_ok()
+            && cur_aff == WDA_EXCLUDEFROMCAPTURE.0
+        {
+            let was_user_hide = crate::window::is_user_hide_from_capture();
+            SetWindowDisplayAffinity(target_hwnd, WDA_NONE)
+                .ok()
+                .map(|()| (was_user_hide, WDA_EXCLUDEFROMCAPTURE))
+        } else {
+            None
+        };
+        Some(Self { _lock: lock, hwnd: target_hwnd, restore })
+    }
+}
+
+impl Drop for PrintWindowAffinityGuard {
+    fn drop(&mut self) {
+        let Some((was_user_hide, prev)) = self.restore.take() else {
+            return;
+        };
+        let cur_hide = crate::window::is_user_hide_from_capture();
+        match plan_print_window_affinity_restore(was_user_hide, cur_hide, prev) {
+            AffinityRestorePlan::ApplyWindowState(exclude) => {
+                crate::window::apply_capture_affinity(self.hwnd, exclude);
+            }
+            AffinityRestorePlan::RestoreRaw(aff) => unsafe {
+                let _ = SetWindowDisplayAffinity(self.hwnd, aff);
+            },
+        }
+    }
+}
+
+/// Strict allowlist of external executable basenames permitted to receive synchronous
+/// `PrintWindow(PW_RENDERFULLCONTENT)` (`WM_PRINT`) in capture paths.
+///
+/// Empty by default: ALL external applications default to lock-free, read-only DWM screen
+/// `BitBlt` (our overlay already sets `WDA_EXCLUDEFROMCAPTURE`), guaranteeing we never stall
+/// CAD/DCC/Office/WPS STA UI or OpenGL/DirectX render pumps (SolidWorks, AutoCAD, UG/NX, CATIA,
+/// Photoshop, Blender, WPS, Microsoft Office, etc.). Only ATP's own process (`pid == own_pid`)
+/// is permitted to call `PrintWindow` so self-pick can temporarily relax `WDA_EXCLUDEFROMCAPTURE`.
+pub const PRINT_WINDOW_SAFE_ALLOWLIST: &[&str] = &[];
+
+/// High-risk CAD / DCC / Office / WPS executables that MUST NEVER enter
+/// `PRINT_WINDOW_SAFE_ALLOWLIST` (enforced both at compile time and in unit tests).
+pub const PRINT_WINDOW_FORBIDDEN_EXES: &[&str] = &[
+    "sldworks.exe",
+    "acad.exe",
+    "acadlt.exe",
+    "ugraf.exe",
+    "cnext.exe",
+    "catstart.exe",
+    "photoshop.exe",
+    "blender.exe",
+    "wps.exe",
+    "wpp.exe",
+    "et.exe",
+    "wpsoffice.exe",
+    "winword.exe",
+    "excel.exe",
+    "powerpnt.exe",
+    "visio.exe",
+    "outlook.exe",
+    "mspub.exe",
+    "onenote.exe",
+    "acrobat.exe",
+    "acrord32.exe",
+    "illustrator.exe",
+    "afterfx.exe",
+    "premiere.exe",
+    "maya.exe",
+    "3dsmax.exe",
+    "rhino.exe",
+    "inventor.exe",
+    "creo.exe",
+    "xtop.exe",
+];
+
+// Compile-time static assertion: no forbidden CAD/DCC/Office/WPS exe may ever be allowlisted.
+const _: () = {
+    const fn str_eq_ascii_ignore_case(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < a.len() {
+            if !a[i].eq_ignore_ascii_case(&b[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    let mut i = 0;
+    while i < PRINT_WINDOW_SAFE_ALLOWLIST.len() {
+        let mut j = 0;
+        while j < PRINT_WINDOW_FORBIDDEN_EXES.len() {
+            assert!(
+                !str_eq_ascii_ignore_case(
+                    PRINT_WINDOW_SAFE_ALLOWLIST[i].as_bytes(),
+                    PRINT_WINDOW_FORBIDDEN_EXES[j].as_bytes(),
+                ),
+                "Forbidden CAD/DCC/Office/WPS executable must never be in PRINT_WINDOW_SAFE_ALLOWLIST"
+            );
+            j += 1;
+        }
+        i += 1;
+    }
+};
+
+/// Returns `true` ONLY when an external executable basename is explicitly in
+/// `PRINT_WINDOW_SAFE_ALLOWLIST` and not forbidden. Strict default-deny -> read-only `BitBlt`.
+pub fn is_print_window_safe_exe(exe_basename: &str) -> bool {
+    let lower = exe_basename.trim().to_ascii_lowercase();
+    if lower.is_empty() || crate::pick::adapters::solidworks::is_solidworks_exe(&lower) {
+        return false;
+    }
+    if PRINT_WINDOW_FORBIDDEN_EXES.iter().any(|&f| f == lower) {
+        return false;
+    }
+    PRINT_WINDOW_SAFE_ALLOWLIST.iter().any(|&a| a == lower)
+}
+
+/// Pure policy decision for whether synchronous `PrintWindow` (`WM_PRINT`) is disallowed for a
+/// target process. Strict allowlist / default read-only `BitBlt` policy:
+/// - `target_pid == 0` -> unsafe (`true`)
+/// - Own ATP process (`own_pid != 0 && target_pid == own_pid`) -> allowed (`false`) for self-pick
+/// - Any external process -> unsafe (`true`) unless explicitly in `PRINT_WINDOW_SAFE_ALLOWLIST`
+pub fn is_print_window_unsafe_process(target_pid: u32, own_pid: u32, exe_basename: &str) -> bool {
+    if target_pid == 0 {
+        return true;
+    }
+    if own_pid != 0 && target_pid == own_pid {
+        return false;
+    }
+    !is_print_window_safe_exe(exe_basename)
+}
+
+/// Returns `true` for any HWND where synchronous `PrintWindow(PW_RENDERFULLCONTENT)` (`WM_PRINT`)
+/// MUST NOT be invoked. Defaults to `true` (read-only DWM `BitBlt`) for all external processes
+/// outside `PRINT_WINDOW_SAFE_ALLOWLIST` (blocking AutoCAD, UG/NX, CATIA, Photoshop, Blender,
+/// WPS, Microsoft Office, SolidWorks, and unknown external apps).
 pub fn is_print_window_unsafe_hwnd(target_hwnd: HWND) -> bool {
     if target_hwnd.0.is_null() {
-        return false;
+        return true;
     }
     let mut pid = 0u32;
     unsafe {
         GetWindowThreadProcessId(target_hwnd, Some(&mut pid));
     }
     if pid == 0 {
+        return true;
+    }
+    let own_pid = std::process::id();
+    if pid == own_pid {
         return false;
     }
     let exe = crate::pick::adapters::office::fast_exe_basename_for_pid(pid);
-    crate::pick::adapters::solidworks::is_solidworks_exe(&exe)
+    is_print_window_unsafe_process(pid, own_pid, &exe)
 }
 
 pub fn capture_target_window_bitblt(
@@ -205,10 +437,10 @@ pub fn capture_target_window_bitblt(
     cursor_x: i32,
     cursor_y: i32,
 ) -> Result<RawScreenCapture> {
-    // 1. Prefer DWM PrintWindow(PW_RENDERFULLCONTENT) on target_hwnd for normal apps: works even
-    // when occluded and never captures our own overlays. Skip for SolidWorks (`SLDWORKS.exe`),
-    // where synchronous `WM_PRINT` forces an OpenGL+MFC redraw on the STA thread and stalls COM!
-    if !target_hwnd.0.is_null() && !is_print_window_unsafe_hwnd(target_hwnd) {
+    // 1. Default to lock-free, read-only DWM screen BitBlt for all external applications (overlay
+    // already carries WDA_EXCLUDEFROMCAPTURE). Only permit synchronous PrintWindow for explicitly
+    // allowlisted / own-process self-pick windows.
+    if !is_print_window_unsafe_hwnd(target_hwnd) {
         if let Ok(cap) = capture_hwnd_via_print_window(target_hwnd) {
             return Ok(cap);
         }
@@ -271,6 +503,11 @@ pub fn capture_target_window_bitblt(
 }
 
 pub fn capture_hwnd_via_print_window(target_hwnd: HWND) -> Result<RawScreenCapture> {
+    if is_print_window_unsafe_hwnd(target_hwnd) {
+        return Err(anyhow!(
+            "PrintWindow blocked by strict allowlist (default read-only BitBlt policy)"
+        ));
+    }
     unsafe {
         let mut win_rc = RECT::default();
         GetWindowRect(target_hwnd, &mut win_rc).context("GetWindowRect failed")?;
@@ -306,19 +543,8 @@ pub fn capture_hwnd_via_print_window(target_hwnd: HWND) -> Result<RawScreenCaptu
         }
 
         // If capturing Anything-to-Prompt's own window while WDA_EXCLUDEFROMCAPTURE is active,
-        // briefly relax display affinity for the 5ms PrintWindow call so the capture is crisp (never black).
-        let mut restore_affinity: Option<WINDOW_DISPLAY_AFFINITY> = None;
-        let mut target_pid = 0u32;
-        GetWindowThreadProcessId(target_hwnd, Some(&mut target_pid));
-        if target_pid == std::process::id() {
-            let mut cur_aff: u32 = 0;
-            if GetWindowDisplayAffinity(target_hwnd, &mut cur_aff).is_ok()
-                && cur_aff == WDA_EXCLUDEFROMCAPTURE.0
-            {
-                let _ = SetWindowDisplayAffinity(target_hwnd, WDA_NONE);
-                restore_affinity = Some(WDA_EXCLUDEFROMCAPTURE);
-            }
-        }
+        // briefly relax display affinity for the ~5ms PrintWindow call under a serialized RAII guard.
+        let affinity_guard = PrintWindowAffinityGuard::relax_if_own_excluded(target_hwnd);
 
         let old_obj = SelectObject(mem_dc, bmp.into());
         let mut pw_ok = PrintWindow(target_hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0;
@@ -326,9 +552,7 @@ pub fn capture_hwnd_via_print_window(target_hwnd: HWND) -> Result<RawScreenCaptu
             pw_ok = PrintWindow(target_hwnd, mem_dc, 0) != 0;
         }
         let _ = SelectObject(mem_dc, old_obj);
-        if let Some(aff) = restore_affinity {
-            let _ = SetWindowDisplayAffinity(target_hwnd, aff);
-        }
+        drop(affinity_guard);
 
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -629,6 +853,390 @@ fn draw_rect_in_rust(img: &mut RgbaImage, r: ScreenRect, ox: i32, oy: i32, radiu
     draw_line_thick(img, x0, y1, x0, y0, radius, color);
 }
 
+fn blend_pixel_rgb(img: &mut RgbaImage, x: i32, y: i32, rgb: [u8; 3], alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.001 || x < 0 || y < 0 || x >= img.width() as i32 || y >= img.height() as i32 {
+        return;
+    }
+    let dst = img.get_pixel_mut(x as u32, y as u32);
+    let inv = 1.0 - a;
+    dst[0] = (f32::from(rgb[0]) * a + f32::from(dst[0]) * inv)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[1] = (f32::from(rgb[1]) * a + f32::from(dst[1]) * inv)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[2] = (f32::from(rgb[2]) * a + f32::from(dst[2]) * inv)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    dst[3] = 255;
+}
+
+fn point_to_segment_dist_sq(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let vx = bx - ax;
+    let vy = by - ay;
+    let len_sq = vx * vx + vy * vy;
+    if len_sq <= 1e-6 {
+        let dx = px - ax;
+        let dy = py - ay;
+        return dx * dx + dy * dy;
+    }
+    let t = (((px - ax) * vx + (py - ay) * vy) / len_sq).clamp(0.0, 1.0);
+    let cx = ax + t * vx;
+    let cy = ay + t * vy;
+    let dx = px - cx;
+    let dy = py - cy;
+    dx * dx + dy * dy
+}
+
+fn apply_edge_glow_sample(img: &mut RgbaImage, px: i32, py: i32, dist_sq: f32, color: CaptureAnnotationColor) {
+    const OUTER_RADIUS_SQ: f32 = 36.0; // 6px double-layer Gaussian reach
+    if dist_sq > OUTER_RADIUS_SQ {
+        return;
+    }
+    let dist = dist_sq.sqrt();
+    let outer_g = (-dist_sq / (2.0 * 3.0 * 3.0)).exp();
+    let inner_g = (-dist_sq / (2.0 * 1.35 * 1.35)).exp();
+    let core = ((1.25 - dist) / 1.25).clamp(0.0, 1.0);
+
+    match color {
+        CaptureAnnotationColor::Blue => {
+            blend_pixel_rgb(img, px, py, [0, 136, 255], outer_g * 0.62);
+            blend_pixel_rgb(img, px, py, [56, 189, 248], inner_g * 0.86);
+            blend_pixel_rgb(img, px, py, [224, 248, 255], core * 0.96);
+        }
+        CaptureAnnotationColor::Red => {
+            blend_pixel_rgb(img, px, py, [239, 68, 68], outer_g * 0.60);
+            blend_pixel_rgb(img, px, py, [248, 113, 113], inner_g * 0.84);
+            blend_pixel_rgb(img, px, py, [255, 236, 236], core * 0.92);
+        }
+    }
+}
+
+fn draw_glow_chains_in_rust(
+    img: &mut RgbaImage,
+    chains: &[Vec<(f32, f32)>],
+    ox: i32,
+    oy: i32,
+    color: CaptureAnnotationColor,
+) {
+    const GLOW_PAD: i32 = 6;
+    const MAX_CHUNK_LEN: f32 = 48.0;
+    const MAX_DENSE_PIXELS: usize = 512 * 512;
+
+    let img_w = img.width() as i32;
+    let img_h = img.height() as i32;
+    if img_w <= 0 || img_h <= 0 {
+        return;
+    }
+
+    let mut chunks: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut min_x = img_w;
+    let mut min_y = img_h;
+    let mut max_x = -1i32;
+    let mut max_y = -1i32;
+
+    for chain in chains {
+        let pts: Vec<(f32, f32)> = chain
+            .iter()
+            .copied()
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .map(|(x, y)| (x - ox as f32, y - oy as f32))
+            .collect();
+        if pts.len() < 2 {
+            continue;
+        }
+        for seg in pts.windows(2) {
+            let (ax, ay) = seg[0];
+            let (bx, by) = seg[1];
+            let seg_len = (bx - ax).hypot(by - ay);
+            let steps = ((seg_len / MAX_CHUNK_LEN).ceil() as usize).max(1);
+            for s in 0..steps {
+                let t0 = (s as f32) / (steps as f32);
+                let t1 = ((s + 1) as f32) / (steps as f32);
+                let x0 = ax + (bx - ax) * t0;
+                let y0 = ay + (by - ay) * t0;
+                let x1 = ax + (bx - ax) * t1;
+                let y1 = ay + (by - ay) * t1;
+                let c_min_x = (x0.min(x1).floor() as i32 - GLOW_PAD).clamp(0, img_w - 1);
+                let c_min_y = (y0.min(y1).floor() as i32 - GLOW_PAD).clamp(0, img_h - 1);
+                let c_max_x = (x0.max(x1).ceil() as i32 + GLOW_PAD).clamp(0, img_w - 1);
+                let c_max_y = (y0.max(y1).ceil() as i32 + GLOW_PAD).clamp(0, img_h - 1);
+                if c_max_x < c_min_x || c_max_y < c_min_y {
+                    continue;
+                }
+                min_x = min_x.min(c_min_x);
+                min_y = min_y.min(c_min_y);
+                max_x = max_x.max(c_max_x);
+                max_y = max_y.max(c_max_y);
+                chunks.push((x0, y0, x1, y1));
+            }
+        }
+    }
+
+    if chunks.is_empty() || max_x < min_x || max_y < min_y {
+        return;
+    }
+
+    let bw = (max_x - min_x + 1) as usize;
+    let bh = (max_y - min_y + 1) as usize;
+    let r_sq = (GLOW_PAD * GLOW_PAD) as f32;
+
+    if bw.saturating_mul(bh) <= MAX_DENSE_PIXELS {
+        let mut dist_grid = vec![f32::INFINITY; bw * bh];
+        for (ax, ay, bx, by) in chunks {
+            let x0 = (ax.min(bx).floor() as i32 - GLOW_PAD).clamp(min_x, max_x);
+            let y0 = (ay.min(by).floor() as i32 - GLOW_PAD).clamp(min_y, max_y);
+            let x1 = (ax.max(bx).ceil() as i32 + GLOW_PAD).clamp(min_x, max_x);
+            let y1 = (ay.max(by).ceil() as i32 + GLOW_PAD).clamp(min_y, max_y);
+            for py in y0..=y1 {
+                let row = ((py - min_y) as usize) * bw;
+                let fy = py as f32;
+                for px in x0..=x1 {
+                    let d2 = point_to_segment_dist_sq(px as f32, fy, ax, ay, bx, by);
+                    if d2 <= r_sq {
+                        let idx = row + (px - min_x) as usize;
+                        if d2 < dist_grid[idx] {
+                            dist_grid[idx] = d2;
+                        }
+                    }
+                }
+            }
+        }
+        for (idx, d2) in dist_grid.into_iter().enumerate() {
+            if d2 <= r_sq {
+                let px = min_x + (idx % bw) as i32;
+                let py = min_y + (idx / bw) as i32;
+                apply_edge_glow_sample(img, px, py, d2, color);
+            }
+        }
+    } else {
+        let mut sparse: std::collections::HashMap<(i32, i32), f32> =
+            std::collections::HashMap::new();
+        for (ax, ay, bx, by) in chunks {
+            let x0 = (ax.min(bx).floor() as i32 - GLOW_PAD).clamp(0, img_w - 1);
+            let y0 = (ay.min(by).floor() as i32 - GLOW_PAD).clamp(0, img_h - 1);
+            let x1 = (ax.max(bx).ceil() as i32 + GLOW_PAD).clamp(0, img_w - 1);
+            let y1 = (ay.max(by).ceil() as i32 + GLOW_PAD).clamp(0, img_h - 1);
+            for py in y0..=y1 {
+                let fy = py as f32;
+                for px in x0..=x1 {
+                    let d2 = point_to_segment_dist_sq(px as f32, fy, ax, ay, bx, by);
+                    if d2 <= r_sq {
+                        sparse
+                            .entry((px, py))
+                            .and_modify(|prev| {
+                                if d2 < *prev {
+                                    *prev = d2;
+                                }
+                            })
+                            .or_insert(d2);
+                    }
+                }
+            }
+        }
+        for ((px, py), d2) in sparse {
+            apply_edge_glow_sample(img, px, py, d2, color);
+        }
+    }
+}
+
+fn draw_point_anchor_in_rust(
+    img: &mut RgbaImage,
+    ax: f32,
+    ay: f32,
+    ox: i32,
+    oy: i32,
+    color: CaptureAnnotationColor,
+) {
+    if !ax.is_finite() || !ay.is_finite() {
+        return;
+    }
+    let lx = ax - ox as f32;
+    let ly = ay - oy as f32;
+    let r = 6i32;
+    let x0 = (lx.floor() as i32 - r).max(0);
+    let y0 = (ly.floor() as i32 - r).max(0);
+    let x1 = (lx.ceil() as i32 + r).min(img.width() as i32 - 1);
+    let y1 = (ly.ceil() as i32 + r).min(img.height() as i32 - 1);
+    for py in y0..=y1 {
+        for px in x0..=x1 {
+            let dx = px as f32 - lx;
+            let dy = py as f32 - ly;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= (r * r) as f32 {
+                apply_edge_glow_sample(img, px, py, d2, color);
+            }
+        }
+    }
+}
+
+fn draw_checkmark_badge_in_rust(img: &mut RgbaImage, cx: i32, cy: i32, accent: Rgba<u8>) {
+    let white = Rgba([255, 255, 255, 255]);
+    put_thick_pixel(img, cx, cy, 5, accent);
+    draw_line_thick(img, cx - 3, cy, cx - 1, cy + 2, 0, white);
+    draw_line_thick(img, cx - 1, cy + 2, cx + 3, cy - 2, 0, white);
+}
+
+/// Draws a conforming `CapturedGeometry` highlight directly onto `img` (shifted by `(-ox, -oy)`),
+/// strictly honoring the geometry's true shape without drawing fallback axis-aligned 2D boxes for
+/// `RotatedRect`, `Polyline`, `EdgeChain3D`, or `MultiNode`.
+///
+/// Returns a suggested `(badge_x, badge_y)` anchor in image pixel coordinates.
+pub fn draw_geometry_annotation(
+    img: &mut RgbaImage,
+    geometry: &CapturedGeometry,
+    ox: i32,
+    oy: i32,
+    color: CaptureAnnotationColor,
+) -> Option<(i32, i32)> {
+    let accent = color.rgba();
+    match geometry {
+        CapturedGeometry::Rect { rect } => {
+            if rect.w <= 0 || rect.h <= 0 {
+                return None;
+            }
+            draw_rect_in_rust(img, *rect, ox, oy, 2, accent);
+            let x1 = (rect.x - ox) + rect.w.max(2);
+            let y0 = rect.y - oy;
+            Some((x1 + 10, y0 - 8))
+        }
+        CapturedGeometry::RotatedRect {
+            cx,
+            cy,
+            w,
+            h,
+            angle_deg,
+        } => {
+            if !cx.is_finite()
+                || !cy.is_finite()
+                || !w.is_finite()
+                || !h.is_finite()
+                || !angle_deg.is_finite()
+                || *w <= 0.0
+                || *h <= 0.0
+            {
+                return None;
+            }
+            let rad = angle_deg.to_radians();
+            let cos_a = rad.cos();
+            let sin_a = rad.sin();
+            let hw = w.max(2.0) * 0.5;
+            let hh = h.max(2.0) * 0.5;
+            let local = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
+            let corners: [(i32, i32); 4] = local.map(|(lx, ly)| {
+                let sx = cx + lx * cos_a - ly * sin_a;
+                let sy = cy + lx * sin_a + ly * cos_a;
+                ((sx - ox as f32).round() as i32, (sy - oy as f32).round() as i32)
+            });
+            for i in 0..4 {
+                let (x0, y0) = corners[i];
+                let (x1, y1) = corners[(i + 1) % 4];
+                draw_line_thick(img, x0, y0, x1, y1, 2, accent);
+            }
+            let badge_corner = corners
+                .iter()
+                .copied()
+                .max_by_key(|&(x, y)| x - y)
+                .unwrap_or(corners[1]);
+            Some((badge_corner.0 + 10, badge_corner.1 - 8))
+        }
+        CapturedGeometry::Polyline { points, closed } => {
+            let valid: Vec<(f32, f32)> = points
+                .iter()
+                .copied()
+                .filter(|(x, y)| x.is_finite() && y.is_finite())
+                .collect();
+            if valid.is_empty() {
+                return None;
+            }
+            if valid.len() == 1 {
+                let (ax, ay) = valid[0];
+                draw_point_anchor_in_rust(img, ax, ay, ox, oy, color);
+                return Some((
+                    (ax - ox as f32).round() as i32 + 14,
+                    (ay - oy as f32).round() as i32 - 14,
+                ));
+            }
+            let img_pts: Vec<(i32, i32)> = valid
+                .iter()
+                .map(|&(sx, sy)| ((sx - ox as f32).round() as i32, (sy - oy as f32).round() as i32))
+                .collect();
+            for pair in img_pts.windows(2) {
+                draw_line_thick(img, pair[0].0, pair[0].1, pair[1].0, pair[1].1, 2, accent);
+            }
+            if *closed && img_pts.len() >= 3 {
+                let first = img_pts[0];
+                let last = *img_pts.last().unwrap_or(&first);
+                draw_line_thick(img, last.0, last.1, first.0, first.1, 2, accent);
+            }
+            Some((img_pts[0].0 + 14, img_pts[0].1 - 14))
+        }
+        CapturedGeometry::EdgeChain3D { chains, anchor } => {
+            let has_drawable_chain = chains
+                .iter()
+                .any(|c| c.iter().filter(|(x, y)| x.is_finite() && y.is_finite()).count() >= 2);
+            if has_drawable_chain {
+                draw_glow_chains_in_rust(img, chains, ox, oy, color);
+            } else if anchor.0.is_finite() && anchor.1.is_finite() {
+                draw_point_anchor_in_rust(img, anchor.0, anchor.1, ox, oy, color);
+            } else {
+                return None;
+            }
+            let (ax, ay) = if anchor.0.is_finite() && anchor.1.is_finite() {
+                *anchor
+            } else {
+                chains
+                    .iter()
+                    .find_map(|c| c.first().copied().filter(|(x, y)| x.is_finite() && y.is_finite()))
+                    .unwrap_or((ox as f32 + 24.0, oy as f32 + 24.0))
+            };
+            Some((
+                (ax - ox as f32).round() as i32 + 16,
+                (ay - oy as f32).round() as i32 - 14,
+            ))
+        }
+        CapturedGeometry::MultiNode { nodes } => {
+            let mut first_valid: Option<ScreenRect> = None;
+            for &nr in nodes {
+                if nr.w <= 2 || nr.h <= 2 {
+                    continue;
+                }
+                if first_valid.is_none() {
+                    first_valid = Some(nr);
+                }
+                draw_rect_in_rust(img, nr, ox, oy, 2, accent);
+                if nr.w >= 16 && nr.h >= 16 {
+                    let cx = (nr.x - ox) + nr.w - 8;
+                    let cy = (nr.y - oy) + 8;
+                    draw_checkmark_badge_in_rust(img, cx, cy, accent);
+                }
+            }
+            first_valid.map(|r| ((r.x - ox) + r.w.max(2) + 10, (r.y - oy) - 8))
+        }
+    }
+}
+
+/// Renders a numbered annotation image in pure Rust using `CapturedGeometry` (preserving `raw.image`
+/// untouched). Used as both a standalone headless renderer and overlay-compose fallback.
+pub fn annotate_geometry_rgba_in_rust(
+    raw: &RawScreenCapture,
+    geometry: &CapturedGeometry,
+    number: usize,
+    color: CaptureAnnotationColor,
+) -> RgbaImage {
+    let mut img = raw.image.clone();
+    let accent = color.rgba();
+    let anchor = draw_geometry_annotation(&mut img, geometry, raw.origin_x, raw.origin_y, color);
+    let max_x = (img.width() as i32 - 16).max(16);
+    let max_y = (img.height() as i32 - 16).max(16);
+    let (bx, by) = anchor.unwrap_or((24, 24));
+    let badge_x = bx.clamp(16, max_x);
+    let badge_y = by.clamp(16, max_y);
+    draw_badge_in_rust(&mut img, badge_x, badge_y, number, accent);
+    img
+}
+
 pub fn annotate_rgba_in_rust_with_color(
     raw: &RawScreenCapture,
     rect: Option<ScreenRect>,
@@ -916,6 +1524,108 @@ pub fn save_blue_dual_captures(
     )
 }
 
+/// Saves BOTH a geometry-conforming annotated PNG (`CapturedGeometry`) and the 1:1 unoccluded
+/// clean reference PNG, delegating first to the overlay HTML5 canvas (`pen:compose` with
+/// `geometry`) and falling back to `annotate_geometry_rgba_in_rust` on timeout.
+pub fn save_dual_captures_with_geometry(
+    app: &AppHandle,
+    raw: &RawScreenCapture,
+    geometry: &CapturedGeometry,
+    number: usize,
+    color: CaptureAnnotationColor,
+    cfg: &AppConfig,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let captures_dir = AppConfig::captures_dir();
+    if fs::create_dir_all(&captures_dir).is_err() {
+        return (None, None);
+    }
+    let ts = now_unix_millis();
+    let annot_path = captures_dir.join(format!("pick-{ts}-{number}.png"));
+    let clean_path = captures_dir.join(format!("pick-{ts}-{number}-clean.png"));
+
+    let mut png_buf = Vec::new();
+    let encoded_ok = raw
+        .image
+        .write_to(&mut Cursor::new(&mut png_buf), ImageFormat::Png)
+        .is_ok();
+
+    let mut compose_rx: Option<(String, mpsc::Receiver<String>)> = None;
+    if encoded_ok {
+        if let (Some(ov), Some(shared)) = (
+            app.get_webview_window("overlay"),
+            app.try_state::<AppShared>(),
+        ) {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&png_buf);
+            let req_id = format!("cmp-{ts}-{number}");
+            let (tx, rx) = mpsc::channel::<String>();
+            if let Ok(mut map) = shared.compose_waiters.lock() {
+                map.insert(req_id.clone(), tx);
+            }
+            let _ = ov.emit(
+                "pen:compose",
+                serde_json::json!({
+                    "id": req_id,
+                    "pngBase64": b64,
+                    "originX": raw.origin_x,
+                    "originY": raw.origin_y,
+                    "geometry": geometry,
+                    "color": color.as_str(),
+                    "n": number,
+                }),
+            );
+            compose_rx = Some((req_id, rx));
+        }
+    }
+
+    let clean_written = (encoded_ok && fs::write(&clean_path, &png_buf).is_ok())
+        || raw.image.save_with_format(&clean_path, ImageFormat::Png).is_ok();
+    let saved_clean = if clean_written {
+        register_saved_capture(&clean_path, cfg);
+        Some(clean_path)
+    } else {
+        None
+    };
+
+    let mut composed_bytes: Option<Vec<u8>> = None;
+    if let Some((req_id, rx)) = compose_rx {
+        if let Ok(data_url) = rx.recv_timeout(Duration::from_millis(400)) {
+            if let Some(stripped) = data_url.strip_prefix("data:image/png;base64,") {
+                if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(stripped) {
+                    if !decoded.is_empty() {
+                        composed_bytes = Some(decoded);
+                    }
+                }
+            }
+        } else if let Some(shared) = app.try_state::<AppShared>() {
+            if let Ok(mut map) = shared.compose_waiters.lock() {
+                map.remove(&req_id);
+            }
+        }
+    }
+
+    let saved_annot = if let Some(bytes) = composed_bytes {
+        if fs::write(&annot_path, bytes).is_ok() {
+            register_saved_capture(&annot_path, cfg);
+            Some(annot_path)
+        } else {
+            None
+        }
+    } else {
+        let fallback_img = annotate_geometry_rgba_in_rust(raw, geometry, number, color);
+        if fallback_img
+            .save_with_format(&annot_path, ImageFormat::Png)
+            .is_ok()
+        {
+            register_saved_capture(&annot_path, cfg);
+            Some(annot_path)
+        } else {
+            None
+        }
+    };
+
+    (saved_annot, saved_clean)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1005,5 +1715,249 @@ mod tests {
         assert_eq!(*blue_img.get_pixel(50, 35), CaptureAnnotationColor::Blue.rgba());
         // Original clean image buffer remains 100% unmutated / unoccluded
         assert_eq!(*raw.image.get_pixel(50, 25), Rgba([24, 24, 27, 255]));
+    }
+
+    #[test]
+    fn capture_index_save_is_atomic_and_concurrent_updates_preserve_all_entries() {
+        let dir = std::env::temp_dir().join(format!("atp-cap-idx-{}-{}", std::process::id(), now_unix_millis()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let handles: Vec<_> = (0..8usize)
+            .map(|t| {
+                let d = dir.clone();
+                std::thread::spawn(move || {
+                    for i in 0..4usize {
+                        let ev = update_capture_index_locked(&d, |idx| {
+                            idx.record_new_capture(format!("cap-t{t}-{i}.png"), 1_000_000, 100, 60)
+                        });
+                        assert!(ev.is_empty());
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(CaptureIndex::load(&dir).items.len(), 32);
+        let has_tmp = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!has_tmp, "temp capture index files leaked");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn print_window_affinity_restore_respects_user_hide_state_changes() {
+        assert_eq!(plan_print_window_affinity_restore(true, true, WDA_EXCLUDEFROMCAPTURE), AffinityRestorePlan::ApplyWindowState(true));
+        assert_eq!(plan_print_window_affinity_restore(true, false, WDA_EXCLUDEFROMCAPTURE), AffinityRestorePlan::ApplyWindowState(false));
+        assert_eq!(plan_print_window_affinity_restore(false, false, WDA_EXCLUDEFROMCAPTURE), AffinityRestorePlan::RestoreRaw(WDA_EXCLUDEFROMCAPTURE));
+        assert_eq!(plan_print_window_affinity_restore(false, true, WDA_EXCLUDEFROMCAPTURE), AffinityRestorePlan::RestoreRaw(WDA_EXCLUDEFROMCAPTURE));
+    }
+
+    #[test]
+    fn strict_print_window_allowlist_blocks_cad_dcc_office_wps_and_unknown_external_apps() {
+        let own_pid = 4242u32;
+        let external_pid = 9001u32;
+
+        // Null HWND and zero PID must never invoke PrintWindow
+        assert!(is_print_window_unsafe_hwnd(HWND::default()));
+        assert!(capture_hwnd_via_print_window(HWND::default()).is_err());
+        assert!(is_print_window_unsafe_process(0, own_pid, "notepad.exe"));
+
+        // All CAD / DCC / Office / WPS processes MUST be blocked from PrintWindow -> BitBlt only
+        let blocked_exes = [
+            "sldworks.exe",
+            "SLDWORKS.EXE",
+            "acad.exe",
+            "acadlt.exe",
+            "ugraf.exe",
+            "cnext.exe",
+            "catstart.exe",
+            "photoshop.exe",
+            "blender.exe",
+            "wps.exe",
+            "wpp.exe",
+            "et.exe",
+            "wpsoffice.exe",
+            "winword.exe",
+            "excel.exe",
+            "powerpnt.exe",
+            "visio.exe",
+            "acrobat.exe",
+            // Default-deny: general external apps also default to read-only BitBlt
+            "msedge.exe",
+            "chrome.exe",
+            "code.exe",
+            "explorer.exe",
+            "unknown_cad.exe",
+            "",
+        ];
+        for exe in blocked_exes {
+            assert!(
+                !is_print_window_safe_exe(exe),
+                "exe `{exe}` must NOT be in PrintWindow safe allowlist"
+            );
+            assert!(
+                is_print_window_unsafe_process(external_pid, own_pid, exe),
+                "hotpath PrintWindow must be blocked for external exe `{exe}`"
+            );
+        }
+
+        // Own ATP process remains permitted for WDA_EXCLUDEFROMCAPTURE self-pick via RAII guard
+        assert!(!is_print_window_unsafe_process(
+            own_pid,
+            own_pid,
+            "anything-to-prompt.exe"
+        ));
+    }
+
+    #[test]
+    fn draw_geometry_annotation_rotated_rect_draws_rotated_edges_and_no_aabb_corners() {
+        let bg = Rgba([20, 20, 24, 255]);
+        let mut img = RgbaImage::from_pixel(220, 220, bg);
+        // 45-degree rotated rectangle centered at (110, 110), w=80, h=40
+        // Rotated corners approx: (96, 68), (152, 124), (124, 152), (68, 96)
+        // AABB is approx [68..152, 68..152]; its 4 corners (68,68), (152,68), (152,152), (68,152) must stay bg!
+        let geom = CapturedGeometry::RotatedRect {
+            cx: 110.0,
+            cy: 110.0,
+            w: 80.0,
+            h: 40.0,
+            angle_deg: 45.0,
+        };
+        let anchor = draw_geometry_annotation(&mut img, &geom, 0, 0, CaptureAnnotationColor::Blue);
+        assert!(anchor.is_some());
+
+        let blue = CaptureAnnotationColor::Blue.rgba();
+        // Midpoint of top-right rotated edge: between (96, 68) and (152, 124) -> (124, 96)
+        assert_eq!(*img.get_pixel(124, 96), blue);
+        // Midpoint of bottom-left rotated edge: between (124, 152) and (68, 96) -> (96, 124)
+        assert_eq!(*img.get_pixel(96, 124), blue);
+        // Center remains untouched background (hollow outline)
+        assert_eq!(*img.get_pixel(110, 110), bg);
+        // All 4 axis-aligned bounding-box corners MUST remain background (no AABB drawn)
+        for (x, y) in [(68, 68), (152, 68), (152, 152), (68, 152)] {
+            assert_eq!(
+                *img.get_pixel(x, y),
+                bg,
+                "axis-aligned bbox corner ({x},{y}) must not be drawn for RotatedRect"
+            );
+        }
+    }
+
+    #[test]
+    fn draw_geometry_annotation_polyline_draws_segments_and_closing_edge_without_aabb() {
+        let bg = Rgba([18, 20, 26, 255]);
+        let mut open_img = RgbaImage::from_pixel(220, 180, bg);
+        let open_poly = CapturedGeometry::Polyline {
+            points: vec![(30.0, 30.0), (110.0, 30.0), (170.0, 130.0)],
+            closed: false,
+        };
+        assert!(draw_geometry_annotation(&mut open_img, &open_poly, 0, 0, CaptureAnnotationColor::Blue).is_some());
+
+        let blue = CaptureAnnotationColor::Blue.rgba();
+        // Segment 1 midpoint (70, 30) and segment 2 midpoint (140, 80) are drawn
+        assert_eq!(*open_img.get_pixel(70, 30), blue);
+        assert_eq!(*open_img.get_pixel(140, 80), blue);
+        // Unused AABB corners (30, 130) and (170, 30) remain background
+        assert_eq!(*open_img.get_pixel(30, 130), bg);
+        assert_eq!(*open_img.get_pixel(170, 30), bg);
+        // Closing chord midpoint (100, 80) is NOT drawn when closed=false
+        assert_eq!(*open_img.get_pixel(100, 80), bg);
+
+        let mut closed_img = RgbaImage::from_pixel(220, 180, bg);
+        let closed_poly = CapturedGeometry::Polyline {
+            points: vec![(30.0, 30.0), (110.0, 30.0), (170.0, 130.0)],
+            closed: true,
+        };
+        assert!(draw_geometry_annotation(&mut closed_img, &closed_poly, 0, 0, CaptureAnnotationColor::Blue).is_some());
+        // Closing edge from (170, 130) back to (30, 30) passes through (100, 80)
+        assert_eq!(*closed_img.get_pixel(100, 80), blue);
+        // AABB corners still untouched
+        assert_eq!(*closed_img.get_pixel(30, 130), bg);
+        assert_eq!(*closed_img.get_pixel(170, 30), bg);
+    }
+
+    #[test]
+    fn draw_geometry_annotation_edge_chain_3d_draws_glow_curve_with_zero_2d_bbox() {
+        let bg = Rgba([16, 18, 22, 255]);
+        let mut img = RgbaImage::from_pixel(220, 180, bg);
+        let geom = CapturedGeometry::EdgeChain3D {
+            chains: vec![vec![(30.0, 30.0), (90.0, 50.0), (160.0, 130.0)]],
+            anchor: (90.0, 50.0),
+        };
+        let badge_pos = draw_geometry_annotation(&mut img, &geom, 0, 0, CaptureAnnotationColor::Blue);
+        assert!(badge_pos.is_some());
+
+        // Midpoint along first segment (60, 40) and second segment (125, 90) glow bright blue-cyan
+        for (px, py) in [(60, 40), (125, 90)] {
+            let p = *img.get_pixel(px, py);
+            assert_ne!(p, bg, "3D edge pixel ({px},{py}) should be lit");
+            assert!(
+                p[2] > 200,
+                "3D edge core pixel ({px},{py}) should carry strong electric-blue channel, got {p:?}"
+            );
+        }
+        // Soft Gaussian halo 3px perpendicular to the curve is tinted blue yet dimmer than core
+        let halo = *img.get_pixel(60, 43);
+        assert_ne!(halo, bg, "Gaussian halo near 3D edge should be visible");
+        assert!(halo[2] > halo[0], "halo should be electric-blue biased, got {halo:?}");
+
+        // AABB of chain is [30..160, 30..130]; unused AABB corners (30, 130) & (160, 30) MUST stay untouched!
+        assert_eq!(*img.get_pixel(30, 130), bg, "EdgeChain3D must NOT draw a 2D bounding box");
+        assert_eq!(*img.get_pixel(160, 30), bg, "EdgeChain3D must NOT draw a 2D bounding box");
+    }
+
+    #[test]
+    fn draw_geometry_annotation_edge_chain_3d_empty_chains_draws_tiny_anchor_not_32x32_box() {
+        let bg = Rgba([16, 18, 22, 255]);
+        let mut img = RgbaImage::from_pixel(160, 160, bg);
+        let geom = CapturedGeometry::EdgeChain3D {
+            chains: vec![],
+            anchor: (80.0, 80.0),
+        };
+        let badge_pos = draw_geometry_annotation(&mut img, &geom, 0, 0, CaptureAnnotationColor::Blue);
+        assert!(badge_pos.is_some());
+
+        // Anchor center glows
+        let center = *img.get_pixel(80, 80);
+        assert_ne!(center, bg);
+        assert!(center[2] > 200);
+        // Perimeter of the old 32x32 reticle box (80 +/- 16 = 64..96) MUST be completely untouched!
+        for (px, py) in [(64, 64), (96, 64), (96, 96), (64, 96), (80, 64), (80, 96)] {
+            assert_eq!(
+                *img.get_pixel(px, py),
+                bg,
+                "empty EdgeChain3D anchor must not draw 32x32 box at ({px},{py})"
+            );
+        }
+    }
+
+    #[test]
+    fn draw_geometry_annotation_multi_node_draws_each_node_individually_without_union_box() {
+        let bg = Rgba([22, 24, 28, 255]);
+        let raw = RawScreenCapture {
+            image: RgbaImage::from_pixel(260, 200, bg),
+            origin_x: 10,
+            origin_y: 10,
+        };
+        let geom = CapturedGeometry::MultiNode {
+            nodes: vec![
+                ScreenRect { x: 30, y: 30, w: 50, h: 40 },
+                ScreenRect { x: 160, y: 120, w: 60, h: 40 },
+            ],
+        };
+        let out = annotate_geometry_rgba_in_rust(&raw, &geom, 2, CaptureAnnotationColor::Blue);
+        let blue = CaptureAnnotationColor::Blue.rgba();
+
+        // Node 1 top edge (image coords x=20..70, y=20) and Node 2 top edge (image coords x=150..210, y=110)
+        assert_eq!(*out.get_pixel(40, 20), blue);
+        assert_eq!(*out.get_pixel(180, 110), blue);
+        // Union bbox unused corners (image coords (20, 150) and (210, 20)) MUST stay untouched bg!
+        assert_eq!(*out.get_pixel(20, 150), bg);
+        assert_eq!(*out.get_pixel(210, 20), bg);
+        // Source clean capture remains completely unmutated
+        assert_eq!(*raw.image.get_pixel(40, 20), bg);
     }
 }

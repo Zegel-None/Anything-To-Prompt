@@ -8,8 +8,8 @@ use uiautomation::patterns::{
 use uiautomation::UIElement;
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, ScreenToClient, HDC,
+    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -19,6 +19,47 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 
 const CF_UNICODETEXT: u32 = 13;
+
+/// Sanitizes a DPI scale factor to a safe finite multiplier (minimum `0.5`, defaulting to `1.0`).
+#[inline]
+pub fn sanitize_dpi_scale(dpi_scale: f64) -> f64 {
+    if dpi_scale.is_finite() && dpi_scale > 0.0 {
+        dpi_scale.max(0.5)
+    } else {
+        1.0
+    }
+}
+
+/// Converts a physical pixel length or monitor-relative offset into logical DIPs.
+#[inline]
+pub fn px_to_dip(px: i32, dpi_scale: f64) -> i32 {
+    let scale = sanitize_dpi_scale(dpi_scale);
+    ((px as f64) / scale).round() as i32
+}
+
+/// Converts a logical DIP length or monitor-relative offset into physical pixels.
+#[inline]
+pub fn dip_to_px(dip: i32, dpi_scale: f64) -> i32 {
+    let scale = sanitize_dpi_scale(dpi_scale);
+    ((dip as f64) * scale).round() as i32
+}
+
+/// Fast Per-Monitor effective DPI scale query at physical screen point `(x, y)`
+/// without enumerating all display monitors.
+pub fn dpi_scale_for_point(x: i32, y: i32) -> f64 {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut dpi_x: u32 = 0;
+        let mut dpi_y: u32 = 0;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_x >= 48
+        {
+            sanitize_dpi_scale((dpi_x as f64) / 96.0)
+        } else {
+            1.0
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct MonitorSpace {
@@ -33,11 +74,50 @@ pub struct MonitorSpace {
 
 impl MonitorSpace {
     pub fn logical_size(&self) -> (i32, i32) {
-        let s = self.dpi_scale.max(0.5);
         (
-            ((self.width_px as f64) / s).round() as i32,
-            ((self.height_px as f64) / s).round() as i32,
+            px_to_dip(self.width_px, self.dpi_scale),
+            px_to_dip(self.height_px, self.dpi_scale),
         )
+    }
+
+    /// Converts a physical virtual-screen point `(x, y)` into Per-Monitor logical DIP coordinates
+    /// relative to this monitor's physical origin `(origin_x, origin_y)`.
+    #[inline]
+    pub fn point_to_dip(&self, x: i32, y: i32) -> (i32, i32) {
+        (
+            px_to_dip(x.saturating_sub(self.origin_x), self.dpi_scale),
+            px_to_dip(y.saturating_sub(self.origin_y), self.dpi_scale),
+        )
+    }
+
+    /// Converts Per-Monitor logical DIP coordinates `(dip_x, dip_y)` back into physical
+    /// virtual-screen coordinates anchored at `(origin_x, origin_y)`.
+    #[inline]
+    pub fn dip_to_point(&self, dip_x: i32, dip_y: i32) -> (i32, i32) {
+        (
+            self.origin_x.saturating_add(dip_to_px(dip_x, self.dpi_scale)),
+            self.origin_y.saturating_add(dip_to_px(dip_y, self.dpi_scale)),
+        )
+    }
+
+    /// Returns whether physical screen point `(x, y)` lies inside this monitor's bounds.
+    #[inline]
+    pub fn contains_point(&self, x: i32, y: i32) -> bool {
+        x >= self.origin_x
+            && x < self.origin_x.saturating_add(self.width_px.max(1))
+            && y >= self.origin_y
+            && y < self.origin_y.saturating_add(self.height_px.max(1))
+    }
+
+    /// Physical screen rectangle of this monitor.
+    #[inline]
+    pub fn screen_rect(&self) -> ScreenRect {
+        ScreenRect {
+            x: self.origin_x,
+            y: self.origin_y,
+            w: self.width_px.max(1),
+            h: self.height_px.max(1),
+        }
     }
 
     /// Queries the exact monitor geometry, deterministic 0-based index (primary = 0),
@@ -152,13 +232,11 @@ impl MultiCoord {
     /// Deterministically projects a physical screen coordinate `(x, y)` into all 4 coordinate
     /// systems used across mainstream Computer Use harnesses:
     /// - `px`: raw physical screen pixels (Win32 `SendInput` / DXGI / Windows-MCP)
-    /// - `dip`: DPI-normalized logical pixels (PyAutoGUI / DPI-unaware tools)
+    /// - `dip`: Per-Monitor logical DIP coordinates relative to `mon`'s origin `((x - mon.origin_x) / mon.dpi_scale)`
     /// - `norm1000`: 0..=1000 monitor-normalized integers (Gemini / Antigravity / canvas scaling)
     /// - `win_rel`: offset & ratio relative to target window top-left (survives window moves)
     pub fn compute(x: i32, y: i32, mon: &MonitorSpace, win_rect: ScreenRect) -> Self {
-        let scale = mon.dpi_scale.max(0.5);
-        let dip_x = ((x as f64) / scale).round() as i32;
-        let dip_y = ((y as f64) / scale).round() as i32;
+        let (dip_x, dip_y) = mon.point_to_dip(x, y);
 
         let nx = (((x - mon.origin_x) as f64) * 1000.0 / (mon.width_px.max(1) as f64))
             .round()
@@ -514,7 +592,11 @@ fn is_anonymous_selector_wrapper(seg: &SelectorSegment) -> bool {
     let has_name = !seg.name.trim().is_empty();
     let has_stable_id =
         !seg.automation_id.trim().is_empty() && !is_likely_dynamic_id(&seg.automation_id);
-    matches!(role, "Group" | "Pane" | "Custom" | "") && !has_name && !has_stable_id
+    let has_stable_class = select_stable_class_token(&seg.class_name).is_some();
+    matches!(role, "Group" | "Pane" | "Custom" | "")
+        && !has_name
+        && !has_stable_id
+        && !has_stable_class
 }
 
 /// Extracts a stable native/framework control class token (e.g. `KToolButton`, `KMenuButton`,
@@ -585,8 +667,9 @@ fn format_selector_segment(seg: &SelectorSegment) -> String {
     format!("role:{role}")
 }
 
-/// Parses ATP's canonical `inner -> outer` ancestor strings (`Button(name="...", id="...")`)
-/// into `top -> down` `SelectorSegment`s for `build_chained_selector`.
+/// Parses ATP's canonical `inner -> outer` ancestor strings (`Button(name="...", id="...")`
+/// or `Button(name="...", id="...", class="...")`) into `top -> down` `SelectorSegment`s
+/// for `build_chained_selector`.
 pub fn parse_ancestor_entries_top_down(ancestors_inner_to_outer: &[String]) -> Vec<SelectorSegment> {
     let mut out = Vec::with_capacity(ancestors_inner_to_outer.len());
     for entry in ancestors_inner_to_outer.iter().rev() {
@@ -594,17 +677,28 @@ pub fn parse_ancestor_entries_top_down(ancestors_inner_to_outer: &[String]) -> V
             continue;
         };
         let role = role_raw.trim().to_string();
-        let (name, automation_id) = rest
+        let (name, automation_id, class_name) = rest
             .strip_prefix("name=\"")
             .and_then(|inner| inner.strip_suffix("\")"))
-            .and_then(|inner| inner.rsplit_once("\", id=\""))
-            .map(|(n, id)| (n.to_string(), id.to_string()))
-            .unwrap_or_else(|| (String::new(), String::new()));
+            .map(|inner| {
+                let (before_class, cls) = match inner.rsplit_once("\", class=\"") {
+                    Some((head, c)) if head.contains("\", id=\"") && !c.contains("\", id=\"") => {
+                        (head, c.to_string())
+                    }
+                    _ => (inner, String::new()),
+                };
+                let (n, id) = before_class
+                    .rsplit_once("\", id=\"")
+                    .map(|(n, id)| (n.to_string(), id.to_string()))
+                    .unwrap_or_else(|| (String::new(), String::new()));
+                (n, id, cls)
+            })
+            .unwrap_or_else(|| (String::new(), String::new(), String::new()));
         out.push(SelectorSegment {
             role,
             name,
             automation_id,
-            class_name: String::new(),
+            class_name,
             index_in_siblings: None,
         });
     }
@@ -757,6 +851,132 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
     false
+}
+
+/// Client-area relative coordinates in both physical pixels (`px`) and logical DIPs (`dip`),
+/// matching `cua-driver` Windows `delivery_mode: "background"` targeting semantics.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ClientRelativeCoords {
+    pub rect_px: ScreenRect,
+    pub rect_dip: ScreenRect,
+    pub point_px: (i32, i32),
+    pub point_dip: (i32, i32),
+    pub dpi_scale: f64,
+}
+
+/// Converts a physical screen point `(x, y)` into client-area relative physical pixels
+/// given the window client area's physical screen origin `(origin_x, origin_y)`.
+#[inline]
+pub fn screen_to_client_point(pt: (i32, i32), client_origin: (i32, i32)) -> (i32, i32) {
+    (
+        pt.0.saturating_sub(client_origin.0),
+        pt.1.saturating_sub(client_origin.1),
+    )
+}
+
+/// Converts a physical screen rectangle into client-area relative physical pixels
+/// given the window client area's physical screen origin `(origin_x, origin_y)`.
+#[inline]
+pub fn screen_to_client_rect(rect: ScreenRect, client_origin: (i32, i32)) -> ScreenRect {
+    ScreenRect {
+        x: rect.x.saturating_sub(client_origin.0),
+        y: rect.y.saturating_sub(client_origin.1),
+        w: rect.w.max(0),
+        h: rect.h.max(0),
+    }
+}
+
+/// Converts a client-relative physical point `(x, y)` into logical DIPs using `px_to_dip`.
+#[inline]
+pub fn client_point_px_to_dip(pt_px: (i32, i32), dpi_scale: f64) -> (i32, i32) {
+    let scale = sanitize_dpi_scale(dpi_scale);
+    (px_to_dip(pt_px.0, scale), px_to_dip(pt_px.1, scale))
+}
+
+/// Converts a client-relative physical rectangle into logical DIPs using `px_to_dip`.
+#[inline]
+pub fn client_rect_px_to_dip(rect_px: ScreenRect, dpi_scale: f64) -> ScreenRect {
+    let scale = sanitize_dpi_scale(dpi_scale);
+    ScreenRect {
+        x: px_to_dip(rect_px.x, scale),
+        y: px_to_dip(rect_px.y, scale),
+        w: px_to_dip(rect_px.w.max(0), scale),
+        h: px_to_dip(rect_px.h.max(0), scale),
+    }
+}
+
+/// Pure-logic computation of window client-area relative coordinates (both physical `px` and
+/// logical `dip`) from a known client origin in virtual-screen coordinates.
+///
+/// Works deterministically across multi-monitor layouts including negative virtual-screen origins.
+/// When `target_pt` is `None`, defaults to the physical center of `target_rect`.
+pub fn client_relative_coords(
+    target_rect: ScreenRect,
+    target_pt: Option<(i32, i32)>,
+    client_origin: (i32, i32),
+    dpi_scale: f64,
+) -> ClientRelativeCoords {
+    let scale = sanitize_dpi_scale(dpi_scale);
+    let rect_px = screen_to_client_rect(target_rect, client_origin);
+    let pt_screen = target_pt.unwrap_or_else(|| {
+        (
+            target_rect.x.saturating_add(target_rect.w.max(0) / 2),
+            target_rect.y.saturating_add(target_rect.h.max(0) / 2),
+        )
+    });
+    let point_px = screen_to_client_point(pt_screen, client_origin);
+    let rect_dip = client_rect_px_to_dip(rect_px, scale);
+    let point_dip = client_point_px_to_dip(point_px, scale);
+    ClientRelativeCoords {
+        rect_px,
+        rect_dip,
+        point_px,
+        point_dip,
+        dpi_scale: scale,
+    }
+}
+
+/// Queries the screen-space physical origin `(left, top)` of `hwnd`'s client area via lock-free
+/// Win32 `ClientToScreen` (0ms, zero synchronous cross-process message).
+pub fn query_window_client_origin(hwnd: HWND) -> Option<(i32, i32)> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut origin = POINT { x: 0, y: 0 };
+    if unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
+        Some((origin.x, origin.y))
+    } else {
+        None
+    }
+}
+
+/// Converts a physical screen point `(x, y)` into client-area physical pixels via Win32 `ScreenToClient`.
+pub fn screen_to_client_point_hwnd(hwnd: HWND, pt: (i32, i32)) -> Option<(i32, i32)> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut p = POINT { x: pt.0, y: pt.1 };
+    if unsafe { ScreenToClient(hwnd, &mut p) }.as_bool() {
+        Some((p.x, p.y))
+    } else {
+        None
+    }
+}
+
+/// Converts a physical screen rectangle into client-area physical pixels via Win32 `ScreenToClient`.
+/// Transforms both opposite corners so mirrored RTL windows still produce non-negative width/height.
+pub fn screen_to_client_rect_hwnd(hwnd: HWND, rect: ScreenRect) -> Option<ScreenRect> {
+    let w = rect.w.max(0);
+    let h = rect.h.max(0);
+    let (x1, y1) = screen_to_client_point_hwnd(hwnd, (rect.x, rect.y))?;
+    let (x2, y2) =
+        screen_to_client_point_hwnd(hwnd, (rect.x.saturating_add(w), rect.y.saturating_add(h)))?;
+    Some(ScreenRect {
+        x: x1.min(x2),
+        y: y1.min(y2),
+        w: x2.saturating_sub(x1).abs(),
+        h: y2.saturating_sub(y1).abs(),
+    })
 }
 
 #[cfg(test)]
@@ -1059,5 +1279,276 @@ mod tests {
             build_chained_selector("ATP", &[], &tw_btn),
             "role:Window && name:\"ATP\" >> role:Button && nth:1"
         );
+    }
+
+    #[test]
+    fn parse_ancestor_entries_preserves_class_name_and_anchors_stable_ancestors() {
+        let parsed = parse_ancestor_entries_top_down(&[
+            "Group(name=\"\", id=\"\", class=\"flex items-center px-2\")".to_string(),
+            "Group(name=\"\", id=\"\", class=\"KRibbonBar\")".to_string(),
+            "ToolBar(name=\"Main \"Tools\"\", id=\"550e8400-e29b-41d4-a716-4466554…\", class=\"ToolbarWindow32\")".to_string(),
+            "Button(name=\"a\", class=\"b\", id=\"btn1\")".to_string(),
+            "Menu(name=\"File\", id=\"m_file\")".to_string(),
+        ]);
+        assert_eq!(parsed.len(), 5);
+        assert_eq!(parsed[0].role, "Menu");
+        assert_eq!(parsed[0].class_name, "");
+        assert_eq!(parsed[1].role, "Button");
+        assert_eq!(parsed[1].name, "a\", class=\"b");
+        assert_eq!(parsed[1].automation_id, "btn1");
+        assert_eq!(parsed[1].class_name, "");
+        assert_eq!(parsed[2].role, "ToolBar");
+        assert_eq!(parsed[2].name, "Main \"Tools\"");
+        assert_eq!(parsed[2].class_name, "ToolbarWindow32");
+        assert_eq!(parsed[3].role, "Group");
+        assert_eq!(parsed[3].class_name, "KRibbonBar");
+        assert_eq!(parsed[4].role, "Group");
+        assert_eq!(parsed[4].class_name, "flex items-center px-2");
+
+        let target = SelectorSegment {
+            role: "Button".into(),
+            name: "导出".into(),
+            automation_id: String::new(),
+            class_name: "KToolButton".into(),
+            index_in_siblings: Some(0),
+        };
+        let sel = build_chained_selector("WPS Office", &parsed[2..], &target);
+        assert_eq!(
+            sel,
+            "role:Window && name:\"WPS Office\" >> role:ToolBar && name:\"Main \\\"Tools\\\"\" >> role:Group && class:\"KRibbonBar\" >> role:Button && name:\"导出\""
+        );
+    }
+
+    #[test]
+    fn px_to_dip_and_dip_to_px_convert_accurately_across_dpi_scales() {
+        // 100%, 125%, 150%, 200% exact conversions
+        assert_eq!(px_to_dip(8, 1.0), 8);
+        assert_eq!(dip_to_px(8, 1.0), 8);
+
+        assert_eq!(px_to_dip(10, 1.25), 8);
+        assert_eq!(dip_to_px(8, 1.25), 10);
+
+        assert_eq!(px_to_dip(12, 1.5), 8);
+        assert_eq!(dip_to_px(8, 1.5), 12);
+
+        assert_eq!(px_to_dip(16, 2.0), 8);
+        assert_eq!(dip_to_px(8, 2.0), 16);
+
+        // Negative offsets preserve sign accurately
+        assert_eq!(px_to_dip(-300, 1.5), -200);
+        assert_eq!(dip_to_px(-200, 1.5), -300);
+
+        // Defensive scale sanitization: non-positive / NaN / Inf -> 1.0; sub-0.5 -> 0.5
+        assert_eq!(sanitize_dpi_scale(0.0), 1.0);
+        assert_eq!(sanitize_dpi_scale(-1.5), 1.0);
+        assert_eq!(sanitize_dpi_scale(f64::NAN), 1.0);
+        assert_eq!(sanitize_dpi_scale(f64::INFINITY), 1.0);
+        assert_eq!(sanitize_dpi_scale(0.25), 0.5);
+        assert_eq!(dip_to_px(8, 0.0), 8);
+        assert_eq!(px_to_dip(16, f64::NAN), 16);
+    }
+
+    #[test]
+    fn secondary_monitors_with_negative_and_mixed_dpi_compute_per_monitor_dip_accurately() {
+        // Left secondary 150% monitor with negative X & Y origin
+        let left_150 = MonitorSpace {
+            index: 1,
+            is_primary: false,
+            origin_x: -2560,
+            origin_y: -180,
+            width_px: 2560,
+            height_px: 1440,
+            dpi_scale: 1.5,
+        };
+        let left_win = ScreenRect {
+            x: -2560,
+            y: -180,
+            w: 2560,
+            h: 1440,
+        };
+        // Monitor origin maps to logical (0, 0) rather than (-2560/1.5, -180/1.5)
+        let origin_pt = MultiCoord::compute(-2560, -180, &left_150, left_win);
+        assert_eq!(origin_pt.dip, (0, 0));
+        assert_eq!(origin_pt.norm1000, (0, 0));
+
+        // Exact center (-1280, 540) -> physical offset (1280, 720) -> logical (853, 480)
+        let center_150 = MultiCoord::compute(-1280, 540, &left_150, left_win);
+        assert_eq!(center_150.px, (-1280, 540));
+        assert_eq!(center_150.dip, (853, 480));
+        assert_eq!(center_150.norm1000, (500, 500));
+        assert_eq!(left_150.dip_to_point(853, 480), (-1280, 540));
+
+        // Left secondary 4K 200% monitor at (-3840, -240)
+        let left_200 = MonitorSpace {
+            index: 2,
+            is_primary: false,
+            origin_x: -3840,
+            origin_y: -240,
+            width_px: 3840,
+            height_px: 2160,
+            dpi_scale: 2.0,
+        };
+        let bbox = BboxCoords::compute(
+            ScreenRect {
+                x: -3640, // +200px from origin -> 100dip
+                y: -40,   // +200px from origin -> 100dip
+                w: 400,   // 200dip
+                h: 240,   // 120dip
+            },
+            &left_200,
+            left_200.screen_rect(),
+        );
+        assert_eq!(bbox.dip, [100, 100, 300, 220]);
+        assert_eq!(bbox.center.dip, (200, 160));
+        assert_eq!(left_200.dip_to_point(200, 160), (-3440, 80));
+
+        // Right secondary 100% monitor at (+2560, 0)
+        let right_100 = MonitorSpace {
+            index: 3,
+            is_primary: false,
+            origin_x: 2560,
+            origin_y: 0,
+            width_px: 1920,
+            height_px: 1080,
+            dpi_scale: 1.0,
+        };
+        let right_pt = MultiCoord::compute(3520, 540, &right_100, right_100.screen_rect());
+        assert_eq!(right_pt.dip, (960, 540));
+        assert!(right_100.contains_point(2560, 0));
+        assert!(right_100.contains_point(4479, 1079));
+        assert!(!right_100.contains_point(4480, 540));
+        assert!(!right_100.contains_point(2559, 540));
+    }
+
+    #[test]
+    fn screen_to_client_and_relative_coords_handle_primary_and_negative_multi_monitor() {
+        // 1. Primary 125% monitor: client area starts at (108, 112) (8px border + 32px titlebar)
+        let primary_btn = ScreenRect {
+            x: 208,
+            y: 212,
+            w: 150,
+            h: 50,
+        };
+        let primary = client_relative_coords(primary_btn, Some((283, 237)), (108, 112), 1.25);
+        assert_eq!(
+            primary.rect_px,
+            ScreenRect {
+                x: 100,
+                y: 100,
+                w: 150,
+                h: 50
+            }
+        );
+        assert_eq!(
+            primary.rect_dip,
+            ScreenRect {
+                x: 80,
+                y: 80,
+                w: 120,
+                h: 40
+            }
+        );
+        assert_eq!(primary.point_px, (175, 125));
+        assert_eq!(primary.point_dip, (140, 100));
+        assert!((primary.dpi_scale - 1.25).abs() < f64::EPSILON);
+
+        // 2. Left/top negative-origin secondary monitor at 150% DPI:
+        //    Window client origin = (-2452, -48); target button at (-2302, 102, 180x48).
+        let neg_btn = ScreenRect {
+            x: -2302,
+            y: 102,
+            w: 180,
+            h: 48,
+        };
+        assert_eq!(
+            screen_to_client_rect(neg_btn, (-2452, -48)),
+            ScreenRect {
+                x: 150,
+                y: 150,
+                w: 180,
+                h: 48
+            }
+        );
+        // When target_pt is None, defaults to physical center (-2212, 126) -> client (240, 174).
+        let neg = client_relative_coords(neg_btn, None, (-2452, -48), 1.5);
+        assert_eq!(
+            neg.rect_px,
+            ScreenRect {
+                x: 150,
+                y: 150,
+                w: 180,
+                h: 48
+            }
+        );
+        assert_eq!(
+            neg.rect_dip,
+            ScreenRect {
+                x: 100,
+                y: 100,
+                w: 120,
+                h: 32
+            }
+        );
+        assert_eq!(neg.point_px, (240, 174));
+        assert_eq!(neg.point_dip, (160, 116));
+
+        // 3. Non-client titlebar element above client y=0 on a 200% negative-X monitor preserves negative Y
+        let title_btn = ScreenRect {
+            x: -766,
+            y: 2,
+            w: 46,
+            h: 30,
+        };
+        let non_client = client_relative_coords(title_btn, Some((-743, 17)), (-1912, 32), 2.0);
+        assert_eq!(
+            non_client.rect_px,
+            ScreenRect {
+                x: 1146,
+                y: -30,
+                w: 46,
+                h: 30
+            }
+        );
+        assert_eq!(
+            non_client.rect_dip,
+            ScreenRect {
+                x: 573,
+                y: -15,
+                w: 23,
+                h: 15
+            }
+        );
+        assert_eq!(non_client.point_px, (1169, -15));
+        assert_eq!(non_client.point_dip, (585, -8));
+
+        // 4. Defensive scale sanitization & negative size clamping
+        let malformed = client_relative_coords(
+            ScreenRect {
+                x: 10,
+                y: 20,
+                w: -50,
+                h: -10,
+            },
+            None,
+            (10, 20),
+            f64::NAN,
+        );
+        assert_eq!(
+            malformed.rect_px,
+            ScreenRect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0
+            }
+        );
+        assert_eq!(malformed.dpi_scale, 1.0);
+        assert_eq!(malformed.point_dip, (0, 0));
+
+        // 5. Null HWND Win32 client helpers cleanly return None without panicking
+        let null_hwnd = HWND(std::ptr::null_mut());
+        assert_eq!(query_window_client_origin(null_hwnd), None);
+        assert_eq!(screen_to_client_point_hwnd(null_hwnd, (100, 200)), None);
+        assert_eq!(screen_to_client_rect_hwnd(null_hwnd, primary_btn), None);
     }
 }

@@ -5,13 +5,13 @@
 </p>
 
 > **Pick anything on your Windows desktop, straight into your AI prompt.**  
-> A Windows 11 full-stage transparent floating workbench with unified local-only Harness controls (DeepSeek Harness / Antigravity / Codex / Claude Code), 5 adaptive skins (including live desktop-refracting Liquid Glass), pure-`Ctrl` Blue/Red dual-pen desktop picking, and on-demand instant drive search.
+> A Windows 11 full-stage transparent floating workbench with unified local-only Harness controls (DeepSeek Harness / Antigravity / Codex / Claude Code), 5 adaptive skins (including live desktop-refracting Liquid Glass), pure-`Ctrl` Blue/Red dual-pen UIA6 desktop picking, and a low-memory resident architecture.
 
 Built with **Tauri v2 + Rust + React 19** (Win32 / UI Automation / NTFS USN MFT / Medium-Integrity Broker). Press `Ctrl` anywhere on Windows to summon the bar, pick UI controls / text / 3D CAD features / dual screenshots / local files into two-tier capsules, and send directly to your active local AI Harness.
 
 ---
 
-## Key Features (v0.12.9)
+## Key Features (v0.12.10)
 
 ### 1. Unified Local-Only Multi-Harness Workbench & 6-Column Sync Matrix
 All legacy remote/sandbox connection paths have been removed so every Harness talks cleanly to your **local machine only**. The switcher panel (**7 horizontal columns / 2-level vertical dock**) unifies **Harness, Workspace, Session, Model, Effort, Permission**, plus **Theme**:
@@ -29,10 +29,10 @@ All legacy remote/sandbox connection paths have been removed so every Harness ta
 
 ### 2. Five Adaptive Skins, Live Liquid Glass Refraction & Non-Intrusive Docking
 - **5 Skins (Light & Dark polarities)**: `Daylight`, `Liquid Glass`, `Linear`, `Terminal`, and `Neumorphism`.
-- **Live Desktop-Refracting Liquid Glass**: Captures the live desktop behind the panel (`BitBlt` + `DwmFlush`) and renders screen-aligned slices through SVG `feDisplacementMap` at `60fps` (with throttled live updates while dragging).
-- **Full-Stage Transparent Window & Minimalist Dock Handle**:
+- **Live Desktop-Refracting Liquid Glass (Plan A)**: Uses `DXGI Desktop Duplication` + `ZeroWdaMagnifier` (keeps the bar visible to OBS/remote desktop without self-capture ghosting when `hideFromScreenCapture=false`) / `GDI ROI` fallback, streaming local ROI frames over `atpbackdrop://` into a shared Canvas + SVG `feDisplacementMap` at 45–60 FPS with near-zero idle CPU (falling back to snapshots in preview/cold-start).
+- **Full-Stage Transparent Window, `2px` Low-Presence Edge Line & Minimalist Handle**:
   - Supports free floating and **Top / Bottom / Left / Right edge docking** with real per-edge taskbar geometry avoidance, **Horizontal ↔ Vertical** layout switching, and 4-edge resize.
-  - **Compact 3-section pill handle stays hidden at rest**, revealing softly only when the cursor enters the narrow top proximity band or while expanded.
+  - **Edge-docked collapsed state renders as an ultra-subtle `2px` hairline** (preserving a generous transparent hit area with gentle hover / unread glow), keeping desktop presence near-invisible; the expanded 3-section pill handle stays hidden at rest and reveals softly only when the cursor enters the narrow top proximity band.
   - **60Hz Hit-Rect Click-Through + `NativeModalGuard`**: Idle areas pass mouse events straight through; opening native `#32770` folder/file dialogs drops topmost state cleanly so system buttons are never covered.
 
 ---
@@ -43,23 +43,25 @@ All legacy remote/sandbox connection paths have been removed so every Harness ta
   - **Double-tap & hold `Ctrl` (first tap `< 300ms`)**: Enter global Selection Mode (single hold, `Ctrl+C/V/A/Z/X`, and `Ctrl+Click` pass through untouched);
   - **Single-tap `Ctrl` or click outside**: Hide immediately.
 - **Self-Pick Guard**: With `allowSelfPick = false` by default, picks ignore ATP's own full-stage window and resolve directly to underlying applications.
-- **Left Click / Blue Auto-Box ↔ Freehand Lasso / Diagonal Text Sweep**: Pick UIA controls, URLs, or SolidWorks 3D features; drag diagonally for a blue box or curve mid-drag (`160ms`) into a freehand lasso; drag across text for exact `TextPattern::RangeFromPoint` character selection.
+- **Left Click / Blue Auto-Box ↔ Freehand Lasso / Diagonal Text Sweep**: Powered by a native **UIA6 2-Phase 1-RPC grounding kernel** (`150ms` hover / `1200ms` tap timeouts, anti-pollution HitMap, 1s background dwell) to pick UIA controls, URLs, WPS/Office selections, or SolidWorks 3D features; drag diagonally for a blue box or curve mid-drag (`160ms`) into a freehand lasso; drag across text for exact `TextPattern::RangeFromPoint` character selection.
 - **Right Drag Red Doodle (Dual Capture)**: Suppresses context menus and saves synchronized annotated + clean PNG screenshots.
 - **10-Category Two-Tier Capsules**: Compact **`Category #N`** pills (`红线 #1`, `选字 #2`, `控件 #3`, `三维模型 #4`, etc.) expand on hover into full detail cards with **4-coordinate grounding** (`px` / `dip` / `norm1000` / `win_ratio`).
-- **CAD & Office Adapters**: Built-in SolidWorks 3D feature tree & ray-picking ([`scripts/install-solidworks-mcp.ps1`](./scripts/install-solidworks-mcp.ps1)) plus MS Office 2016–2026 / WPS text & cell selection ([`scripts/install-office-mcp.ps1`](./scripts/install-office-mcp.ps1)).
+- **CAD & Office Adapters**: Built-in SolidWorks 3D feature tree & ray-picking ([`scripts/install-solidworks-mcp.ps1`](./scripts/install-solidworks-mcp.ps1)) plus MS Office 2016–2026 / WPS hover, text & cell selection ([`scripts/install-office-mcp.ps1`](./scripts/install-office-mcp.ps1)).
 
 ---
 
-### 4. Lower Memory Footprint & On-Demand Full-Drive Search
-- **Lazy Search Indexing**: Zero full-disk scan on startup — activates **Everything IPC → Tier-1 high-frequency folders → NTFS USN MFT** only upon the first search query (`nucleo-matcher` + Chinese Pinyin matching).
-- **Shared WebView2 Profile**: `bar` and `overlay` share a single `strip-{tier}` WebView2 data directory to curb background memory usage.
+### 4. Listary-Style Paginated Full-Disk Quick Search & Low-Memory Resident Architecture
+- **Listary-Style Full-Disk Quick Search**: Press **`Ctrl+K`** or click the bar's search button to open the instant search panel backed by an on-demand **Everything IPC → Tier-1 high-frequency folders → NTFS USN MFT** engine (zero startup disk scan, `nucleo-matcher` + Chinese Pinyin matching) with **true backend pagination**.
+  - **Paging & Filtering**: Switch category tabs (All / Apps / Folders / Files) and page through large result sets smoothly via **mouse wheel** or **`PgDn` / `PgUp`**;
+  - **Shortcuts**: Press **`Enter`** to cite as a prompt capsule, **`Ctrl+Enter`** to open at medium integrity, or **`Alt+Enter`** to reveal in Windows Explorer (full space-containing path support).
+- **Direct-Launch Self-Cleanup & Shared WebView2 Profile**: Launching `anything-to-prompt.exe` directly cleanly terminates stale instances, brokers, orphan MCP sidecars, and orphan WebView2 data-dir locks; `bar` and `overlay` share a single `strip-{tier}` WebView2 profile to minimize idle memory.
 
 ---
 
 ## Quick Start
 
 ### Option A: Prebuilt Binary (Recommended)
-Download **`anything-to-prompt.exe`** for the latest version (e.g. `v0.12.9`) from [GitHub Releases](https://github.com/Zegel-None/Anything-To-Prompt/releases):
+Download **`anything-to-prompt.exe`** for the latest version (e.g. `v0.12.10`) from [GitHub Releases](https://github.com/Zegel-None/Anything-To-Prompt/releases):
 - Portable single executable — automatically deploys into `%LOCALAPPDATA%\AnythingToPrompt\bin\anything-to-prompt.exe` and registers companion plugins for installed Harnesses (or run [`scripts/install-plugins.ps1`](./scripts/install-plugins.ps1)).
 - Double-tap `Ctrl` after the startup cursor breath pulse to open the bar.
 
@@ -67,9 +69,13 @@ Download **`anything-to-prompt.exe`** for the latest version (e.g. `v0.12.9`) fr
 Requirements: Windows 11 (WebView2), Node.js ≥ 20, Rust / Cargo (`x86_64-pc-windows-msvc`).
 
 ```powershell
-npm ci
+# 1. Install UI dependencies (no root package-lock.json; cross-platform script installs apps/desktop/ui deps)
+npm run postinstall
+# 2. Build single-file UI bundle (apps/desktop/src/bar-ui.html; works on cmd.exe & PowerShell)
 npm run build
+# 3. Run mandatory completion gate (living docs + dead links + dual tsconfig + FE/BE unit tests)
 npm run gate
+# 4. Build Windows Release binary
 cargo build --manifest-path .\apps\desktop\src-tauri\Cargo.toml --release
 ```
 
@@ -99,8 +105,9 @@ Output binary: `apps/desktop/src-tauri/target/release/anything-to-prompt.exe`.
 
 - [CODEBASE_INDEX.md](./docs/CODEBASE_INDEX.md) — 30-second task lookup, directory map, data flows, and IPC contract
 - [HARNESS_SYNC_MATRIX.md](./docs/HARNESS_SYNC_MATRIX.md) — Authoritative 4-Harness × 6-column sync matrix & UI consistency rules
-- [ADR.md](./docs/ADR.md) — Architectural Decision Records (`ADR-001` – `ADR-011`)
+- [ADR.md](./docs/ADR.md) — Architectural Decision Records (`ADR-001` – `ADR-015`)
 - [FIX_HISTORY.md](./docs/FIX_HISTORY.md) — Release fix logs, modified symbols, and rollback commands
+- [ROADMAP_NEXT.md](./docs/ROADMAP_NEXT.md) — Next-stage roadmap, coverage plan, and owner decision register
 - [CODEX_INTEGRATION_BOUNDARY.md](./docs/CODEX_INTEGRATION_BOUNDARY.md) — Codex integration capabilities & boundaries
 - [AGENTS.md](./AGENTS.md) — Engineering workflow, completion gate, and release guidelines
 

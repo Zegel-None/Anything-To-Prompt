@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   Anything-to-Prompt — Official Office / WPS Live-Edit MCP Ecosystem Installer (All MIT).
   Installs mature open-source MCP servers so AI agents can edit ALREADY-OPEN documents in place
@@ -40,6 +40,24 @@ $ErrorActionPreference = 'Stop'
 
 function Test-CommandExists([string]$Name) {
   return $null -ne (Get-Command $Name -ErrorAction SilentlyContinue)
+}
+
+function Resolve-DshHome {
+  if (-not [string]::IsNullOrWhiteSpace($env:DSH_HOME)) {
+    return $env:DSH_HOME.Trim()
+  }
+  return (Join-Path $env:USERPROFILE '.dsh')
+}
+
+function Write-Utf8NoBom([string]$Path, [string]$Content) {
+  [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
+}
+
+function Invoke-CheckedCommand([string]$FilePath, [string[]]$ArgumentList, [string]$Context) {
+  & $FilePath @ArgumentList
+  if ($LASTEXITCODE -ne 0) {
+    throw "$Context failed (exit=$LASTEXITCODE): $FilePath $($ArgumentList -join ' ')"
+  }
 }
 
 function Detect-InstalledSuites {
@@ -99,19 +117,17 @@ if ($wantWps) {
   $wpsRepoDir = Join-Path $InstallDir 'wps-skills'
   if (Test-Path (Join-Path $wpsRepoDir '.git')) {
     Write-Host "Updating existing wps-skills repo at $wpsRepoDir..."
-    git -C $wpsRepoDir pull --ff-only
+    Invoke-CheckedCommand 'git' @('-C', $wpsRepoDir, 'pull', '--ff-only') 'git pull wps-skills'
   } else {
     Write-Host "Cloning https://github.com/lc2panda/wps-skills.git -> $wpsRepoDir..."
-    git clone --depth 1 https://github.com/lc2panda/wps-skills.git $wpsRepoDir
+    Invoke-CheckedCommand 'git' @('clone', '--depth', '1', 'https://github.com/lc2panda/wps-skills.git', $wpsRepoDir) 'git clone wps-skills'
   }
 
   $mcpDir = Join-Path $wpsRepoDir 'wps-office-mcp'
   Push-Location $mcpDir
   try {
-    npm install
-    if ($LASTEXITCODE -ne 0) { throw "npm install failed in $mcpDir" }
-    npm run build
-    if ($LASTEXITCODE -ne 0) { throw "npm run build failed in $mcpDir" }
+    Invoke-CheckedCommand 'npm' @('install') "npm install in $mcpDir"
+    Invoke-CheckedCommand 'npm' @('run', 'build') "npm run build in $mcpDir"
   } finally {
     Pop-Location
   }
@@ -129,9 +145,9 @@ if ($wantWps) {
     Repo       = 'lc2panda/wps-skills (MIT)'
   })
 
-  # Sync bundled WPS Skills into ~/.dsh/skills when present
+  # Sync bundled WPS Skills into $DSH_HOME/skills (default ~/.dsh/skills) when present
   if (-not $SkipSkills) {
-    $dshSkillsDir = Join-Path $env:USERPROFILE '.dsh\skills'
+    $dshSkillsDir = Join-Path (Resolve-DshHome) 'skills'
     $srcSkillsDir = Join-Path $wpsRepoDir 'skills'
     if ((Test-Path $dshSkillsDir) -and (Test-Path $srcSkillsDir)) {
       foreach ($sk in @('wps-office', 'wps-word', 'wps-excel', 'wps-ppt')) {
@@ -159,10 +175,9 @@ if ($wantMso) {
   $excelDir = Join-Path $InstallDir 'excel-mcp-server'
   New-Item -ItemType Directory -Force -Path $excelDir | Out-Null
   if (-not (Test-Path (Join-Path $excelDir 'package.json'))) {
-    '{"name":"atp-excel-mcp","private":true}' | Set-Content -Encoding UTF8 (Join-Path $excelDir 'package.json')
+    Write-Utf8NoBom (Join-Path $excelDir 'package.json') '{"name":"atp-excel-mcp","private":true}'
   }
-  npm --prefix $excelDir install --no-audit --no-fund @negokaz/excel-mcp-server
-  if ($LASTEXITCODE -ne 0) { throw "Failed to install @negokaz/excel-mcp-server" }
+  Invoke-CheckedCommand 'npm' @('--prefix', $excelDir, 'install', '--no-audit', '--no-fund', '@negokaz/excel-mcp-server') 'install @negokaz/excel-mcp-server'
   $excelBin = Join-Path $excelDir 'node_modules\.bin\excel-mcp-server.cmd'
   $installedServers.Add([pscustomobject]@{
     Id         = 'mcp-excel-live'
@@ -177,8 +192,8 @@ if ($wantMso) {
   # 2b. Word: ykarapazar/word-mcp-live (280 stars, MIT, Python pywin32)
   $wordDir = Join-Path $InstallDir 'word-mcp-live'
   if (Test-CommandExists 'uv') {
-    uv venv (Join-Path $wordDir '.venv') --allow-existing
-    uv pip install --python (Join-Path $wordDir '.venv\Scripts\python.exe') word-mcp-live
+    Invoke-CheckedCommand 'uv' @('venv', (Join-Path $wordDir '.venv'), '--allow-existing') 'uv venv word-mcp-live'
+    Invoke-CheckedCommand 'uv' @('pip', 'install', '--python', (Join-Path $wordDir '.venv\Scripts\python.exe'), 'word-mcp-live') 'uv pip install word-mcp-live'
     $wordExe = Join-Path $wordDir '.venv\Scripts\word-mcp-live.exe'
     if (-not (Test-Path $wordExe)) {
       $wordExe = Join-Path $wordDir '.venv\Scripts\python.exe'
@@ -203,12 +218,12 @@ if ($wantMso) {
   if ((Test-CommandExists 'git') -and (Test-CommandExists 'uv')) {
     $pptRepoDir = Join-Path $InstallDir 'ppt-mcp'
     if (Test-Path (Join-Path $pptRepoDir '.git')) {
-      git -C $pptRepoDir pull --ff-only
+      Invoke-CheckedCommand 'git' @('-C', $pptRepoDir, 'pull', '--ff-only') 'git pull ppt-mcp'
     } else {
-      git clone --depth 1 https://github.com/ykuwai/ppt-mcp.git $pptRepoDir
+      Invoke-CheckedCommand 'git' @('clone', '--depth', '1', 'https://github.com/ykuwai/ppt-mcp.git', $pptRepoDir) 'git clone ppt-mcp'
     }
-    uv venv (Join-Path $pptRepoDir '.venv') --allow-existing
-    uv pip install --python (Join-Path $pptRepoDir '.venv\Scripts\python.exe') -e $pptRepoDir
+    Invoke-CheckedCommand 'uv' @('venv', (Join-Path $pptRepoDir '.venv'), '--allow-existing') 'uv venv ppt-mcp'
+    Invoke-CheckedCommand 'uv' @('pip', 'install', '--python', (Join-Path $pptRepoDir '.venv\Scripts\python.exe'), '-e', $pptRepoDir) 'uv pip install ppt-mcp'
     $pptPy = Join-Path $pptRepoDir '.venv\Scripts\python.exe'
     $installedServers.Add([pscustomobject]@{
       Id         = 'mcp-ppt-live'
@@ -228,7 +243,7 @@ if ($wantMso) {
 # 3. Optional: Register into DSH (~/.dsh/profiles/web/cordis.patch.yml)
 # ==============================================================================
 if ($ConfigureDsh -and $installedServers.Count -gt 0) {
-  $patchPath = Join-Path $env:USERPROFILE '.dsh\profiles\web\cordis.patch.yml'
+  $patchPath = Join-Path (Resolve-DshHome) 'profiles\web\cordis.patch.yml'
   if (-not (Test-Path $patchPath)) {
     Write-Host "[WARN] DSH config not found at $patchPath; skipping auto-registration." -ForegroundColor Yellow
   } else {
@@ -271,7 +286,7 @@ $argsYaml        cwd: '$($srv.Cwd.Replace("'", "''"))'
     }
 
     if ($addedAny) {
-      [System.IO.File]::WriteAllText($patchPath, $yaml, [System.Text.UTF8Encoding]::new($false))
+      Write-Utf8NoBom $patchPath $yaml
       Write-Host "[OK] Updated $patchPath (restart DSH when convenient to load the new MCP tools)." -ForegroundColor Cyan
     }
   }

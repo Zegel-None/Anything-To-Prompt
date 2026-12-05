@@ -2,7 +2,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -150,129 +152,6 @@ pub struct CustomAcpHarness {
     pub default_cwd: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VisionHardwarePreset {
-    /// Tier 0: Lightweight office laptop (0 VRAM; Cloud VLM + optional CPU MobileSAM ONNX)
-    #[default]
-    LiteOffice,
-    /// Tier 1: Balanced all-rounder (6-8 GB VRAM; SAM 2.1 Tiny + Florence-2-base / Ollama 7B)
-    BalancedUniversal,
-    /// Tier 2: High-end gaming / AI workstation (>= 12 GB VRAM; SAM 2.1 Small + Florence-2-large / Qwen2.5-VL)
-    ProAiWorkstation,
-    /// Tier 3: Custom mix of segmentation engine x VLM backend
-    CustomHybrid,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SegmentationBackend {
-    #[default]
-    Disabled,
-    OnnxMobileSamCpu,
-    GpuSam2Tiny,
-    GpuSam2Small,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VlmBackend {
-    #[default]
-    Disabled,
-    CloudOpenAiCompat,
-    CloudGemini,
-    LocalOllama,
-    SidecarFlorence2,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct VisionConfig {
-    pub preset: VisionHardwarePreset,
-    pub segmentation_backend: SegmentationBackend,
-    pub vlm_backend: VlmBackend,
-    pub auto_photo_matting: bool,
-    pub rebrush_vlm_audit: bool,
-    pub rebrush_pass2_threshold: u8,
-    pub rebrush_pass3_threshold: u8,
-    pub idle_unload_seconds: u64,
-    pub cloud_provider_hint: String,
-    pub cloud_base_url: String,
-    pub cloud_model: String,
-    pub cloud_api_key: String,
-    pub ollama_base_url: String,
-    pub ollama_model: String,
-    pub sidecar_python_path: Option<String>,
-    pub sidecar_port: u16,
-}
-
-impl Default for VisionConfig {
-    fn default() -> Self {
-        Self {
-            preset: VisionHardwarePreset::LiteOffice,
-            segmentation_backend: SegmentationBackend::Disabled,
-            vlm_backend: VlmBackend::Disabled,
-            auto_photo_matting: true,
-            rebrush_vlm_audit: true,
-            rebrush_pass2_threshold: 2,
-            rebrush_pass3_threshold: 3,
-            idle_unload_seconds: 180,
-            cloud_provider_hint: "openai".to_string(),
-            cloud_base_url: "https://api.openai.com/v1".to_string(),
-            cloud_model: "gpt-4o-mini".to_string(),
-            cloud_api_key: String::new(),
-            ollama_base_url: "http://127.0.0.1:11434".to_string(),
-            ollama_model: "qwen2.5vl:7b".to_string(),
-            sidecar_python_path: None,
-            sidecar_port: 18765,
-        }
-    }
-}
-
-impl VisionConfig {
-    pub fn apply_preset(&mut self, preset: VisionHardwarePreset) {
-        self.preset = preset;
-        match preset {
-            VisionHardwarePreset::LiteOffice => {
-                self.segmentation_backend = SegmentationBackend::OnnxMobileSamCpu;
-                self.vlm_backend = if !self.cloud_api_key.trim().is_empty() {
-                    if self.cloud_provider_hint == "gemini" {
-                        VlmBackend::CloudGemini
-                    } else {
-                        VlmBackend::CloudOpenAiCompat
-                    }
-                } else {
-                    VlmBackend::Disabled
-                };
-            }
-            VisionHardwarePreset::BalancedUniversal => {
-                self.segmentation_backend = SegmentationBackend::GpuSam2Tiny;
-                self.vlm_backend = VlmBackend::SidecarFlorence2;
-            }
-            VisionHardwarePreset::ProAiWorkstation => {
-                self.segmentation_backend = SegmentationBackend::GpuSam2Small;
-                self.vlm_backend = VlmBackend::LocalOllama;
-            }
-            VisionHardwarePreset::CustomHybrid => {}
-        }
-    }
-
-    pub fn clamp(&mut self) {
-        self.rebrush_pass2_threshold = self.rebrush_pass2_threshold.clamp(2, 5);
-        self.rebrush_pass3_threshold = self
-            .rebrush_pass3_threshold
-            .max(self.rebrush_pass2_threshold + 1)
-            .clamp(3, 7);
-        self.idle_unload_seconds = self.idle_unload_seconds.clamp(30, 3600);
-        if self.sidecar_port < 1024 {
-            self.sidecar_port = 18765;
-        }
-        if self.ollama_base_url.trim().is_empty() {
-            self.ollama_base_url = "http://127.0.0.1:11434".to_string();
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
@@ -291,7 +170,7 @@ pub struct AppConfig {
     pub hide_from_screen_capture: bool,
     /// Play a gentle ~1.5s electric-blue cursor breathing pulse when the app starts ready.
     pub startup_breath_pulse: bool,
-    /// Show Windows notification-area tray icon (defaults to `false` in v0.3+: all settings live inside the bar plugin settings UI).
+    /// Show Windows notification-area tray icon (defaults to `true`; can be toggled at runtime via Settings).
     pub show_tray_icon: bool,
     /// Register lightweight sync/sidecar plugins for Antigravity, Claude Code, and Codex and stream live workspace conversations.
     pub sync_external_plugins: bool,
@@ -323,9 +202,6 @@ pub struct AppConfig {
     /// Defaults to `false` so picks always pass through the full-stage bar window to underlying apps.
     #[serde(default)]
     pub allow_self_pick: bool,
-    /// Multi-tier visual audit & natural-photo semantic matting engine settings.
-    #[serde(default)]
-    pub vision: VisionConfig,
     /// Native Window Orchestrator orientation (`horizontal` | `vertical`).
     #[serde(default)]
     pub orchestrator_orientation: LayoutOrientation,
@@ -389,7 +265,6 @@ impl Default for AppConfig {
             vertical_height: 540,
             hide_bar_during_pick: false,
             allow_self_pick: false,
-            vision: VisionConfig::default(),
             orchestrator_orientation: LayoutOrientation::Horizontal,
             orchestrator_dock_side: OrchestratorDockSide::Right,
             orchestrator_horizontal_rect: None,
@@ -417,18 +292,6 @@ impl AppConfig {
         dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("AnythingToPrompt")
-    }
-
-    pub fn vision_env_dir() -> PathBuf {
-        Self::local_data_dir().join("vision-env")
-    }
-
-    pub fn vision_models_dir() -> PathBuf {
-        Self::local_data_dir().join("models")
-    }
-
-    pub fn vision_sidecar_dir() -> PathBuf {
-        Self::local_data_dir().join("vision-sidecar")
     }
 
     pub fn logs_dir() -> PathBuf {
@@ -482,10 +345,45 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> Result<()> {
-        let dir = Self::config_dir();
-        fs::create_dir_all(&dir).context("failed to create config dir")?;
+        self.save_to_path(&Self::config_path())
+    }
+
+    /// Writes `AppConfig` atomically to `target_path` using a same-directory temp file
+    /// flushed with `sync_all()` and replaced via `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`.
+    pub(crate) fn save_to_path(&self, target_path: &Path) -> Result<()> {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        let dir = target_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(dir).context("failed to create config dir")?;
         let raw = serde_json::to_string_pretty(self).context("failed to serialize config")?;
-        fs::write(Self::config_path(), raw).context("failed to write config.json")?;
+
+        let file_name = target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.json");
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dir.join(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
+
+        let write_res = (|| -> Result<()> {
+            let mut file = fs::File::create(&tmp_path).context("failed to create temp config file")?;
+            file.write_all(raw.as_bytes())
+                .context("failed to write temp config file")?;
+            file.sync_all().context("failed to sync temp config file")?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+
+        let replace_res = atomic_replace_file(&tmp_path, target_path);
+        if let Err(e) = replace_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e).context("failed to atomically replace config.json");
+        }
         Ok(())
     }
 
@@ -501,6 +399,133 @@ impl AppConfig {
         if self.capture_orphan_ttl_minutes == 0 {
             self.capture_orphan_ttl_minutes = 60;
         }
-        self.vision.clamp();
+    }
+}
+
+fn atomic_replace_file(src: &Path, dst: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use crate::win32_util::to_wide;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let src_w = to_wide(&src.to_string_lossy());
+        let dst_w = to_wide(&dst.to_string_lossy());
+        unsafe {
+            MoveFileExW(
+                PCWSTR(src_w.as_ptr()),
+                PCWSTR(dst_w.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+            .context("MoveFileExW failed")?;
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst).context("rename failed")?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_matches_documented_invariants() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.preferred_port, 3080);
+        assert!(cfg.show_tray_icon, "show_tray_icon defaults to true");
+        assert!(!cfg.hide_from_screen_capture);
+        assert!(!cfg.allow_self_pick);
+        assert!(!cfg.hide_bar_during_pick);
+        assert_eq!(cfg.bar_width, 760);
+        assert_eq!(cfg.side_width, 420);
+        assert_eq!(cfg.vertical_height, 540);
+        assert_eq!(cfg.active_harness, "dsh");
+        assert!(!cfg.explicit_user_quit);
+    }
+
+    #[test]
+    fn deserialize_empty_and_legacy_json_applies_defaults_and_clamps() {
+        let from_empty: AppConfig = serde_json::from_str("{}").expect("empty object must parse");
+        assert!(from_empty.show_tray_icon);
+        assert_eq!(from_empty.side_width, 420);
+        assert_eq!(from_empty.vertical_height, 540);
+
+        let bom_raw = "\u{feff}{\"barWidth\":9999,\"sideWidth\":10,\"verticalHeight\":50,\"captureKeepMessages\":0,\"captureOrphanTtlMinutes\":0}";
+        let mut cfg: AppConfig =
+            serde_json::from_str(bom_raw.trim_start_matches('\u{feff}')).expect("legacy json must parse");
+        cfg.clamp();
+        assert_eq!(cfg.bar_width, 1200);
+        assert_eq!(cfg.side_width, 360);
+        assert_eq!(cfg.vertical_height, 320);
+        assert_eq!(cfg.capture_keep_messages, 20);
+        assert_eq!(cfg.capture_orphan_ttl_minutes, 60);
+    }
+
+    #[test]
+    fn save_to_path_atomically_replaces_existing_file_without_tmp_leftovers() {
+        let dir = std::env::temp_dir().join(format!("atp-config-atomic-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("config.json");
+
+        let first = AppConfig {
+            bar_width: 800,
+            ..AppConfig::default()
+        };
+        first.save_to_path(&target).expect("initial save must succeed");
+
+        let mut second = first.clone();
+        second.bar_width = 920;
+        second.show_tray_icon = false;
+        second.save_to_path(&target).expect("atomic overwrite must succeed");
+
+        let raw = fs::read_to_string(&target).expect("read config back");
+        let parsed: AppConfig = serde_json::from_str(&raw).expect("parse written config");
+        assert_eq!(parsed.bar_width, 920);
+        assert!(!parsed.show_tray_icon);
+
+        let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "temp config files leaked: {leftover_tmps:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deserialize_ignores_legacy_vision_field_for_backward_compatibility() {
+        let legacy_json = r#"{
+            "barWidth": 820,
+            "activeHarness": "codex",
+            "vision": {
+                "preset": "pro_ai_workstation",
+                "segmentationBackend": "gpu_sam2_small",
+                "vlmBackend": "local_ollama",
+                "autoPhotoMatting": true,
+                "rebrushVlmAudit": true,
+                "sidecarPort": 18765,
+                "ollamaBaseUrl": "http://127.0.0.1:11434"
+            },
+            "allowSelfPick": true
+        }"#;
+        let mut cfg: AppConfig = serde_json::from_str(legacy_json)
+            .expect("legacy config containing removed vision block must deserialize cleanly");
+        cfg.clamp();
+        assert_eq!(cfg.bar_width, 820);
+        assert_eq!(cfg.active_harness, "codex");
+        assert!(cfg.allow_self_pick);
+        assert!(cfg.show_tray_icon);
+        let serialized = serde_json::to_value(&cfg).expect("serialize cleaned config");
+        assert!(
+            serialized.get("vision").is_none(),
+            "re-serialized config must no longer emit removed vision field"
+        );
     }
 }

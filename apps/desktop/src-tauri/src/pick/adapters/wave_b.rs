@@ -19,15 +19,6 @@ use uiautomation::UIAutomation;
 // 9. System / Power Tools (TaskMgr, ProcExp, RegEdit, Everything, TotalCmd, DOpus, BeyondCompare, WinMerge, Docker Desktop, Steam VDF)
 // ============================================================================
 
-const PDF_EXES: &[&str] = &[
-    "acrobat.exe",
-    "acrord32.exe",
-    "sumatrapdf.exe",
-    "foxitpdfreader.exe",
-    "foxitreader.exe",
-    "pdfxedit.exe",
-];
-
 const CHAT_EXES: &[&str] = &[
     "weixin.exe",
     "wechat.exe",
@@ -45,21 +36,20 @@ const CHAT_EXES: &[&str] = &[
 
 pub fn run_all_wave_b(ctx: &AdapterContext) -> Vec<AdapterOutput> {
     let mut results = Vec::new();
-    let table: [(&str, fn(&AdapterContext) -> Option<AdapterOutput>); 9] = [
-        ("pdf", try_pdf_adapter),
-        ("chat", try_chat_adapter),
-        ("outlook", try_outlook_adapter),
-        ("notes", try_notes_adapter),
-        ("cad", try_cad_adapter),
-        ("engine", try_engine_adapter),
-        ("dev_design", try_dev_design_adapter),
-        ("media", try_media_adapter),
-        ("sys_tools", try_sys_tools_adapter),
+    // PDF (`pdf::try_pdf_adapter`) and AutoCAD (`autocad_com::try_autocad_adapter`) are registered
+    // at top level in `adapters/mod.rs` so both are intentionally omitted here to avoid running
+    // twice; `wave_b::try_pdf_adapter` and `wave_b::try_cad_adapter` remain available as
+    // forwarding shims.
+    let table: [fn(&AdapterContext) -> Option<AdapterOutput>; 7] = [
+        try_chat_adapter,
+        try_outlook_adapter,
+        try_notes_adapter,
+        try_engine_adapter,
+        try_dev_design_adapter,
+        try_media_adapter,
+        try_sys_tools_adapter,
     ];
-    for (plugin_id, func) in table {
-        if !crate::pick::adapter_plugins::is_builtin_adapter_enabled(plugin_id) {
-            continue;
-        }
+    for func in table {
         if let Some(out) = func(ctx) {
             results.push(out);
         }
@@ -67,79 +57,34 @@ pub fn run_all_wave_b(ctx: &AdapterContext) -> Vec<AdapterOutput> {
     results
 }
 
-fn try_pdf_adapter(ctx: &AdapterContext) -> Option<AdapterOutput> {
-    let exe = ctx.proc_meta.exe_name.as_str();
-    let title_lower = ctx.window_title.to_ascii_lowercase();
-    if !PDF_EXES.contains(&exe) && !title_lower.contains(".pdf") {
-        return None;
-    }
-
-    let mut out = AdapterOutput::new("pdf");
-    if let Some(cmd_pdf) = find_extension_in_cmdline(&ctx.proc_meta.cmdline, ".pdf") {
-        out.lines.push(format!("pdf_path: {cmd_pdf}"));
-        if Path::new(&cmd_pdf).exists() {
-            out.paths.push(cmd_pdf.clone());
-        }
-        out.badge = Path::new(&cmd_pdf)
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string());
-    } else {
-        out.lines
-            .push(format!("pdf_title: {}", ctx.window_title.trim()));
-    }
-
-    if let Some(page_hint) = find_pdf_page_via_uia(ctx.hwnd) {
-        out.lines.push(format!("pdf_page: {page_hint}"));
-    }
-    Some(out)
+/// Forwarding shim retained for compatibility; delegates directly to Wave M4 `adapters::pdf`.
+pub fn try_pdf_adapter(ctx: &AdapterContext) -> Option<AdapterOutput> {
+    crate::pick::adapters::pdf::try_pdf_adapter(ctx)
 }
 
-fn find_pdf_page_via_uia(hwnd: isize) -> Option<String> {
-    if hwnd == 0 {
-        return None;
-    }
-    let automation = UIAutomation::new().ok()?;
-    let root = automation
-        .element_from_handle(uiautomation::types::Handle::from(hwnd))
-        .ok()?;
-    let edit_cond = automation
-        .create_property_condition(
-            UIProperty::ControlType,
-            (ControlType::Edit as i32).into(),
-            None,
-        )
-        .ok()?;
-    let edits = root.find_all(TreeScope::Descendants, &edit_cond).ok()?;
-    for ed in edits.into_iter().take(16) {
-        let name = ed.get_name().unwrap_or_default().to_ascii_lowercase();
-        if name.contains("page") || name.contains("页") {
-            if let Ok(v) = ed.get_property_value(UIProperty::ValueValue) {
-                let s = crate::pick::clean_uia_variant_string(&v.to_string());
-                if !s.is_empty() && s.len() <= 24 {
-                    return Some(s);
-                }
-            }
-        }
-    }
-    None
+/// Forwarding shim retained for compatibility; delegates directly to Wave M5 `adapters::autocad_com`.
+pub fn try_cad_adapter(ctx: &AdapterContext) -> Option<AdapterOutput> {
+    crate::pick::adapters::autocad_com::try_autocad_adapter(ctx)
 }
 
 fn try_chat_adapter(ctx: &AdapterContext) -> Option<AdapterOutput> {
-    let exe = ctx.proc_meta.exe_name.as_str();
-    if !CHAT_EXES.contains(&exe) {
+    let exe_lower = ctx.proc_meta.exe_name.trim().to_ascii_lowercase();
+    if !CHAT_EXES.contains(&exe_lower.as_str()) {
         return None;
     }
     let mut out = AdapterOutput::new("chat");
     out.lines
         .push(format!("chat_window: {}", ctx.window_title.trim()));
 
-    if let Some((cx, cy)) = ctx.tap_point {
-        if let Some(siblings) = sample_surrounding_chat_messages(cx, cy, 5) {
-            if !siblings.is_empty() {
-                out.lines.push(format!(
-                    "chat_context_messages (±5):\n{}",
-                    siblings.join("\n")
-                ));
+    if !crate::pick::adapters::is_uia_forbidden_context(ctx) {
+        if let Some((cx, cy)) = ctx.tap_point {
+            if let Some(siblings) = sample_surrounding_chat_messages(cx, cy, 5) {
+                if !siblings.is_empty() {
+                    out.lines.push(format!(
+                        "chat_context_messages (±5):\n{}",
+                        siblings.join("\n")
+                    ));
+                }
             }
         }
     }
@@ -335,52 +280,62 @@ pub fn parse_obsidian_vault_json(raw_json: &str, vault_name: &str) -> Option<Pat
     None
 }
 
-fn try_cad_adapter(ctx: &AdapterContext) -> Option<AdapterOutput> {
-    let exe = ctx.proc_meta.exe_name.as_str();
-    if exe != "acad.exe" {
+fn extract_file_with_ext_from_title(title: &str, exts_lower: &[&str]) -> Option<String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
         return None;
     }
+    let matches_ext = |cand: &str| -> Option<String> {
+        let cleaned = cand
+            .trim()
+            .trim_matches(|c| matches!(c, '[' | ']' | '"' | '\'' | '(' | ')' | '*'))
+            .trim();
+        if cleaned.is_empty() {
+            return None;
+        }
+        let lower = cleaned.to_ascii_lowercase();
+        if exts_lower.iter().any(|ext| lower.ends_with(ext)) {
+            Some(cleaned.to_string())
+        } else {
+            None
+        }
+    };
 
-    let script = r#"
-try {
-  $ac = [Runtime.InteropServices.Marshal]::GetActiveObject('AutoCAD.Application')
-  $doc = $ac.ActiveDocument
-  if ($null -ne $doc) {
-    @{ path = [string]$doc.FullName; title = [string]$doc.Name } | ConvertTo-Json -Compress
-  }
-} catch {}
-"#;
-
-    let mut out = AdapterOutput::new("cad");
-    let resp = ctx.broker.call(BrokerRequest::RunPs51 {
-        script: script.to_string(),
-        timeout_ms: 1200,
-    });
-    if resp.ok && !resp.text.trim().is_empty() {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp.text) {
-            let p = v.get("path").and_then(|s| s.as_str()).unwrap_or("");
-            let t = v.get("title").and_then(|s| s.as_str()).unwrap_or("");
-            if !p.is_empty() {
-                out.lines.push(format!("cad_model_path: {p}"));
-                if Path::new(p).exists() {
-                    out.paths.push(p.to_string());
-                }
-            }
-            if !t.is_empty() {
-                out.badge = Some(t.to_string());
-                out.lines.push(format!("cad_document_title: {t}"));
+    // Bracketed path form, e.g. `Blender [D:\Scenes\robot.blend]`
+    if let (Some(open), Some(close)) = (trimmed.find('['), trimmed.rfind(']')) {
+        if close > open + 1 {
+            if let Some(found) = matches_ext(&trimmed[open + 1..close]) {
+                return Some(found);
             }
         }
     }
-    if out.lines.is_empty() {
-        out.lines
-            .push(format!("cad_window: {}", ctx.window_title.trim()));
+
+    // Segment form, e.g. `robot.blend - Blender 4.2` or `poster.psd @ 100% (RGB/8) - Adobe Photoshop`
+    for seg in trimmed.split(" - ") {
+        if let Some(found) = matches_ext(seg) {
+            return Some(found);
+        }
+        if let Some((before_at, _)) = seg.split_once(" @ ") {
+            if let Some(found) = matches_ext(before_at) {
+                return Some(found);
+            }
+        }
     }
-    Some(out)
+    None
+}
+
+fn find_any_extension_in_cmdline(cmdline: &str, exts_lower: &[&str]) -> Option<String> {
+    for &ext in exts_lower {
+        if let Some(found) = find_extension_in_cmdline(cmdline, ext) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 fn try_engine_adapter(ctx: &AdapterContext) -> Option<AdapterOutput> {
-    let exe = ctx.proc_meta.exe_name.as_str();
+    let exe_lower = ctx.proc_meta.exe_name.trim().to_ascii_lowercase();
+    let exe = exe_lower.as_str();
     if !matches!(
         exe,
         "unity.exe" | "unrealeditor.exe" | "ue4editor.exe" | "blender.exe"
@@ -404,8 +359,18 @@ fn try_engine_adapter(ctx: &AdapterContext) -> Option<AdapterOutput> {
             }
         }
     } else if exe == "blender.exe" {
-        if let Some(blend) = find_extension_in_cmdline(&ctx.proc_meta.cmdline, ".blend") {
+        // Strictly zero-UIA path extraction (cmdline first, then window title).
+        let blend_hint = find_extension_in_cmdline(&ctx.proc_meta.cmdline, ".blend")
+            .or_else(|| extract_file_with_ext_from_title(&ctx.window_title, &[".blend"]));
+        if let Some(blend) = blend_hint {
             out.lines.push(format!("blender_file: {blend}"));
+            if let Some(fname) = Path::new(&blend)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                out.badge = Some(fname);
+            }
             if Path::new(&blend).exists() {
                 out.paths.push(blend);
             }
@@ -417,7 +382,8 @@ fn try_engine_adapter(ctx: &AdapterContext) -> Option<AdapterOutput> {
 }
 
 fn try_dev_design_adapter(ctx: &AdapterContext) -> Option<AdapterOutput> {
-    let exe = ctx.proc_meta.exe_name.as_str();
+    let exe_lower = ctx.proc_meta.exe_name.trim().to_ascii_lowercase();
+    let exe = exe_lower.as_str();
     if !matches!(
         exe,
         "figma.exe"
@@ -431,12 +397,35 @@ fn try_dev_design_adapter(ctx: &AdapterContext) -> Option<AdapterOutput> {
         return None;
     }
     let mut out = AdapterOutput::new("devtools");
+    if exe == "photoshop.exe" {
+        const PS_EXTS: &[&str] = &[".psd", ".psb", ".tif", ".tiff", ".png", ".jpg", ".jpeg"];
+        let ps_file = find_any_extension_in_cmdline(&ctx.proc_meta.cmdline, PS_EXTS)
+            .or_else(|| extract_file_with_ext_from_title(&ctx.window_title, PS_EXTS));
+        if let Some(path_str) = ps_file {
+            out.lines.push(format!("photoshop_file: {path_str}"));
+            if let Some(fname) = Path::new(&path_str)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                out.badge = Some(fname);
+            }
+            if Path::new(&path_str).exists() {
+                out.paths.push(path_str);
+            }
+        }
+    }
     out.lines.push(format!(
         "dev_design_context: app={} title=\"{}\"",
         exe,
         ctx.window_title.trim()
     ));
-    out.badge = Some(ctx.window_title.trim().to_string());
+    if out.badge.is_none() {
+        let title = ctx.window_title.trim();
+        if !title.is_empty() {
+            out.badge = Some(title.to_string());
+        }
+    }
     Some(out)
 }
 
@@ -465,13 +454,16 @@ fn try_media_adapter(ctx: &AdapterContext) -> Option<AdapterOutput> {
 }
 
 fn try_sys_tools_adapter(ctx: &AdapterContext) -> Option<AdapterOutput> {
-    let exe = ctx.proc_meta.exe_name.as_str();
+    let exe_lower = ctx.proc_meta.exe_name.trim().to_ascii_lowercase();
+    let exe = exe_lower.as_str();
     match exe {
         "regedit.exe" => {
             let mut out = AdapterOutput::new("regedit");
-            if let Some(key_path) = find_regedit_address_via_uia(ctx.hwnd) {
-                out.lines.push(format!("registry_key_path: {key_path}"));
-                out.badge = Some(key_path);
+            if !crate::pick::adapters::is_uia_forbidden_context(ctx) {
+                if let Some(key_path) = find_regedit_address_via_uia(ctx.hwnd) {
+                    out.lines.push(format!("registry_key_path: {key_path}"));
+                    out.badge = Some(key_path);
+                }
             }
             Some(out)
         }
@@ -646,5 +638,75 @@ mod tests {
             find_extension_in_cmdline(pdf_cmd, ".pdf").as_deref(),
             Some(r"D:\Papers\Attention Is All You Need.pdf")
         );
+    }
+
+    #[test]
+    fn wave_b_try_pdf_adapter_delegates_to_pdf_module_and_avoids_duplicate_wave_b_run() {
+        let mut ctx = AdapterContext::default();
+        ctx.proc_meta.exe_name = "sumatrapdf.exe".to_string();
+        ctx.proc_meta.cmdline =
+            r#""C:\Program Files\SumatraPDF\SumatraPDF.exe" "D:\Papers\论文.pdf" -page 3"#
+                .to_string();
+        ctx.window_title = "论文.pdf - SumatraPDF".to_string();
+
+        let delegated = try_pdf_adapter(&ctx).expect("wave_b::try_pdf_adapter should delegate");
+        assert_eq!(delegated.adapter, "pdf");
+        assert_eq!(delegated.display_name.as_deref(), Some("论文.pdf·第3页"));
+
+        // `run_all_wave_b` must NOT duplicate PDF output because `adapters/mod.rs` invokes `pdf` directly.
+        let wb_outputs = run_all_wave_b(&ctx);
+        assert!(
+            wb_outputs.iter().all(|o| o.adapter != "pdf"),
+            "run_all_wave_b must not duplicate pdf adapter output"
+        );
+    }
+
+    #[test]
+    fn wave_b_omits_duplicate_autocad_and_preserves_blender_and_photoshop_extraction() {
+        let mut acad_ctx = AdapterContext::default();
+        acad_ctx.proc_meta.exe_name = "acad.exe".to_string();
+        acad_ctx.proc_meta.cmdline =
+            r#""C:\Program Files\Autodesk\AutoCAD 2024\acad.exe" "D:\CAD\平面图.dwg""#.to_string();
+        acad_ctx.window_title = "Autodesk AutoCAD 2024 - [D:\\CAD\\平面图.dwg]".to_string();
+
+        // `run_all_wave_b` must NOT duplicate AutoCAD output (registered top-level in `adapters/mod.rs`).
+        let acad_wb = run_all_wave_b(&acad_ctx);
+        assert!(
+            acad_wb
+                .iter()
+                .all(|o| o.adapter != "cad" && o.adapter != "autocad"),
+            "run_all_wave_b must not duplicate AutoCAD adapter output"
+        );
+        // Forwarding shim delegates cleanly to `autocad_com`.
+        let delegated = try_cad_adapter(&acad_ctx).expect("wave_b::try_cad_adapter should delegate");
+        assert_eq!(delegated.adapter, "autocad");
+        assert_eq!(delegated.display_name.as_deref(), Some("AutoCAD·平面图.dwg"));
+
+        // Blender `.blend` extraction (cmdline + title fallback, zero UIA).
+        let mut blender_ctx = AdapterContext::default();
+        blender_ctx.proc_meta.exe_name = "Blender.exe".to_string();
+        blender_ctx.window_title = "Blender [D:\\Scenes\\hero.blend]".to_string();
+        let blender_out = run_all_wave_b(&blender_ctx);
+        let eng = blender_out
+            .iter()
+            .find(|o| o.adapter == "engine")
+            .expect("blender engine output");
+        assert!(eng
+            .lines
+            .iter()
+            .any(|l| l == r"blender_file: D:\Scenes\hero.blend"));
+        assert_eq!(eng.badge.as_deref(), Some("hero.blend"));
+
+        // Photoshop `.psd` extraction (title fallback + cmdline).
+        let mut ps_ctx = AdapterContext::default();
+        ps_ctx.proc_meta.exe_name = "Photoshop.exe".to_string();
+        ps_ctx.window_title = "poster.psd @ 100% (RGB/8) - Adobe Photoshop".to_string();
+        let ps_out = run_all_wave_b(&ps_ctx);
+        let dev = ps_out
+            .iter()
+            .find(|o| o.adapter == "devtools")
+            .expect("photoshop devtools output");
+        assert!(dev.lines.iter().any(|l| l == "photoshop_file: poster.psd"));
+        assert_eq!(dev.badge.as_deref(), Some("poster.psd"));
     }
 }

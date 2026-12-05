@@ -1,13 +1,13 @@
 //! Stage B — Decoupled Semantic Enricher (`Geometry Box -> Rich Semantics`).
 //!
-//! Any Stage A geometry locator (UIA, Win32 Native, MSAA, 0ms StaticVisual, OmniParser v2,
-//! Hover-Diff, SAM 2.1) only needs to find the exact button/region bounding box.
+//! Any Stage A geometry locator (UIA, Win32 Native, MSAA, 0ms StaticVisual, Hover-Diff)
+//! only needs to find the exact button/region bounding box.
 //! Stage B enriches that box with semantic metadata WITHOUT ever deleting or shifting its rect:
 //!   1. Preserve existing high-confidence label/description
-//!   2. Passive Native Tooltip Catcher (`tooltips_class32` / `BCGPToolTip` / `AfxTooltip`) — 0ms, 0 VRAM!
-//!   3. Cached Native Win32 / MSAA metadata lookup inside the box
-//!   4. Non-SolidWorks UIA property lookup at box center (0 UIA on SolidWorks hard invariant!)
-//!   5. Built-in Windows `OcrEngine` (`Windows.Media.Ocr`, ~10ms, 0 VRAM) with per-rect session cache.
+//!   2. Cached Native Win32 / MSAA metadata lookup inside the box (<0.01ms, safe on Hover)
+//!   3. Tap-only Native Tooltip Catcher (`tooltips_class32` / `BCGPToolTip` / `AfxTooltip`, <=20ms cap;
+//!      NEVER runs full-desktop `EnumWindows` on the Hover hotpath!)
+//!   4. Built-in Windows `OcrEngine` (`Windows.Media.Ocr`, Tap-only) with per-rect session cache.
 
 use crate::captures::{RawScreenCapture, ScreenRect};
 use crate::pick::adapters::solidworks;
@@ -33,6 +33,10 @@ pub struct EnrichedBoxInfo {
 type EnrichCacheKey = (isize, i32, i32, i32, i32);
 
 const ENRICH_CACHE_TTL: Duration = Duration::from_secs(12);
+
+/// Strict wall-clock budget (ms) for optional Tap-time native tooltip enumeration (`EnumWindows`
+/// + `WM_GETTEXT`). Hover hotpaths (`allow_ocr == false`) MUST NOT run `EnumWindows` at all.
+pub const TOOLTIP_TAP_BUDGET_MS: u32 = 20;
 
 #[derive(Default)]
 struct EnrichCache {
@@ -112,19 +116,46 @@ fn read_hwnd_text_fast(hwnd: HWND, timeout_ms: u32) -> String {
         .join(" ")
 }
 
-/// Passively reads any visible native tooltip popup belonging to `target_pid` near `near_pt`.
-/// Zero-cost miracle for pure-icon CAD/creative buttons (e.g. SolidWorks "拉伸切除 - 切除实体模型")!
-pub fn capture_visible_tooltip_for_pid(target_pid: u32, near_pt: (i32, i32)) -> Option<String> {
-    if target_pid == 0 {
+/// Pure hotpath guard deciding whether `enrich_box_semantics` may perform a live desktop
+/// `EnumWindows` + `WM_GETTEXT` tooltip scan.
+/// - Hover hotpath (`is_tap_commit == false`): ALWAYS `false` (zero `EnumWindows` per hover frame).
+/// - Tap commit (`is_tap_commit == true`): allowed ONLY when label or real description is missing.
+pub fn should_probe_live_tooltip_on_enrich(
+    is_tap_commit: bool,
+    label: &str,
+    description: &str,
+) -> bool {
+    if !is_tap_commit {
+        return false;
+    }
+    label.trim().is_empty()
+        || description.trim().is_empty()
+        || is_internal_detector_tag(description)
+}
+
+/// Passively reads any visible native tooltip popup belonging to `target_pid` near `near_pt`
+/// within a strict wall-clock cap (`budget_ms`, clamped to `<= TOOLTIP_TAP_BUDGET_MS`).
+/// Tap-only helper — MUST NOT be invoked on the Hover hotpath.
+pub fn capture_visible_tooltip_for_pid_budgeted(
+    target_pid: u32,
+    near_pt: (i32, i32),
+    budget_ms: u32,
+) -> Option<String> {
+    if target_pid == 0 || budget_ms == 0 {
         return None;
     }
+    let effective_budget_ms = budget_ms.min(TOOLTIP_TAP_BUDGET_MS);
     struct Ctx {
         pid: u32,
         near_pt: (i32, i32),
+        deadline: Instant,
         best: Option<(i64, String)>,
     }
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut Ctx);
+        if Instant::now() >= ctx.deadline {
+            return BOOL(0);
+        }
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
         }
@@ -155,7 +186,14 @@ pub fn capture_visible_tooltip_for_pid(target_pid: u32, near_pt: (i32, i32)) -> 
         if d2 > 380 * 380 {
             return BOOL(1);
         }
-        let text = read_hwnd_text_fast(hwnd, 45);
+        let rem_ms = ctx
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u32;
+        if rem_ms == 0 {
+            return BOOL(0);
+        }
+        let text = read_hwnd_text_fast(hwnd, rem_ms.min(TOOLTIP_TAP_BUDGET_MS));
         if !text.trim().is_empty() && ctx.best.as_ref().is_none_or(|(bd, _)| d2 < *bd) {
             ctx.best = Some((d2, text));
         }
@@ -165,12 +203,18 @@ pub fn capture_visible_tooltip_for_pid(target_pid: u32, near_pt: (i32, i32)) -> 
     let mut ctx = Ctx {
         pid: target_pid,
         near_pt,
+        deadline: Instant::now() + Duration::from_millis(effective_budget_ms as u64),
         best: None,
     };
     unsafe {
         let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut Ctx as isize));
     }
     ctx.best.map(|(_, t)| t)
+}
+
+/// Tap-only passive tooltip lookup capped strictly to `TOOLTIP_TAP_BUDGET_MS` (20ms).
+pub fn capture_visible_tooltip_for_pid(target_pid: u32, near_pt: (i32, i32)) -> Option<String> {
+    capture_visible_tooltip_for_pid_budgeted(target_pid, near_pt, TOOLTIP_TAP_BUDGET_MS)
 }
 
 /// Enriches a Stage A geometry box with underlying semantic metadata without ever modifying `rect`.
@@ -236,11 +280,13 @@ pub fn enrich_box_semantics(
         }
     }
 
-    // 2. Passive Native Tooltip Catcher (zero-VRAM, reads live `tooltips_class32` / `BCGPToolTip`)
-    //    Skip EnumWindows overhead when both label and real description are already populated!
-    if out.label.is_empty() || out.description.is_empty() || is_internal_detector_tag(&out.description)
-    {
-        if let Some(tip) = capture_visible_tooltip_for_pid(target_pid, (cx, cy)) {
+    // 2. Tap-only Native Tooltip Catcher (<= 20ms total wall-clock cap).
+    //    STRICTLY DISABLED on Hover (`allow_ocr == false`) so hover frames never run full-desktop
+    //    `EnumWindows` or send `WM_GETTEXT` across processes.
+    if should_probe_live_tooltip_on_enrich(allow_ocr, &out.label, &out.description) {
+        if let Some(tip) =
+            capture_visible_tooltip_for_pid_budgeted(target_pid, (cx, cy), TOOLTIP_TAP_BUDGET_MS)
+        {
             if out.label.is_empty() {
                 // Split "Title — Description" or take concise leading segment as label, full text as description
                 let first = tip
@@ -417,5 +463,40 @@ mod tests {
         assert_ne!(k_neg, k_pos);
         assert_eq!(resolve_tap_label_non_empty("", "", ""), None);
         assert_eq!(resolve_tap_label_non_empty("", "合并居中", "ocr"), Some("合并居中".to_string()));
+    }
+
+    #[test]
+    fn hover_enrich_never_runs_enum_windows_and_tap_tooltip_budget_capped_at_20ms() {
+        const _: () = assert!(TOOLTIP_TAP_BUDGET_MS <= 20);
+        // Hover hotpath (`is_tap_commit = false`) must NEVER probe live desktop tooltips,
+        // even when label and description are completely empty.
+        assert!(!should_probe_live_tooltip_on_enrich(false, "", ""));
+        assert!(!should_probe_live_tooltip_on_enrich(false, "", "omniparser_v2"));
+        assert!(!should_probe_live_tooltip_on_enrich(false, "保存", ""));
+
+        // Tap commit (`is_tap_commit = true`) may probe only when missing real metadata.
+        assert!(should_probe_live_tooltip_on_enrich(true, "", ""));
+        assert!(should_probe_live_tooltip_on_enrich(true, "保存", ""));
+        assert!(should_probe_live_tooltip_on_enrich(true, "保存", "hover_diff"));
+        assert!(!should_probe_live_tooltip_on_enrich(true, "保存", "保存当前文档"));
+
+        // Zero budget / zero pid short-circuits immediately without EnumWindows
+        assert!(capture_visible_tooltip_for_pid_budgeted(0, (100, 100), TOOLTIP_TAP_BUDGET_MS).is_none());
+        assert!(capture_visible_tooltip_for_pid_budgeted(1234, (100, 100), 0).is_none());
+
+        clear_session_cache();
+        let rc = ScreenRect { x: 10, y: 10, w: 32, h: 32 };
+        let hover_res = enrich_box_semantics(
+            HWND::default(),
+            std::process::id(),
+            "test.exe",
+            rc,
+            "",
+            "",
+            "Button",
+            None,
+            false,
+        );
+        assert_ne!(hover_res.source_note, "native_tooltip");
     }
 }

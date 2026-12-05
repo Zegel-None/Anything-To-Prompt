@@ -26,7 +26,7 @@ const CategoryMicroIcon: FC<{ category: PickCapsuleCategory; color: string }> = 
   category,
   color,
 }) => {
-  const cls = "size-3.5 shrink-0";
+  const cls = "size-3 shrink-0";
   switch (category) {
     case "text":
       return <Type className={cls} style={{ color }} />;
@@ -60,8 +60,74 @@ interface HoverDetailState {
   cardWidth: number;
 }
 
-const HOVER_CARD_WIDTH = 300;
+const HOVER_CARD_WIDTH = 312;
 const HOVER_CARD_EST_HEIGHT = 116;
+
+export const PickCapsuleHoverDetailCard: FC<{
+  formatted: FormattedCapsule;
+  isLight: boolean;
+}> = ({ formatted, isLight }) => {
+  const accent = isLight ? formatted.accentLight : formatted.accentDark;
+  const hasMetaRow = Boolean(
+    formatted.subtitle || formatted.geometryLabel || formatted.cuaReady,
+  );
+
+  return (
+    <>
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <CategoryMicroIcon category={formatted.category} color={accent} />
+          <span className="break-words font-semibold">
+            {formatted.fullBadgeText}
+          </span>
+        </div>
+        <span className="shrink-0 truncate text-[10.5px] opacity-65">
+          {formatted.appLabel}
+          {formatted.resolutionLabel ? ` · ${formatted.resolutionLabel}` : ""}
+        </span>
+      </div>
+      {hasMetaRow && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          {formatted.subtitle && (
+            <span
+              data-capsule-subtitle="true"
+              className="min-w-0 truncate opacity-75"
+            >
+              {formatted.subtitle}
+            </span>
+          )}
+          {formatted.geometryLabel && (
+            <span
+              data-capsule-geometry="true"
+              className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                isLight
+                  ? "bg-black/[0.06] text-[#334155]"
+                  : "bg-white/[0.09] text-[#CBD5E1]"
+              }`}
+            >
+              {formatted.geometryLabel}
+            </span>
+          )}
+          {formatted.cuaReady && (
+            <span
+              data-capsule-cua="ready"
+              className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                isLight
+                  ? "bg-emerald-500/12 text-emerald-700"
+                  : "bg-emerald-400/16 text-emerald-300"
+              }`}
+            >
+              CUA 就绪
+            </span>
+          )}
+        </div>
+      )}
+      <div className="max-h-40 overflow-y-auto text-[12px] leading-snug break-words whitespace-pre-wrap select-text">
+        {formatted.fullSummary}
+      </div>
+    </>
+  );
+};
 
 export const PickPillStrip: FC<{
   items: PickAttachment[];
@@ -75,7 +141,7 @@ export const PickPillStrip: FC<{
   items,
   scheme,
   polarity,
-  maxVisible = 5,
+  maxVisible = 8,
   readonly = false,
   onRemove,
   onClearAll,
@@ -193,16 +259,21 @@ export const PickPillStrip: FC<{
               key={item.id}
               data-testid={`pick-capsule-${formatted.seqNumber}`}
               data-capsule-badge={formatted.category}
+              data-capsule-cua={formatted.cuaReady ? "1" : undefined}
               onMouseEnter={(e) => {
                 cancelCloseTimer();
                 const rect = e.currentTarget.getBoundingClientRect();
                 const cardW = Math.min(HOVER_CARD_WIDTH, Math.max(220, window.innerWidth - 24));
+                const estHeight =
+                  formatted.subtitle || formatted.geometryLabel || formatted.cuaReady
+                    ? HOVER_CARD_EST_HEIGHT + 24
+                    : HOVER_CARD_EST_HEIGHT;
                 const placement = computeHoverCardPosition(
                   rect,
                   window.innerWidth,
                   window.innerHeight,
                   cardW,
-                  HOVER_CARD_EST_HEIGHT,
+                  estHeight,
                 );
                 setHoverDetail({
                   itemId: item.id,
@@ -214,17 +285,21 @@ export const PickPillStrip: FC<{
                 });
               }}
               onMouseLeave={scheduleClose}
-              className={`inline-flex min-h-[28px] shrink-0 items-center gap-1.5 border py-1 pr-2 pl-2.5 text-[12px] leading-none whitespace-nowrap transition-colors ${radiusCls} ${pillCls}`}
+              className={`inline-flex min-h-[26px] max-w-full shrink-0 items-center gap-1 border py-0.5 pr-1.5 pl-2 text-[11.5px] leading-none whitespace-nowrap transition-colors ${radiusCls} ${pillCls}`}
             >
               <CategoryMicroIcon category={formatted.category} color={accent} />
-              <span className="font-semibold tracking-tight">
-                {formatted.categoryLabel}
-              </span>
               <span
                 style={{ color: accent }}
-                className="font-mono text-[11px] font-semibold opacity-90"
+                data-capsule-seq={formatted.seqNumber}
+                className="shrink-0 font-semibold leading-none"
               >
-                {formatted.seqText}
+                {formatted.circledSeq}
+              </span>
+              <span
+                data-capsule-label="true"
+                className="min-w-0 max-w-[152px] truncate font-medium tracking-tight"
+              >
+                {formatted.pillLabel}
               </span>
 
               {!readonly && onRemove && (
@@ -236,7 +311,7 @@ export const PickPillStrip: FC<{
                     setHoverDetail(null);
                     onRemove(item.id);
                   }}
-                  aria-label={`移除 ${formatted.badgeText}`}
+                  aria-label={`移除 ${formatted.fullBadgeText}`}
                   className={`ml-0.5 flex size-4 shrink-0 items-center justify-center rounded-full transition-colors ${
                     isLight
                       ? "text-[#64748B] hover:bg-black/10 hover:text-[#0F172A]"
@@ -253,8 +328,9 @@ export const PickPillStrip: FC<{
         {overflowCount > 0 && (
           <button
             type="button"
+            data-testid="pick-capsule-overflow"
             onClick={() => setExpanded((e) => !e)}
-            className={`inline-flex min-h-[28px] shrink-0 items-center border px-2.5 text-[11.5px] font-medium transition-colors ${radiusCls} ${metaBtnCls}`}
+            className={`inline-flex min-h-[26px] shrink-0 items-center border px-2 text-[11.5px] font-medium transition-colors ${radiusCls} ${metaBtnCls}`}
           >
             {expanded ? `收起 (${items.length})` : `+${overflowCount}`}
           </button>
@@ -269,7 +345,7 @@ export const PickPillStrip: FC<{
               setHoverDetail(null);
               onClearAll();
             }}
-            className={`inline-flex min-h-[28px] shrink-0 items-center px-1.5 text-[11.5px] transition-colors ${
+            className={`inline-flex min-h-[26px] shrink-0 items-center px-1.5 text-[11.5px] transition-colors ${
               isLight
                 ? "text-[#64748B] hover:text-[#0F172A]"
                 : "text-[#8A94A6] hover:text-white"
@@ -326,30 +402,10 @@ export const PickPillStrip: FC<{
               }}
               className={`fixed z-[90] flex flex-col gap-1.5 p-3 text-xs leading-relaxed ${hoverCardCls}`}
             >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <CategoryMicroIcon
-                    category={hoverDetail.formatted.category}
-                    color={
-                      isLight
-                        ? hoverDetail.formatted.accentLight
-                        : hoverDetail.formatted.accentDark
-                    }
-                  />
-                  <span className="font-semibold">
-                    {hoverDetail.formatted.badgeText}
-                  </span>
-                </div>
-                <span className="truncate text-[10.5px] opacity-65">
-                  {hoverDetail.formatted.appLabel}
-                  {hoverDetail.formatted.resolutionLabel
-                    ? ` · ${hoverDetail.formatted.resolutionLabel}`
-                    : ""}
-                </span>
-              </div>
-              <div className="max-h-40 overflow-y-auto text-[12px] leading-snug break-words whitespace-pre-wrap select-text">
-                {hoverDetail.formatted.fullSummary}
-              </div>
+              <PickCapsuleHoverDetailCard
+                formatted={hoverDetail.formatted}
+                isLight={isLight}
+              />
             </div>
           </>,
           document.body,

@@ -10,7 +10,7 @@
 - **状态**：已采纳（现行）
 - **背景**：弹窗、菜单、拖拽与四边停靠切换频繁触发 `SetWindowPos` / GDI `SetWindowRgn` 或 `bar_win.set_ignore_cursor_events()`，导致 `tao` 内部 `WindowFlags` 异步剥离 `WS_VISIBLE`，出现 107–187ms 闪烁与点击穿透卡死。
 - **决策**：保持单一全屏透明 DirectComposition 舞台窗（`window.rs`），由 React 在全屏舞台内渲染四边停靠、手柄与浮层并上报精确命中矩形（`bar_set_hit_rects`），后端 60Hz 轮询仅直接修改 Win32 `GWL_EXSTYLE` 的 `WS_EX_TRANSPARENT`，并通过 `WM_STYLECHANGING` 子类保护 `WS_VISIBLE`。
-- **后果与红线**：禁止在全舞台窗口上再调用 `bar_win.set_ignore_cursor_events()` 或 GDI `SetWindowRgn`；所有独立悬停浮层必须标注 `data-atp-hit="popup"`。
+- **后果与红线**：禁止在全舞台窗口上再调用 `bar_win.set_ignore_cursor_events()` 或 GDI `SetWindowRgn`（`lib.rs::bar_report` 的 `"layout"`/`"plugin_not_loaded"` 分支亦通过 `should_apply_legacy_bar_layout` 强制拦截）；所有独立悬停浮层必须标注 `data-atp-hit="popup"`。
 
 ---
 
@@ -56,27 +56,27 @@
 
 ---
 
-## ADR-006 · `apps/desktop/src/bar-ui.html` 作为已提交单文件产物纳入防漂移校验
+## ADR-006 · `apps/desktop/src/bar-ui.html` 作为已提交单文件产物纳入防漂移校验与跨平台构建底座
 
-- **日期**：2026-11-30
+- **日期**：2026-11-30（2026-12-05 增补跨平台构建与测试底座）
 - **状态**：已采纳（现行）
-- **背景**：Rust 二进制通过 `include_str!("bar-ui.html")` 内嵌界面，历史上多次修改前端源码后遗漏重建 `bar-ui.html`，导致编译交付旧 UI。
-- **决策**：将 `bar-ui.html` 作为仓库受控单文件构建产物，修改 `apps/desktop/ui/src/` 后必须运行 `npm run build` 更新并用 `scripts/verify-ui-bundle.mjs` 校验标记与时间戳。
-- **后果与红线**：UI 源码与 `bar-ui.html` 必须同步更新，未同步不得宣称构建或修复完成。
+- **背景**：桌面端通过 `apps/desktop/src-tauri/tauri.conf.json` 的 `frontendDist: "../src"` 打包并由 `lib.rs` 以 `WebviewUrl::App("bar-ui.html")` 加载单文件界面；历史上多次修改前端源码后遗漏重建 `bar-ui.html`，且旧版根 `package.json` / `apps/desktop/ui/package.json` 含 POSIX 语法导致 Windows 默认 `cmd.exe` 下无法直接构建，`npm run test` 依赖 `npx --yes tsx` 联网且测试文件未做 `tsc` 校验。
+- **决策**：将 `bar-ui.html` 作为仓库受控单文件构建产物，统一通过跨平台 Node 脚本 `scripts/build-ui-bundle.mjs` 完成 `postinstall` / `dev` / `build:single` / `build`（含产物复制与 `dist/` 清理），通过 `scripts/run-ui-tests.mjs` 调用锁定的本地 `tsx` 自动发现全部 `*.test.{ts,tsx}`，`npm run lint` 同步校验 `tsconfig.json` 与 `tsconfig.test.json`，并用 `scripts/verify-ui-bundle.mjs` 校验标记与时间戳。
+- **后果与红线**：UI 源码与 `bar-ui.html` 必须同步更新，未同步不得宣称构建或修复完成；所有根/子包构建与测试脚本必须保持 Windows `cmd.exe` 零配置可执行，禁止重新引入 POSIX shell 语法或浮动 `"latest"` / `npx --yes` 依赖。
 
 ---
 
 ## ADR-007 · 每次完工强制执行统一脚本门禁（代码索引 + 修复日志 + ADR + UI 产物 + 单测）
 
-- **日期**：2026-12-02
+- **日期**：2026-12-02（2026-12-05 加固扩域与零 `DEP0190`）
 - **状态**：已采纳（现行）
 - **背景**：依赖人工记忆容易遗漏更新 `CODEBASE_INDEX.md`、`FIX_HISTORY.md`、`ADR.md` 或跑全测试/产物检查，久而久之文档与代码脱节、出现死链。
-- **决策**：建立 `scripts/verify-completion-gate.mjs`（`npm run gate`），将以下五道检查固化为客观门禁：
-  1. `G1` 活文档结构完整且 `CODEBASE_INDEX.md` 中引用的仓内路径全部真实存在（零死链）；
-  2. `G2` `verify-ui-bundle.mjs` 通过，且改动非测试 UI 源码时 `bar-ui.html` 同步更新；
-  3. `G3` 依据 Git 变更集强制要求：`FIX_HISTORY.md`（代码改动必更）、`CODEBASE_INDEX.md` 与 `ADR.md`（结构/入口/协议改动必更）；
+- **决策**：建立 `scripts/verify-completion-gate.mjs`（`npm run gate`，无 `shell: true` 零 `[DEP0190]` 告警），将以下五道检查固化为客观门禁：
+  1. `G1` 活文档结构完整（含强制校验 `FIX_HISTORY.md` 顶条严格具备中文四段标题）且 `CODEBASE_INDEX.md` 中引用的仓内路径（覆盖 `apps/`、`scripts/`、`docs/`、`harnesses/`、`packages/`、`adapter-registry/`、`tools/`）全部真实存在（零死链）；
+  2. `G2` `verify-ui-bundle.mjs` 通过（校验含方案 A 实时流与会话退场共 14 项标记、源码与 `index.html`/`vite.config.ts`/`package.json` mtime 及 2 MiB 体积预算告警），且改动非测试 UI 源码时 `bar-ui.html` 同步更新；
+  3. `G3` 依据 Git 变更集（含 `adapter-registry/`、`apps/vision-sidecar/`、`tools/`）强制要求：`FIX_HISTORY.md`（代码改动必更）、`CODEBASE_INDEX.md` 与 `ADR.md`（结构/入口/协议改动必更）；
   4. `G4` 工作区无 `dist/`、`.old.*`、`.bak`、`.tmp` 残留；
-  5. `G5` `tsc --noEmit`、前端 `npm run test` 与后端 `cargo test --lib` 全部通过。
+  5. `G5` `tsconfig.json` + `tsconfig.test.json` 类型检查、前端 `npm run test` 与后端 `cargo test --lib` 全部通过。
 - **后果与红线**：所有功能开发与缺陷修复交付前必须本地实跑 `npm run gate` 并全部 PASS，禁止以 `--skip-tests` 冒充完整验收。
 
 ---
@@ -109,7 +109,7 @@
 - **状态**：已采纳（现行）
 - **背景**：全舞台 `bar` 窗口以 `HWND_TOPMOST` 盖在桌面最顶层，调用 `IFileOpenDialog::Show(None)` 打开 `#32770`（「选择或新建工作区文件夹」等原生对话框）时，非置顶的系统对话框底部确认/取消按钮会被悬浮条配置面板挡住无法点击；同时点击 `+ 新建对话` 仅切选内部 `"__new__"` 槽位而不在第 3 列立即显示条目，也无法在菜单内直接自定义对话名称。
 - **决策**：
-  1. `window.rs` 引入 `NATIVE_MODAL_SUPPRESS_TOPMOST` 与 `lower_bar_for_native_modal`：`NativeModalGuard::acquire` 时立刻将 `bar` 与可见 `overlay` 降至 `HWND_NOTOPMOST` 并启用 `WS_EX_TRANSPARENT`，在 `WM_WINDOWPOSCHANGING`、`raise_bar_topmost_noactivate`、`activate_and_focus_bar`、`focus_bar_window_foreground` 与 60Hz 热区轮询中阻断回升置顶/抢焦点；对话框关闭 `Drop` 后恢复 `HWND_TOPMOST` 与前景焦点。
+  1. `window.rs` 引入 `NATIVE_MODAL_SUPPRESS_TOPMOST` 与 `lower_bar_for_native_modal`：`lib.rs` 中 `NativeModalGuard` 通过 `AtomicUsize` 引用计数（`NATIVE_MODAL_TOPMOST_DEPTH`）串行保护并发原生弹窗，在 `acquire` 时立刻将 `bar` 与可见 `overlay` 降至 `HWND_NOTOPMOST` 并启用 `WS_EX_TRANSPARENT`，在 `WM_WINDOWPOSCHANGING`、`raise_bar_topmost_noactivate`、`activate_and_focus_bar`、`focus_bar_window_foreground` 与 60Hz 热区轮询中阻断回升置顶/抢焦点；最后一个模态窗 `Drop` 归零后同步恢复 `window::raise_overlay_topmost_if_visible()` 与 `bar` 置顶前景焦点。文件/目录原生对话框均通过 `run_on_fresh_sta_thread` 在独立干净 STA 线程执行，避免复用 Tokio MTA 线程触发 `RPC_E_CHANGED_MODE`。
   2. 点击 `+ 新建对话` 时通过 `pendingSessions` / `mergePendingSessionsIntoCatalog` 立即在第 3 列顶部插入并高亮新条目，自动聚焦内联输入框（`new-session-name-input`）支持自定义对话名，留空自动回退 `"新对话"`，并在确认或首条发送时将 `title` 透传至 DSH（`session/create`）与 Antigravity（`create_conversation` / `new_conversation`）；`+ 添加工作区` 注册成功后同步做第 2 列乐观插入以免刷新前闪烁丢失。
 - **后果与红线**：禁止在 `NATIVE_MODAL_SUPPRESS_TOPMOST=true` 期间把 `bar`/`overlay` 重设为 `HWND_TOPMOST`；内联命名提交需保持同步防重入（`Enter` 卸载输入框时不因后续 `onBlur` 二次创建会话）。
 
@@ -124,7 +124,7 @@
   1. `load_antigravity_catalog` 将 `'0001-01-01%'` 零步数行纳入前列排序并提升上限至 240，回退取 `brain/<conv_id>` 目录 mtime 且映射 `empty: step_count <= 0`，使 ATP 与桌面端侧栏 1:1 对齐；
   2. 点击 `+ 新建对话` 仅在 ATP 本地生成可命名草稿 `__new__`（未发消息不请求宿主创建），发送首条消息时携带 `sessionTitle` 一次性落盘建会话；
   3. 第 3 列每行由 `getSessionDisposePolicy` + `harness_dispose_session` 提供一致的退场按钮：未发送草稿与 Antigravity 零步数空白对话仅展示**删除**（直接丢弃或调用 `DeleteConversation`）；既有对话按 Harness 分别对接 DSH `workspace/archiveSession`（归档）、Antigravity `UpdateConversation` 归档、Codex `thread/archive`（归档）及 Claude Code 本地 `.jsonl` 删除。
-- **后果与红线**：禁止在未发送消息前预调用宿主创建空白对话；`__new__` 草稿行只能执行删除且不得向宿主发 RPC。所有新增 `#[tauri::command]` 必须在 `lib.rs`、`build.rs`（`AppManifest::commands`）、`capabilities/local.json` 与 `capabilities/remote.json` 四处同步登记；Antigravity Connect-JSON 必须规范化 `localhost:` → `127.0.0.1:` 以避免 Windows IPv6 2s 超时退回；删除/归档期间前端以 `disposedSessions`（4.5s TTL）屏蔽 `[AG-WATCH]` 回写竞争并支持失败回滚。
+- **后果与红线**：禁止在未发送消息前预调用宿主创建空白对话；`__new__` 草稿行只能执行删除且不得向宿主发 RPC。所有新增 `#[tauri::command]` 必须在 `lib.rs`、`build.rs`（`AppManifest::commands`）、`capabilities/local.json` 与 `capabilities/remote.json` 四处同步登记（由 `lib.rs` 单元测试全量双向强校验，`remote.json` 已移除废弃 `dsh-native` 窗口，localhost origin 与命令白名单收窄待后续产品决策）；Antigravity Connect-JSON 必须规范化 `localhost:` → `127.0.0.1:` 以避免 Windows IPv6 2s 超时退回；删除/归档期间前端以 `disposedSessions`（4.5s TTL）屏蔽 `[AG-WATCH]` 回写竞争并支持失败回滚。
 
 ---
 
@@ -166,5 +166,33 @@
   1. 新增 `apps/desktop/src-tauri/src/backdrop_stream.rs`，主引擎使用 Windows 原生 `IDXGIOutputDuplication`（仅在现有 `windows` 0.62.2 crate 增开 4 个 DXGI/D3D11 标准 feature，零新第三方 crate），按 `HMONITOR` 精准绑定当前显示器，基于 DWM `AcquireNextFrame` 事件驱动与 `GetFrameDirtyRects`/`GetFrameMoveRects` ROI 求交，仅通过 `CopySubresourceRegion` 拷贝悬浮条 `STAGE_HIT_RECTS` 外扩 48 DIP 的局部区域（`MAX_STREAM_PIXELS = 120_000`）；遇到双显卡异常、RDP 或连续 `DXGI_ERROR_ACCESS_LOST` 自动降级至 `GdiRoiFallbackEngine` 局部 `StretchBlt`。
   2. 在 `lib.rs` 注册自定义协议 `atpbackdrop`（WebView2 访问 `http://atpbackdrop.localhost/frame/{seq}`），零拷贝返回固定 36 字节小端 `ATPB` v1 头 + 原始 `RGBA8888`，控制面仅推送 ~24 字节帧号 `window.__ATP_BACKDROP_PING__(seq)`；复用已授权命令 `bar_capture_desktop_backdrop(active?: bool)` 联动皮肤/显隐启停，零改动 `capabilities/`。
   3. 前端 `LiquidGlassSvgDefs.tsx` 与 `liquidGlassEngine.ts` 维护单一离屏共享 `<canvas>` 与 `BackdropStreamBackpressure` 单并发背压锁，将裁剪后的实时画布绘制到各玻璃元素 `.liquid-refract-canvas`（完全保留原有 SVG 凸透镜折射算法），浏览器预览或未收到首帧时自动回退 `--atp-backdrop-url`。
-  4. 拾取遮罩可见、隐藏、切走液态皮肤或原生弹窗打开时，立即暂停采集并释放 `WDA_EXCLUDEFROMCAPTURE` 守卫，保证拾取引擎与 SolidWorks/Office 零冲突。
-- **后果**：视频、滚屏、无边框游戏、突现弹窗、拖窗均可 45~60 FPS 实时穿透折射；桌面静止时 DXGI 线程阻塞休眠 CPU 趋近 0%；实时穿透开启期间悬浮条肉眼 100% 可见，但对 OBS/系统截屏保持捕获排除以防止自反射鬼影。
+  4. **双隐私采集路径与拾取联动**：当 `hideFromScreenCapture == false`（默认）时，`backdrop_stream.rs` 使用 `BackdropCapturePrivacyMode::ZeroWdaMagnifier`（`MagnifierRoiEngine`），在不置 `WDA_EXCLUDEFROMCAPTURE` 的前提下剔除 ATP 自身窗口，确保 OBS / 录屏 / 远程桌面全程可见悬浮条且无自捕获鬼影；当 `hideFromScreenCapture == true` 时启用 `WDA_EXCLUDEFROMCAPTURE` + DXGI Desktop Duplication。拾取遮罩可见、隐藏、切走液态皮肤或原生弹窗打开时，立即暂停采集并释放守卫，保证拾取引擎与 SolidWorks/Office 零冲突。
+- **后果**：视频、滚屏、无边框游戏、突现弹窗、拖窗均可 45~60 FPS 实时穿透折射；桌面静止时采集线程休眠 CPU 趋近 0%；默认配置（`hideFromScreenCapture=false`）下通过 `ZeroWdaMagnifier` 兼顾 OBS/远程桌面可见性与无自反射鬼影，仅用户主动开启防截屏隐私开关时才对系统截屏/录屏隐藏。
+
+---
+
+## ADR-015 · 退役插件市场与本地视觉模型、落地 Listary 分页秒搜与低存在感贴边细线
+
+- **日期**：2026-12-05
+- **状态**：已采纳（现行）
+- **背景**：1）早期规划的第三方深度追踪插件市场（`adapter-registry/`、`pick/adapter_plugins.rs`、`docs/ADAPTER_PLUGIN_SPEC.md` 及 11 条 `adapter_plugins_*` 命令）与 Python 本地视觉 Sidecar（`apps/vision-sidecar/`、`pick/vision/` 及 5 条 `vision_*` 命令）在 Gen-3 中零消费，既增加重型依赖/安全攻击面，又带来持续文档与权限维护税；2）全盘瞬时搜索后端此前已有惰性索引能力，但缺少真实分页与 Gen-3 前端交互入口；3）贴边停靠收起态把手原硬编码为 4px 粗条，常驻桌面时视觉存在感偏强；4）直接双击新版 EXE 启动时可能因残留旧进程或孤儿 WebView2 目录锁导致异常。
+- **决策**：
+  1. **彻底退役插件市场与本地视觉模型**：删除 `adapter-registry/`、`apps/vision-sidecar/`、`pick/adapter_plugins.rs`、`pick/vision/`、`docs/ADAPTER_PLUGIN_SPEC.md` 与对应 16 条 Tauri 命令及自动生成权限文件，四端命令总数由 86 条收口至 **70 条**；`config.rs` 保持对历史配置中旧 `"vision"` 字段的静默兼容反序列化；`pick/scout.rs` 保留无模型依赖的 Branch 2A 多级菜单展开能力。
+  2. **落地 Listary 风格全盘秒搜真分页**：`everything_ipc.rs` 与 `search.rs` 升级为 `QuickSearchPage`/`query_paged` 真分页契约（透传 `offset`/`limit`/`kind_filter` 并返回 `total`/`has_more`），修复 `reveal_search_path_medium` 含空格路径双参数定位；前端新增 `QuickSearchPanel.tsx` 与纯逻辑引擎 `quickSearchLogic.ts`，支持 `Ctrl+K` / 搜索按钮唤出、滚轮与 `PgDn`/`PgUp` 真分页、`Enter` 引用为胶囊、`Ctrl+Enter` 打开、`Alt+Enter` 资源管理器定位目录。
+  3. **停靠收起态收敛为 `2px` 淡淡细线把手**：通过 `motionConfig.ts` 纯函数 `computeCollapsedHandleVisuals` 驱动 `DockMotionShell.tsx` 四边收起态呈现 `2px` 极细低透明度细线（同时保留宽透明交互热区与悬停/新消息微亮提示）。
+  4. **EXE 直接启动残留清理**：在 `process_guard.rs` / `elevation.rs` / `lib.rs` 落地进程分类与孤儿 `msedgewebview2.exe` 锁回收，并经 `--relaunch-from-pid` 保护提权重拉链路，不误杀外部活跃宿主进程。
+- **后果**：活跃维护代码与高权 Tauri 命令面显著收缩（86 → 70），全盘秒搜从后端孤岛升级为 Gen-3 完整生产功能，贴边常驻视觉干扰大幅降低，EXE 覆盖启动稳定性显著提升；同时记录业主拍板决定：**`RS-16` 后台省资源优化（隐藏态 hit poller 休眠与 DSH 按需拉起）暂缓实施**，延后至后续里程碑评估，不在本阶段改动后台唤醒与常驻轮询策略。
+
+---
+
+## ADR-016 · 独立双模式引导安装器（`apps/setup-wizard/`）与轻量本体零膨胀及 DSH Bundle 边界
+
+- **日期**：2026-12-06
+- **状态**：已采纳（现行）
+- **背景**：普通新手用户在首次落地 Anything-to-Prompt 全栈工作流时，不仅需要核心悬浮条，往往还希望一键配齐 DeepSeek Harness、后台窗口操控底座 `cua-driver` 以及本机已安装的 Office / WPS / SOLIDWORKS / AutoCAD 实时 MCP 服务；与此同时，进阶极简用户要求核心悬浮条保持毫秒级启动、零额外包体积膨胀且绝不擅自触碰个人 AI 客户端配置；此外，直接手改 `~/.dsh/profiles/web/package.json` 或在 profile 内跑 `pnpm add` 会覆盖破坏用户本地私有插件（如 `@local/dsh-donegate`）。
+- **决策**：
+  1. **物理隔离独立引导器（主程序零膨胀）**：在独立目录 `apps/setup-wizard/` 构建轻量 Tauri v2 + Rust 引导安装器 `atp-setup-wizard.exe`（配 `apps/setup-wizard/nsis/installer-hooks.nsi` NSIS 外壳与 `scripts/setup-modules/*.ps1` 模块化脚本），前端通过 `scripts/build-setup-wizard-ui.mjs` 离线联接复用 `apps/desktop/ui/node_modules` 打包为单文件 `apps/setup-wizard/src/index.html`，`apps/desktop/**` 保持 0 依赖新增、0 代码耦合。
+  2. **严格双模式隔离契约**：「极简模式（`InstallMode::Minimal`）」在状态机与执行层双重加锁，仅安装 `anything-to-prompt.exe`、清理旧版异常 `ui-profiles` 缓存并可选建桌面快捷方式，严格 **0 次**调用 `HarnessRegistrar`、零第三方 MCP 安装；「开箱全能模式（`InstallMode::Full`）」通过 `SystemEnvProbe` 只读预检本机软件环境智能点亮推荐组件，支持 SHA256 强校验（不匹配立即阻断）、离线扩展包优先/降级，以及基于 `Mutex` + `Condvar` 的单步失败暂停恢复（`Retry | Skip | RollbackAbort`）。
+  3. **事务级备份合并与 DSH 独立 Bundle 硬红线**：Antigravity（`mcp_config.json`）、Codex（`config.toml`，经 `toml_edit::DocumentMut` 100% 保留既有注释与格式）与 Claude Code（`.claude.json` + 只读校验 `settings.json`）统一纳入 `ConfigTransaction`（修改前生成时间戳 `.bak-<timestamp>`、全 UTF-8 无 BOM 原子写、语法校验失败或用户中止时跨文件完整回滚）；针对 DeepSeek Harness，严禁写入 `$DSH_HOME/profiles/web/`，改为在独立目录 `%LOCALAPPDATA%\AnythingToPrompt\dsh-bundles\atp-ecosystem-mcp\` 生成符合规范的纯配置扩展包 `@local/atp-ecosystem-mcp`（仅可选调只读 `dsh --profile web --patch ... --dump-config` 校验），并在第 4 步完成页引导用户通过 DSH `Plugins -> Add plugin` 或 `plugin_manager(action="install_bundle")` 安全挂载，同时提供一键打开 `http://127.0.0.1:3080` 登录页与伴随拉起 ATP 悬浮条入口。
+- **后果与红线**：新手获得 4 步大白话一键配齐体验，极简用户获得严格零副作用承诺，核心桌面悬浮条二进制体积与权限面零膨胀；严禁在任何安装器代码或脚本中手改 `~/.dsh/profiles/web/package.json`、`~/.dsh/profiles/web/cordis.patch.yml` 或在 profile 内执行 `pnpm add`；修改 `apps/setup-wizard/ui/src/**` 后须运行 `node scripts/build-setup-wizard-ui.mjs build` 同步更新 `apps/setup-wizard/src/index.html`。
+

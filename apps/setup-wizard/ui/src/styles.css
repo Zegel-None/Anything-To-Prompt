@@ -1,0 +1,31 @@
+@import "tailwindcss";
+@import "@fontsource/plus-jakarta-sans/latin-400.css";
+@import "@fontsource/plus-jakarta-sans/latin-500.css";
+@import "@fontsource/plus-jakarta-sans/latin-600.css";
+@import "@fontsource/jetbrains-mono/latin-400.css";
+@import "@fontsource/jetbrains-mono/latin-500.css";
+
+@layer base {
+  :root {
+    --wizard-font-sans: "Plus Jakarta Sans", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei",
+      "Noto Sans SC", sans-serif;
+    --wizard-font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, ui-monospace, monospace;
+    font-family: var(--wizard-font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    height: 100%;
+    margin: 0;
+    background: #f4f7fb;
+    color: #0f172a;
+  }
+}
+
+.wizard-mono {
+  font-family: var(--wizard-font-mono);
+}

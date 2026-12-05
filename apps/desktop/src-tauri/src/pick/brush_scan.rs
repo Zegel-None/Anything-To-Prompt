@@ -7,7 +7,6 @@
 use crate::captures::{capture_screen_rect_rgba, ScreenRect};
 use crate::pick::hitmap::{self, HitMapEntry, HitMapSource};
 use crate::pick::self_heal;
-use crate::pick::vision::VisionSegmentItem;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -28,6 +27,31 @@ pub const MAX_MENU_DEPTH: usize = 4;
 const DRAWER_TOTAL_BUDGET: Duration = Duration::from_millis(3500);
 const DRAWER_POPUP_WAIT: Duration = Duration::from_millis(240);
 const SUBMENU_HOVER_DWELL: Duration = Duration::from_millis(240);
+
+/// Default state for the experimental Dose 2 synthetic-input menu crawler
+/// (`SetCursorPos + SendInput + Esc`). Strictly `false` by default to uphold the zero-side-effect
+/// Pick Mode invariant.
+pub const DEFAULT_EXPERIMENTAL_DOSE2_AUTO_CLICK: bool = false;
+
+static EXPERIMENTAL_DOSE2_AUTO_CLICK_ENABLED: AtomicBool =
+    AtomicBool::new(DEFAULT_EXPERIMENTAL_DOSE2_AUTO_CLICK);
+
+/// Returns whether the experimental Dose 2 destructive synthetic auto-click menu crawler is
+/// explicitly enabled. Always `false` unless opted in at runtime.
+pub fn is_experimental_dose2_auto_click_enabled() -> bool {
+    EXPERIMENTAL_DOSE2_AUTO_CLICK_ENABLED.load(Ordering::Acquire)
+}
+
+/// Explicitly toggles the experimental Dose 2 synthetic auto-click menu crawler.
+pub fn set_experimental_dose2_auto_click_enabled(enabled: bool) {
+    EXPERIMENTAL_DOSE2_AUTO_CLICK_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Pure policy guard deciding whether Dose 2 `SetCursorPos + SendInput + Esc` menu crawling is
+/// permitted to run.
+pub const fn should_run_dose2_auto_click(explicit_opt_in: bool) -> bool {
+    explicit_opt_in
+}
 
 /// True geometric overlap deduplication.
 pub fn rects_overlap_significantly(a: ScreenRect, b: ScreenRect) -> bool {
@@ -186,66 +210,6 @@ pub fn on_selection_session_end() {
     if let Ok(mut st) = c.state.lock() {
         st.active = false;
         st.revealed.clear();
-    }
-}
-
-/// Publishes SAM 2.1 organic photo cutouts onto the overlay & session hit list.
-pub fn publish_photo_cutouts(app: &AppHandle, items: Vec<VisionSegmentItem>) {
-    if items.is_empty() {
-        return;
-    }
-    let mut newly_revealed: Vec<serde_json::Value> = Vec::new();
-    let total_after: usize;
-    {
-        let Ok(mut st) = ctrl().state.lock() else {
-            return;
-        };
-        st.active = true;
-        for item in items {
-            let key = format!(
-                "{}:{}:{}:{}:{}",
-                item.semantic_kind, item.rect.x, item.rect.y, item.rect.w, item.rect.h
-            );
-            let is_photo = item.semantic_kind == "photo_object";
-            if st.revealed.iter().any(|e| {
-                e.key == key || (!is_photo && rects_overlap_significantly(e.rect, item.rect))
-            }) {
-                continue;
-            }
-            let poly_json: Option<Vec<[i32; 2]>> = item
-                .polygon
-                .as_ref()
-                .map(|pts| pts.iter().map(|&(px, py)| [px, py]).collect());
-            st.revealed.push(RevealedEntry {
-                key: key.clone(),
-                rect: item.rect,
-                role: item.role.clone(),
-                label: item.label.clone(),
-                semantic_kind: item.semantic_kind.clone(),
-                polygon: item.polygon,
-            });
-            newly_revealed.push(serde_json::json!({
-                "key": key,
-                "rect": item.rect,
-                "label": item.label,
-                "role": item.role,
-                "semanticKind": item.semantic_kind,
-                "polygon": poly_json,
-                "isExpandable": false,
-            }));
-        }
-        total_after = st.revealed.len();
-    }
-    if !newly_revealed.is_empty() {
-        emit_overlay(
-            app,
-            "pen:scan_reveal",
-            serde_json::json!({
-                "items": newly_revealed,
-                "replaceKeys": [],
-                "totalCount": total_after,
-            }),
-        );
     }
 }
 
@@ -424,44 +388,27 @@ pub fn coalesce_text_paragraphs(mut entries: Vec<HitMapEntry>) -> Vec<HitMapEntr
     non_text
 }
 
-fn try_promote_to_enclosing_widget(
-    walker: &uiautomation::UITreeWalker,
-    el: &uiautomation::UIElement,
-    win_rect: ScreenRect,
-) -> Option<(ScreenRect, String, String)> {
-    let mut cur = el.clone();
-    for _ in 0..3 {
-        let Ok(parent) = walker.get_parent(&cur) else {
-            break;
-        };
-        let pct = parent
-            .get_control_type()
-            .map(|c| format!("{c:?}"))
-            .unwrap_or_default();
-        if matches!(
-            pct.as_str(),
-            "Button" | "Hyperlink" | "MenuItem" | "TabItem" | "ListItem" | "TreeItem" | "SplitButton"
-        ) {
-            if let Ok(br) = parent.get_bounding_rectangle() {
-                let pr = ScreenRect {
-                    x: br.get_left(),
-                    y: br.get_top(),
-                    w: br.get_width(),
-                    h: br.get_height(),
-                };
-                if pr.w >= 16 && pr.h >= 16 && pr.w <= 1200 && pr.h <= 180 && pr.w < win_rect.w {
-                    let pname = parent.get_name().unwrap_or_default();
-                    return Some((pr, pct, pname));
-                }
-            }
-        }
-        cur = parent;
+fn resolve_brush_uia_pid(target_pid: u32, root_hwnd: HWND) -> u32 {
+    if target_pid != 0 {
+        return target_pid;
     }
-    None
+    if root_hwnd.0.is_null() {
+        return 0;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(root_hwnd, Some(&mut pid));
+    }
+    pid
 }
 
-/// Dose 1 Deep UIA sampler: probes a dense halo around `(x, y)` plus immediate sibling controls
-/// inside modern UIA apps (NEVER called on SolidWorks!).
+fn should_allow_brush_uia<F: Fn(u32) -> bool>(pid: u32, is_forbidden: F) -> bool {
+    pid != 0 && !is_forbidden(pid)
+}
+
+/// Dose 1 Deep UIA sampler: probes a dense halo around `(x, y)` via the timeout-guarded
+/// `uia_fast` (`IUIAutomation6`) channel plus bounded sibling sweep (NEVER called on SolidWorks
+/// or any `UiaPolicy::Forbidden` app!).
 pub fn sample_deep_uia_around_point(
     root_hwnd: HWND,
     target_pid: u32,
@@ -470,12 +417,10 @@ pub fn sample_deep_uia_around_point(
     x: i32,
     y: i32,
 ) -> Vec<HitMapEntry> {
-    let Ok(auto) = uiautomation::UIAutomation::new() else {
+    let effective_pid = resolve_brush_uia_pid(target_pid, root_hwnd);
+    if !should_allow_brush_uia(effective_pid, crate::pick::uia_fast::is_uia_forbidden_for_pid) {
         return Vec::new();
-    };
-    let Ok(walker) = auto.get_control_view_walker() else {
-        return Vec::new();
-    };
+    }
 
     let mut raw_uia: Vec<crate::pick::UiaElementInfo> = Vec::new();
     let offsets = [
@@ -491,25 +436,18 @@ pub fn sample_deep_uia_around_point(
         if is_abort_flagged() {
             break;
         }
-        let Some((el, mut info)) = crate::pick::inspect_uia_element_with_node_at(
-            &auto,
-            &walker,
+        let info = match crate::pick::uia_fast::inspect_point_cached_outcome(
+            crate::pick::uia_fast::UiaBudget::Hover,
             root_hwnd,
-            target_pid,
+            effective_pid,
             x + dx,
             y + dy,
-        ) else {
-            continue;
+            false,
+        ) {
+            crate::pick::uia_fast::FastUiaOutcome::Hit(info) => info,
+            crate::pick::uia_fast::FastUiaOutcome::EmptyOrFiltered => continue,
+            crate::pick::uia_fast::FastUiaOutcome::SessionUnavailable => break,
         };
-        if let Some((full_rect, full_role, full_name)) =
-            try_promote_to_enclosing_widget(&walker, &el, win_rect)
-        {
-            info.rect = full_rect;
-            info.control_type = full_role;
-            if !full_name.trim().is_empty() {
-                info.name = full_name;
-            }
-        }
         if crate::pick::classify_hover_target(&info, win_rect, win_class)
             != crate::pick::HoverTargetKind::Element
         {
@@ -525,25 +463,31 @@ pub fn sample_deep_uia_around_point(
         }
     }
 
-    // Collect immediate siblings in a 192x192 neighborhood so adjacent tiny icons are never missed
+    // Collect immediate siblings in a 192x192 neighborhood via timeout-guarded IUIAutomation6
     if !is_abort_flagged() {
-        let bounds = ScreenRect {
-            x: x - 96,
-            y: y - 96,
-            w: 192,
-            h: 192,
-        };
-        collect_uia_nearby_siblings(
-            &auto,
-            &walker,
-            root_hwnd,
-            target_pid,
-            win_rect,
-            win_class,
-            (x, y),
-            bounds,
-            &mut raw_uia,
-        );
+        if let Some(budgeted) =
+            crate::pick::blue_selection::create_budgeted_uia(crate::pick::uia_fast::UiaBudget::Hover)
+        {
+            if let Ok(walker) = budgeted.auto.get_control_view_walker() {
+                let bounds = ScreenRect {
+                    x: x - 96,
+                    y: y - 96,
+                    w: 192,
+                    h: 192,
+                };
+                collect_uia_nearby_siblings(
+                    &budgeted.auto,
+                    &walker,
+                    root_hwnd,
+                    effective_pid,
+                    win_rect,
+                    win_class,
+                    (x, y),
+                    bounds,
+                    &mut raw_uia,
+                );
+            }
+        }
     }
 
     let coalesced = crate::pick::coalesce_inline_text_runs(raw_uia);
@@ -744,7 +688,11 @@ fn sleep_abortable(dur: Duration) -> bool {
 
 /// Safely dismisses crawled popups while masking synthetic `VK_ESCAPE` from our own Raw Input
 /// keyboard listener so dismissing a popup NEVER cancels Selection Mode!
+/// Hard-gated behind `is_experimental_dose2_auto_click_enabled()`.
 fn send_esc_dismiss_guarded(times: usize) {
+    if !should_run_dose2_auto_click(is_experimental_dose2_auto_click_enabled()) {
+        return;
+    }
     crate::hooks::set_suppress_synthetic_esc(true);
     for _ in 0..times {
         let inputs = [
@@ -778,6 +726,9 @@ fn send_esc_dismiss_guarded(times: usize) {
 }
 
 fn send_targeted_chevron_click(x: i32, y: i32) {
+    if !should_run_dose2_auto_click(is_experimental_dose2_auto_click_enabled()) {
+        return;
+    }
     unsafe {
         let _ = SetCursorPos(x, y);
     }
@@ -812,6 +763,9 @@ fn send_targeted_chevron_click(x: i32, y: i32) {
 /// Expands a single `▾`/`▸` menu trigger safely (hover-160ms-first then targeted click, max depth 4),
 /// reveals clickable `menu_item` boxes with native `#32768`/MSAA labels, and dismisses the live popup
 /// with guarded `Esc` (never killing Selection Mode!).
+///
+/// Hard-gated behind `is_experimental_dose2_auto_click_enabled()` (defaults to `false`) so
+/// normal Pick Mode strictly never injects synthetic `SetCursorPos + SendInput + Esc`.
 pub fn expand_single_trigger_safe(
     app: &AppHandle,
     _exe_name: &str,
@@ -819,6 +773,12 @@ pub fn expand_single_trigger_safe(
     trigger_pt: (i32, i32),
     _entry_rect: ScreenRect,
 ) {
+    if !should_run_dose2_auto_click(is_experimental_dose2_auto_click_enabled()) {
+        log::debug!(
+            "Dose 2 synthetic menu auto-click blocked (experimental opt-in disabled by default; target_pid={target_pid})"
+        );
+        return;
+    }
     let c = ctrl();
     if c.crawl_running
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1044,5 +1004,38 @@ mod tests {
         assert!(point_in_polygon(150, 150, &poly));
         assert!(!point_in_polygon(50, 50, &poly));
         assert!(!point_in_polygon(240, 150, &poly));
+    }
+
+    #[test]
+    fn rs03_brush_uia_forbids_zero_and_solidworks_pids() {
+        assert!(!should_allow_brush_uia(0, |_| false));
+        assert!(!should_allow_brush_uia(4242, |pid| pid == 4242));
+        assert!(should_allow_brush_uia(1337, |pid| pid == 4242));
+        assert!(sample_deep_uia_around_point(
+            HWND::default(),
+            0,
+            ScreenRect { x: 0, y: 0, w: 800, h: 600 },
+            "Win",
+            100,
+            100
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn dose2_auto_click_crawler_is_disabled_by_default_and_explicitly_gated() {
+        const _: () = assert!(!DEFAULT_EXPERIMENTAL_DOSE2_AUTO_CLICK);
+        assert!(!should_run_dose2_auto_click(false));
+        assert!(should_run_dose2_auto_click(true));
+        assert!(
+            !is_experimental_dose2_auto_click_enabled(),
+            "Dose 2 SetCursorPos+SendInput+Esc crawler must be disabled by default"
+        );
+
+        // Verify explicit opt-in toggle and restore default `false`
+        set_experimental_dose2_auto_click_enabled(true);
+        assert!(is_experimental_dose2_auto_click_enabled());
+        set_experimental_dose2_auto_click_enabled(false);
+        assert!(!is_experimental_dose2_auto_click_enabled());
     }
 }

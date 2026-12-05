@@ -8,8 +8,12 @@
 //!   without ever modifying or clearing the user's native selection set.
 //! - Mode B (secondary, only when `sel_count == 0` & cursor is inside the 3D graphics viewport):
 //!   computes Per-Monitor DPI-Aware physical client coordinates in Rust, derives the 3D ray from
-//!   `IModelView.Transform` + `IModelView.GetVisibleBox()`, and probes `Extension.SelectByRay`
-//!   using OS `SM_CXDRAG` tolerance.
+//!   `IModelView.Transform` + `IModelView.GetVisibleBox()`, converts a `6~8dip` logical-pixel
+//!   tolerance via Per-Monitor DPI + viewport projection scale into a model-space ray radius, and
+//!   probes `Extension.SelectByRay` in strict near-vertex/near-edge priority order
+//!   (`Vertex(3) -> Edge(1) -> Face(2)`). When an `Edge` hits, samples `16~48` 3D points along
+//!   `t in [0, 1]` via `IEdge::GetCurve` + `Evaluate2` and projects them through
+//!   `IModelView::Transform` into `CapturedGeometry::EdgeChain3D`.
 //! - 3-Layer full coverage:
 //!   1. Universal Envelope (all 149+ `swSelectType_e`, `GetPersistReference3` Base64, `component_chain`)
 //!   2. 8 mutually-exclusive Family Enrichers (`topology`, `sketch_entity`, `feature_or_ref`,
@@ -26,6 +30,8 @@ use crate::pick::adapters::solidworks::{
     SPEC_MAX_ERROR_FEATURES, SPEC_MAX_PARENTS_CHILDREN, SPEC_MAX_TARGETS, SPEC_TARGET_SLA_MS,
     SW_SCHEMA_V2,
 };
+use crate::pick::grounding::{dpi_scale_for_point, sanitize_dpi_scale};
+use crate::pick::types::CapturedGeometry;
 use base64::Engine;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -43,8 +49,8 @@ use windows::Win32::System::Com::{
     DISPATCH_FLAGS, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPPARAMS, EXCEPINFO, SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
-    GetActiveObject, SafeArrayAccessData, SafeArrayGetLBound, SafeArrayGetUBound,
-    SafeArrayGetVartype, SafeArrayUnaccessData,
+    GetActiveObject, SafeArrayAccessData, SafeArrayGetDim, SafeArrayGetLBound,
+    SafeArrayGetUBound, SafeArrayGetVartype, SafeArrayUnaccessData,
 };
 use windows::Win32::System::Variant::{
     VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VARENUM, VT_ARRAY, VT_BOOL,
@@ -52,8 +58,7 @@ use windows::Win32::System::Variant::{
     VT_UI2, VT_UI4, VT_UI8, VT_UNKNOWN, VT_VARIANT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetSystemMetrics, GetWindowRect, PostMessageW, WindowFromPoint, SM_CXDRAG,
-    WM_LBUTTONDOWN, WM_LBUTTONUP,
+    GetClientRect, GetWindowRect, PostMessageW, WindowFromPoint, WM_LBUTTONDOWN, WM_LBUTTONUP,
 };
 
 const RPC_E_CALL_REJECTED_CODE: i32 = 0x8001_0001u32 as i32;
@@ -62,6 +67,685 @@ const RPC_E_SERVERCALL_RETRYLATER_CODE: i32 = 0x8001_010Au32 as i32;
 // SolidWorks official `swUserPreferenceIntegerValue_e` constants
 const SW_UNITS_LINEAR: i32 = 24;
 const SW_UNITS_ANGULAR: i32 = 26;
+
+/// SolidWorks `swSelectType_e` topology constants used by near-edge ray picking.
+pub const SW_SEL_EDGE: i32 = 1;
+pub const SW_SEL_FACE: i32 = 2;
+pub const SW_SEL_VERTEX: i32 = 3;
+
+/// Mandatory viewport ray probe priority: `Vertex(3) -> Edge(1) [6~8dip] -> Face(2)`.
+pub const SW_RAY_PROBE_ORDER: [i32; 3] = [SW_SEL_VERTEX, SW_SEL_EDGE, SW_SEL_FACE];
+
+/// Clamped logical-pixel (DIP) tolerance bounds for near-vertex / near-edge ray picking.
+pub const SW_PICK_TOLERANCE_MIN_DIP: f64 = 6.0;
+pub const SW_PICK_TOLERANCE_MAX_DIP: f64 = 8.0;
+/// Vertex capture tolerance in logical DIP (within `6..=8dip`, tighter than edge so corners snap cleanly).
+pub const SW_VERTEX_PICK_TOLERANCE_DIP: f64 = 6.5;
+/// Edge capture tolerance in logical DIP (within `6..=8dip`).
+pub const SW_EDGE_PICK_TOLERANCE_DIP: f64 = 7.5;
+/// Pinpoint ray tolerance for face interior capture (only probed after vertex and edge miss).
+pub const SW_FACE_PICK_TOLERANCE_DIP: f64 = 1.0;
+
+/// Adaptive 3D curve sampling bounds for `IEdge::GetCurve` + `Evaluate2` (`t in [0, 1]`).
+pub const SW_EDGE_SAMPLE_MIN: usize = 16;
+pub const SW_EDGE_SAMPLE_MAX: usize = 48;
+
+/// Computed model-space ray tolerances (meters) and screen-space equivalents for a viewport pick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwRayTolerance {
+    pub dpi_scale: f64,
+    pub scale_px_per_m: f64,
+    pub vertex_dip: f64,
+    pub edge_dip: f64,
+    pub face_dip: f64,
+    pub vertex_px: f64,
+    pub edge_px: f64,
+    pub face_px: f64,
+    pub vertex_radius_m: f64,
+    pub edge_radius_m: f64,
+    pub face_radius_m: f64,
+}
+
+impl SwRayTolerance {
+    pub fn radius_for_select_type(&self, type_wanted: i32) -> f64 {
+        match type_wanted {
+            SW_SEL_VERTEX => self.vertex_radius_m,
+            SW_SEL_EDGE => self.edge_radius_m,
+            SW_SEL_FACE => self.face_radius_m,
+            _ => self.edge_radius_m,
+        }
+    }
+}
+
+/// Priority resolution winner for `Vertex(3) -> Edge(1) [6~8dip] -> Face(2)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwRayPickPriorityHit {
+    Vertex,
+    Edge,
+    Face,
+}
+
+impl SwRayPickPriorityHit {
+    pub const fn select_type_id(self) -> i32 {
+        match self {
+            Self::Vertex => SW_SEL_VERTEX,
+            Self::Edge => SW_SEL_EDGE,
+            Self::Face => SW_SEL_FACE,
+        }
+    }
+}
+
+/// Snapshot of SolidWorks `IModelView` client geometry and `IModelView::Transform.ArrayData`
+/// used for both DPI-calibrated `SelectByRay` tolerance conversion and 3D->2D curve projection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwViewportProjection {
+    pub client_origin_px: (f64, f64),
+    pub client_size_px: (f64, f64),
+    pub dpi_scale: f64,
+    pub transform: [f64; 16],
+    pub perspective_eye: Option<[f64; 3]>,
+}
+
+/// Extracts effective physical pixels-per-meter scale from SolidWorks `IMathTransform.ArrayData`.
+pub fn extract_transform_scale_px_per_m(arr: &[f64]) -> Option<f64> {
+    if arr.len() < 13 {
+        return None;
+    }
+    let s = arr[12];
+    if !s.is_finite() || s.abs() < 1e-9 {
+        return None;
+    }
+    // Normally R in `arr[0..9]` is orthonormal (column norms == 1.0); account for any uniform scale
+    // folded into the first two viewport-basis columns so non-unit transforms still scale accurately.
+    let col0_len = (arr[0] * arr[0] + arr[3] * arr[3] + arr[6] * arr[6]).sqrt();
+    let col1_len = (arr[1] * arr[1] + arr[4] * arr[4] + arr[7] * arr[7]).sqrt();
+    if !col0_len.is_finite() || !col1_len.is_finite() {
+        return None;
+    }
+    let basis_scale = 0.5 * (col0_len + col1_len);
+    if basis_scale < 1e-9 {
+        return None;
+    }
+    let effective = s.abs() * basis_scale;
+    (effective.is_finite() && effective >= 1e-9).then_some(effective)
+}
+
+/// Converts a logical-pixel (`dip`) tolerance into a SolidWorks model-space ray radius (meters)
+/// using Per-Monitor `dpi_scale` and viewport projection scale (`scale_px_per_m`).
+pub fn dip_tolerance_to_model_radius_m(
+    tolerance_dip: f64,
+    dpi_scale: f64,
+    scale_px_per_m: f64,
+) -> Option<f64> {
+    if !tolerance_dip.is_finite()
+        || tolerance_dip <= 0.0
+        || !scale_px_per_m.is_finite()
+        || scale_px_per_m.abs() < 1e-9
+    {
+        return None;
+    }
+    let dpi = sanitize_dpi_scale(dpi_scale);
+    let physical_px = tolerance_dip * dpi;
+    let radius_m = physical_px / scale_px_per_m.abs();
+    radius_m.is_finite().then_some(radius_m)
+}
+
+/// Computes DPI-aware `Vertex(3) / Edge(1) / Face(2)` model-space ray radii directly from
+/// `IModelView::Transform.ArrayData`, clamping vertex/edge tolerances strictly within `6..=8dip`.
+pub fn compute_ray_tolerance_from_transform(
+    transform_arr: &[f64],
+    dpi_scale: f64,
+    edge_tolerance_dip: f64,
+) -> Option<SwRayTolerance> {
+    let scale_px_per_m = extract_transform_scale_px_per_m(transform_arr)?;
+    let dpi = sanitize_dpi_scale(dpi_scale);
+    let edge_dip = if edge_tolerance_dip.is_finite() {
+        edge_tolerance_dip.clamp(SW_PICK_TOLERANCE_MIN_DIP, SW_PICK_TOLERANCE_MAX_DIP)
+    } else {
+        SW_EDGE_PICK_TOLERANCE_DIP
+    };
+    let vertex_dip = SW_VERTEX_PICK_TOLERANCE_DIP
+        .min(edge_dip)
+        .clamp(SW_PICK_TOLERANCE_MIN_DIP, SW_PICK_TOLERANCE_MAX_DIP);
+    let face_dip = SW_FACE_PICK_TOLERANCE_DIP;
+    let vertex_px = vertex_dip * dpi;
+    let edge_px = edge_dip * dpi;
+    let face_px = face_dip * dpi;
+    Some(SwRayTolerance {
+        dpi_scale: dpi,
+        scale_px_per_m,
+        vertex_dip,
+        edge_dip,
+        face_dip,
+        vertex_px,
+        edge_px,
+        face_px,
+        vertex_radius_m: vertex_px / scale_px_per_m,
+        edge_radius_m: edge_px / scale_px_per_m,
+        face_radius_m: face_px / scale_px_per_m,
+    })
+}
+
+/// Resolves `Vertex(3) -> Edge(1) [6~8dip] -> Face(2)` priority from logical-DIP cursor distances.
+/// Captures `Face` ONLY when cursor is strictly outside both vertex and edge tolerances.
+pub fn resolve_ray_pick_priority(
+    vertex_dist_dip: Option<f64>,
+    edge_dist_dip: Option<f64>,
+    face_hit: bool,
+    tol: &SwRayTolerance,
+) -> Option<SwRayPickPriorityHit> {
+    if let Some(vd) = vertex_dist_dip {
+        if vd.is_finite() && vd >= 0.0 && vd <= tol.vertex_dip {
+            return Some(SwRayPickPriorityHit::Vertex);
+        }
+    }
+    if let Some(ed) = edge_dist_dip {
+        if ed.is_finite() && ed >= 0.0 && ed <= tol.edge_dip {
+            return Some(SwRayPickPriorityHit::Edge);
+        }
+    }
+    if face_hit {
+        return Some(SwRayPickPriorityHit::Face);
+    }
+    None
+}
+
+/// Minimum Euclidean distance (in physical pixels) from screen point `pt` to a 2D polyline chain.
+pub fn point_to_polyline_distance_px(pt: (f32, f32), chain: &[(f32, f32)]) -> Option<f64> {
+    if chain.is_empty() || !pt.0.is_finite() || !pt.1.is_finite() {
+        return None;
+    }
+    let px = f64::from(pt.0);
+    let py = f64::from(pt.1);
+    if chain.len() == 1 {
+        let q = chain[0];
+        if !q.0.is_finite() || !q.1.is_finite() {
+            return None;
+        }
+        return Some((px - f64::from(q.0)).hypot(py - f64::from(q.1)));
+    }
+    let mut best = f64::INFINITY;
+    for seg in chain.windows(2) {
+        let (ax, ay) = (f64::from(seg[0].0), f64::from(seg[0].1));
+        let (bx, by) = (f64::from(seg[1].0), f64::from(seg[1].1));
+        if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
+            continue;
+        }
+        let vx = bx - ax;
+        let vy = by - ay;
+        let len_sq = vx * vx + vy * vy;
+        let t = if len_sq > 1e-12 {
+            (((px - ax) * vx + (py - ay) * vy) / len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let cx = ax + t * vx;
+        let cy = ay + t * vy;
+        let d = (px - cx).hypot(py - cy);
+        if d < best {
+            best = d;
+        }
+    }
+    best.is_finite().then_some(best)
+}
+
+/// Chooses the 3D edge curve sample count strictly within `16..=48` (`SW_EDGE_SAMPLE_MIN..=MAX`).
+pub fn choose_edge_sample_count(curve_kind: &str, estimated_screen_len_px: Option<f64>) -> usize {
+    let kind = curve_kind.trim().to_ascii_lowercase();
+    if kind == "line" {
+        return SW_EDGE_SAMPLE_MIN;
+    }
+    if kind == "circle" || kind == "arc" {
+        let est = estimated_screen_len_px
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|px| (px / 8.0).round() as usize)
+            .unwrap_or(32);
+        return est.clamp(24, SW_EDGE_SAMPLE_MAX);
+    }
+    let est = estimated_screen_len_px
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|px| (px / 6.0).round() as usize)
+        .unwrap_or(36);
+    est.clamp(32, SW_EDGE_SAMPLE_MAX)
+}
+
+/// Applies a SolidWorks `IMathTransform.ArrayData` (row-vector convention `v_out = s * (v_in * R) + t`)
+/// to a 3D model-space point in meters (used for assembly `IComponent2::Transform2`).
+pub fn apply_math_transform_point(pt_m: [f64; 3], arr: &[f64; 16]) -> [f64; 3] {
+    let s = if arr[12].is_finite() && arr[12].abs() >= 1e-9 {
+        arr[12]
+    } else {
+        1.0
+    };
+    [
+        s * (pt_m[0] * arr[0] + pt_m[1] * arr[3] + pt_m[2] * arr[6]) + arr[9],
+        s * (pt_m[0] * arr[1] + pt_m[1] * arr[4] + pt_m[2] * arr[7]) + arr[10],
+        s * (pt_m[0] * arr[2] + pt_m[1] * arr[5] + pt_m[2] * arr[8]) + arr[11],
+    ]
+}
+
+fn is_identity_math_transform(arr: &[f64; 16]) -> bool {
+    let expected = [
+        1.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, //
+        0.0, 0.0, 1.0, //
+        0.0, 0.0, 0.0, //
+        1.0,
+    ];
+    (0..13).all(|i| (arr[i] - expected[i]).abs() < 1e-9)
+}
+
+fn dist3_sq(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+impl SwViewportProjection {
+    pub fn effective_scale_px_per_m(&self) -> Option<f64> {
+        extract_transform_scale_px_per_m(&self.transform)
+    }
+
+    pub fn ray_tolerance(&self, edge_tolerance_dip: f64) -> Option<SwRayTolerance> {
+        compute_ray_tolerance_from_transform(&self.transform, self.dpi_scale, edge_tolerance_dip)
+    }
+
+    /// Projects a 3D model-space point (meters) through `IModelView::Transform` (and optional
+    /// camera eye point in Perspective mode) into physical virtual-screen pixels `(sx, sy)`.
+    pub fn project_model_point_to_screen(&self, pt_m: [f64; 3]) -> Option<(f32, f32)> {
+        if !pt_m.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let arr = &self.transform;
+        let s = arr[12];
+        if !s.is_finite() || s.abs() < 1e-9 {
+            return None;
+        }
+
+        let p = if let Some(eye) = self.perspective_eye {
+            let c2 = [arr[2], arr[5], arr[8]];
+            let tz_over_s = arr[11] / s;
+            let d_eye = eye[0] * c2[0] + eye[1] * c2[1] + eye[2] * c2[2] + tz_over_s;
+            if d_eye.abs() > 1e-9 {
+                let d_pt = pt_m[0] * c2[0] + pt_m[1] * c2[1] + pt_m[2] * c2[2] + tz_over_s;
+                let denom = d_eye - d_pt;
+                if denom.abs() < 1e-9 {
+                    return None;
+                }
+                let alpha = d_eye / denom;
+                if !alpha.is_finite() || alpha <= 0.0 {
+                    return None;
+                }
+                [
+                    eye[0] + alpha * (pt_m[0] - eye[0]),
+                    eye[1] + alpha * (pt_m[1] - eye[1]),
+                    eye[2] + alpha * (pt_m[2] - eye[2]),
+                ]
+            } else {
+                pt_m
+            }
+        } else {
+            pt_m
+        };
+
+        // SolidWorks `IMathTransform.ArrayData` layout:
+        //   v_view = s * (v_model * R) + t
+        // where R is row-major in arr[0..9], t = arr[9..12] (viewport client px), s = arr[12].
+        let cx = s * (p[0] * arr[0] + p[1] * arr[3] + p[2] * arr[6]) + arr[9];
+        let cy = s * (p[0] * arr[1] + p[1] * arr[4] + p[2] * arr[7]) + arr[10];
+        if !cx.is_finite() || !cy.is_finite() {
+            return None;
+        }
+        let sx = self.client_origin_px.0 + cx;
+        let sy = self.client_origin_px.1 + cy;
+        if !sx.is_finite() || !sy.is_finite() {
+            return None;
+        }
+        Some((sx as f32, sy as f32))
+    }
+
+    /// Projects a sequence of sampled 3D model-space points (meters) into `CapturedGeometry::EdgeChain3D`.
+    pub fn project_curve_points_to_edge_chain(
+        &self,
+        model_points_m: &[[f64; 3]],
+        click_screen_pt: Option<(f32, f32)>,
+    ) -> Option<CapturedGeometry> {
+        let mut projected: Vec<(f32, f32)> = Vec::with_capacity(model_points_m.len());
+        for &pt in model_points_m {
+            if let Some((sx, sy)) = self.project_model_point_to_screen(pt) {
+                let keep = match projected.last() {
+                    None => true,
+                    Some(&(lx, ly)) => (sx - lx).hypot(sy - ly) >= 0.25,
+                };
+                if keep {
+                    projected.push((sx, sy));
+                }
+            }
+        }
+        if let Some(&last_m) = model_points_m.last() {
+            if let Some(last_s) = self.project_model_point_to_screen(last_m) {
+                if projected.len() == 1
+                    && (last_s.0 - projected[0].0).hypot(last_s.1 - projected[0].1) > 1e-3
+                {
+                    projected.push(last_s);
+                } else if let Some(tail) = projected.last_mut() {
+                    if (last_s.0 - tail.0).hypot(last_s.1 - tail.1) >= 0.05 {
+                        *tail = last_s;
+                    }
+                }
+            }
+        }
+        if projected.len() < 2 {
+            return None;
+        }
+        let anchor = click_screen_pt
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .unwrap_or_else(|| projected[projected.len() / 2]);
+        Some(CapturedGeometry::EdgeChain3D {
+            chains: vec![projected],
+            anchor,
+        })
+    }
+}
+
+/// Evaluates a parameterized 3D curve `eval_model_m(t)` for `t in [0.0, 1.0]` at `sample_count`
+/// (clamped to `16..=48`) uniform steps and projects it into `CapturedGeometry::EdgeChain3D`.
+pub fn sample_and_project_curve_to_edge_chain<F>(
+    viewport: &SwViewportProjection,
+    sample_count: usize,
+    click_screen_pt: Option<(f32, f32)>,
+    mut eval_model_m: F,
+) -> Option<CapturedGeometry>
+where
+    F: FnMut(f64) -> Option<[f64; 3]>,
+{
+    let n = sample_count.clamp(SW_EDGE_SAMPLE_MIN, SW_EDGE_SAMPLE_MAX);
+    let mut pts_m = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = (i as f64) / ((n - 1) as f64);
+        if let Some(p) = eval_model_m(t) {
+            if p.iter().all(|v| v.is_finite()) {
+                pts_m.push(p);
+            }
+        }
+    }
+    viewport.project_curve_points_to_edge_chain(&pts_m, click_screen_pt)
+}
+
+/// Formats millimeter values cleanly without trailing zeros (e.g. `4.0 -> "4mm"`, `4.5 -> "4.5mm"`).
+pub fn format_compact_mm(val: f64) -> String {
+    let rounded = round_dec(val, 2);
+    if (rounded - rounded.round()).abs() < 1e-6 {
+        format!("{}mm", rounded.round() as i64)
+    } else {
+        let s = format!("{rounded:.2}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        format!("{trimmed}mm")
+    }
+}
+
+fn is_fillet_feature(feature_type: &str, feature_name: &str) -> bool {
+    let ft = feature_type.trim().to_ascii_lowercase();
+    let fn_lower = feature_name.trim().to_ascii_lowercase();
+    ft.contains("fillet")
+        || ft.contains("round")
+        || fn_lower.contains("fillet")
+        || feature_name.contains("圆角")
+}
+
+fn is_chamfer_feature(feature_type: &str, feature_name: &str) -> bool {
+    let ft = feature_type.trim().to_ascii_lowercase();
+    let fn_lower = feature_name.trim().to_ascii_lowercase();
+    ft.contains("chamfer") || fn_lower.contains("chamfer") || feature_name.contains("倒角")
+}
+
+fn is_generic_sw_entity_name(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "edge" | "face" | "vertex" | "loop" | "unknown" | "silhouette"
+    ) || lower.starts_with("swsel")
+    {
+        return true;
+    }
+    for prefix in ["face", "edge", "vertex", "loop"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '_' || c == '-')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Strips redundant SolidWorks / mechanical prefixes from a feature or target label
+/// (e.g. `SolidWorks 圆角1` -> `圆角1`, `凸台-拉伸1` -> `拉伸1`) while preserving cut/feature identity.
+pub fn clean_solidworks_feature_name(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for _ in 0..3 {
+        let before = s.clone();
+        for prefix in [
+            "SolidWorks · ",
+            "SolidWorks·",
+            "SolidWorks ",
+            "SOLIDWORKS · ",
+            "SOLIDWORKS ",
+            "特征：",
+            "特征:",
+            "边：",
+            "边:",
+            "面：",
+            "面:",
+            "顶点：",
+            "顶点:",
+            "实体：",
+            "实体:",
+            "元素：",
+            "元素:",
+        ] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.trim().to_string();
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    // Condense default Chinese SolidWorks Boss prefix (`凸台-拉伸1` -> `拉伸1`, `凸台-旋转1` -> `旋转1`)
+    // while keeping `切除-拉伸1` intact so boss vs cut remains unambiguous.
+    if let Some(rest) = s.strip_prefix("凸台-") {
+        if rest.starts_with("拉伸")
+            || rest.starts_with("旋转")
+            || rest.starts_with("扫描")
+            || rest.starts_with("放样")
+            || rest.starts_with("边界")
+        {
+            s = rest.trim().to_string();
+        }
+    }
+    s
+}
+
+/// Produces concise, human-authentic SolidWorks topology display names without redundant prefixes:
+/// - Fillet edge/face with radius -> `圆角1 R4mm`
+/// - Chamfer edge/face with distance -> `倒角1 C2mm`
+/// - Extrusion straight edge -> `拉伸1·边`
+/// - Extrusion circular edge -> `拉伸1·边 R5mm`
+/// - Vertex / Face -> `拉伸1·顶点` / `拉伸1·面`
+pub fn format_refined_topology_display_name(
+    type_id: i32,
+    entity_name: &str,
+    owner_feature: &str,
+    feature_type: &str,
+    owner_body: &str,
+    radius_mm: Option<f64>,
+    chamfer_mm: Option<f64>,
+) -> String {
+    let valid_radius = radius_mm.filter(|r| r.is_finite() && *r > 0.0);
+    let valid_chamfer = chamfer_mm.filter(|c| c.is_finite() && *c > 0.0);
+
+    let clean_entity = clean_solidworks_feature_name(entity_name);
+    if !is_generic_sw_entity_name(&clean_entity) {
+        return clean_entity;
+    }
+
+    let clean_feat = clean_solidworks_feature_name(owner_feature);
+    let clean_body = clean_solidworks_feature_name(owner_body);
+    let base = if !clean_feat.is_empty() {
+        clean_feat.as_str()
+    } else if !clean_body.is_empty() {
+        clean_body.as_str()
+    } else {
+        ""
+    };
+
+    let kind_zh = match type_id {
+        SW_SEL_EDGE => "边",
+        SW_SEL_FACE => "面",
+        SW_SEL_VERTEX => "顶点",
+        24 => "环",
+        _ => "",
+    };
+
+    if !base.is_empty() {
+        if is_fillet_feature(feature_type, base) {
+            if let Some(r) = valid_radius {
+                return format!("{base} R{}", format_compact_mm(r));
+            }
+        }
+        if is_chamfer_feature(feature_type, base) {
+            if let Some(c) = valid_chamfer {
+                return format!("{base} C{}", format_compact_mm(c));
+            }
+        }
+        if !kind_zh.is_empty() {
+            if let Some(r) = valid_radius {
+                if matches!(type_id, SW_SEL_EDGE | SW_SEL_FACE) {
+                    return format!("{base}·{kind_zh} R{}", format_compact_mm(r));
+                }
+            }
+            return format!("{base}·{kind_zh}");
+        }
+        return base.to_string();
+    }
+
+    if let Some(r) = valid_radius {
+        return match type_id {
+            SW_SEL_EDGE => format!("圆弧边 R{}", format_compact_mm(r)),
+            SW_SEL_FACE => format!("圆柱面 R{}", format_compact_mm(r)),
+            _ => format!("R{}", format_compact_mm(r)),
+        };
+    }
+
+    match type_id {
+        SW_SEL_EDGE => "3D边".to_string(),
+        SW_SEL_FACE => "3D面".to_string(),
+        SW_SEL_VERTEX => "3D顶点".to_string(),
+        24 => "3D环".to_string(),
+        _ => sw_select_type_meta(type_id).0.to_string(),
+    }
+}
+
+fn first_positive_mm_dimension(details: &Value) -> Option<f64> {
+    details.get("dimensions")?.as_array()?.iter().find_map(|dv| {
+        let unit = dv.get("unit").and_then(Value::as_str).unwrap_or("mm");
+        if !unit.eq_ignore_ascii_case("mm") {
+            return None;
+        }
+        let val = dv.get("value").and_then(Value::as_f64)?;
+        (val.is_finite() && val > 0.0).then_some(val)
+    })
+}
+
+/// Derives a refined, prefix-free capsule `display_name` from any `SwTargetV2Item`.
+pub fn refine_solidworks_target_display_name(item: &SwTargetV2Item) -> String {
+    let d = &item.details;
+    match item.family {
+        SwTargetFamily::Topology => {
+            let entity_name = d.get("entity_name").and_then(Value::as_str).unwrap_or("");
+            let owner_feature = d.get("owner_feature").and_then(Value::as_str).unwrap_or("");
+            let feature_type = d.get("feature_type").and_then(Value::as_str).unwrap_or("");
+            let owner_body = d.get("owner_body").and_then(Value::as_str).unwrap_or("");
+            let explicit_radius = d.get("radius_mm").and_then(Value::as_f64);
+            let dim_mm = first_positive_mm_dimension(d);
+            let radius_mm = explicit_radius.or_else(|| {
+                is_fillet_feature(feature_type, owner_feature)
+                    .then_some(dim_mm)
+                    .flatten()
+            });
+            let chamfer_mm = is_chamfer_feature(feature_type, owner_feature)
+                .then_some(dim_mm)
+                .flatten();
+
+            let has_structured_meta = !owner_feature.trim().is_empty()
+                || !owner_body.trim().is_empty()
+                || radius_mm.is_some()
+                || chamfer_mm.is_some()
+                || !is_generic_sw_entity_name(entity_name);
+            if has_structured_meta {
+                return format_refined_topology_display_name(
+                    item.select_type_id,
+                    entity_name,
+                    owner_feature,
+                    feature_type,
+                    owner_body,
+                    radius_mm,
+                    chamfer_mm,
+                );
+            }
+            let cleaned_existing = clean_solidworks_feature_name(&item.display_name);
+            if !is_generic_sw_entity_name(&cleaned_existing) {
+                return cleaned_existing;
+            }
+            format_refined_topology_display_name(
+                item.select_type_id,
+                entity_name,
+                owner_feature,
+                feature_type,
+                owner_body,
+                radius_mm,
+                chamfer_mm,
+            )
+        }
+        SwTargetFamily::FeatureOrRef => {
+            let feat_name = d
+                .get("feature_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&item.display_name);
+            let feat_type = d.get("feature_type").and_then(Value::as_str).unwrap_or("");
+            let clean = clean_solidworks_feature_name(feat_name);
+            if !clean.is_empty() {
+                if is_fillet_feature(feat_type, &clean) {
+                    if let Some(r) = first_positive_mm_dimension(d) {
+                        return format!("{clean} R{}", format_compact_mm(r));
+                    }
+                }
+                if is_chamfer_feature(feat_type, &clean) {
+                    if let Some(c) = first_positive_mm_dimension(d) {
+                        return format!("{clean} C{}", format_compact_mm(c));
+                    }
+                }
+                return clean;
+            }
+            item.select_type_name.clone()
+        }
+        _ => {
+            let cleaned = clean_solidworks_feature_name(&item.display_name);
+            if !cleaned.is_empty() {
+                cleaned
+            } else {
+                item.select_type_name.clone()
+            }
+        }
+    }
+}
 
 static ADAPTIVE_PROFILER: OnceLock<Mutex<SwAdaptiveProfiler>> = OnceLock::new();
 
@@ -81,6 +765,93 @@ fn round_dec(v: f64, places: i32) -> f64 {
 
 fn is_com_busy_hresult(code: i32) -> bool {
     code == RPC_E_CALL_REJECTED_CODE || code == RPC_E_SERVERCALL_RETRYLATER_CODE
+}
+
+fn safearray_1d_len(dims: u32, lbound: i32, ubound: i32) -> Option<usize> {
+    if dims != 1 {
+        return None;
+    }
+    if ubound < lbound {
+        return Some(0);
+    }
+    let span = i64::from(ubound) - i64::from(lbound) + 1;
+    usize::try_from(span).ok()
+}
+
+unsafe fn checked_slice<'a, T>(data: *const std::ffi::c_void, len: usize) -> Option<&'a [T]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    if data.is_null() {
+        return None;
+    }
+    let ptr = data as *const T;
+    if !ptr.is_aligned() {
+        return None;
+    }
+    len.checked_mul(std::mem::size_of::<T>())
+        .filter(|&bytes| bytes <= isize::MAX as usize)?;
+    Some(std::slice::from_raw_parts(ptr, len))
+}
+
+struct SafeArrayView {
+    psa: *mut SAFEARRAY,
+    elem_vt: VARENUM,
+    data: *const std::ffi::c_void,
+    len: usize,
+    locked: bool,
+}
+
+impl SafeArrayView {
+    unsafe fn lock_1d(psa: *mut SAFEARRAY) -> Option<Self> {
+        if psa.is_null() {
+            return None;
+        }
+        let dims = SafeArrayGetDim(psa);
+        if dims != 1 {
+            return None;
+        }
+        let lbound = SafeArrayGetLBound(psa, 1).ok()?;
+        let ubound = SafeArrayGetUBound(psa, 1).ok()?;
+        let len = safearray_1d_len(dims, lbound, ubound)?;
+        if len == 0 {
+            return Some(Self {
+                psa,
+                elem_vt: VARENUM(0),
+                data: std::ptr::null(),
+                len: 0,
+                locked: false,
+            });
+        }
+        let elem_vt = SafeArrayGetVartype(psa).ok()?;
+        let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+        SafeArrayAccessData(psa, &mut data).ok()?;
+        let view = Self {
+            psa,
+            elem_vt,
+            data: data as *const std::ffi::c_void,
+            len,
+            locked: true,
+        };
+        if view.data.is_null() {
+            return None;
+        }
+        Some(view)
+    }
+
+    unsafe fn as_slice<T>(&self) -> Option<&[T]> {
+        checked_slice::<T>(self.data, self.len)
+    }
+}
+
+impl Drop for SafeArrayView {
+    fn drop(&mut self) {
+        if self.locked {
+            unsafe {
+                let _ = SafeArrayUnaccessData(self.psa);
+            }
+        }
+    }
 }
 
 /// RAII wrapper ensuring Win32 `VARIANT` (including `BSTR`, `IDispatch`, `SAFEARRAY`) is always
@@ -319,21 +1090,15 @@ impl VariantGuard {
     fn as_bytes(&self) -> Option<Vec<u8>> {
         let psa = self.safearray_ptr()?;
         unsafe {
-            let lbound = SafeArrayGetLBound(psa, 1).ok()?;
-            let ubound = SafeArrayGetUBound(psa, 1).ok()?;
-            if ubound < lbound {
+            let view = SafeArrayView::lock_1d(psa)?;
+            if view.len == 0 {
                 return Some(Vec::new());
             }
-            let len = (ubound - lbound + 1) as usize;
-            let elem_vt = SafeArrayGetVartype(psa).ok()?;
-            let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
-            SafeArrayAccessData(psa, &mut data).ok()?;
-            let out = if elem_vt == VT_UI1 {
-                let slice = std::slice::from_raw_parts(data as *const u8, len);
-                Some(slice.to_vec())
-            } else if elem_vt == VT_VARIANT {
-                let slice = std::slice::from_raw_parts(data as *const VARIANT, len);
-                let mut bytes = Vec::with_capacity(len);
+            if view.elem_vt == VT_UI1 {
+                Some(view.as_slice::<u8>()?.to_vec())
+            } else if view.elem_vt == VT_VARIANT {
+                let slice = view.as_slice::<VARIANT>()?;
+                let mut bytes = Vec::with_capacity(view.len);
                 for item in slice {
                     let iv = &*item.Anonymous.Anonymous;
                     if iv.vt == VT_UI1 {
@@ -347,33 +1112,24 @@ impl VariantGuard {
                 Some(bytes)
             } else {
                 None
-            };
-            let _ = SafeArrayUnaccessData(psa);
-            out
+            }
         }
     }
 
     fn as_f64_vec(&self) -> Option<Vec<f64>> {
         let psa = self.safearray_ptr()?;
         unsafe {
-            let lbound = SafeArrayGetLBound(psa, 1).ok()?;
-            let ubound = SafeArrayGetUBound(psa, 1).ok()?;
-            if ubound < lbound {
+            let view = SafeArrayView::lock_1d(psa)?;
+            if view.len == 0 {
                 return Some(Vec::new());
             }
-            let len = (ubound - lbound + 1) as usize;
-            let elem_vt = SafeArrayGetVartype(psa).ok()?;
-            let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
-            SafeArrayAccessData(psa, &mut data).ok()?;
-            let out = if elem_vt == VT_R8 {
-                let slice = std::slice::from_raw_parts(data as *const f64, len);
-                Some(slice.to_vec())
-            } else if elem_vt == VT_R4 {
-                let slice = std::slice::from_raw_parts(data as *const f32, len);
-                Some(slice.iter().map(|&x| x as f64).collect())
-            } else if elem_vt == VT_VARIANT {
-                let slice = std::slice::from_raw_parts(data as *const VARIANT, len);
-                let mut vals = Vec::with_capacity(len);
+            if view.elem_vt == VT_R8 {
+                Some(view.as_slice::<f64>()?.to_vec())
+            } else if view.elem_vt == VT_R4 {
+                Some(view.as_slice::<f32>()?.iter().map(|&x| x as f64).collect())
+            } else if view.elem_vt == VT_VARIANT {
+                let slice = view.as_slice::<VARIANT>()?;
+                let mut vals = Vec::with_capacity(view.len);
                 for item in slice {
                     let iv = &*item.Anonymous.Anonymous;
                     let v = match iv.vt {
@@ -388,30 +1144,22 @@ impl VariantGuard {
                 Some(vals)
             } else {
                 None
-            };
-            let _ = SafeArrayUnaccessData(psa);
-            out
+            }
         }
     }
 
     fn as_bool_vec(&self) -> Option<Vec<bool>> {
         let psa = self.safearray_ptr()?;
         unsafe {
-            let lbound = SafeArrayGetLBound(psa, 1).ok()?;
-            let ubound = SafeArrayGetUBound(psa, 1).ok()?;
-            if ubound < lbound {
+            let view = SafeArrayView::lock_1d(psa)?;
+            if view.len == 0 {
                 return Some(Vec::new());
             }
-            let len = (ubound - lbound + 1) as usize;
-            let elem_vt = SafeArrayGetVartype(psa).ok()?;
-            let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
-            SafeArrayAccessData(psa, &mut data).ok()?;
-            let out = if elem_vt == VT_BOOL {
-                let slice = std::slice::from_raw_parts(data as *const VARIANT_BOOL, len);
-                Some(slice.iter().map(|b| b.0 != 0).collect())
-            } else if elem_vt == VT_VARIANT {
-                let slice = std::slice::from_raw_parts(data as *const VARIANT, len);
-                let mut vals = Vec::with_capacity(len);
+            if view.elem_vt == VT_BOOL {
+                Some(view.as_slice::<VARIANT_BOOL>()?.iter().map(|b| b.0 != 0).collect())
+            } else if view.elem_vt == VT_VARIANT {
+                let slice = view.as_slice::<VARIANT>()?;
+                let mut vals = Vec::with_capacity(view.len);
                 for item in slice {
                     let iv = &*item.Anonymous.Anonymous;
                     let b = match iv.vt {
@@ -424,30 +1172,22 @@ impl VariantGuard {
                 Some(vals)
             } else {
                 None
-            };
-            let _ = SafeArrayUnaccessData(psa);
-            out
+            }
         }
     }
 
     fn as_string_vec(&self) -> Option<Vec<String>> {
         let psa = self.safearray_ptr()?;
         unsafe {
-            let lbound = SafeArrayGetLBound(psa, 1).ok()?;
-            let ubound = SafeArrayGetUBound(psa, 1).ok()?;
-            if ubound < lbound {
+            let view = SafeArrayView::lock_1d(psa)?;
+            if view.len == 0 {
                 return Some(Vec::new());
             }
-            let len = (ubound - lbound + 1) as usize;
-            let elem_vt = SafeArrayGetVartype(psa).ok()?;
-            let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
-            SafeArrayAccessData(psa, &mut data).ok()?;
-            let out = if elem_vt == VT_BSTR {
-                let slice = std::slice::from_raw_parts(data as *const BSTR, len);
-                Some(slice.iter().map(|b| b.to_string()).collect())
-            } else if elem_vt == VT_VARIANT {
-                let slice = std::slice::from_raw_parts(data as *const VARIANT, len);
-                let mut vals = Vec::with_capacity(len);
+            if view.elem_vt == VT_BSTR {
+                Some(view.as_slice::<BSTR>()?.iter().map(|b| b.to_string()).collect())
+            } else if view.elem_vt == VT_VARIANT {
+                let slice = view.as_slice::<VARIANT>()?;
+                let mut vals = Vec::with_capacity(view.len);
                 for item in slice {
                     let iv = &*item.Anonymous.Anonymous;
                     if iv.vt == VT_BSTR {
@@ -461,38 +1201,31 @@ impl VariantGuard {
                 Some(vals)
             } else {
                 None
-            };
-            let _ = SafeArrayUnaccessData(psa);
-            out
+            }
         }
     }
 
     fn as_dispatch_vec(&self) -> Option<Vec<DispObj>> {
         let psa = self.safearray_ptr()?;
         unsafe {
-            let lbound = SafeArrayGetLBound(psa, 1).ok()?;
-            let ubound = SafeArrayGetUBound(psa, 1).ok()?;
-            if ubound < lbound {
+            let view = SafeArrayView::lock_1d(psa)?;
+            if view.len == 0 {
                 return Some(Vec::new());
             }
-            let len = (ubound - lbound + 1) as usize;
-            let elem_vt = SafeArrayGetVartype(psa).ok()?;
-            let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
-            SafeArrayAccessData(psa, &mut data).ok()?;
-            let out = if elem_vt == VT_DISPATCH {
-                let slice = std::slice::from_raw_parts(data as *const Option<IDispatch>, len);
+            if view.elem_vt == VT_DISPATCH {
+                let slice = view.as_slice::<Option<IDispatch>>()?;
                 Some(slice.iter().filter_map(|d| d.clone().map(DispObj)).collect())
-            } else if elem_vt == VT_UNKNOWN {
-                let slice = std::slice::from_raw_parts(data as *const Option<IUnknown>, len);
+            } else if view.elem_vt == VT_UNKNOWN {
+                let slice = view.as_slice::<Option<IUnknown>>()?;
                 Some(
                     slice
                         .iter()
                         .filter_map(|u| u.as_ref().and_then(|x| x.cast::<IDispatch>().ok()).map(DispObj))
                         .collect(),
                 )
-            } else if elem_vt == VT_VARIANT {
-                let slice = std::slice::from_raw_parts(data as *const VARIANT, len);
-                let mut vals = Vec::with_capacity(len);
+            } else if view.elem_vt == VT_VARIANT {
+                let slice = view.as_slice::<VARIANT>()?;
+                let mut vals = Vec::with_capacity(view.len);
                 for item in slice {
                     let iv = &*item.Anonymous.Anonymous;
                     if iv.vt == VT_DISPATCH {
@@ -510,9 +1243,7 @@ impl VariantGuard {
                 Some(vals)
             } else {
                 None
-            };
-            let _ = SafeArrayUnaccessData(psa);
-            out
+            }
         }
     }
 }
@@ -618,6 +1349,29 @@ impl DispObj {
 
     fn call(&self, method: &str, args: Vec<VariantGuard>) -> Result<VariantGuard, ComCallErr> {
         self.invoke_raw(method, DISPATCH_METHOD, args)
+    }
+
+    fn call_with_busy_retry(
+        &self,
+        method: &str,
+        make_args: impl Fn() -> Vec<VariantGuard>,
+        hard_deadline: Instant,
+    ) -> Result<VariantGuard, ComCallErr> {
+        let mut attempts = 0u32;
+        loop {
+            match self.call(method, make_args()) {
+                Ok(v) => return Ok(v),
+                Err(ComCallErr::Busy)
+                    if attempts < SPEC_BUSY_MAX_RETRIES
+                        && Instant::now() + Duration::from_millis(SPEC_BUSY_RETRY_DELAY_MS)
+                            < hard_deadline =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(SPEC_BUSY_RETRY_DELAY_MS));
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     fn get_str(&self, prop: &str) -> String {
@@ -826,6 +1580,14 @@ fn run_single_probe_attempt(
     let sm = sm_var.as_dispatch().ok_or(ComCallErr::Failed)?;
     let ext = doc.get_disp("Extension");
 
+    // Capture `IModelView` client geometry + `IModelView::Transform` once for both near-edge
+    // `SelectByRay` tolerance calibration and 3D edge curve screen projection (`EdgeChain3D`).
+    let active_viewport = if doc_type_num != 3 {
+        capture_active_viewport_projection(&doc, screen_pos)
+    } else {
+        None
+    };
+
     let mut sel_start = 1i32;
     let mut sel_end = 0i32;
     let mut pick_mode = String::new();
@@ -847,7 +1609,9 @@ fn run_single_probe_attempt(
             // Snapshot existing selection entity keys BEFORE `SelectByRay` and diff AFTER so we
             // deterministically extract ONLY the newly hit entity and NEVER mis-pick a leftover item!
             if doc_type_num != 3 {
-                if let (Some((px, py)), Some(ref ext_disp)) = (screen_pos, &ext) {
+                if let (Some((px, py)), Some(ref ext_disp), Some((ref view_disp, ref vp))) =
+                    (screen_pos, &ext, &active_viewport)
+                {
                     let prev_count = sm
                         .call("GetSelectedObjectCount2", vec![VariantGuard::from_i32(-1)])?
                         .as_i32()
@@ -862,7 +1626,15 @@ fn run_single_probe_attempt(
                         }
                     }
 
-                    if try_viewport_ray_pick(&doc, ext_disp, &sm, px, py, hard_deadline)? {
+                    if try_viewport_ray_pick(
+                        view_disp,
+                        vp,
+                        ext_disp,
+                        &sm,
+                        px,
+                        py,
+                        hard_deadline,
+                    )? {
                         let new_count = sm
                             .call("GetSelectedObjectCount2", vec![VariantGuard::from_i32(-1)])?
                             .as_i32()
@@ -929,8 +1701,18 @@ fn run_single_probe_attempt(
             if sel_end > 0 {
                 pick_mode = "current_selection".to_string();
             } else if doc_type_num != 3 {
-                if let (Some((px, py)), Some(ref ext_disp)) = (screen_pos, &ext) {
-                    if try_viewport_ray_pick(&doc, ext_disp, &sm, px, py, hard_deadline)? {
+                if let (Some((px, py)), Some(ref ext_disp), Some((ref view_disp, ref vp))) =
+                    (screen_pos, &ext, &active_viewport)
+                {
+                    if try_viewport_ray_pick(
+                        view_disp,
+                        vp,
+                        ext_disp,
+                        &sm,
+                        px,
+                        py,
+                        hard_deadline,
+                    )? {
                         sel_end = sm
                             .call("GetSelectedObjectCount2", vec![VariantGuard::from_i32(-1)])?
                             .as_i32()
@@ -1014,21 +1796,22 @@ fn run_single_probe_attempt(
             .and_then(|v| v.as_i32())
             .unwrap_or(0);
 
-        let point_mm = sm
+        let selection_pt_m = sm
             .call(
                 "GetSelectionPoint2",
                 vec![VariantGuard::from_i32(i), VariantGuard::from_i32(-1)],
             )
             .ok()
             .and_then(|v| v.as_f64_vec())
-            .filter(|pts| pts.len() >= 3)
-            .map(|pts| {
-                [
-                    round_dec(pts[0] * 1000.0, 3),
-                    round_dec(pts[1] * 1000.0, 3),
-                    round_dec(pts[2] * 1000.0, 3),
-                ]
-            });
+            .filter(|pts| pts.len() >= 3 && pts[0..3].iter().all(|v| v.is_finite()))
+            .map(|pts| [pts[0], pts[1], pts[2]]);
+        let point_mm = selection_pt_m.map(|pts| {
+            [
+                round_dec(pts[0] * 1000.0, 3),
+                round_dec(pts[1] * 1000.0, 3),
+                round_dec(pts[2] * 1000.0, 3),
+            ]
+        });
 
         let persist_ref_b64 = ext.as_ref().and_then(|e| {
             let bytes = e
@@ -1043,6 +1826,11 @@ fn run_single_probe_attempt(
         });
 
         let component_chain = extract_component_chain(&sm, i);
+        let comp_transform = if doc_type_num == 2 && matches!(family, SwTargetFamily::Topology) {
+            extract_component_transform(&sm, i)
+        } else {
+            None
+        };
 
         // Lazily populate equation map only when a target family can carry dimensions
         let needs_eq = matches!(
@@ -1064,9 +1852,19 @@ fn run_single_probe_attempt(
         let eq_ref = eq_map_cache.as_ref();
 
         let (display_name, details) = match family {
-            SwTargetFamily::Topology => {
-                enrich_topology(&doc, &obj, type_id, eq_ref, metadata_deadline)
-            }
+            SwTargetFamily::Topology => enrich_topology(
+                &doc,
+                &obj,
+                type_id,
+                &TopologyEnrichContext {
+                    eq_map: eq_ref,
+                    viewport: active_viewport.as_ref().map(|(_, vp)| vp),
+                    comp_transform: comp_transform.as_ref(),
+                    selection_pt_m,
+                    click_screen_pt: screen_pos.map(|(x, y)| (x as f32, y as f32)),
+                    hard_deadline: metadata_deadline,
+                },
+            ),
             SwTargetFamily::SketchEntity => enrich_sketch_entity(&obj, type_id),
             SwTargetFamily::FeatureOrRef => {
                 enrich_feature_or_ref(&obj, eq_ref, metadata_deadline)
@@ -1157,19 +1955,13 @@ fn run_single_probe_attempt(
     }))
 }
 
-/// Mode B ray pick in Per-Monitor DPI-Aware physical pixels using `IModelView.Transform`
-/// + `IModelView.GetVisibleBox()` + Windows `SM_CXDRAG` tolerance.
-fn try_viewport_ray_pick(
+/// Captures the active SolidWorks 3D `IModelView` handle, physical client origin/size,
+/// monitor DPI scale, `IModelView::Transform.ArrayData`, and optional perspective camera eye.
+fn capture_active_viewport_projection(
     doc: &DispObj,
-    ext: &DispObj,
-    sm: &DispObj,
-    screen_x: i32,
-    screen_y: i32,
-    hard_deadline: Instant,
-) -> Result<bool, ComCallErr> {
-    let Some(view) = doc.get_disp("ActiveView") else {
-        return Ok(false);
-    };
+    screen_pos: Option<(i32, i32)>,
+) -> Option<(DispObj, SwViewportProjection)> {
+    let view = doc.get_disp("ActiveView")?;
     let raw_hwnd = view
         .get_with("GetViewHWnd2", Vec::new())
         .ok()
@@ -1180,10 +1972,7 @@ fn try_viewport_ray_pick(
                 .ok()
                 .and_then(|v| v.as_i64())
                 .filter(|&h| h != 0)
-        });
-    let Some(raw_hwnd) = raw_hwnd else {
-        return Ok(false);
-    };
+        })?;
     let vhwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
 
     // Exact physical client origin & size (zero border offset, Per-Monitor DPI Aware v2)
@@ -1204,31 +1993,83 @@ fn try_viewport_ray_pick(
         } else {
             let mut wr = RECT::default();
             if GetWindowRect(vhwnd, &mut wr).is_err() {
-                return Ok(false);
+                return None;
             }
             (wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top)
         }
     };
+    if width <= 0 || height <= 0 {
+        return None;
+    }
 
-    if width <= 0
-        || height <= 0
-        || screen_x < left
-        || screen_x >= left + width
-        || screen_y < top
-        || screen_y >= top + height
+    let xf = view.get_disp("Transform")?;
+    let arr_vec = xf.get("ArrayData").ok().and_then(|v| v.as_f64_vec())?;
+    if arr_vec.len() < 13 {
+        return None;
+    }
+    let mut transform = [0.0f64; 16];
+    let copy_len = arr_vec.len().min(16);
+    transform[..copy_len].copy_from_slice(&arr_vec[..copy_len]);
+
+    let perspective_eye = if view.get_bool("Perspective") == Some(true) {
+        view.call("GetEyePoint", Vec::new())
+            .ok()
+            .and_then(|v| v.as_f64_vec())
+            .filter(|e| e.len() >= 3 && e[0..3].iter().all(|x| x.is_finite()))
+            .map(|e| [e[0], e[1], e[2]])
+    } else {
+        None
+    };
+
+    let (dpi_x, dpi_y) = screen_pos.unwrap_or((left + width / 2, top + height / 2));
+    let dpi_scale = dpi_scale_for_point(dpi_x, dpi_y);
+
+    Some((
+        view,
+        SwViewportProjection {
+            client_origin_px: (left as f64, top as f64),
+            client_size_px: (width as f64, height as f64),
+            dpi_scale,
+            transform,
+            perspective_eye,
+        },
+    ))
+}
+
+/// Mode B ray pick in Per-Monitor DPI-Aware physical pixels using `IModelView.Transform`,
+/// `IModelView.GetVisibleBox()`, and `6~8dip` DPI-calibrated model-space ray tolerance.
+/// Strictly probes in near-vertex/near-edge priority order
+/// (`Vertex(3) -> Edge(1) [6~8dip] -> Face(2)`) so `Face` is captured only when the cursor
+/// is away from vertices and edges (in the face interior).
+fn try_viewport_ray_pick(
+    view: &DispObj,
+    viewport: &SwViewportProjection,
+    ext: &DispObj,
+    sm: &DispObj,
+    screen_x: i32,
+    screen_y: i32,
+    hard_deadline: Instant,
+) -> Result<bool, ComCallErr> {
+    let left = viewport.client_origin_px.0;
+    let top = viewport.client_origin_px.1;
+    let width = viewport.client_size_px.0;
+    let height = viewport.client_size_px.1;
+    let sx = screen_x as f64;
+    let sy = screen_y as f64;
+
+    if width <= 0.0
+        || height <= 0.0
+        || sx < left
+        || sx >= left + width
+        || sy < top
+        || sy >= top + height
     {
         return Ok(false);
     }
 
-    let cx = (screen_x - left) as f64;
-    let cy = (screen_y - top) as f64;
-
-    let Some(xf) = view.get_disp("Transform") else {
-        return Ok(false);
-    };
-    let Some(arr) = xf.get("ArrayData").ok().and_then(|v| v.as_f64_vec()) else {
-        return Ok(false);
-    };
+    let cx = sx - left;
+    let cy = sy - top;
+    let arr = &viewport.transform;
 
     // Visible model bounding box (in meters) eliminates any arbitrary ray-start Z magic constant
     let visible_box = view
@@ -1238,83 +2079,90 @@ fn try_viewport_ray_pick(
         .filter(|b| b.len() >= 6)
         .map(|b| [b[0], b[1], b[2], b[3], b[4], b[5]]);
 
-    let Some((mut orig, mut dir)) = invert_model_view_transform_to_ray(&arr, cx, cy, visible_box) else {
+    let Some((mut orig, mut dir)) = invert_model_view_transform_to_ray(arr, cx, cy, visible_box)
+    else {
         return Ok(false);
     };
 
     // If SolidWorks Perspective View is enabled, refine ray origin/direction using the camera eye point.
-    if view.get_bool("Perspective") == Some(true) {
-        if let Some(eye) = view
-            .call("GetEyePoint", Vec::new())
-            .ok()
-            .and_then(|v| v.as_f64_vec())
-            .filter(|e| e.len() >= 3 && e.iter().all(|x| x.is_finite()))
-        {
-            // Project cursor point onto the focal plane (viewport z=0) and aim from eye toward it.
-            let s = arr[12];
-            let ux = (cx - arr[9]) / s;
-            let uy = (cy - arr[10]) / s;
-            let uz = -arr[11] / s;
-            let focal_pt = [
-                ux * arr[0] + uy * arr[1] + uz * arr[2],
-                ux * arr[3] + uy * arr[4] + uz * arr[5],
-                ux * arr[6] + uy * arr[7] + uz * arr[8],
-            ];
-            let vx = focal_pt[0] - eye[0];
-            let vy = focal_pt[1] - eye[1];
-            let vz = focal_pt[2] - eye[2];
-            let vlen = (vx * vx + vy * vy + vz * vz).sqrt();
-            if vlen > 1e-9 {
-                let pdir = [vx / vlen, vy / vlen, vz / vlen];
-                let dot = pdir[0] * dir[0] + pdir[1] * dir[1] + pdir[2] * dir[2];
-                if dot > 0.2 {
-                    orig = [eye[0], eye[1], eye[2]];
-                    dir = pdir;
-                }
+    if let Some(eye) = viewport.perspective_eye {
+        let s = arr[12];
+        let ux = (cx - arr[9]) / s;
+        let uy = (cy - arr[10]) / s;
+        let uz = -arr[11] / s;
+        let focal_pt = [
+            ux * arr[0] + uy * arr[1] + uz * arr[2],
+            ux * arr[3] + uy * arr[4] + uz * arr[5],
+            ux * arr[6] + uy * arr[7] + uz * arr[8],
+        ];
+        let vx = focal_pt[0] - eye[0];
+        let vy = focal_pt[1] - eye[1];
+        let vz = focal_pt[2] - eye[2];
+        let vlen = (vx * vx + vy * vy + vz * vz).sqrt();
+        if vlen > 1e-9 {
+            let pdir = [vx / vlen, vy / vlen, vz / vlen];
+            let dot = pdir[0] * dir[0] + pdir[1] * dir[1] + pdir[2] * dir[2];
+            if dot > 0.2 {
+                orig = eye;
+                dir = pdir;
             }
         }
     }
 
-    let scale_px_per_m = arr[12].abs();
-    // Derive edge/vertex hit radius from OS DPI-aware drag/hit metric (SM_CXDRAG)
-    let px_tol = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(2) as f64;
-    let rad_m = px_tol / scale_px_per_m;
+    let Some(tol) = viewport.ray_tolerance(SW_EDGE_PICK_TOLERANCE_DIP) else {
+        return Ok(false);
+    };
 
-    // Probe Face (2) -> Edge (1) -> Vertex (3).
+    // Probe Vertex(3) -> Edge(1) [6~8dip tolerance] -> Face(2).
     // Strictly require `SelectByRay` to return `true` so clicking empty viewport background
     // NEVER falsely reports a hit from a pre-existing selection in `ISelectionMgr`.
-    for type_wanted in [2i32, 1i32, 3i32] {
+    for type_wanted in SW_RAY_PROBE_ORDER {
         if Instant::now() >= hard_deadline {
             break;
         }
+        let rad_m = tol.radius_for_select_type(type_wanted);
         let hit = ext
-            .call(
+            .call_with_busy_retry(
                 "SelectByRay",
-                vec![
-                    VariantGuard::from_f64(orig[0]),
-                    VariantGuard::from_f64(orig[1]),
-                    VariantGuard::from_f64(orig[2]),
-                    VariantGuard::from_f64(dir[0]),
-                    VariantGuard::from_f64(dir[1]),
-                    VariantGuard::from_f64(dir[2]),
-                    VariantGuard::from_f64(rad_m),
-                    VariantGuard::from_i32(type_wanted),
-                    VariantGuard::from_bool(false),
-                    VariantGuard::from_i32(0),
-                    VariantGuard::from_i32(0),
-                ],
+                || {
+                    vec![
+                        VariantGuard::from_f64(orig[0]),
+                        VariantGuard::from_f64(orig[1]),
+                        VariantGuard::from_f64(orig[2]),
+                        VariantGuard::from_f64(dir[0]),
+                        VariantGuard::from_f64(dir[1]),
+                        VariantGuard::from_f64(dir[2]),
+                        VariantGuard::from_f64(rad_m),
+                        VariantGuard::from_i32(type_wanted),
+                        VariantGuard::from_bool(false),
+                        VariantGuard::from_i32(0),
+                        VariantGuard::from_i32(0),
+                    ]
+                },
+                hard_deadline,
             )?
             .as_bool()
             .unwrap_or(false);
         if hit {
             let c = sm
-                .call("GetSelectedObjectCount2", vec![VariantGuard::from_i32(-1)])?
+                .call_with_busy_retry(
+                    "GetSelectedObjectCount2",
+                    || vec![VariantGuard::from_i32(-1)],
+                    hard_deadline,
+                )?
                 .as_i32()
                 .unwrap_or(0);
             if c > 0 {
                 log::info!(
-                    "SolidWorks SelectByRay hit type={type_wanted} at client=({cx:.0},{cy:.0}) scale={scale_px_per_m:.1} orig=({:.4},{:.4},{:.4}) dir=({:.3},{:.3},{:.3})",
-                    orig[0], orig[1], orig[2], dir[0], dir[1], dir[2]
+                    "SolidWorks SelectByRay hit type={type_wanted} rad_m={rad_m:.6} (dpi={:.2}, scale={:.1}) at client=({cx:.0},{cy:.0}) orig=({:.4},{:.4},{:.4}) dir=({:.3},{:.3},{:.3})",
+                    tol.dpi_scale,
+                    tol.scale_px_per_m,
+                    orig[0],
+                    orig[1],
+                    orig[2],
+                    dir[0],
+                    dir[1],
+                    dir[2]
                 );
                 return Ok(true);
             }
@@ -1322,8 +2170,15 @@ fn try_viewport_ray_pick(
     }
 
     log::info!(
-        "SolidWorks SelectByRay miss at client=({cx:.0},{cy:.0}) scale={scale_px_per_m:.1} orig=({:.4},{:.4},{:.4}) dir=({:.3},{:.3},{:.3})",
-        orig[0], orig[1], orig[2], dir[0], dir[1], dir[2]
+        "SolidWorks SelectByRay miss at client=({cx:.0},{cy:.0}) dpi={:.2} scale={:.1} orig=({:.4},{:.4},{:.4}) dir=({:.3},{:.3},{:.3})",
+        tol.dpi_scale,
+        tol.scale_px_per_m,
+        orig[0],
+        orig[1],
+        orig[2],
+        dir[0],
+        dir[1],
+        dir[2]
     );
     Ok(false)
 }
@@ -1402,6 +2257,25 @@ fn try_feature_tree_click_pick(
     }
 
     Ok(false)
+}
+
+fn extract_component_transform(sm: &DispObj, sel_index: i32) -> Option<[f64; 16]> {
+    let comp = sm
+        .call(
+            "GetSelectedObjectsComponent4",
+            vec![VariantGuard::from_i32(sel_index), VariantGuard::from_i32(-1)],
+        )
+        .ok()
+        .and_then(|v| v.as_dispatch())?;
+    let xf = comp.get_disp("Transform2")?;
+    let raw = xf.get("ArrayData").ok().and_then(|v| v.as_f64_vec())?;
+    if raw.len() < 13 {
+        return None;
+    }
+    let mut out = [0.0f64; 16];
+    let n = raw.len().min(16);
+    out[..n].copy_from_slice(&raw[..n]);
+    Some(out)
 }
 
 fn extract_component_chain(sm: &DispObj, sel_index: i32) -> Vec<String> {
@@ -1630,6 +2504,217 @@ fn box_m_to_mm_json(raw: Option<Vec<f64>>) -> Option<Value> {
     ]))
 }
 
+struct TopologyEnrichContext<'a> {
+    eq_map: Option<&'a HashMap<String, String>>,
+    viewport: Option<&'a SwViewportProjection>,
+    comp_transform: Option<&'a [f64; 16]>,
+    selection_pt_m: Option<[f64; 3]>,
+    click_screen_pt: Option<(f32, f32)>,
+    hard_deadline: Instant,
+}
+
+fn evaluate_curve_point_at_u(
+    crv: &DispObj,
+    edge: &DispObj,
+    u: f64,
+    use_edge_fallback: &mut bool,
+    hard_deadline: Instant,
+) -> Option<[f64; 3]> {
+    let parse_eval = |raw: Vec<f64>| -> Option<[f64; 3]> {
+        if raw.len() < 3 || !raw[0..3].iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        // SolidWorks `ICurve::Evaluate2(u, 0)` returns `[x, y, z, success_flag]` where `0.0` signals failure.
+        if raw.len() == 4 && raw[3] == 0.0 {
+            return None;
+        }
+        Some([raw[0], raw[1], raw[2]])
+    };
+
+    if !*use_edge_fallback {
+        if let Ok(v) = crv.call_with_busy_retry(
+            "Evaluate2",
+            || vec![VariantGuard::from_f64(u), VariantGuard::from_i32(0)],
+            hard_deadline,
+        ) {
+            if let Some(pt) = v.as_f64_vec().and_then(parse_eval) {
+                return Some(pt);
+            }
+        }
+        *use_edge_fallback = true;
+    }
+
+    edge.call_with_busy_retry(
+        "Evaluate2",
+        || vec![VariantGuard::from_f64(u), VariantGuard::from_i32(0)],
+        hard_deadline,
+    )
+    .ok()
+    .and_then(|v| v.as_f64_vec())
+    .and_then(parse_eval)
+}
+
+fn align_points_with_component_transform(
+    raw_points_m: Vec<[f64; 3]>,
+    comp_transform: Option<&[f64; 16]>,
+    selection_pt_m: Option<[f64; 3]>,
+) -> Vec<[f64; 3]> {
+    let Some(xf) = comp_transform else {
+        return raw_points_m;
+    };
+    if raw_points_m.is_empty() || is_identity_math_transform(xf) {
+        return raw_points_m;
+    }
+    let transformed: Vec<[f64; 3]> = raw_points_m
+        .iter()
+        .map(|&p| apply_math_transform_point(p, xf))
+        .collect();
+    if let Some(sel_pt) = selection_pt_m {
+        let min_raw = raw_points_m
+            .iter()
+            .map(|&p| dist3_sq(p, sel_pt))
+            .fold(f64::INFINITY, f64::min);
+        let min_xf = transformed
+            .iter()
+            .map(|&p| dist3_sq(p, sel_pt))
+            .fold(f64::INFINITY, f64::min);
+        if min_xf < min_raw {
+            transformed
+        } else {
+            raw_points_m
+        }
+    } else {
+        transformed
+    }
+}
+
+/// Samples `16~48` 3D points along `t in [0, 1]` via `IEdge::GetCurve` + `Evaluate2`
+/// and projects them through `IModelView::Transform` into `CapturedGeometry::EdgeChain3D`.
+fn sample_and_project_sw_edge_chain(
+    edge: &DispObj,
+    crv: &DispObj,
+    cp3: Option<&DispObj>,
+    curve_kind: &str,
+    length_mm: Option<f64>,
+    ctx: &TopologyEnrichContext<'_>,
+) -> Option<(CapturedGeometry, usize)> {
+    let viewport = ctx.viewport?;
+    let param_bounds = cp3
+        .and_then(|c| Some((c.get_f64("UMinValue")?, c.get_f64("UMaxValue")?)))
+        .or_else(|| {
+            edge.call("GetCurveParams2", Vec::new())
+                .ok()
+                .and_then(|v| v.as_f64_vec())
+                .filter(|p| p.len() >= 8)
+                .map(|p| (p[6], p[7]))
+        })
+        .filter(|&(u0, u1)| u0.is_finite() && u1.is_finite() && (u1 - u0).abs() > 1e-12);
+
+    let est_screen_px = length_mm.zip(viewport.effective_scale_px_per_m()).map(|(l_mm, s)| (l_mm / 1000.0) * s);
+    let sample_count = choose_edge_sample_count(curve_kind, est_screen_px);
+
+    let mut raw_points_m: Vec<[f64; 3]> = Vec::with_capacity(sample_count);
+    if let Some((u_min, u_max)) = param_bounds {
+        let mut use_edge_fallback = false;
+        let span = u_max - u_min;
+        for idx in 0..sample_count {
+            if Instant::now() >= ctx.hard_deadline {
+                break;
+            }
+            let t = (idx as f64) / ((sample_count - 1) as f64);
+            let u = u_min + t * span;
+            if let Some(pt) = evaluate_curve_point_at_u(
+                crv,
+                edge,
+                u,
+                &mut use_edge_fallback,
+                ctx.hard_deadline,
+            ) {
+                raw_points_m.push(pt);
+            }
+        }
+    }
+
+    // Fallback for curves whose parameter evaluator is unavailable: interpolate StartPoint -> EndPoint
+    if raw_points_m.len() < 2 {
+        let endpoints = cp3
+            .and_then(|c| {
+                let s = c.get("StartPoint").ok()?.as_f64_vec()?;
+                let e = c.get("EndPoint").ok()?.as_f64_vec()?;
+                if s.len() >= 3 && e.len() >= 3 {
+                    Some(([s[0], s[1], s[2]], [e[0], e[1], e[2]]))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                let sv = edge.call("GetStartVertex", Vec::new()).ok()?.as_dispatch()?;
+                let ev = edge.call("GetEndVertex", Vec::new()).ok()?.as_dispatch()?;
+                let s = sv.call("GetPoint", Vec::new()).ok()?.as_f64_vec()?;
+                let e = ev.call("GetPoint", Vec::new()).ok()?.as_f64_vec()?;
+                if s.len() >= 3 && e.len() >= 3 {
+                    Some(([s[0], s[1], s[2]], [e[0], e[1], e[2]]))
+                } else {
+                    None
+                }
+            });
+        if let Some((s, e)) = endpoints {
+            raw_points_m.clear();
+            for idx in 0..SW_EDGE_SAMPLE_MIN {
+                let t = (idx as f64) / ((SW_EDGE_SAMPLE_MIN - 1) as f64);
+                raw_points_m.push([
+                    s[0] + t * (e[0] - s[0]),
+                    s[1] + t * (e[1] - s[1]),
+                    s[2] + t * (e[2] - s[2]),
+                ]);
+            }
+        }
+    }
+
+    if raw_points_m.len() < 2 {
+        return None;
+    }
+
+    let aligned_points = align_points_with_component_transform(
+        raw_points_m,
+        ctx.comp_transform,
+        ctx.selection_pt_m,
+    );
+    let sampled_len = aligned_points.len();
+    let geom = viewport.project_curve_points_to_edge_chain(&aligned_points, ctx.click_screen_pt)?;
+    Some((geom, sampled_len))
+}
+
+fn extract_face_surface_radius_mm(face: &DispObj) -> Option<f64> {
+    let surf = face.get_disp("GetSurface")?;
+    if surf.get_bool("IsCylinder").unwrap_or(false) {
+        let cp = surf.get("CylinderParams").ok()?.as_f64_vec()?;
+        if cp.len() >= 7 {
+            let r = round_dec(cp[6] * 1000.0, 3);
+            if r > 0.0 {
+                return Some(r);
+            }
+        }
+    } else if surf.get_bool("IsTorus").unwrap_or(false) {
+        let tp = surf.get("TorusParams").ok()?.as_f64_vec()?;
+        if tp.len() >= 8 {
+            let r = round_dec(tp[7] * 1000.0, 3);
+            if r > 0.0 {
+                return Some(r);
+            }
+        }
+    } else if surf.get_bool("IsSphere").unwrap_or(false) {
+        let sp = surf.get("SphereParams").ok()?.as_f64_vec()?;
+        if sp.len() >= 4 {
+            let r = round_dec(sp[3] * 1000.0, 3);
+            if r > 0.0 {
+                return Some(r);
+            }
+        }
+    }
+    None
+}
+
 // =============================================================================
 // Family 1: Topology (FACE, EDGE, VERTEX, LOOP, SILHOUETTES)
 // =============================================================================
@@ -1637,8 +2722,7 @@ fn enrich_topology(
     doc: &DispObj,
     obj: &DispObj,
     type_id: i32,
-    eq_map: Option<&HashMap<String, String>>,
-    hard_deadline: Instant,
+    ctx: &TopologyEnrichContext<'_>,
 ) -> (String, Value) {
     let mut map = Map::new();
     let entity_name = doc
@@ -1650,6 +2734,7 @@ fn enrich_topology(
 
     let mut owner_feat: Option<DispObj> = None;
     let mut owner_body_name = String::new();
+    let mut detected_radius_mm: Option<f64> = None;
 
     match type_id {
         2 => {
@@ -1674,7 +2759,9 @@ fn enrich_topology(
                     map.insert("surface".into(), json!("Cylinder"));
                     if let Some(cp) = surf.get("CylinderParams").ok().and_then(|v| v.as_f64_vec()) {
                         if cp.len() >= 7 {
-                            map.insert("radius_mm".into(), json!(round_dec(cp[6] * 1000.0, 3)));
+                            let r = round_dec(cp[6] * 1000.0, 3);
+                            detected_radius_mm = Some(r);
+                            map.insert("radius_mm".into(), json!(r));
                         }
                     }
                 } else if surf.get_bool("IsCone").unwrap_or(false) {
@@ -1683,11 +2770,22 @@ fn enrich_topology(
                     map.insert("surface".into(), json!("Sphere"));
                     if let Some(sp) = surf.get("SphereParams").ok().and_then(|v| v.as_f64_vec()) {
                         if sp.len() >= 4 {
-                            map.insert("radius_mm".into(), json!(round_dec(sp[3] * 1000.0, 3)));
+                            let r = round_dec(sp[3] * 1000.0, 3);
+                            detected_radius_mm = Some(r);
+                            map.insert("radius_mm".into(), json!(r));
                         }
                     }
                 } else if surf.get_bool("IsTorus").unwrap_or(false) {
                     map.insert("surface".into(), json!("Torus"));
+                    if let Some(tp) = surf.get("TorusParams").ok().and_then(|v| v.as_f64_vec()) {
+                        if tp.len() >= 8 {
+                            let r = round_dec(tp[7] * 1000.0, 3);
+                            if r > 0.0 {
+                                detected_radius_mm = Some(r);
+                                map.insert("radius_mm".into(), json!(r));
+                            }
+                        }
+                    }
                 } else {
                     map.insert("surface".into(), json!("Surface"));
                 }
@@ -1704,6 +2802,8 @@ fn enrich_topology(
         }
         1 => {
             // swSelEDGES
+            let mut adj_fillet_radius_mm: Option<f64> = None;
+            let mut owner_is_fillet_or_chamfer = false;
             if let Some(adj) = obj
                 .call("GetTwoAdjacentFaces2", Vec::new())
                 .ok()
@@ -1715,33 +2815,59 @@ fn enrich_topology(
                             owner_body_name = b.get_str("Name");
                         }
                     }
-                    if owner_feat.is_none() {
-                        owner_feat = af.get_disp("GetFeature");
-                    }
-                    if owner_feat.is_some() && !owner_body_name.is_empty() {
-                        break;
+                    if let Some(f) = af.get_disp("GetFeature") {
+                        let fname = f.get_str("Name");
+                        let ftype = f.get_str("GetTypeName2");
+                        let is_fc = is_fillet_feature(&ftype, &fname)
+                            || is_chamfer_feature(&ftype, &fname);
+                        if is_fc && !owner_is_fillet_or_chamfer {
+                            if is_fillet_feature(&ftype, &fname) && adj_fillet_radius_mm.is_none() {
+                                adj_fillet_radius_mm = extract_face_surface_radius_mm(&af);
+                            }
+                            owner_feat = Some(f);
+                            owner_is_fillet_or_chamfer = true;
+                        } else if owner_feat.is_none() {
+                            owner_feat = Some(f);
+                        }
                     }
                 }
             }
             if let Some(crv) = obj.get_disp("GetCurve") {
-                if crv.get_bool("IsLine").unwrap_or(false) {
-                    map.insert("curve".into(), json!("Line"));
+                let curve_kind = if crv.get_bool("IsLine").unwrap_or(false) {
+                    "Line"
                 } else if crv.get_bool("IsCircle").unwrap_or(false) {
-                    map.insert("curve".into(), json!("Circle"));
                     if let Some(cp) = crv.get("CircleParams").ok().and_then(|v| v.as_f64_vec()) {
                         if cp.len() >= 7 {
-                            map.insert("radius_mm".into(), json!(round_dec(cp[6] * 1000.0, 3)));
+                            let r = round_dec(cp[6] * 1000.0, 3);
+                            if r > 0.0 {
+                                detected_radius_mm = Some(r);
+                                map.insert("radius_mm".into(), json!(r));
+                            }
                         }
                     }
+                    "Circle"
                 } else if crv.get_bool("IsEllipse").unwrap_or(false) {
-                    map.insert("curve".into(), json!("Ellipse"));
+                    "Ellipse"
                 } else if crv.get_bool("IsBcurve").unwrap_or(false) {
-                    map.insert("curve".into(), json!("Spline"));
+                    "Spline"
                 } else {
-                    map.insert("curve".into(), json!("Curve"));
+                    "Curve"
+                };
+                map.insert("curve".into(), json!(curve_kind));
+
+                if detected_radius_mm.is_none() {
+                    if let Some(r) = adj_fillet_radius_mm {
+                        detected_radius_mm = Some(r);
+                        map.insert("radius_mm".into(), json!(r));
+                    }
                 }
-                if let Some(cp3) = obj.get_disp("GetCurveParams3") {
-                    if let (Some(u0), Some(u1)) = (cp3.get_f64("UMinValue"), cp3.get_f64("UMaxValue")) {
+
+                let cp3 = obj.get_disp("GetCurveParams3");
+                let mut length_mm: Option<f64> = None;
+                if let Some(ref cp3_disp) = cp3 {
+                    if let (Some(u0), Some(u1)) =
+                        (cp3_disp.get_f64("UMinValue"), cp3_disp.get_f64("UMaxValue"))
+                    {
                         if let Some(len_m) = crv
                             .call(
                                 "GetLength3",
@@ -1752,9 +2878,24 @@ fn enrich_topology(
                         {
                             let len_mm = round_dec(len_m * 1000.0, 3);
                             if len_mm > 0.0 {
+                                length_mm = Some(len_mm);
                                 map.insert("length_mm".into(), json!(len_mm));
                             }
                         }
+                    }
+                }
+
+                if let Some((geom, sampled_len)) = sample_and_project_sw_edge_chain(
+                    obj,
+                    &crv,
+                    cp3.as_ref(),
+                    curve_kind,
+                    length_mm,
+                    ctx,
+                ) {
+                    if let Ok(geom_val) = serde_json::to_value(&geom) {
+                        map.insert("geometry".into(), geom_val);
+                        map.insert("edge_sample_count".into(), json!(sampled_len));
                     }
                 }
             }
@@ -1771,6 +2912,29 @@ fn enrich_topology(
                         owner_body_name = b.get_str("Name");
                     }
                     owner_feat = first_face.get_disp("GetFeature");
+                }
+            }
+            if let Some(vp) = ctx.viewport {
+                if let Some(raw_pt) = obj
+                    .call("GetPoint", Vec::new())
+                    .ok()
+                    .and_then(|v| v.as_f64_vec())
+                    .filter(|p| p.len() >= 3 && p[0..3].iter().all(|x| x.is_finite()))
+                {
+                    let aligned = align_points_with_component_transform(
+                        vec![[raw_pt[0], raw_pt[1], raw_pt[2]]],
+                        ctx.comp_transform,
+                        ctx.selection_pt_m,
+                    );
+                    if let Some(anchor) = vp.project_model_point_to_screen(aligned[0]) {
+                        let geom = CapturedGeometry::EdgeChain3D {
+                            chains: Vec::new(),
+                            anchor,
+                        };
+                        if let Ok(geom_val) = serde_json::to_value(&geom) {
+                            map.insert("geometry".into(), geom_val);
+                        }
+                    }
                 }
             }
         }
@@ -1793,9 +2957,20 @@ fn enrich_topology(
     }
 
     let mut owner_feature_name = String::new();
+    let mut owner_feature_type = String::new();
+    let mut feature_first_mm_dim: Option<f64> = None;
     if let Some(ref feat) = owner_feat {
-        let fs = inspect_feature(feat, eq_map, hard_deadline);
+        let fs = inspect_feature(feat, ctx.eq_map, ctx.hard_deadline);
         owner_feature_name = fs.name.clone();
+        owner_feature_type = fs.feature_type.clone();
+        feature_first_mm_dim = fs.dimensions.iter().find_map(|dv| {
+            let unit = dv.get("unit").and_then(Value::as_str).unwrap_or("mm");
+            if !unit.eq_ignore_ascii_case("mm") {
+                return None;
+            }
+            let val = dv.get("value").and_then(Value::as_f64)?;
+            (val.is_finite() && val > 0.0).then_some(val)
+        });
         map.insert("owner_feature".into(), json!(fs.name));
         if !fs.feature_type.is_empty() {
             map.insert("feature_type".into(), json!(fs.feature_type));
@@ -1814,15 +2989,29 @@ fn enrich_topology(
     }
     map.insert("owner_body".into(), json!(owner_body_name));
 
-    let display_name = if !entity_name.is_empty() {
-        entity_name
-    } else if !owner_feature_name.is_empty() {
-        owner_feature_name
-    } else if !owner_body_name.is_empty() {
-        owner_body_name
+    if detected_radius_mm.is_none()
+        && is_fillet_feature(&owner_feature_type, &owner_feature_name)
+    {
+        if let Some(r) = feature_first_mm_dim {
+            detected_radius_mm = Some(r);
+            map.insert("radius_mm".into(), json!(r));
+        }
+    }
+    let chamfer_mm = if is_chamfer_feature(&owner_feature_type, &owner_feature_name) {
+        feature_first_mm_dim
     } else {
-        sw_select_type_meta(type_id).0.to_string()
+        None
     };
+
+    let display_name = format_refined_topology_display_name(
+        type_id,
+        &entity_name,
+        &owner_feature_name,
+        &owner_feature_type,
+        &owner_body_name,
+        detected_radius_mm,
+        chamfer_mm,
+    );
     (display_name, Value::Object(map))
 }
 
@@ -2005,8 +3194,31 @@ fn enrich_feature_or_ref(
     hard_deadline: Instant,
 ) -> (String, Value) {
     let fs = inspect_feature(obj, eq_map, hard_deadline);
-    let display = if !fs.name.is_empty() {
-        fs.name.clone()
+    let clean_name = clean_solidworks_feature_name(&fs.name);
+    let first_mm = fs.dimensions.iter().find_map(|dv| {
+        let unit = dv.get("unit").and_then(Value::as_str).unwrap_or("mm");
+        if !unit.eq_ignore_ascii_case("mm") {
+            return None;
+        }
+        let val = dv.get("value").and_then(Value::as_f64)?;
+        (val.is_finite() && val > 0.0).then_some(val)
+    });
+    let display = if !clean_name.is_empty() {
+        if is_fillet_feature(&fs.feature_type, &clean_name) {
+            if let Some(r) = first_mm {
+                format!("{clean_name} R{}", format_compact_mm(r))
+            } else {
+                clean_name
+            }
+        } else if is_chamfer_feature(&fs.feature_type, &clean_name) {
+            if let Some(c) = first_mm {
+                format!("{clean_name} C{}", format_compact_mm(c))
+            } else {
+                clean_name
+            }
+        } else {
+            clean_name
+        }
     } else {
         fs.feature_type.clone()
     };
@@ -2721,4 +3933,760 @@ fn collect_custom_properties(ext: &DispObj, active_config: &str) -> BTreeMap<Str
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::SAFEARRAYBOUND;
+    use windows::Win32::System::Ole::{
+        SafeArrayCreate, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement,
+    };
+
+    struct OwnedSafeArray(*mut SAFEARRAY);
+
+    impl Drop for OwnedSafeArray {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = SafeArrayDestroy(self.0);
+                }
+            }
+        }
+    }
+
+    fn variant_from_safearray(elem_vt: VARENUM, psa: *mut SAFEARRAY) -> VariantGuard {
+        VariantGuard(VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VARENUM(VT_ARRAY.0 | elem_vt.0),
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: VARIANT_0_0_0 { parray: psa },
+                }),
+            },
+        })
+    }
+
+    fn variant_from_byref_safearray(elem_vt: VARENUM, pparray: *mut *mut SAFEARRAY) -> VariantGuard {
+        VariantGuard(VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VARENUM(VT_ARRAY.0 | VT_BYREF.0 | elem_vt.0),
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: VARIANT_0_0_0 { pparray },
+                }),
+            },
+        })
+    }
+
+    fn make_copy_safearray<T: Copy>(elem_vt: VARENUM, lbound: i32, items: &[T]) -> VariantGuard {
+        unsafe {
+            let psa = SafeArrayCreateVector(elem_vt, lbound, items.len() as u32);
+            assert!(!psa.is_null(), "SafeArrayCreateVector returned null");
+            if !items.is_empty() {
+                let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+                SafeArrayAccessData(psa, &mut data).expect("SafeArrayAccessData");
+                assert!(!data.is_null());
+                std::ptr::copy_nonoverlapping(items.as_ptr(), data as *mut T, items.len());
+                SafeArrayUnaccessData(psa).expect("SafeArrayUnaccessData");
+            }
+            variant_from_safearray(elem_vt, psa)
+        }
+    }
+
+    fn make_variant_safearray(items: &[VariantGuard]) -> VariantGuard {
+        unsafe {
+            let psa = SafeArrayCreateVector(VT_VARIANT, 0, items.len() as u32);
+            assert!(!psa.is_null());
+            for (i, item) in items.iter().enumerate() {
+                let idx = i as i32;
+                SafeArrayPutElement(psa, &idx, (&item.0 as *const VARIANT).cast())
+                    .expect("SafeArrayPutElement(VT_VARIANT)");
+            }
+            variant_from_safearray(VT_VARIANT, psa)
+        }
+    }
+
+    fn make_bstr_safearray(items: &[&str]) -> VariantGuard {
+        unsafe {
+            let psa = SafeArrayCreateVector(VT_BSTR, 0, items.len() as u32);
+            assert!(!psa.is_null());
+            for (i, s) in items.iter().enumerate() {
+                let idx = i as i32;
+                let bstr = BSTR::from(*s);
+                SafeArrayPutElement(psa, &idx, bstr.as_ptr().cast())
+                    .expect("SafeArrayPutElement(VT_BSTR)");
+            }
+            variant_from_safearray(VT_BSTR, psa)
+        }
+    }
+
+    fn make_i16_variant(v: i16) -> VariantGuard {
+        VariantGuard(VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_I2,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: VARIANT_0_0_0 { iVal: v },
+                }),
+            },
+        })
+    }
+
+    fn make_u8_variant(v: u8) -> VariantGuard {
+        VariantGuard(VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_UI1,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: VARIANT_0_0_0 { bVal: v },
+                }),
+            },
+        })
+    }
+
+    fn make_f32_variant(v: f32) -> VariantGuard {
+        VariantGuard(VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_R4,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: VARIANT_0_0_0 { fltVal: v },
+                }),
+            },
+        })
+    }
+
+    #[test]
+    fn round_dec_and_com_busy_hresult_contracts() {
+        assert_eq!(round_dec(1.23456, 3), 1.235);
+        assert_eq!(round_dec(-0.0049, 2), 0.0);
+        assert_eq!(round_dec(f64::NAN, 2), 0.0);
+        assert_eq!(round_dec(f64::INFINITY, 2), 0.0);
+
+        assert!(is_com_busy_hresult(RPC_E_CALL_REJECTED_CODE));
+        assert!(is_com_busy_hresult(RPC_E_SERVERCALL_RETRYLATER_CODE));
+        assert!(!is_com_busy_hresult(0));
+        assert!(!is_com_busy_hresult(-2147467259)); // E_FAIL
+    }
+
+    #[test]
+    fn variant_guard_scalar_and_null_safearray_contracts() {
+        let empty = VariantGuard::empty();
+        assert_eq!(empty.as_string(), None);
+        assert_eq!(empty.as_i32(), None);
+        assert_eq!(empty.as_f64(), None);
+        assert_eq!(empty.as_bool(), None);
+        assert!(empty.as_dispatch().is_none());
+        assert!(empty.safearray_ptr().is_none());
+        assert_eq!(empty.as_bytes(), None);
+        assert_eq!(empty.as_f64_vec(), None);
+        assert_eq!(empty.as_bool_vec(), None);
+        assert_eq!(empty.as_string_vec(), None);
+        assert!(empty.as_dispatch_vec().is_none());
+
+        assert_eq!(VariantGuard::from_i32(-7).as_i32(), Some(-7));
+        assert_eq!(VariantGuard::from_i32(42).as_string().as_deref(), Some("42"));
+        assert_eq!(VariantGuard::from_f64(2.5).as_f64(), Some(2.5));
+        assert_eq!(VariantGuard::from_bool(true).as_bool(), Some(true));
+        assert_eq!(VariantGuard::from_bool(false).as_i32(), Some(0));
+        assert_eq!(VariantGuard::from_str("Face1").as_string().as_deref(), Some("Face1"));
+
+        let null_parray = variant_from_safearray(VT_UI1, std::ptr::null_mut());
+        assert!(null_parray.safearray_ptr().is_none());
+        assert_eq!(null_parray.as_bytes(), None);
+
+        let null_pparray = variant_from_byref_safearray(VT_UI1, std::ptr::null_mut());
+        assert!(null_pparray.safearray_ptr().is_none());
+        assert_eq!(null_pparray.as_bytes(), None);
+
+        let mut null_slot: *mut SAFEARRAY = std::ptr::null_mut();
+        let byref_null = variant_from_byref_safearray(VT_R8, &mut null_slot);
+        assert!(byref_null.safearray_ptr().is_none());
+        assert_eq!(byref_null.as_f64_vec(), None);
+    }
+
+    #[test]
+    fn safearray_as_bytes_characterization() {
+        let direct = make_copy_safearray(VT_UI1, 0, &[0x01u8, 0x7F, 0xFF]);
+        assert_eq!(direct.as_bytes(), Some(vec![0x01, 0x7F, 0xFF]));
+
+        let one_based = make_copy_safearray(VT_UI1, 1, &[0xAAu8, 0xBB]);
+        assert_eq!(one_based.as_bytes(), Some(vec![0xAA, 0xBB]));
+
+        let empty = make_copy_safearray::<u8>(VT_UI1, 0, &[]);
+        assert_eq!(empty.as_bytes(), Some(Vec::new()));
+
+        let items = [
+            make_u8_variant(0x12),
+            VariantGuard::from_i32(0x134),
+            make_i16_variant(0x256),
+            VariantGuard::from_str("ignored"),
+        ];
+        let boxed = make_variant_safearray(&items);
+        assert_eq!(boxed.as_bytes(), Some(vec![0x12, 0x34, 0x56]));
+
+        let wrong_vt = make_copy_safearray(VT_R8, 0, &[1.0f64]);
+        assert_eq!(wrong_vt.as_bytes(), None);
+
+        let owned = OwnedSafeArray(unsafe {
+            let psa = SafeArrayCreateVector(VT_UI1, 0, 2);
+            assert!(!psa.is_null());
+            let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+            SafeArrayAccessData(psa, &mut data).expect("SafeArrayAccessData");
+            std::ptr::copy_nonoverlapping([9u8, 8u8].as_ptr(), data as *mut u8, 2);
+            SafeArrayUnaccessData(psa).expect("SafeArrayUnaccessData");
+            psa
+        });
+        let mut slot = owned.0;
+        let byref = variant_from_byref_safearray(VT_UI1, &mut slot);
+        assert_eq!(byref.as_bytes(), Some(vec![9, 8]));
+    }
+
+    #[test]
+    fn safearray_as_f64_vec_characterization() {
+        let r8 = make_copy_safearray(VT_R8, 0, &[1.25f64, -2.5, 3.0]);
+        assert_eq!(r8.as_f64_vec(), Some(vec![1.25, -2.5, 3.0]));
+
+        let r4 = make_copy_safearray(VT_R4, 0, &[1.5f32, -0.25]);
+        assert_eq!(r4.as_f64_vec(), Some(vec![1.5, -0.25]));
+
+        let empty = make_copy_safearray::<f64>(VT_R8, 0, &[]);
+        assert_eq!(empty.as_f64_vec(), Some(Vec::new()));
+
+        let items = [
+            VariantGuard::from_f64(4.5),
+            make_f32_variant(0.5),
+            VariantGuard::from_i32(-3),
+            make_i16_variant(7),
+            VariantGuard::from_str("skip"),
+        ];
+        let boxed = make_variant_safearray(&items);
+        assert_eq!(boxed.as_f64_vec(), Some(vec![4.5, 0.5, -3.0, 7.0]));
+
+        let wrong_vt = make_bstr_safearray(&["abc"]);
+        assert_eq!(wrong_vt.as_f64_vec(), None);
+    }
+
+    #[test]
+    fn safearray_as_bool_vec_characterization() {
+        let direct = make_copy_safearray(VT_BOOL, 0, &[VARIANT_TRUE, VARIANT_FALSE, VARIANT_TRUE]);
+        assert_eq!(direct.as_bool_vec(), Some(vec![true, false, true]));
+
+        let empty = make_copy_safearray::<VARIANT_BOOL>(VT_BOOL, 0, &[]);
+        assert_eq!(empty.as_bool_vec(), Some(Vec::new()));
+
+        let items = [
+            VariantGuard::from_bool(true),
+            VariantGuard::from_i32(5),
+            VariantGuard::from_i32(0),
+            VariantGuard::from_str("fallback_false"),
+        ];
+        let boxed = make_variant_safearray(&items);
+        assert_eq!(boxed.as_bool_vec(), Some(vec![true, true, false, false]));
+
+        let wrong_vt = make_copy_safearray(VT_R8, 0, &[1.0f64]);
+        assert_eq!(wrong_vt.as_bool_vec(), None);
+    }
+
+    #[test]
+    fn safearray_as_string_vec_characterization() {
+        let direct = make_bstr_safearray(&["Sketch1", "凸台-拉伸1"]);
+        assert_eq!(
+            direct.as_string_vec(),
+            Some(vec!["Sketch1".to_string(), "凸台-拉伸1".to_string()])
+        );
+
+        let empty = make_bstr_safearray(&[]);
+        assert_eq!(empty.as_string_vec(), Some(Vec::new()));
+
+        let items = [
+            VariantGuard::from_str("Face"),
+            VariantGuard::from_i32(42),
+            VariantGuard::from_f64(3.5),
+            VariantGuard::from_bool(true),
+        ];
+        let boxed = make_variant_safearray(&items);
+        assert_eq!(
+            boxed.as_string_vec(),
+            Some(vec!["Face".to_string(), "42".to_string(), "3.5".to_string()])
+        );
+
+        let wrong_vt = make_copy_safearray(VT_UI1, 0, &[1u8]);
+        assert_eq!(wrong_vt.as_string_vec(), None);
+    }
+
+    #[test]
+    fn safearray_as_dispatch_vec_characterization() {
+        let empty_disp = variant_from_safearray(VT_DISPATCH, unsafe {
+            let psa = SafeArrayCreateVector(VT_DISPATCH, 0, 0);
+            assert!(!psa.is_null());
+            psa
+        });
+        assert_eq!(empty_disp.as_dispatch_vec().map(|v| v.len()), Some(0));
+
+        let null_slots = variant_from_safearray(VT_DISPATCH, unsafe {
+            let psa = SafeArrayCreateVector(VT_DISPATCH, 0, 2);
+            assert!(!psa.is_null());
+            psa
+        });
+        assert_eq!(null_slots.as_dispatch_vec().map(|v| v.len()), Some(0));
+
+        let empty_var = make_variant_safearray(&[]);
+        assert_eq!(empty_var.as_dispatch_vec().map(|v| v.len()), Some(0));
+
+        let wrong_vt = make_copy_safearray(VT_I4, 0, &[1i32, 2]);
+        assert!(wrong_vt.as_dispatch_vec().is_none());
+    }
+
+    #[test]
+    fn safearray_1d_len_and_checked_slice_safety_guards() {
+        assert_eq!(safearray_1d_len(0, 0, 2), None);
+        assert_eq!(safearray_1d_len(2, 0, 2), None);
+        assert_eq!(safearray_1d_len(1, 0, -1), Some(0));
+        assert_eq!(safearray_1d_len(1, 5, 2), Some(0));
+        assert_eq!(safearray_1d_len(1, i32::MAX, i32::MIN), Some(0));
+        assert_eq!(safearray_1d_len(1, -5, -5), Some(1));
+        assert_eq!(safearray_1d_len(1, 1, 3), Some(3));
+        assert_eq!(
+            safearray_1d_len(1, i32::MIN, i32::MAX),
+            usize::try_from(i64::from(u32::MAX) + 1).ok()
+        );
+
+        unsafe {
+            assert_eq!(checked_slice::<f64>(std::ptr::null(), 0), Some(&[][..]));
+            assert_eq!(checked_slice::<f64>(std::ptr::null(), 2), None);
+
+            let aligned = [1.5f64, 2.5f64];
+            let base = aligned.as_ptr() as *const u8;
+            assert_eq!(
+                checked_slice::<f64>(base.cast(), 2),
+                Some(&[1.5f64, 2.5f64][..])
+            );
+            assert_eq!(checked_slice::<f64>(base.add(1).cast(), 1), None);
+            assert_eq!(checked_slice::<f64>(base.cast(), usize::MAX), None);
+            assert!(SafeArrayView::lock_1d(std::ptr::null_mut()).is_none());
+        }
+    }
+
+    #[test]
+    fn safearray_rejects_multidimensional_arrays() {
+        let make_2d = |vt: VARENUM| {
+            let bounds = [
+                SAFEARRAYBOUND {
+                    cElements: 2,
+                    lLbound: 0,
+                },
+                SAFEARRAYBOUND {
+                    cElements: 3,
+                    lLbound: 0,
+                },
+            ];
+            let psa = unsafe { SafeArrayCreate(vt, 2, bounds.as_ptr()) };
+            assert!(!psa.is_null());
+            assert_eq!(unsafe { SafeArrayGetDim(psa) }, 2);
+            variant_from_safearray(vt, psa)
+        };
+
+        assert_eq!(make_2d(VT_UI1).as_bytes(), None);
+        assert_eq!(make_2d(VT_R8).as_f64_vec(), None);
+        assert_eq!(make_2d(VT_BOOL).as_bool_vec(), None);
+        assert_eq!(make_2d(VT_BSTR).as_string_vec(), None);
+        assert!(make_2d(VT_DISPATCH).as_dispatch_vec().is_none());
+    }
+
+    fn make_ortho_transform(r: [f64; 9], t: [f64; 3], scale_px_per_m: f64) -> [f64; 16] {
+        [
+            r[0], r[1], r[2], //
+            r[3], r[4], r[5], //
+            r[6], r[7], r[8], //
+            t[0], t[1], t[2], //
+            scale_px_per_m, 0.0, 0.0, 0.0,
+        ]
+    }
+
+    fn make_euler_rotation(yaw_rad: f64, pitch_rad: f64) -> [f64; 9] {
+        // Right-handed rotation R = Ry(yaw) * Rx(pitch), stored row-major, with Y-down screen flip.
+        let (sy, cy) = yaw_rad.sin_cos();
+        let (sp, cp) = pitch_rad.sin_cos();
+        // Basis rows after Y-down view reflection:
+        //   row0 = [cy, sy*sp, -sy*cp]
+        //   row1 = [0, -cp, -sp]
+        //   row2 = [sy, -cy*sp, cy*cp]
+        [
+            cy, sy * sp, -sy * cp, //
+            0.0, -cp, -sp, //
+            sy, -cy * sp, cy * cp,
+        ]
+    }
+
+    #[test]
+    fn dip_tolerance_scales_with_dpi_and_viewport_scale_into_model_radius() {
+        let xf_1000 = make_ortho_transform(
+            [1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0],
+            [640.0, 360.0, 0.0],
+            1000.0, // 1000 px/m => 1 px = 1 mm
+        );
+        let xf_2500 = make_ortho_transform(
+            [1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0],
+            [640.0, 360.0, 0.0],
+            2500.0, // 2.5x zoomed in
+        );
+
+        // 100% DPI, 7dip at 1000 px/m => 7px => 0.007 m (7 mm)
+        let r_100 = dip_tolerance_to_model_radius_m(7.0, 1.0, 1000.0).unwrap();
+        assert!((r_100 - 0.007).abs() < 1e-12);
+
+        // 150% DPI, 7dip at 1000 px/m => 10.5px => 0.0105 m
+        let r_150 = dip_tolerance_to_model_radius_m(7.0, 1.5, 1000.0).unwrap();
+        assert!((r_150 - 0.0105).abs() < 1e-12);
+
+        // 200% DPI, 7dip at 2500 px/m => 14px / 2500 => 0.0056 m
+        let r_200_zoom = dip_tolerance_to_model_radius_m(7.0, 2.0, 2500.0).unwrap();
+        assert!((r_200_zoom - 0.0056).abs() < 1e-12);
+
+        // Clamping strictly enforces the 6..=8 dip window on compute_ray_tolerance_from_transform
+        let tol_low = compute_ray_tolerance_from_transform(&xf_1000, 1.5, 2.0).unwrap();
+        assert_eq!(tol_low.edge_dip, SW_PICK_TOLERANCE_MIN_DIP);
+        assert!((tol_low.edge_px - 9.0).abs() < 1e-9);
+        assert!((tol_low.edge_radius_m - 0.009).abs() < 1e-12);
+        assert!((SW_PICK_TOLERANCE_MIN_DIP..=SW_PICK_TOLERANCE_MAX_DIP).contains(&tol_low.vertex_dip));
+
+        let tol_high = compute_ray_tolerance_from_transform(&xf_2500, 2.0, 20.0).unwrap();
+        assert_eq!(tol_high.edge_dip, SW_PICK_TOLERANCE_MAX_DIP);
+        assert!((tol_high.edge_px - 16.0).abs() < 1e-9);
+        assert!((tol_high.edge_radius_m - (16.0 / 2500.0)).abs() < 1e-12);
+        assert!(tol_high.face_radius_m < tol_high.vertex_radius_m);
+        assert!(tol_high.vertex_radius_m <= tol_high.edge_radius_m);
+
+        // Degenerate inputs return None safely
+        assert_eq!(dip_tolerance_to_model_radius_m(0.0, 1.0, 1000.0), None);
+        assert_eq!(dip_tolerance_to_model_radius_m(7.0, 1.0, 0.0), None);
+        assert_eq!(dip_tolerance_to_model_radius_m(f64::NAN, 1.0, 1000.0), None);
+        assert!(compute_ray_tolerance_from_transform(&[0.0; 16], 1.0, 7.0).is_none());
+    }
+
+    #[test]
+    fn ray_pick_priority_enforces_vertex_then_edge_6_to_8_dip_then_face() {
+        assert_eq!(SW_RAY_PROBE_ORDER, [SW_SEL_VERTEX, SW_SEL_EDGE, SW_SEL_FACE]);
+        let xf = make_ortho_transform(
+            [1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0],
+            [500.0, 400.0, 0.0],
+            1500.0,
+        );
+        let tol = compute_ray_tolerance_from_transform(&xf, 1.5, 7.5).unwrap();
+        assert_eq!(tol.vertex_dip, 6.5);
+        assert_eq!(tol.edge_dip, 7.5);
+        assert_eq!(tol.radius_for_select_type(SW_SEL_VERTEX), tol.vertex_radius_m);
+        assert_eq!(tol.radius_for_select_type(SW_SEL_EDGE), tol.edge_radius_m);
+        assert_eq!(tol.radius_for_select_type(SW_SEL_FACE), tol.face_radius_m);
+
+        // 1. Inside vertex tolerance (4.2dip <= 6.5dip): Vertex(3) beats both Edge(1) and Face(2)
+        assert_eq!(
+            resolve_ray_pick_priority(Some(4.2), Some(0.8), true, &tol),
+            Some(SwRayPickPriorityHit::Vertex)
+        );
+        assert_eq!(SwRayPickPriorityHit::Vertex.select_type_id(), SW_SEL_VERTEX);
+
+        // 2. Outside vertex tolerance (9.0dip > 6.5dip) but inside edge tolerance (6.8dip <= 7.5dip): Edge(1) beats Face(2)
+        assert_eq!(
+            resolve_ray_pick_priority(Some(9.0), Some(6.8), true, &tol),
+            Some(SwRayPickPriorityHit::Edge)
+        );
+        assert_eq!(SwRayPickPriorityHit::Edge.select_type_id(), SW_SEL_EDGE);
+
+        // 3. Exactly on edge tolerance boundary (7.5dip): Edge(1) still wins
+        assert_eq!(
+            resolve_ray_pick_priority(None, Some(7.5), true, &tol),
+            Some(SwRayPickPriorityHit::Edge)
+        );
+
+        // 4. Cursor away from edges in face center (12.0dip > 7.5dip): Face(2) wins
+        assert_eq!(
+            resolve_ray_pick_priority(Some(22.0), Some(12.0), true, &tol),
+            Some(SwRayPickPriorityHit::Face)
+        );
+        assert_eq!(SwRayPickPriorityHit::Face.select_type_id(), SW_SEL_FACE);
+
+        // 5. Empty viewport background: None
+        assert_eq!(resolve_ray_pick_priority(Some(25.0), Some(18.0), false, &tol), None);
+
+        // 6. Screen-space polyline distance integration at 150% DPI:
+        //    10.0 physical px / 1.5 DPI = 6.67 dip <= 7.5 dip => Edge wins;
+        //    15.0 physical px / 1.5 DPI = 10.0 dip > 7.5 dip => Face wins.
+        let edge_chain = vec![(100.0f32, 200.0f32), (300.0f32, 200.0f32)];
+        let d_near_px = point_to_polyline_distance_px((200.0, 210.0), &edge_chain).unwrap();
+        let d_far_px = point_to_polyline_distance_px((200.0, 215.0), &edge_chain).unwrap();
+        assert_eq!(
+            resolve_ray_pick_priority(None, Some(d_near_px / tol.dpi_scale), true, &tol),
+            Some(SwRayPickPriorityHit::Edge)
+        );
+        assert_eq!(
+            resolve_ray_pick_priority(None, Some(d_far_px / tol.dpi_scale), true, &tol),
+            Some(SwRayPickPriorityHit::Face)
+        );
+    }
+
+    #[test]
+    fn projects_3d_fillet_arc_and_perspective_curve_with_sub_1_5_px_error() {
+        // Simulate an isometric-like 3D rotated `IModelView::Transform` on a non-zero viewport origin
+        let rot = make_euler_rotation(0.62, 0.44);
+        let scale = 2000.0; // 2000 px/m (2 px/mm)
+        let origin = (240.0, 110.0);
+        let t_view = [520.0, 380.0, -40.0];
+        let xf = make_ortho_transform(rot, t_view, scale);
+
+        let vp = SwViewportProjection {
+            client_origin_px: origin,
+            client_size_px: (1280.0, 720.0),
+            dpi_scale: 1.5,
+            transform: xf,
+            perspective_eye: None,
+        };
+
+        // 3D quarter-circle fillet arc (R = 4mm = 0.004m) centered at (0.025, 0.015, 0.010) m
+        let r_m = 0.004;
+        let center = [0.025, 0.015, 0.010];
+        let arc_eval = |t: f64| -> [f64; 3] {
+            let theta = t * std::f64::consts::FRAC_PI_2;
+            [
+                center[0] + r_m * theta.cos(),
+                center[1] + r_m * theta.sin(),
+                center[2] + 0.002 * t,
+            ]
+        };
+
+        let sample_n = choose_edge_sample_count("Circle", Some(120.0));
+        assert!((SW_EDGE_SAMPLE_MIN..=SW_EDGE_SAMPLE_MAX).contains(&sample_n));
+        assert_eq!(choose_edge_sample_count("Line", Some(500.0)), SW_EDGE_SAMPLE_MIN);
+        assert!((SW_EDGE_SAMPLE_MIN..=SW_EDGE_SAMPLE_MAX).contains(&choose_edge_sample_count("Spline", Some(900.0))));
+
+        let geom = sample_and_project_curve_to_edge_chain(&vp, sample_n, None, |t| Some(arc_eval(t)))
+            .expect("should project 3D fillet arc into EdgeChain3D");
+
+        let CapturedGeometry::EdgeChain3D { chains, anchor } = geom else {
+            panic!("expected EdgeChain3D");
+        };
+        assert_eq!(chains.len(), 1);
+        let chain = &chains[0];
+        assert!(chain.len() >= 2 && chain.len() <= SW_EDGE_SAMPLE_MAX);
+        assert!(anchor.0.is_finite() && anchor.1.is_finite());
+
+        // Verify every sampled 3D point projects within < 1.5px of independent reference matrix math
+        // AND round-trips cleanly back onto the 3D ray from `invert_model_view_transform_to_ray`!
+        let vis_box = Some([-0.1, -0.1, -0.1, 0.1, 0.1, 0.1]);
+        let mut max_err_px = 0.0f64;
+        for i in 0..sample_n {
+            let t = (i as f64) / ((sample_n - 1) as f64);
+            let p = arc_eval(t);
+            let got = vp.project_model_point_to_screen(p).expect("finite projection");
+
+            // Independent reference calculation: v_view = s * (v_model * R) + t
+            let ref_cx = scale * (p[0] * rot[0] + p[1] * rot[3] + p[2] * rot[6]) + t_view[0];
+            let ref_cy = scale * (p[0] * rot[1] + p[1] * rot[4] + p[2] * rot[7]) + t_view[1];
+            let ref_sx = origin.0 + ref_cx;
+            let ref_sy = origin.1 + ref_cy;
+
+            let err_px = (f64::from(got.0) - ref_sx).hypot(f64::from(got.1) - ref_sy);
+            max_err_px = max_err_px.max(err_px);
+            assert!(
+                err_px < 1.5,
+                "3D->2D projection error {err_px:.4}px exceeded 1.5px budget at sample {i}"
+            );
+
+            // Round-trip inverse ray check: ray from (got - origin) must pass directly through `p`
+            let (ray_o, ray_d) = invert_model_view_transform_to_ray(
+                &xf,
+                f64::from(got.0) - origin.0,
+                f64::from(got.1) - origin.1,
+                vis_box,
+            )
+            .expect("invert transform");
+            let diff = [p[0] - ray_o[0], p[1] - ray_o[1], p[2] - ray_o[2]];
+            let along = diff[0] * ray_d[0] + diff[1] * ray_d[1] + diff[2] * ray_d[2];
+            let perp = [
+                diff[0] - along * ray_d[0],
+                diff[1] - along * ray_d[1],
+                diff[2] - along * ray_d[2],
+            ];
+            let perp_px = (perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2]).sqrt() * scale;
+            assert!(
+                perp_px < 1.5,
+                "round-trip inverse ray offset {perp_px:.4}px exceeded 1.5px at sample {i}"
+            );
+        }
+        assert!(max_err_px < 0.01, "expected sub-pixel accuracy, got {max_err_px}");
+
+        // Perspective projection verification: point twice as far from eye as focal plane projects at half offset
+        let xf_front = make_ortho_transform(
+            [1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0],
+            [500.0, 400.0, 0.0],
+            1000.0,
+        );
+        let vp_persp = SwViewportProjection {
+            client_origin_px: (100.0, 50.0),
+            client_size_px: (1000.0, 800.0),
+            dpi_scale: 1.0,
+            transform: xf_front,
+            perspective_eye: Some([0.0, 0.0, 0.5]), // eye 0.5m in front of z=0 focal plane
+        };
+        // Point at (0.10m, 0, -0.5m) is 1.0m from eye => alpha = 0.5 / 1.0 = 0.5 => x_focal = 0.05m => cx = 550 => sx = 650
+        let persp_pt = vp_persp
+            .project_model_point_to_screen([0.10, 0.0, -0.5])
+            .expect("perspective projection");
+        let persp_err = (f64::from(persp_pt.0) - 650.0).hypot(f64::from(persp_pt.1) - 450.0);
+        assert!(persp_err < 1.5, "perspective error {persp_err}px >= 1.5px");
+
+        // Assembly component transform auto-alignment test
+        let comp_xf = make_ortho_transform(
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            [0.10, 0.02, 0.0],
+            1.0,
+        );
+        let local_pts = vec![[0.0, 0.0, 0.0], [0.05, 0.0, 0.0]];
+        let aligned = align_points_with_component_transform(
+            local_pts,
+            Some(&comp_xf),
+            Some([0.125, 0.02, 0.0]),
+        );
+        assert!((aligned[0][0] - 0.10).abs() < 1e-9);
+        assert!((aligned[1][0] - 0.15).abs() < 1e-9);
+    }
+
+    #[test]
+    fn refines_solidworks_display_names_and_enforces_zero_uia_and_clean_com_contracts() {
+        // Fillet edge with explicit radius
+        assert_eq!(
+            format_refined_topology_display_name(
+                SW_SEL_EDGE,
+                "",
+                "圆角1",
+                "Fillet",
+                "拉伸1",
+                Some(4.0),
+                None,
+            ),
+            "圆角1 R4mm"
+        );
+        // Decimal fillet radius without trailing zeros
+        assert_eq!(
+            format_refined_topology_display_name(
+                SW_SEL_EDGE,
+                "",
+                "SolidWorks 圆角2",
+                "ConstRadiusFillet",
+                "",
+                Some(2.50),
+                None,
+            ),
+            "圆角2 R2.5mm"
+        );
+        // Extrusion straight edge strips verbose `凸台-` prefix cleanly
+        assert_eq!(
+            format_refined_topology_display_name(
+                SW_SEL_EDGE,
+                "",
+                "凸台-拉伸1",
+                "Extrusion",
+                "凸台-拉伸1",
+                None,
+                None,
+            ),
+            "拉伸1·边"
+        );
+        // Cut extrusion keeps `切除-` semantics
+        assert_eq!(
+            format_refined_topology_display_name(
+                SW_SEL_EDGE,
+                "",
+                "切除-拉伸1",
+                "ICE",
+                "",
+                None,
+                None,
+            ),
+            "切除-拉伸1·边"
+        );
+        // Vertex and Face
+        assert_eq!(
+            format_refined_topology_display_name(SW_SEL_VERTEX, "", "拉伸1", "Extrusion", "", None, None),
+            "拉伸1·顶点"
+        );
+        assert_eq!(
+            format_refined_topology_display_name(SW_SEL_FACE, "", "拉伸1", "Extrusion", "", None, None),
+            "拉伸1·面"
+        );
+        // Chamfer with distance
+        assert_eq!(
+            format_refined_topology_display_name(
+                SW_SEL_EDGE,
+                "",
+                "倒角1",
+                "Chamfer",
+                "",
+                None,
+                Some(2.0),
+            ),
+            "倒角1 C2mm"
+        );
+
+        // Straight tangency edge on a fillet recovers R4mm from feature dimensions
+        let tangency_fillet_edge = SwTargetV2Item {
+            index: 1,
+            select_type_id: SW_SEL_EDGE,
+            select_type_name: "EDGE".to_string(),
+            family: SwTargetFamily::Topology,
+            persist_ref_b64: None,
+            mark: 0,
+            display_name: "圆角1".to_string(),
+            point_mm: Some([10.0, 20.0, 5.0]),
+            component_chain: Vec::new(),
+            details: json!({
+                "entity_name": "",
+                "owner_feature": "圆角1",
+                "feature_type": "Fillet",
+                "curve": "Line",
+                "dimensions": [{ "full_name": "D1@圆角1", "value": 4.0, "unit": "mm" }]
+            }),
+        };
+        assert_eq!(
+            refine_solidworks_target_display_name(&tangency_fillet_edge),
+            "圆角1 R4mm"
+        );
+
+        // Static architecture invariants on production code:
+        // - Zero UIA (`uiautomation` / `UIAutomation`) on `sldworks.exe`
+        // - Zero collection `.Select(` side effects
+        // - Zero PowerShell `powershell.exe` invocation / `exit` script calls
+        let prod_src = include_str!("solidworks_com.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or("");
+        assert!(
+            !prod_src.contains(concat!("ui", "automation")),
+            "solidworks_com.rs must never touch UIA on sldworks.exe"
+        );
+        assert!(
+            !prod_src.contains(concat!("UI", "Automation")),
+            "solidworks_com.rs must never instantiate UIAutomation on sldworks.exe"
+        );
+        assert!(
+            !prod_src.contains(concat!(".", "Select(")),
+            "solidworks_com.rs must contain zero collection .Select() calls"
+        );
+        assert!(
+            !prod_src.contains(concat!("Command::new(", "\"powershell")),
+            "solidworks_com.rs must never spawn powershell.exe"
+        );
+    }
 }

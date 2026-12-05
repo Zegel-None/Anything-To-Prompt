@@ -22,7 +22,7 @@ import {
   type ThemePolarity,
   type ThemePreference,
 } from "./commandMatrix";
-import type { ChatTurn, PickAttachment } from "./harnesses";
+import type { CapturedGeometry, ChatTurn, PickAttachment } from "./harnesses";
 import {
   DEFAULT_MOTION_PARAMS,
   type BarOrientation,
@@ -57,6 +57,7 @@ import {
   loadHarnessMessages,
   loadHarnessSessionState,
   pickWorkspaceFolder,
+  quickSearchBuildCapsule,
   registerHarnessWorkspace,
   reportBarDiagnostic,
   reportCapsulesCount,
@@ -72,7 +73,12 @@ import {
   type HarnessSyncPushPayload,
   type MonitorMetricsDip,
   type PickCapturedPayload,
+  type SearchHitDto,
 } from "./tauriBridge";
+import {
+  buildFallbackQuickSearchCapsule,
+  inferQuickSearchCapsuleCategory,
+} from "./quickSearchLogic";
 import {
   HIT_RECT_SYNC_DELAYS_MS,
   clampAnchorOffsetToViewport,
@@ -128,6 +134,178 @@ const DEFAULT_TASKBAR_INSETS: TaskbarInsetsDip = {
   left: 0,
   right: 0,
 };
+
+const DECORATIVE_LIQUID_CLASSES = [
+  "liquid-refract-bg",
+  "liquid-refract-canvas",
+  "liquid-lit-glow",
+  "liquid-vl-wrap",
+  "liquid-vl-beam",
+];
+const DECORATIVE_LIQUID_SELECTOR =
+  ".liquid-refract-bg, .liquid-refract-canvas, .liquid-lit-glow, .liquid-vl-wrap, .liquid-vl-beam";
+
+const PICK_ACCENT_PALETTE = ["#2563EB", "#D97706", "#059669", "#7C3AED"] as const;
+
+export type PickCapturedEventPayload = Omit<PickCapturedPayload, "title"> & {
+  title?: string;
+  displayName?: string;
+  subtitle?: string;
+  geometry?: CapturedGeometry;
+  cuaReady?: boolean;
+};
+
+export function buildPickAttachmentFromCapturedPayload(
+  payload: PickCapturedEventPayload | undefined,
+  seq: number,
+  nowMs = Date.now(),
+): PickAttachment | null {
+  if (!payload) return null;
+  const rawTitle = (payload.title ?? "").trim();
+  const rawDisplayName = (payload.displayName ?? "").trim();
+  const rawSummary = (payload.summary ?? "").trim();
+  if (!rawTitle && !rawDisplayName && !rawSummary) return null;
+
+  const rawSubtitle = (payload.subtitle ?? "").trim();
+  const resolvedTitle = rawTitle || rawDisplayName || rawSummary;
+  return {
+    id: payload.id || `pick-${nowMs}-${seq}`,
+    title: resolvedTitle,
+    displayName: rawDisplayName || undefined,
+    subtitle: rawSubtitle || undefined,
+    geometry: payload.geometry,
+    cuaReady: typeof payload.cuaReady === "boolean" ? payload.cuaReady : undefined,
+    summary: rawSummary || resolvedTitle,
+    category: payload.category,
+    categoryLabel: payload.categoryLabel,
+    seq,
+    appName: payload.appName || "屏幕拾取",
+    kind: payload.kind || "region",
+    resolution: payload.resolution || "已截取",
+    accentColor: PICK_ACCENT_PALETTE[seq % PICK_ACCENT_PALETTE.length],
+    imagePaths: payload.imagePaths ?? [],
+    promptText: payload.promptText,
+  };
+}
+
+export function resolveInitialPickSeq(tauriMode: boolean): number {
+  return tauriMode ? 0 : 2;
+}
+
+export function buildInitialCatalog(
+  tauriMode: boolean,
+): Partial<Record<CompanyHarnessId, HarnessMatrixDef>> {
+  const catalog: Partial<Record<CompanyHarnessId, HarnessMatrixDef>> = {};
+  for (const hid of HARNESS_LIST) {
+    if (!tauriMode) {
+      const def = HARNESS_MATRIX[hid];
+      catalog[hid] = {
+        ...def,
+        workspaces: def.workspaces.map((w) => ({
+          ...w,
+          sessions: [...w.sessions],
+        })),
+      };
+    } else {
+      catalog[hid] = makeEmptyLiveHarnessDef(hid);
+    }
+  }
+  return catalog;
+}
+
+export interface CodexStateChangePlan {
+  ignore: boolean;
+  statusText: string | null;
+  refreshCatalog: boolean;
+  refreshSession: boolean;
+}
+
+export function planCodexStateChange(
+  activeHarness: CompanyHarnessId,
+  activeSessionId: string,
+  rawReason?: string,
+): CodexStateChangePlan {
+  if (activeHarness !== "codex") {
+    return { ignore: true, statusText: null, refreshCatalog: false, refreshSession: false };
+  }
+  const reason = rawReason ?? "settings";
+  return {
+    ignore: false,
+    statusText: reason === "writer-locks" ? "Codex 已释放会话，正在补写暂存设置…" : null,
+    refreshCatalog: reason === "catalog",
+    refreshSession: Boolean(activeSessionId) && activeSessionId !== "__new__",
+  };
+}
+
+export interface HitMutationNodeLike {
+  nodeType?: number;
+  classList?: { contains(cls: string): boolean };
+  hasAttribute?: (name: string) => boolean;
+  closest?: (selector: string) => unknown;
+  querySelector?: (selector: string) => unknown;
+}
+
+export interface HitMutationRecordLike {
+  type: string;
+  attributeName?: string | null;
+  target?: HitMutationNodeLike | null;
+  addedNodes?: ArrayLike<HitMutationNodeLike>;
+  removedNodes?: ArrayLike<HitMutationNodeLike>;
+}
+
+function isDecorativeLiquidNode(node: HitMutationNodeLike | null | undefined): boolean {
+  if (!node || node.nodeType !== 1) return false;
+  if (node.hasAttribute?.("data-atp-hit")) return false;
+  if (DECORATIVE_LIQUID_CLASSES.some((cls) => node.classList?.contains(cls))) {
+    return true;
+  }
+  return Boolean(node.closest?.(DECORATIVE_LIQUID_SELECTOR));
+}
+
+function nodeAffectsHitRects(node: HitMutationNodeLike | null | undefined): boolean {
+  if (!node || node.nodeType !== 1 || isDecorativeLiquidNode(node)) return false;
+  return Boolean(node.hasAttribute?.("data-atp-hit") || node.querySelector?.("[data-atp-hit]"));
+}
+
+export function shouldScheduleHitSyncFromMutations(
+  records: ReadonlyArray<HitMutationRecordLike>,
+): boolean {
+  for (const rec of records) {
+    if (rec.type === "attributes") {
+      if (rec.attributeName === "data-atp-hit") return true;
+      if (nodeAffectsHitRects(rec.target)) return true;
+      continue;
+    }
+    if (rec.type === "childList") {
+      const target = rec.target;
+      if (isDecorativeLiquidNode(target)) continue;
+      const targetInHitTree = Boolean(
+        target?.hasAttribute?.("data-atp-hit") ||
+          target?.closest?.("[data-atp-hit]") ||
+          target?.querySelector?.("[data-atp-hit]"),
+      );
+      let sawNonDecorativeNode = false;
+      for (const list of [rec.addedNodes, rec.removedNodes]) {
+        if (!list) continue;
+        for (let i = 0; i < list.length; i++) {
+          const n = list[i];
+          if (isDecorativeLiquidNode(n)) continue;
+          if (nodeAffectsHitRects(n)) return true;
+          if (n?.nodeType === 1) sawNonDecorativeNode = true;
+        }
+      }
+      if (targetInHitTree && sawNonDecorativeNode) return true;
+    }
+  }
+  return false;
+}
+
+export function shouldReportSessionDiagnostic(
+  lastSignature: string | null,
+  nextSignature: string,
+): boolean {
+  return lastSignature !== nextSignature;
+}
 
 function loadPersistedPrefs(): PersistedPrefs {
   try {
@@ -240,6 +418,7 @@ export function DesktopBarApp() {
   const [expanded, setExpanded] = useState<boolean>(true);
   const [lockedOpen, setLockedOpen] = useState<boolean>(true);
   const [panelOpen, setPanelOpen] = useState<boolean>(false);
+  const [searchOpen, setSearchOpen] = useState<boolean>(false);
   const [nativePickerOpen, setNativePickerOpen] = useState<boolean>(false);
   const [interacting, setInteracting] = useState<boolean>(false);
   const [taskbarInsets, setTaskbarInsets] = useState<TaskbarInsetsDip>(
@@ -258,14 +437,7 @@ export function DesktopBarApp() {
 
   const initialLiveCatalog = useMemo<
     Partial<Record<CompanyHarnessId, HarnessMatrixDef>>
-  >(() => {
-    if (!tauriMode) return {};
-    const empty: Partial<Record<CompanyHarnessId, HarnessMatrixDef>> = {};
-    for (const hid of HARNESS_LIST) {
-      empty[hid] = makeEmptyLiveHarnessDef(hid);
-    }
-    return empty;
-  }, [tauriMode]);
+  >(() => buildInitialCatalog(tauriMode), [tauriMode]);
 
   const [liveCatalog, setLiveCatalog] = useState<
     Partial<Record<CompanyHarnessId, HarnessMatrixDef>>
@@ -314,13 +486,18 @@ export function DesktopBarApp() {
   const verticalWidthRef = useRef<number>(verticalWidth);
   const verticalHeightRef = useRef<number>(verticalHeight);
   const pinnedRef = useRef<boolean>(pinned);
+  const searchOpenRef = useRef<boolean>(searchOpen);
   const nativePickerOpenRef = useRef<boolean>(nativePickerOpen);
   const editingSessionIdRef = useRef<string | null>(editingSessionId);
   const editingSessionDraftRef = useRef<string>(editingSessionDraft);
   const pendingSessionsRef = useRef<Record<string, PendingSessionEntry>>(pendingSessions);
   const disposedSessionsRef = useRef<Record<string, number>>(disposedSessions);
   const interactingRef = useRef<boolean>(
-    interacting || workspaceModalOpen || nativePickerOpen || editingSessionId !== null,
+    interacting ||
+      searchOpen ||
+      workspaceModalOpen ||
+      nativePickerOpen ||
+      editingSessionId !== null,
   );
   const draggingRef = useRef<boolean>(false);
   const selectionRef = useRef<CommandSelection>(selection);
@@ -329,9 +506,13 @@ export function DesktopBarApp() {
   const visSyncSeqRef = useRef<number>(0);
   const syncTimerRef = useRef<number | undefined>(undefined);
   const heightSyncTimerRef = useRef<number | undefined>(undefined);
+  const focusComposerTimerRef = useRef<number | undefined>(undefined);
+  const nativePickerTimerRef = useRef<number | undefined>(undefined);
+  const disposedTimersRef = useRef<Set<number>>(new Set());
+  const lastSessionDiagRef = useRef<string | null>(null);
   const lastHitSignatureRef = useRef<string>("__init__");
   const lastBackdropCaptureAtRef = useRef<number>(0);
-  const pickSeqRef = useRef<number>(1);
+  const pickSeqRef = useRef<number>(resolveInitialPickSeq(tauriMode));
   const leaveFallbackTimerRef = useRef<number | undefined>(undefined);
   const lastVisReasonRef = useRef<string>("init");
   // The bar boots before any catalog exists, so its session slot starts as `__new__`. Without this
@@ -348,6 +529,7 @@ export function DesktopBarApp() {
   verticalWidthRef.current = verticalWidth;
   verticalHeightRef.current = verticalHeight;
   pinnedRef.current = pinned;
+  searchOpenRef.current = searchOpen;
   nativePickerOpenRef.current = nativePickerOpen;
   editingSessionIdRef.current = editingSessionId;
   editingSessionDraftRef.current = editingSessionDraft;
@@ -355,6 +537,7 @@ export function DesktopBarApp() {
   disposedSessionsRef.current = disposedSessions;
   interactingRef.current =
     interacting ||
+    searchOpen ||
     workspaceModalOpen ||
     nativePickerOpen ||
     editingSessionId !== null;
@@ -364,14 +547,36 @@ export function DesktopBarApp() {
   const displayCatalog = useMemo(
     () =>
       filterDisposedSessionsFromCatalog(
-        mergePendingSessionsIntoCatalog(
-          tauriMode ? liveCatalog : HARNESS_MATRIX,
-          pendingSessions,
-        ),
+        mergePendingSessionsIntoCatalog(liveCatalog, pendingSessions),
         disposedSessions,
       ),
-    [disposedSessions, liveCatalog, pendingSessions, tauriMode],
+    [disposedSessions, liveCatalog, pendingSessions],
   );
+
+  // Clear all pending UI timers on unmount (UI-08a)
+  useEffect(() => {
+    const disposedTimers = disposedTimersRef.current;
+    return () => {
+      if (heightSyncTimerRef.current !== undefined) {
+        window.clearTimeout(heightSyncTimerRef.current);
+        heightSyncTimerRef.current = undefined;
+      }
+      if (syncTimerRef.current !== undefined) {
+        window.clearTimeout(syncTimerRef.current);
+        syncTimerRef.current = undefined;
+      }
+      if (focusComposerTimerRef.current !== undefined) {
+        window.clearTimeout(focusComposerTimerRef.current);
+        focusComposerTimerRef.current = undefined;
+      }
+      if (nativePickerTimerRef.current !== undefined) {
+        window.clearTimeout(nativePickerTimerRef.current);
+        nativePickerTimerRef.current = undefined;
+      }
+      disposedTimers.forEach((tid) => window.clearTimeout(tid));
+      disposedTimers.clear();
+    };
+  }, []);
 
   // Enable transparent desktop root CSS
   useEffect(() => {
@@ -479,8 +684,9 @@ export function DesktopBarApp() {
       if (opts?.unpin) {
         setPinned(false);
       }
-      // Always reset settings menu panel on bar close while preserving chosen selections (#12)
+      // Always reset settings menu & quick search popups on bar close while preserving chosen selections (#12)
       setPanelOpen(false);
+      setSearchOpen(false);
       setLockedOpen(false);
       setExpanded(false);
     },
@@ -673,10 +879,11 @@ export function DesktopBarApp() {
         if (!st) return;
         if (st.sourceNote) setSyncStatusText(st.sourceNote);
         const catalogModels = liveCatalogRef.current[hid]?.models ?? [];
-        void reportBarDiagnostic(
-          "diag",
-          `[DSH-SESSION-UI] harness=${hid} session=${sid} incoming_model=${st.model ?? "none"} incoming_effort=${st.effort ?? "none"} incoming_mode=${st.mode ?? "none"} catalog_models=${catalogModels.length}`,
-        );
+        const diagMsg = `[DSH-SESSION-UI] harness=${hid} session=${sid} incoming_model=${st.model ?? "none"} incoming_effort=${st.effort ?? "none"} incoming_mode=${st.mode ?? "none"} catalog_models=${catalogModels.length}`;
+        if (shouldReportSessionDiagnostic(lastSessionDiagRef.current, diagMsg)) {
+          lastSessionDiagRef.current = diagMsg;
+          void reportBarDiagnostic("diag", diagMsg);
+        }
         setSelection((prev) => {
           if (prev.harness !== hid) return prev;
           const matched = matchSessionModelAndEffort(
@@ -905,7 +1112,11 @@ export function DesktopBarApp() {
   // Helper to focus composer textarea smoothly after waking bar
   const focusComposerSoon = useCallback(() => {
     void focusBarWindow();
-    window.setTimeout(() => {
+    if (focusComposerTimerRef.current !== undefined) {
+      window.clearTimeout(focusComposerTimerRef.current);
+    }
+    focusComposerTimerRef.current = window.setTimeout(() => {
+      focusComposerTimerRef.current = undefined;
       const el = document.querySelector<HTMLTextAreaElement>("textarea");
       el?.focus();
     }, 55);
@@ -1020,25 +1231,11 @@ export function DesktopBarApp() {
           break;
         }
         case "pick-captured": {
-          const payload = rawPayload as PickCapturedPayload | undefined;
-          if (!payload || !payload.title) return;
-          pickSeqRef.current += 1;
-          const accentPalette = ["#2563EB", "#D97706", "#059669", "#7C3AED"];
-          const item: PickAttachment = {
-            id: payload.id || `pick-${Date.now()}-${pickSeqRef.current}`,
-            title: payload.title,
-            summary: payload.summary || payload.title,
-            category: payload.category,
-            categoryLabel: payload.categoryLabel,
-            seq: pickSeqRef.current,
-            appName: payload.appName || "屏幕拾取",
-            kind: payload.kind || "region",
-            resolution: payload.resolution || "已截取",
-            accentColor:
-              accentPalette[pickSeqRef.current % accentPalette.length],
-            imagePaths: payload.imagePaths ?? [],
-            promptText: payload.promptText,
-          };
+          const payload = rawPayload as PickCapturedEventPayload | undefined;
+          const nextSeq = pickSeqRef.current + 1;
+          const item = buildPickAttachmentFromCapturedPayload(payload, nextSeq);
+          if (!item) return;
+          pickSeqRef.current = nextSeq;
           setPicks((prev) => [...prev, item]);
           lastVisReasonRef.current = "pick-captured";
           setExpanded(true);
@@ -1083,19 +1280,19 @@ export function DesktopBarApp() {
             break;
           }
           case "codex-state-changed": {
-            // Native watcher on ~/.codex fired: the settings database (or its WAL) or the
-            // writer-lock directory changed, i.e. Codex itself did something. Re-read once,
-            // instead of polling on a timer.
-            const reason =
-              (rawPayload as { reason?: string } | undefined)?.reason ?? "settings";
-            if (reason === "writer-locks") {
-              setSyncStatusText("Codex 已释放会话，正在补写暂存设置…");
-            }
+            // Native watcher on ~/.codex fired: guard against non-codex harness and refresh catalog even on __new__.
+            const reason = (rawPayload as { reason?: string } | undefined)?.reason;
             const sid = selectionRef.current.session;
-            if (!sid || sid === "__new__") break;
-            refreshSessionState(selectionRef.current.harness, sid);
-            if (reason === "catalog") {
-              void refreshActiveHarness(selectionRef.current.harness);
+            const plan = planCodexStateChange(selectionRef.current.harness, sid, reason);
+            if (plan.ignore) break;
+            if (plan.statusText) {
+              setSyncStatusText(plan.statusText);
+            }
+            if (plan.refreshCatalog) {
+              void refreshActiveHarness("codex");
+            }
+            if (plan.refreshSession) {
+              refreshSessionState("codex", sid);
             }
             break;
           }
@@ -1250,7 +1447,11 @@ export function DesktopBarApp() {
       window.setTimeout(schedule, ms),
     );
 
-    const mo = new MutationObserver(schedule);
+    const mo = new MutationObserver((records) => {
+      if (shouldScheduleHitSyncFromMutations(records)) {
+        schedule();
+      }
+    });
     mo.observe(document.body, {
       subtree: true,
       childList: true,
@@ -1284,6 +1485,7 @@ export function DesktopBarApp() {
     anchorOffset,
     interacting,
     panelOpen,
+    searchOpen,
     workspaceModalOpen,
     taskbarInsets,
     picks.length,
@@ -1291,12 +1493,42 @@ export function DesktopBarApp() {
     reportHitRectsNow,
   ]);
 
+  // Global Ctrl+K (Cmd+K) shortcut toggles Listary-style quick search popup
+  useEffect(() => {
+    const onShortcut = (e: KeyboardEvent) => {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "k"
+      ) {
+        e.preventDefault();
+        if (searchOpenRef.current) {
+          setSearchOpen(false);
+          focusComposerSoon();
+        } else {
+          setPanelOpen(false);
+          lastVisReasonRef.current = "ctrl-k-search";
+          setExpanded(true);
+          setLockedOpen(true);
+          setSearchOpen(true);
+        }
+      }
+    };
+    window.addEventListener("keydown", onShortcut);
+    return () => window.removeEventListener("keydown", onShortcut);
+  }, [focusComposerSoon]);
+
   // Escape step-down dismiss when no popup/drawer is open (mirrors legacy StateEvent::StepDown)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
       if (workspaceModalOpen) {
         setWorkspaceModalOpen(false);
+        return;
+      }
+      if (searchOpenRef.current) {
+        setSearchOpen(false);
         return;
       }
       if (pinnedRef.current || interactingRef.current || !expandedRef.current)
@@ -1577,6 +1809,78 @@ export function DesktopBarApp() {
     [tauriMode],
   );
 
+  const handlePanelOpenChange = useCallback((open: boolean) => {
+    setPanelOpen(open);
+    if (open) {
+      setSearchOpen(false);
+    }
+  }, []);
+
+  const handleSearchOpenChange = useCallback((open: boolean) => {
+    setSearchOpen(open);
+    if (open) {
+      setPanelOpen(false);
+    }
+  }, []);
+
+  const handleQuickSearchCite = useCallback(
+    async (hit: SearchHitDto, opts: { keepOpen: boolean }) => {
+      const capsule =
+        (tauriMode
+          ? await quickSearchBuildCapsule(hit.path, hit.name, hit.kind)
+          : null) ?? buildFallbackQuickSearchCapsule(hit);
+
+      pickSeqRef.current += 1;
+      const seq = pickSeqRef.current;
+      const category = inferQuickSearchCapsuleCategory(hit.kind, hit.ext);
+      const categoryLabel =
+        hit.kind === "app" ? "应用" : hit.kind === "dir" ? "目录" : "文件";
+      const accentColor =
+        hit.kind === "app"
+          ? "#2563EB"
+          : hit.kind === "dir"
+            ? "#D97706"
+            : "#059669";
+      const extLabel = hit.ext ? hit.ext.replace(/^\./, "").toUpperCase() : "";
+
+      const item: PickAttachment = {
+        id: `qs-${Date.now()}-${seq}`,
+        title: capsule.summaryTitle || hit.name,
+        displayName: hit.name,
+        subtitle: hit.parentDisplay || hit.path,
+        summary: capsule.summaryBody || capsule.summaryDetail || hit.path,
+        category,
+        categoryLabel,
+        seq,
+        appName:
+          hit.kind === "app"
+            ? "应用秒搜"
+            : hit.kind === "dir"
+              ? "文件夹秒搜"
+              : "文件秒搜",
+        kind: "region",
+        resolution: extLabel || categoryLabel,
+        accentColor,
+        promptText: capsule.text,
+      };
+
+      setPicks((prev) => {
+        const next = [...prev, item];
+        if (tauriMode) {
+          void reportCapsulesCount(next.length, true);
+        }
+        return next;
+      });
+      setSyncStatusText(`已引用：${hit.name}`);
+
+      if (!opts.keepOpen) {
+        setSearchOpen(false);
+        focusComposerSoon();
+      }
+    },
+    [focusComposerSoon, tauriMode],
+  );
+
   const handleClearPicks = useCallback(() => {
     setPicks([]);
     if (tauriMode) {
@@ -1683,7 +1987,11 @@ export function DesktopBarApp() {
       return await pickWorkspaceFolder();
     } finally {
       // Keep nativePickerOpen guard briefly across focus return so Windows focus-loss / mouseup never collapses the bar (#9)
-      window.setTimeout(() => {
+      if (nativePickerTimerRef.current !== undefined) {
+        window.clearTimeout(nativePickerTimerRef.current);
+      }
+      nativePickerTimerRef.current = window.setTimeout(() => {
+        nativePickerTimerRef.current = undefined;
         nativePickerOpenRef.current = false;
         setNativePickerOpen(false);
       }, 280);
@@ -1755,9 +2063,9 @@ export function DesktopBarApp() {
         pendingSessionsRef.current = nextPending;
         setPendingSessions(nextPending);
 
-        const baseWs = (tauriMode ? liveCatalogRef.current : HARNESS_MATRIX)[
-          cur.harness
-        ]?.workspaces.find((w) => w.id === cur.workspace);
+        const baseWs = liveCatalogRef.current[cur.harness]?.workspaces.find(
+          (w) => w.id === cur.workspace,
+        );
         const fallbackSid = baseWs?.sessions[0]?.id ?? "";
         if (cur.session === "__new__") {
           setMessages([]);
@@ -1781,7 +2089,7 @@ export function DesktopBarApp() {
         setPendingSessions(nextPending);
       }
 
-      const curCatalogDef = (tauriMode ? liveCatalogRef.current : HARNESS_MATRIX)[cur.harness];
+      const curCatalogDef = liveCatalogRef.current[cur.harness];
       const targetWs = curCatalogDef?.workspaces.find((w) => w.id === cur.workspace);
       const removedIndex = targetWs?.sessions.findIndex((s) => s.id === sessionId) ?? -1;
       const removedSession =
@@ -1794,7 +2102,8 @@ export function DesktopBarApp() {
       const nextDisposed = { ...disposedSessionsRef.current, [dKey]: untilMs };
       disposedSessionsRef.current = nextDisposed;
       setDisposedSessions(nextDisposed);
-      window.setTimeout(() => {
+      const pruneTid = window.setTimeout(() => {
+        disposedTimersRef.current.delete(pruneTid);
         const now = Date.now();
         const curMap = disposedSessionsRef.current;
         if (dKey in curMap && (curMap[dKey] ?? 0) <= now) {
@@ -1804,6 +2113,7 @@ export function DesktopBarApp() {
           setDisposedSessions(pruned);
         }
       }, 4600);
+      disposedTimersRef.current.add(pruneTid);
 
       setLiveCatalog((prev) => {
         const target = prev[cur.harness];
@@ -1993,7 +2303,7 @@ export function DesktopBarApp() {
           attachments.push({
             kind: "image",
             path: imgPath,
-            name: p.title,
+            name: p.displayName || p.title,
           });
         }
       }
@@ -2141,7 +2451,7 @@ export function DesktopBarApp() {
           expanded={expanded}
           pinned={pinned}
           lockedOpen={lockedOpen}
-          interactionLocked={interacting}
+          interactionLocked={interacting || searchOpen}
           unreadCount={unreadCount}
           widthPx={activeWidthPx}
           heightPx={computeEffectiveVerticalHeight(
@@ -2192,7 +2502,11 @@ export function DesktopBarApp() {
               picks={picks}
               pinned={pinned}
               panelOpen={panelOpen}
-              onPanelOpenChange={setPanelOpen}
+              onPanelOpenChange={handlePanelOpenChange}
+              searchOpen={searchOpen}
+              onSearchOpenChange={handleSearchOpenChange}
+              onQuickSearchCite={handleQuickSearchCite}
+              onQuickSearchNotify={setSyncStatusText}
               hideBarDuringPick={hideBarDuringPick}
               onToggleHideBarDuringPick={handleToggleHideBarDuringPick}
               allowSelfPick={allowSelfPick}
@@ -2242,7 +2556,11 @@ export function DesktopBarApp() {
               picks={picks}
               pinned={pinned}
               panelOpen={panelOpen}
-              onPanelOpenChange={setPanelOpen}
+              onPanelOpenChange={handlePanelOpenChange}
+              searchOpen={searchOpen}
+              onSearchOpenChange={handleSearchOpenChange}
+              onQuickSearchCite={handleQuickSearchCite}
+              onQuickSearchNotify={setSyncStatusText}
               hideBarDuringPick={hideBarDuringPick}
               onToggleHideBarDuringPick={handleToggleHideBarDuringPick}
               allowSelfPick={allowSelfPick}

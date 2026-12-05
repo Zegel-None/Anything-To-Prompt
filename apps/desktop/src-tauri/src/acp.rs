@@ -827,6 +827,188 @@ fn build_acp_model_meta(caps: &AcpProbedCapabilities) -> HashMap<String, Harness
 }
 
 /// Probes an ACP agent via `initialize` + `session/new` (with 5-min in-memory cache and 4.5s timeout)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AcpInitCapabilities {
+    agent_name: String,
+    agent_version: String,
+    supports_resume_session: bool,
+    supports_load_session: bool,
+    supports_list_sessions: bool,
+    supports_image: bool,
+}
+
+fn parse_acp_initialize_result(res: &serde_json::Value) -> AcpInitCapabilities {
+    AcpInitCapabilities {
+        agent_name: res
+            .pointer("/agentInfo/name")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        agent_version: res
+            .pointer("/agentInfo/version")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string(),
+        supports_resume_session: res
+            .pointer("/agentCapabilities/sessionCapabilities/resume")
+            .is_some()
+            || res
+                .pointer("/agentCapabilities/session_capabilities/resume")
+                .is_some(),
+        supports_load_session: res
+            .pointer("/agentCapabilities/loadSession")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false),
+        supports_list_sessions: res
+            .pointer("/agentCapabilities/sessionCapabilities/list")
+            .is_some()
+            || res
+                .pointer("/agentCapabilities/session_capabilities/list")
+                .is_some(),
+        supports_image: res
+            .pointer("/agentCapabilities/promptCapabilities/image")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false),
+    }
+}
+
+struct AcpHandshakeClient;
+
+impl AcpHandshakeClient {
+    fn initialize_request(id: i64) -> serde_json::Value {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": false, "writeTextFile": false },
+                    "terminal": false
+                },
+                "clientInfo": {
+                    "name": "anything-to-prompt",
+                    "title": "Anything-to-Prompt",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        })
+    }
+
+    fn session_new_request(id: i64, cwd: &str) -> serde_json::Value {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/new",
+            "params": {
+                "cwd": cwd,
+                "mcpServers": []
+            }
+        })
+    }
+
+    fn apply_init_caps(probed: &mut AcpProbedCapabilities, init: &AcpInitCapabilities) {
+        probed.agent_name = init.agent_name.clone();
+        probed.agent_version = init.agent_version.clone();
+        probed.supports_load_session = init.supports_load_session;
+        probed.supports_image = init.supports_image;
+        probed.supports_list_sessions = init.supports_list_sessions;
+    }
+
+    fn apply_session_options(probed: &mut AcpProbedCapabilities, res: &serde_json::Value) {
+        let parsed = parse_acp_session_options_from_result(res);
+        probed.models = parsed.models;
+        probed.efforts = parsed.efforts;
+        probed.modes = parsed.modes;
+        probed.model_config_id = parsed.model_config_id;
+        probed.effort_config_id = parsed.effort_config_id;
+        probed.mode_config_id = parsed.mode_config_id;
+        probed.default_model = parsed.default_model;
+        probed.default_effort = parsed.default_effort;
+        probed.default_mode = parsed.default_mode;
+        probed.model_efforts = parsed.model_efforts;
+    }
+
+    fn probe_over_transport<W, R>(
+        writer: &mut W,
+        mut next_line: R,
+        cwd: &str,
+        timeout: Duration,
+    ) -> Option<AcpProbedCapabilities>
+    where
+        W: Write,
+        R: FnMut(Duration) -> Option<String>,
+    {
+        send_jsonrpc_line(writer, &Self::initialize_request(1)).ok()?;
+        let mut probed = AcpProbedCapabilities::default();
+        let deadline = Instant::now() + timeout;
+        let mut stage = 1u8;
+
+        while Instant::now() < deadline {
+            let remain = deadline.saturating_duration_since(Instant::now());
+            if remain.is_zero() {
+                break;
+            }
+            let Some(line) = next_line(remain) else {
+                break;
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+                continue;
+            };
+            let id_num = v.get("id").and_then(|i| i.as_i64());
+            if id_num == Some(1) && stage == 1 {
+                if let Some(res) = v.get("result") {
+                    let init = parse_acp_initialize_result(res);
+                    Self::apply_init_caps(&mut probed, &init);
+                }
+                let _ = send_jsonrpc_line(writer, &Self::session_new_request(2, cwd));
+                stage = 2;
+            } else if id_num == Some(2) && stage == 2 {
+                if let Some(res) = v.get("result") {
+                    Self::apply_session_options(&mut probed, res);
+                }
+                break;
+            }
+        }
+        Some(probed)
+    }
+
+    fn probe_child(
+        mut child: std::process::Child,
+        cwd: &str,
+        timeout: Duration,
+    ) -> Option<AcpProbedCapabilities> {
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let probed = Self::probe_over_transport(
+            &mut stdin,
+            |remain| rx.recv_timeout(remain).ok(),
+            cwd,
+            timeout,
+        );
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        probed
+    }
+}
+
 /// to obtain its live, authoritative models, modes, and reasoning effort options.
 pub fn probe_acp_options(
     harness_id: &str,
@@ -903,7 +1085,7 @@ pub fn probe_acp_options(
                     } else {
                         caps.default_mode.clone()
                     },
-                    model_meta: HashMap::new(),
+                    model_meta: build_acp_model_meta(caps),
                     connected: !caps.models.is_empty() || !caps.agent_name.is_empty(),
                     source_note: if caps.agent_name.is_empty() {
                         "ACP 实时探测缓存".to_string()
@@ -928,123 +1110,19 @@ pub fn probe_acp_options(
         .or_else(|| resolve_effective_workspace_dir(None))
         .unwrap_or_else(|| ensure_default_workspace_dir().to_string_lossy().to_string());
 
-    let Ok(mut child) = spawn_acp_command(&spec.command, &spec.args, Some(&cwd)) else {
+    let Ok(child) = spawn_acp_command(&spec.command, &spec.args, Some(&cwd)) else {
         return fallback;
     };
-    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        let _ = child.kill();
+    let Some(probed) = AcpHandshakeClient::probe_child(child, &cwd, Duration::from_millis(4500))
+    else {
         return fallback;
     };
-
-    let init_req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": 1,
-            "clientCapabilities": {
-                "fs": { "readTextFile": false, "writeTextFile": false },
-                "terminal": false
-            },
-            "clientInfo": {
-                "name": "anything-to-prompt",
-                "title": "Anything-to-Prompt",
-                "version": env!("CARGO_PKG_VERSION")
-            }
-        }
-    });
-    if send_jsonrpc_line(&mut stdin, &init_req).is_err() {
-        let _ = child.kill();
-        return fallback;
-    }
-
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-
-    let mut probed = AcpProbedCapabilities::default();
-    let deadline = Instant::now() + Duration::from_millis(4500);
-    let mut stage = 1u8;
-
-    while Instant::now() < deadline {
-        let remain = deadline.saturating_duration_since(Instant::now());
-        let Ok(line) = rx.recv_timeout(remain.min(Duration::from_millis(500))) else {
-            break;
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            continue;
-        };
-        let id_num = v.get("id").and_then(|i| i.as_i64());
-        if id_num == Some(1) && stage == 1 {
-            if let Some(res) = v.get("result") {
-                probed.agent_name = res
-                    .pointer("/agentInfo/name")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                probed.agent_version = res
-                    .pointer("/agentInfo/version")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                probed.supports_load_session = res
-                    .pointer("/agentCapabilities/loadSession")
-                    .and_then(|b| b.as_bool())
-                    .unwrap_or(false);
-                probed.supports_image = res
-                    .pointer("/agentCapabilities/promptCapabilities/image")
-                    .and_then(|b| b.as_bool())
-                    .unwrap_or(false);
-                probed.supports_list_sessions = res
-                    .pointer("/agentCapabilities/sessionCapabilities/list")
-                    .is_some();
-            }
-            let sess_req = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "session/new",
-                "params": {
-                    "cwd": cwd,
-                    "mcpServers": []
-                }
-            });
-            let _ = send_jsonrpc_line(&mut stdin, &sess_req);
-            stage = 2;
-        } else if id_num == Some(2) && stage == 2 {
-            if let Some(res) = v.get("result") {
-                let parsed = parse_acp_session_options_from_result(res);
-                probed.models = parsed.models;
-                probed.efforts = parsed.efforts;
-                probed.modes = parsed.modes;
-                probed.model_config_id = parsed.model_config_id;
-                probed.effort_config_id = parsed.effort_config_id;
-                probed.mode_config_id = parsed.mode_config_id;
-                probed.default_model = parsed.default_model;
-                probed.default_effort = parsed.default_effort;
-                probed.default_mode = parsed.default_mode;
-            }
-            break;
-        }
-    }
-
-    drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
 
     if let Ok(mut cache) = caps_cache().lock() {
         cache.insert(harness_id.to_string(), (Instant::now(), probed.clone()));
     }
 
+    let model_meta = build_acp_model_meta(&probed);
     HarnessComposerOptions {
         harness: harness_id.to_string(),
         models: if probed.models.is_empty() {
@@ -1071,7 +1149,7 @@ pub fn probe_acp_options(
         } else {
             probed.default_mode
         },
-        model_meta: HashMap::new(),
+        model_meta,
         connected: !probed.agent_name.is_empty(),
         source_note: if probed.agent_name.is_empty() {
             "ACP 探测无响应，使用默认回退".to_string()
@@ -1127,113 +1205,12 @@ pub fn probe_acp_options_via_command(
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW.0);
 
-    let mut child = cmd.spawn().ok()?;
-    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        let _ = child.kill();
-        return None;
-    };
-
-    let init_req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": 1,
-            "clientCapabilities": {
-                "fs": { "readTextFile": false, "writeTextFile": false },
-                "terminal": false
-            },
-            "clientInfo": {
-                "name": "anything-to-prompt",
-                "title": "Anything-to-Prompt",
-                "version": env!("CARGO_PKG_VERSION")
-            }
-        }
-    });
-    if send_jsonrpc_line(&mut stdin, &init_req).is_err() {
-        let _ = child.kill();
-        return None;
-    }
-
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
-            }
-        }
-    });
-
-    let mut probed = AcpProbedCapabilities::default();
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(2500));
-    let mut stage = 1u8;
-
-    while Instant::now() < deadline {
-        let remain = deadline.saturating_duration_since(Instant::now());
-        if remain.is_zero() {
-            break;
-        }
-        let Ok(line) = rx.recv_timeout(remain) else {
-            break;
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            continue;
-        };
-        let id_num = v.get("id").and_then(|i| i.as_i64());
-        if id_num == Some(1) && stage == 1 {
-            if let Some(res) = v.get("result") {
-                probed.agent_name = res
-                    .pointer("/agentInfo/name")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                probed.agent_version = res
-                    .pointer("/agentInfo/version")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                probed.supports_load_session = res
-                    .pointer("/agentCapabilities/loadSession")
-                    .and_then(|b| b.as_bool())
-                    .unwrap_or(false);
-            }
-            let sess_req = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "session/new",
-                "params": {
-                    "cwd": cwd_for_session,
-                    "mcpServers": []
-                }
-            });
-            let _ = send_jsonrpc_line(&mut stdin, &sess_req);
-            stage = 2;
-        } else if id_num == Some(2) && stage == 2 {
-            if let Some(res) = v.get("result") {
-                let parsed = parse_acp_session_options_from_result(res);
-                probed.models = parsed.models;
-                probed.efforts = parsed.efforts;
-                probed.modes = parsed.modes;
-                probed.model_config_id = parsed.model_config_id;
-                probed.effort_config_id = parsed.effort_config_id;
-                probed.mode_config_id = parsed.mode_config_id;
-                probed.default_model = parsed.default_model;
-                probed.default_effort = parsed.default_effort;
-                probed.default_mode = parsed.default_mode;
-                probed.model_efforts = parsed.model_efforts;
-            }
-            break;
-        }
-    }
-
-    drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
+    let child = cmd.spawn().ok()?;
+    let probed = AcpHandshakeClient::probe_child(
+        child,
+        cwd_for_session,
+        Duration::from_millis(timeout_ms.max(2500)),
+    )?;
 
     if probed.models.is_empty() && probed.agent_name.is_empty() {
         return None;
@@ -1324,23 +1301,7 @@ pub fn run_acp_turn_in_medium(
         return false;
     };
 
-    let init_req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": 1,
-            "clientCapabilities": {
-                "fs": { "readTextFile": false, "writeTextFile": false },
-                "terminal": false
-            },
-            "clientInfo": {
-                "name": "anything-to-prompt",
-                "title": "Anything-to-Prompt",
-                "version": env!("CARGO_PKG_VERSION")
-            }
-        }
-    });
+    let init_req = AcpHandshakeClient::initialize_request(1);
     if let Err(e) = send_jsonrpc_line(&mut stdin, &init_req) {
         if emit_pre_prompt_errors {
             emit_stream_event(
@@ -1451,12 +1412,7 @@ pub fn run_acp_turn_in_medium(
                 if id_num == 2 && stage == 2 && tried_resume_or_load {
                     tried_resume_or_load = false;
                     resolved_sid = None;
-                    let new_req = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": 3,
-                        "method": "session/new",
-                        "params": { "cwd": effective_cwd, "mcpServers": [] }
-                    });
+                    let new_req = AcpHandshakeClient::session_new_request(3, &effective_cwd);
                     let _ = send_jsonrpc_line(&mut stdin, &new_req);
                     continue;
                 }
@@ -1489,20 +1445,10 @@ pub fn run_acp_turn_in_medium(
 
             if id_num == 1 && stage == 1 {
                 if let Some(res) = v.get("result") {
-                    supports_resume_session = res
-                        .pointer("/agentCapabilities/sessionCapabilities/resume")
-                        .is_some()
-                        || res
-                            .pointer("/agentCapabilities/session_capabilities/resume")
-                            .is_some();
-                    supports_load_session = res
-                        .pointer("/agentCapabilities/loadSession")
-                        .and_then(|b| b.as_bool())
-                        .unwrap_or(false);
-                    supports_image = res
-                        .pointer("/agentCapabilities/promptCapabilities/image")
-                        .and_then(|b| b.as_bool())
-                        .unwrap_or(false);
+                    let init = parse_acp_initialize_result(res);
+                    supports_resume_session = init.supports_resume_session;
+                    supports_load_session = init.supports_load_session;
+                    supports_image = init.supports_image;
                 }
                 let sess_req = if supports_resume_session && resolved_sid.is_some() {
                     tried_resume_or_load = true;
@@ -1529,15 +1475,7 @@ pub fn run_acp_turn_in_medium(
                         }
                     })
                 } else {
-                    serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": 2,
-                        "method": "session/new",
-                        "params": {
-                            "cwd": effective_cwd,
-                            "mcpServers": []
-                        }
-                    })
+                    AcpHandshakeClient::session_new_request(2, &effective_cwd)
                 };
                 if send_jsonrpc_line(&mut stdin, &sess_req).is_err() {
                     break;
@@ -1914,5 +1852,93 @@ mod tests {
         assert!(found.custom);
         assert!(!found.available);
         assert_eq!(found.badge, "MY");
+    }
+
+    #[test]
+    fn handshake_client_unifies_initialize_and_session_new_capabilities() {
+        let mut outbound = Vec::<u8>::new();
+        let mut responses = vec![
+            "non-json banner line".to_string(),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "agentInfo": { "name": "MockACP", "version": "1.2.3" },
+                    "agentCapabilities": {
+                        "loadSession": true,
+                        "promptCapabilities": { "image": true },
+                        "session_capabilities": { "list": {}, "resume": {} }
+                    }
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {
+                    "sessionId": "ses_mock",
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "category": "model",
+                            "currentValue": "m1",
+                            "options": [{ "value": "m1", "name": "Model 1" }]
+                        },
+                        {
+                            "id": "thought_level",
+                            "category": "thought_level",
+                            "currentValue": "high",
+                            "options": [
+                                { "value": "low", "name": "Low" },
+                                { "value": "high", "name": "High" }
+                            ]
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        ]
+        .into_iter();
+
+        let probed = AcpHandshakeClient::probe_over_transport(
+            &mut outbound,
+            |_| responses.next(),
+            r"D:\repo",
+            Duration::from_secs(1),
+        )
+        .expect("handshake should succeed");
+
+        assert_eq!(probed.agent_name, "MockACP");
+        assert_eq!(probed.agent_version, "1.2.3");
+        assert!(probed.supports_load_session);
+        assert!(probed.supports_image);
+        assert!(probed.supports_list_sessions);
+        assert_eq!(probed.models.len(), 1);
+        assert_eq!(probed.default_model, "m1");
+        assert_eq!(probed.efforts.len(), 2);
+        assert_eq!(probed.default_effort, "high");
+
+        let sent_lines: Vec<serde_json::Value> = String::from_utf8(outbound)
+            .expect("utf8")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid jsonrpc"))
+            .collect();
+        assert_eq!(sent_lines.len(), 2);
+        assert_eq!(sent_lines[0]["method"], "initialize");
+        assert_eq!(sent_lines[0]["id"], 1);
+        assert_eq!(sent_lines[1]["method"], "session/new");
+        assert_eq!(sent_lines[1]["id"], 2);
+        assert_eq!(sent_lines[1]["params"]["cwd"], r"D:\repo");
+
+        let camel_init = parse_acp_initialize_result(&serde_json::json!({
+            "agentInfo": { "name": "Camel", "version": "2.0" },
+            "agentCapabilities": {
+                "sessionCapabilities": { "resume": {}, "list": {} },
+                "promptCapabilities": { "image": false }
+            }
+        }));
+        assert!(camel_init.supports_resume_session);
+        assert!(camel_init.supports_list_sessions);
+        assert!(!camel_init.supports_image);
     }
 }

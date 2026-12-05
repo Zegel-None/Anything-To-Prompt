@@ -1415,9 +1415,10 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
             let mut active_button: Option<PenButton> = None;
             let mut down_at_ms: Option<u64> = None;
             let mut max_drag_dist_sq: i64 = 0;
+            let mut active_drag_dpi_scale: f64 = 1.0;
             let mut ctrl_physically_down = false;
 
-            // Pick Mode Ctrl-stripped mouse proxy state (MMB -> LMB, Wheel -> scroll, RMB <6px -> RMB)
+            // Pick Mode Ctrl-stripped mouse proxy state (MMB -> LMB, Wheel -> scroll, RMB < 8dip -> RMB)
             let mut mmb_proxy_held = false;
             let mut suppressed_ctrl_mask: u8 = 0;
             let mut ctrl_restore_deadline_ms: Option<u64> = None;
@@ -1467,6 +1468,7 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                                      act_btn: &mut Option<PenButton>,
                                      down_ms: &mut Option<u64>,
                                      drag_dist_sq: &mut i64,
+                                     drag_dpi_scale: &mut f64,
                                      mmb_held: &mut bool,
                                      sup_mask: &mut u8,
                                      restore_dl: &mut Option<u64>,
@@ -1531,7 +1533,8 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                         if !cancelled_by_other_key && !strokes.is_empty() {
                             let btn = act_btn.unwrap_or(PenButton::Left);
                             if btn == PenButton::Left {
-                                let is_tap = classify_tap_or_stroke(*drag_dist_sq, 0);
+                                let is_tap =
+                                    classify_tap_or_stroke_scaled(*drag_dist_sq, 0, *drag_dpi_scale);
                                 if is_tap {
                                     *picked = true;
                                     if let Some(&(sx, sy)) = strokes.first() {
@@ -1545,7 +1548,10 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                                         button: btn,
                                     });
                                 }
-                            } else if !classify_right_click_or_stroke(*drag_dist_sq) {
+                            } else if !classify_right_click_or_stroke_scaled(
+                                *drag_dist_sq,
+                                *drag_dpi_scale,
+                            ) {
                                 *picked = true;
                                 let pts = std::mem::take(strokes);
                                 let _ = event_tx.send(HookEvent::PenStroke {
@@ -1558,6 +1564,7 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                         *act_btn = None;
                         *down_ms = None;
                         *drag_dist_sq = 0;
+                        *drag_dpi_scale = 1.0;
                         let _ = event_tx.send(HookEvent::PenEnd {
                             picked_any: *picked,
                             cancelled_by_other_key,
@@ -1615,6 +1622,7 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                                     &mut active_button,
                                     &mut down_at_ms,
                                     &mut max_drag_dist_sq,
+                                    &mut active_drag_dpi_scale,
                                     &mut mmb_proxy_held,
                                     &mut suppressed_ctrl_mask,
                                     &mut ctrl_restore_deadline_ms,
@@ -1636,6 +1644,7 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                                     &mut active_button,
                                     &mut down_at_ms,
                                     &mut max_drag_dist_sq,
+                                    &mut active_drag_dpi_scale,
                                     &mut mmb_proxy_held,
                                     &mut suppressed_ctrl_mask,
                                     &mut ctrl_restore_deadline_ms,
@@ -1673,6 +1682,8 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                                     stroke_points.clear();
                                     stroke_points.push((x, y));
                                     max_drag_dist_sq = 0;
+                                    active_drag_dpi_scale =
+                                        crate::pick::grounding::dpi_scale_for_point(x, y);
                                     let _ = event_tx.send(HookEvent::PenMouseDown { x, y, button });
                                 }
                             } else {
@@ -1690,8 +1701,7 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                                 max_drag_dist_sq = max_drag_dist_sq.max(dx * dx + dy * dy);
                                 stroke_points.push((x, y));
                                 let btn = active_button.unwrap_or(PenButton::Left);
-                                let drag_threshold_sq = if btn == PenButton::Right { 36 } else { 64 };
-                                if max_drag_dist_sq >= drag_threshold_sq {
+                                if should_emit_pen_drag(max_drag_dist_sq, active_drag_dpi_scale) {
                                     let _ = event_tx.send(HookEvent::PenDrag {
                                         points: stroke_points.clone(),
                                         button: btn,
@@ -1710,11 +1720,20 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                             button,
                         } => {
                             if swallowed && !stroke_points.is_empty() {
+                                if let Some((sx, sy)) = stroke_points.first().copied() {
+                                    let dx = (x - sx) as i64;
+                                    let dy = (y - sy) as i64;
+                                    max_drag_dist_sq = max_drag_dist_sq.max(dx * dx + dy * dy);
+                                }
                                 let btn = active_button.unwrap_or(button);
                                 let dur =
                                     down_at_ms.map(|t0| now_ms.saturating_sub(t0)).unwrap_or(0);
                                 if btn == PenButton::Left {
-                                    let is_tap = classify_tap_or_stroke(max_drag_dist_sq, dur);
+                                    let is_tap = classify_tap_or_stroke_scaled(
+                                        max_drag_dist_sq,
+                                        dur,
+                                        active_drag_dpi_scale,
+                                    );
                                     if is_tap {
                                         picked_in_session = true;
                                         let _ = event_tx.send(HookEvent::PenTap { x, y });
@@ -1727,8 +1746,11 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                                             button: btn,
                                         });
                                     }
-                                } else if classify_right_click_or_stroke(max_drag_dist_sq) {
-                                    // RMB short-click (< 6px) in Pick Mode -> Ctrl-stripped pure Right-Click
+                                } else if classify_right_click_or_stroke_scaled(
+                                    max_drag_dist_sq,
+                                    active_drag_dpi_scale,
+                                ) {
+                                    // RMB short-click (< 8dip) in Pick Mode -> Ctrl-stripped pure Right-Click
                                     // so the user can open native context menus without leaving Pick Mode!
                                     let mut inputs = Vec::with_capacity(4);
                                     suppress_ctrl_into(&mut inputs, &mut suppressed_ctrl_mask);
@@ -1755,6 +1777,7 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                             active_button = None;
                             down_at_ms = None;
                             max_drag_dist_sq = 0;
+                            active_drag_dpi_scale = 1.0;
                         }
 
                         RawSignal::ProxyLeftDown => {
@@ -1862,6 +1885,7 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                             &mut active_button,
                             &mut down_at_ms,
                             &mut max_drag_dist_sq,
+                            &mut active_drag_dpi_scale,
                             &mut mmb_proxy_held,
                             &mut suppressed_ctrl_mask,
                             &mut ctrl_restore_deadline_ms,
@@ -1895,6 +1919,7 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                             &mut active_button,
                             &mut down_at_ms,
                             &mut max_drag_dist_sq,
+                            &mut active_drag_dpi_scale,
                             &mut mmb_proxy_held,
                             &mut suppressed_ctrl_mask,
                             &mut ctrl_restore_deadline_ms,
@@ -1922,6 +1947,7 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                         &mut active_button,
                         &mut down_at_ms,
                         &mut max_drag_dist_sq,
+                        &mut active_drag_dpi_scale,
                         &mut mmb_proxy_held,
                         &mut suppressed_ctrl_mask,
                         &mut ctrl_restore_deadline_ms,
@@ -1995,16 +2021,50 @@ pub fn should_trigger_hook_watchdog(
         && (last_reinstall_ms == 0 || now_ms.saturating_sub(last_reinstall_ms) >= 3000)
 }
 
-/// Returns `true` if a left-button pen gesture is a tap (click), `false` if freehand stroke.
-/// Any click with <= 10px movement is always treated as a tap, even if held deliberately (>250ms).
-pub fn classify_tap_or_stroke(max_drag_dist_sq: i64, _duration_ms: u64) -> bool {
-    max_drag_dist_sq <= 100
+/// Unified Click/Drag displacement threshold in logical DIPs for both Left (Tap vs Box/Lasso)
+/// and Right (short-click context menu vs Red Doodle) gestures.
+pub const PEN_DRAG_THRESHOLD_DIP: i32 = 8;
+
+/// Converts the unified `8dip` gesture threshold to squared physical pixels at `dpi_scale`.
+/// - 100% (1.0x):  8px  -> dist² = 64
+/// - 125% (1.25x): 10px -> dist² = 100
+/// - 150% (1.5x):  12px -> dist² = 144
+/// - 200% (2.0x):  16px -> dist² = 256
+pub fn pen_drag_threshold_px_sq(dpi_scale: f64) -> i64 {
+    let thresh_px = crate::pick::grounding::dip_to_px(PEN_DRAG_THRESHOLD_DIP, dpi_scale).max(1) as i64;
+    thresh_px * thresh_px
 }
 
-/// Returns `true` if a right-button pen gesture is a short-click (< 6px displacement, i.e. dist² < 36)
-/// which triggers a Ctrl-stripped native right-click context menu; `false` if >= 6px (red scribble).
+/// Returns `true` once pointer displacement reaches or exceeds `8dip` at `dpi_scale` (live drag preview).
+pub fn should_emit_pen_drag(max_drag_dist_sq: i64, dpi_scale: f64) -> bool {
+    max_drag_dist_sq >= pen_drag_threshold_px_sq(dpi_scale)
+}
+
+/// Returns `true` if a left-button pen gesture is a tap (`< 8dip` at `dpi_scale`), `false` if stroke (`>= 8dip`).
+/// Strictly complementary to `should_emit_pen_drag` so drag preview and release classification never tear.
+pub fn classify_tap_or_stroke_scaled(
+    max_drag_dist_sq: i64,
+    _duration_ms: u64,
+    dpi_scale: f64,
+) -> bool {
+    !should_emit_pen_drag(max_drag_dist_sq, dpi_scale)
+}
+
+/// Returns `true` if a left-button pen gesture is a tap at 100% DPI (`< 8px`, i.e. dist² < 64).
+/// Any click with < 8dip movement is always treated as a tap, even if held deliberately (>250ms).
+pub fn classify_tap_or_stroke(max_drag_dist_sq: i64, duration_ms: u64) -> bool {
+    classify_tap_or_stroke_scaled(max_drag_dist_sq, duration_ms, 1.0)
+}
+
+/// Returns `true` if a right-button pen gesture is a short-click (`< 8dip` at `dpi_scale`)
+/// which triggers a Ctrl-stripped native right-click context menu; `false` if `>= 8dip` (red doodle).
+pub fn classify_right_click_or_stroke_scaled(max_drag_dist_sq: i64, dpi_scale: f64) -> bool {
+    !should_emit_pen_drag(max_drag_dist_sq, dpi_scale)
+}
+
+/// Returns `true` if a right-button pen gesture is a short-click at 100% DPI (`< 8px`, i.e. dist² < 64).
 pub fn classify_right_click_or_stroke(max_drag_dist_sq: i64) -> bool {
-    max_drag_dist_sq < 36
+    classify_right_click_or_stroke_scaled(max_drag_dist_sq, 1.0)
 }
 
 #[cfg(test)]
@@ -2276,14 +2336,44 @@ mod tests {
     }
 
     #[test]
-    fn right_click_vs_red_scribble_threshold_is_strictly_6px() {
-        // 0px..5px (dist² <= 35) -> Ctrl-stripped pure right-click context menu
+    fn right_click_vs_red_scribble_threshold_is_strictly_8dip() {
+        // 100% DPI (1.0x): 8dip = 8px (dist² = 64)
         assert!(classify_right_click_or_stroke(0));
-        assert!(classify_right_click_or_stroke(25)); // 5px
-        assert!(classify_right_click_or_stroke(35)); // < 6px
-        // >= 6px (dist² >= 36) -> Red Scribble dual-screenshot stroke
-        assert!(!classify_right_click_or_stroke(36)); // 6px exact
+        assert!(classify_right_click_or_stroke(36)); // 6px stays short-click
+        assert!(classify_right_click_or_stroke(63)); // < 8px
+        assert!(!classify_right_click_or_stroke(64)); // 8px exact -> red doodle
         assert!(!classify_right_click_or_stroke(100)); // 10px
+
+        // 4K 200% DPI (2.0x): 8dip = 16px (dist² = 256) — 6px hand tremor never mis-triggers red doodle!
+        assert!(classify_right_click_or_stroke_scaled(36, 2.0)); // 6px (3dip)
+        assert!(classify_right_click_or_stroke_scaled(255, 2.0)); // < 16px
+        assert!(!classify_right_click_or_stroke_scaled(256, 2.0)); // 16px exact -> red doodle
+    }
+
+    #[test]
+    fn left_and_right_8dip_click_drag_boundaries_never_tear_across_dpis() {
+        let cases: &[(f64, i64)] = &[
+            (1.0, 64),   // 8px
+            (1.25, 100), // 10px
+            (1.5, 144),  // 12px
+            (2.0, 256),  // 16px
+        ];
+        for &(scale, exact_sq) in cases {
+            assert_eq!(pen_drag_threshold_px_sq(scale), exact_sq);
+            // Strictly below 8dip: no drag preview, Left is Tap, Right is Short-Click
+            let below = exact_sq - 1;
+            assert!(!should_emit_pen_drag(below, scale));
+            assert!(classify_tap_or_stroke_scaled(below, 120, scale));
+            assert!(classify_tap_or_stroke_scaled(below, 500, scale));
+            assert!(classify_right_click_or_stroke_scaled(below, scale));
+
+            // At or above 8dip: live drag preview fires AND Left/Right both commit as Stroke (0 tear!)
+            for d2 in [exact_sq, exact_sq + 1, exact_sq * 2] {
+                assert!(should_emit_pen_drag(d2, scale));
+                assert!(!classify_tap_or_stroke_scaled(d2, 120, scale));
+                assert!(!classify_right_click_or_stroke_scaled(d2, scale));
+            }
+        }
     }
 
     #[test]

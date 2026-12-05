@@ -1,7 +1,7 @@
 # Anything-to-Prompt 代码索引与架构地图
 
 > **定位**：面向新接手开发者 / AI Agent 的免通读导航索引。改任何功能前，先按本文定位到具体 1–2 个文件和核心符号，再只读对应区间。
-> **常驻规则**：缺陷交接与完工门禁见 [`AGENTS.md`](../AGENTS.md)；核心架构决策见 [`docs/ADR.md`](ADR.md)；历史修复与回滚方法见 [`docs/FIX_HISTORY.md`](FIX_HISTORY.md)。
+> **常驻规则**：缺陷交接与完工门禁见 [`AGENTS.md`](../AGENTS.md)；核心架构决策见 [`docs/ADR.md`](ADR.md)；历史修复与回滚方法见 [`docs/FIX_HISTORY.md`](FIX_HISTORY.md)；下一阶段演进路线与待决策项见 [`docs/ROADMAP_NEXT.md`](ROADMAP_NEXT.md)。
 
 ---
 
@@ -11,7 +11,7 @@
 | :--- | :--- | :--- |
 | 窗口显隐、置顶、全屏舞台点击穿透、多屏/任务栏适配 | `apps/desktop/src-tauri/src/window.rs`<br>`apps/desktop/ui/src/dockStateLogic.ts` | `init_full_stage_bar_window`、`start_stage_hit_poller`、`query_taskbar_geometry`、`sync_stage_geometry_hwnd`、`collectActiveHitRectsFromSpecs` |
 | 全局 `Ctrl` 双击唤出 / 双击长按选区 / 外部点击收起 | `apps/desktop/src-tauri/src/hooks.rs`<br>`apps/desktop/src-tauri/src/lib.rs` | `DoubleCtrlDetector`、`HookSharedConfig`、`dispatch_state_event` |
-| 悬浮条停靠、三段紧凑把手、拖拽吸附、调宽/调高 | `apps/desktop/ui/src/components/DockMotionShell.tsx`<br>`apps/desktop/ui/src/dockStateLogic.ts` | `DockMotionShell`、`isPointerInTopHandleProximity`、`resolveDockEdgeChange`、`resolveOrientationSwitch`、`computeWidthResize`、`computeVerticalHeightResize` |
+| 悬浮条停靠、`2px` 贴边细线把手、拖拽吸附、调宽/调高 | `apps/desktop/ui/src/components/DockMotionShell.tsx`<br>`apps/desktop/ui/src/motionConfig.ts`<br>`apps/desktop/ui/src/dockStateLogic.ts` | `DockMotionShell`、`computeCollapsedHandleVisuals`、`isPointerInTopHandleProximity`、`resolveDockEdgeChange`、`resolveOrientationSwitch`、`computeWidthResize`、`computeVerticalHeightResize` |
 | 屏幕拾取、窗口归属（防自抢/双窗口）、胶囊分类 | `apps/desktop/src-tauri/src/pick/mod.rs`<br>`apps/desktop/ui/src/capsuleFormat.ts`<br>`apps/desktop/ui/src/components/PickPillStrip.tsx` | `resolve_root_window_at`、`resolve_owner_document_window`、`is_popup_window_class`、`is_transient_popup_window`、`is_own_bar_stage`、`classify_capsule_category`、`formatCapsulePresentation`、`PickPillStrip` |
 | 原生 UIA6 两阶段 1-RPC 接地、交互提升、视觉抗污染、同步语义与 Chained Selector | `apps/desktop/src-tauri/src/pick/uia_fast.rs`<br>`apps/desktop/src-tauri/src/pick/uia_logic.rs`<br>`apps/desktop/src-tauri/src/pick/enricher.rs`<br>`apps/desktop/src-tauri/src/pick/scout.rs`<br>`apps/desktop/src-tauri/src/pick/profile.rs`<br>`apps/desktop/src-tauri/src/pick/fusion.rs`<br>`apps/desktop/src-tauri/src/pick/grounding.rs`<br>`apps/desktop/src-tauri/src/pick/probe.rs`<br>`apps/desktop/src-tauri/src/pick/hitmap.rs`<br>`apps/desktop/src-tauri/src/pick/blue_selection.rs` | `FastUiaSession`、`warmup_thread_local_session`、`inspect_point_cached_outcome`、`is_same_uia_element`、`is_light_transparent_wrapper`、`is_plausible_visual_control_rect`、`record_uia_native_hit`、`clear_auto_wake_omniparser`、`is_ocr_eligible_control_rect`、`resolve_tap_label_non_empty`、`select_stable_class_token`、`build_chained_selector`、`fuse_uia_and_visual_candidates` |
 | 5 套皮肤渲染与透明窗液态玻璃背景折射 | `apps/desktop/ui/src/brandThemes.ts`<br>`apps/desktop/ui/src/liquidGlassEngine.ts`<br>`apps/desktop/ui/src/components/LiquidGlassSvgDefs.tsx`<br>`apps/desktop/ui/src/index.css`<br>`apps/desktop/src-tauri/src/window.rs`<br>`apps/desktop/src-tauri/src/backdrop_stream.rs` | `getBrandTokens`、`generateDisplacementMap`、`buildBackdropFilterCss`、`buildRefractionLayerFilterCss`、`LiquidGlassSvgDefs`、`capture_stage_desktop_backdrop`、`start_stage_backdrop_refresher`、`StageBackdropRefreshTracker`、`BackdropRefreshAction`、`start_realtime_backdrop_stream`、`phys_rect_to_stage_roi_dip`、`clamp_dxgi_roi_to_tex`、`encode_backdrop_frame_packet`、`parseBackdropFramePacket`、`computeCanvasSliceSourceRect`、`BackdropStreamBackpressure` |
@@ -19,8 +19,10 @@
 | Codex 工作区/会话同步、文件监听与边界红线 | `docs/CODEX_INTEGRATION_BOUNDARY.md`<br>`apps/desktop/src-tauri/src/codex_watch.rs`<br>`apps/desktop/src-tauri/src/harness/catalog.rs`<br>`apps/desktop/src-tauri/src/harness/executors.rs` | `start_codex_state_watcher`、`load_codex_sqlite_projects`、`sync_codex_thread_to_global_state`、`run_codex_app_server_turn_in_medium` |
 | DeepSeek Harness (DSH) 鉴权 Cookie、会话列表与发送 | `apps/desktop/src-tauri/src/harness/dsh_api.rs`<br>`apps/desktop/src-tauri/src/dsh.rs` | `resolve_cookie`、`collect_live_dsh_launch_candidates`、`load_catalog`、`start_dsh_turn`、`DshTurnTarget` |
 | Antigravity / Claude Code 本机同步与 ACP 执行 | `apps/desktop/src-tauri/src/antigravity_watch.rs`<br>`apps/desktop/src-tauri/src/harness/local_options.rs`<br>`apps/desktop/src-tauri/src/harness/transcript.rs`<br>`apps/desktop/src-tauri/src/acp.rs`<br>`apps/desktop/src-tauri/src/harness_sync.rs` | `start_antigravity_state_watcher`、`parse_antigravity_state_last_model`、`load_antigravity_options_local`、`register_antigravity_workspace`、`call_conversation_service_create` |
-| 全盘瞬时搜索与 SolidWorks / Office 专项适配 | `apps/desktop/src-tauri/src/search.rs`<br>`apps/desktop/src-tauri/src/pick/adapters/`<br>`apps/desktop/src-tauri/src/pick/office_flow.rs`<br>`apps/desktop/src-tauri/src/broker.rs` | `QuickSearchEngine`、`solidworks.rs`、`pick_excel_range_com`、`pick_ppt_elements_in_rect_com`、`filter_ppt_shapes_for_drag`、`try_execute_office_drag_pick`、`execute_ps51_local` |
+| 全盘瞬时秒搜（Listary 分页）与 SolidWorks / Office 专项适配 | `apps/desktop/src-tauri/src/search.rs`<br>`apps/desktop/src-tauri/src/everything_ipc.rs`<br>`apps/desktop/ui/src/quickSearchLogic.ts`<br>`apps/desktop/ui/src/components/QuickSearchPanel.tsx`<br>`apps/desktop/src-tauri/src/pick/adapters/`<br>`apps/desktop/src-tauri/src/pick/office_flow.rs`<br>`apps/desktop/src-tauri/src/broker.rs` | `SearchEngine`、`query_paged`、`build_explorer_reveal_args`、`QuickSearchPanel`、`resolveQuickSearchKeyCommand`、`solidworks.rs`、`pick_excel_range_com`、`pick_ppt_elements_in_rect_com`、`filter_ppt_shapes_for_drag`、`try_execute_office_drag_pick`、`execute_ps51_local` |
+| EXE 直接启动残留清理、孤儿 WebView2 锁回收与提权保护 | `apps/desktop/src-tauri/src/process_guard.rs`<br>`apps/desktop/src-tauri/src/elevation.rs` | `cleanup_stale_processes_on_direct_launch`、`classify_candidate_process`、`should_kill_webview_process`、`build_elevated_relaunch_args`、`try_relaunch_elevated`、`spawn_medium` |
 | 持久化配置与 Tauri 命令注册 / ACL 权限 | `apps/desktop/src-tauri/src/config.rs`<br>`apps/desktop/src-tauri/src/lib.rs`<br>`apps/desktop/src-tauri/build.rs`<br>`apps/desktop/src-tauri/capabilities/` | `AppConfig`、`AppSettingsPatch`、`generate_handler!`、`AppManifest::commands` |
+| 独立双模式引导安装器、生态 MCP 预检与四大 Harness 无损配置合并 | `apps/setup-wizard/src-tauri/src/lib.rs`<br>`apps/setup-wizard/src-tauri/src/installer.rs`<br>`apps/setup-wizard/src-tauri/src/harness_config.rs`<br>`apps/setup-wizard/src-tauri/src/manifest.rs`<br>`apps/setup-wizard/ui/src/WizardApp.tsx`<br>`scripts/build-setup-wizard-ui.mjs`<br>`scripts/setup-modules/` | `WizardHarnessRegistrar`、`WizardRuntimeState`、`run_coordinated_install`、`InstallSession`、`execute_install_plan`、`StatefulHarnessSession`、`register_dsh_bundle`、`detect_host_environment`、`WizardApp` |
 
 ---
 
@@ -29,50 +31,63 @@
 ```text
 anything-to-prompt/
 ├── AGENTS.md                           # 团队/会话工作约定（三阶段流程、FIX_HISTORY、产物规则）
-├── package.json                        # 根脚本：build / lint / test / verify:bundle / check
+├── package.json                        # 根脚本：postinstall / dev / build / lint / test / verify:bundle / check / gate / gate:docs
 ├── scripts/
-│   ├── verify-ui-bundle.mjs            # 防漂移校验：验证 bar-ui.html 包含全部关键 UI 标记且新于源码
-│   └── verify-completion-gate.mjs      # 每次完工硬门禁：校验活文档、无死链、UI 产物与前后端单测
+│   ├── build-ui-bundle.mjs             # 跨平台 UI 依赖安装、开发预览与单文件 bar-ui.html 构建脚本（兼容 cmd.exe）
+│   ├── run-ui-tests.mjs                # 自动发现 apps/desktop/ui/src/**/*.test.{ts,tsx} 并以本地 tsx 运行单测
+│   ├── verify-ui-bundle.mjs            # 防漂移校验：验证 bar-ui.html 包含全部 14 项关键 UI 标记、配置/源码 mtime 与体积预算
+│   ├── build-setup-wizard-ui.mjs       # 独立安装向导离线复用 node_modules 联接与单文件 apps/setup-wizard/src/index.html 构建脚本
+│   ├── verify-completion-gate.mjs      # 每次完工硬门禁（零 DEP0190）：校验活文档顶条格式、全仓无死链、UI 产物、双 tsconfig 与前后端单测
+│   ├── setup-modules/                  # 模块化安装器后端脚本（common / detect-env / install-atp-core / install-cua-driver / install-domain-mcps）
+│   ├── install-*.ps1                   # 伴随插件与 Office/SolidWorks MCP 安装脚本
+│   └── test-install-scripts.ps1        # 安装脚本离线沙盒 characterization 测试套件
 ├── docs/
 │   ├── CODEBASE_INDEX.md               # 本文件：架构地图与快速定位索引
-│   ├── ADR.md                          # 关键架构决策记录（ADR-001 ~ ADR-014）
+│   ├── ADR.md                          # 关键架构决策记录（ADR-001 ~ ADR-016）
 │   ├── HARNESS_SYNC_MATRIX.md          # 四大 Harness 六列设置同步权威矩阵与 UI 提示规范
 │   ├── FIX_HISTORY.md                  # 每个发布级修复的症状、根因、改动符号与回滚方法
+│   ├── ROADMAP_NEXT.md                 # 下一阶段演进路线图（v0.13.0–v0.14.x 里程碑、覆盖率计划与待业主决策清单）
 │   ├── CODEX_INTEGRATION_BOUNDARY.md   # Codex 实测能力矩阵与硬性红线
 │   ├── FONT_LICENSES.md                # 5 套皮肤内嵌商业合规字体清单
-│   ├── ADAPTER_PLUGIN_SPEC.md          # 第三方桌面软件适配器插件规范
-│   ├── REQUIREMENTS_*.md               # 已立项体验需求
-│   └── BUG_REPORT_*.md                 # 历史取证与缺陷报告归档
-├── harnesses/                          # 4 个内置 Harness 声明清单（编译期由 build.rs 打包）
-├── packages/anything-to-prompt/        # DSH 轻量深链伴侣插件（client.js）
+│   ├── BUG_REPORT_*.md                 # 含截图历史缺陷报告（关联 docs/bug-reports/）
+│   └── archive/                        # 已完结纯文本历史文档归档（audits / plans / requirements / bug-reports / ANTI_AMNESIA_HANDOFF.md）
+├── harnesses/                          # 4 个内置 Harness 声明清单（build.rs 编译至 harness_registry.rs，当前仅自测）
+├── packages/anything-to-prompt/        # DSH 伴随插件（lib/index.js 实例发现与伴随拉起 + lib/client.js #atp_session 深链）
+├── tools/ui_overlap_gate.py            # 历史 UI 像素重合度离线校验脚本
 └── apps/desktop/
     ├── src/bar-ui.html                 # 【已提交产物】Single-file UI 包，Rust include_str! 嵌入
     ├── ui/src/                         # React 19 + TypeScript + Tailwind v4 前端源码
     │   ├── main.tsx                    # 入口：?mode=desktop 挂 DesktopBarApp，否则挂预览台 App
-    │   ├── DesktopBarApp.tsx           # 桌面主控：生命周期桥、热区上报、背景截图、Harness 会话编排
+    │   ├── DesktopBarApp.tsx (+test)   # 桌面主控：生命周期桥、热区上报、背景截图、Harness 会话编排
     │   ├── dockStateLogic.ts (+test)   # 纯函数停靠/方向/热区/任务栏/调尺寸几何引擎
     │   ├── capsuleFormat.ts (+test)    # 纯函数 10 类拾取胶囊两级文案格式化 + 视口钳位定位
     │   ├── liquidGlassEngine.ts (+test)# 纯函数 inset-SDF 折射图、果冻弹簧、安全滤镜链拼装
     │   ├── brandThemes.ts (+test)      # 4 品牌 × 5 皮肤 × 明暗共 40 组 Token
     │   ├── commandMatrix.ts            # SchemeId / HarnessMatrixDef / 空态实时目录构造
     │   ├── harnessSyncPolicy.ts (+test)# 纯函数 4 家 Harness × 6 列统一同步策略与底栏提示
-    │   ├── motionConfig.ts             # 停靠动效时长/阻尼/尺寸常量
+    │   ├── motionConfig.ts (+test)     # 停靠动效时长/阻尼/尺寸与 2px 收起态细线视觉常量（含 motionConfig.test.ts）
+    │   ├── quickSearchLogic.ts (+test) # 纯函数 Listary 分页秒搜键盘命令/页码/分类/回退胶囊引擎（含 quickSearchLogic.test.ts）
     │   ├── harnesses.ts                # 共享类型（HarnessId / PickCapsuleCategory / PickAttachment / ChatTurn）
-    │   ├── tauriBridge.ts              # 强类型 Tauri invoke + 同步生命周期桥声明
+    │   ├── tauriBridge.ts (+test)      # 强类型 Tauri invoke + 同步生命周期桥声明（含 __ATP_BACKDROP_PING__）与契约单测
+    │   ├── overlay.test.ts             # apps/desktop/src/overlay.js 离线沙箱 characterization 单测
     │   ├── index.css                   # 5 套皮肤样式、透明窗折射背景层与滚动条/Markdown 样式
     │   ├── App.tsx                     # 浏览器多方案预览工作台（配合 DockMotionSimulator）
     │   └── components/
-    │       ├── DockMotionShell.tsx     # 全屏舞台停靠壳：三段紧凑药丸把手、拖拽吸附、四边调尺寸
+    │       ├── DockMotionShell.tsx     # 全屏舞台停靠壳：2px 低存在感贴边细线把手、三段紧凑药丸、拖拽吸附、四边调尺寸
     │       ├── FourSchemes.tsx         # 横版悬浮条 (SchemeHorizontalBar) & 竖版侧栏 (SchemeVerticalDock)
+    │       ├── QuickSearchPanel.tsx    # Listary 风格全盘秒搜真分页面板（Ctrl+K / 滚轮&PgDn 翻页 / 引用&打开&定位）
     │       ├── SixColumnPanel.tsx      # 7 列横向 / 2 级竖向设置面板（含 Codex 边界与拾取开关）
     │       ├── PickPillStrip.tsx       # 拾取胶囊条（默认分类 #N，悬停展开不截断详情弹窗+热区桥）
-    │       ├── LiquidGlassSvgDefs.tsx  # 动态挂接 SVG feDisplacementMap 与 60fps 屏幕坐标桌面折射层
+    │       ├── LiquidGlassSvgDefs.tsx (+test)  # 动态挂接 SVG feDisplacementMap 与 60fps 屏幕坐标桌面折射层
     │       ├── HarnessRuntime.tsx      # @assistant-ui/react 外部存储适配器
     │       ├── CompanyLogos.tsx        # 四大 Harness 官方矢量标
     │       └── DockMotionSimulator.tsx # 浏览器预览壳
     └── src-tauri/src/                  # Rust + Tauri v2 + Win32 原生后端
-        ├── main.rs / lib.rs            # 启动入口、Tauri 命令注册、AppShared 状态、事件总线分发
-        ├── config.rs                   # AppConfig 持久化（含 vertical_height / hide_bar_during_pick / allow_self_pick）
+        ├── main.rs / lib.rs            # 启动入口、Tauri 命令注册、AppShared 状态、事件总线分发、STA 模态守卫与托盘控制
+        ├── process_guard.rs / elevation.rs # 直接启动残留进程与孤儿 WebView2 锁清理、UAC 提权重拉与中权子进程派发
+        ├── config.rs                   # AppConfig 原子持久化（MoveFileExW，含 vertical_height / hide_bar_during_pick / allow_self_pick）
+        ├── win32_util.rs               # Win32 基础工具（UTF-16 转换、窗口标题、usize 对齐 SID 查询）
+        ├── broker.rs                   # 高权主进程 ↔ 中权子进程命名管道代理与 Overlapped 超时流式管道（OneshotReadPipe）
         ├── window.rs                   # Gen-3 全屏透明舞台、实测任务栏、60Hz 热区穿透轮询、桌面背景截图
         ├── backdrop_stream.rs          # 方案 A：DXGI Desktop Duplication 主引擎 + GDI ROI 兜底 + ATPB v1 36B 实时帧流
         ├── hooks.rs                    # WH_KEYBOARD_LL / WH_MOUSE_LL、8ms 物理 Ctrl 状态机、弹窗守卫
@@ -84,8 +99,8 @@ anything-to-prompt/
         ├── acp.rs                      # Antigravity ACP 探测与会话执行
         ├── harness_sync.rs             # Hooks / Sidecar 命名管道总线与 ConversationService CreateConversation
         ├── dsh.rs                      # DSH 本地实例扫描、PID 映像校验与进程拉起
-        ├── search.rs / everything_ipc.rs # 惰性按需索引（Everything IPC + NTFS USN，空闲 0 扫描）
-        ├── pick/                       # 屏幕拾取引擎（UIA、红蓝笔迹、SolidWorks、Office、视觉兜底）
+        ├── search.rs / everything_ipc.rs # 惰性按需索引（Everything IPC 真分页 + NTFS USN，空闲 0 扫描）与中权打开/资源管理器定位
+        ├── pick/                       # 屏幕拾取引擎（UIA6、红蓝笔迹、SolidWorks、Office、Hover-Diff）
         │   ├── uia_fast.rs             # 原生 IUIAutomation6 批量缓存、超时恢复、UWP 穿透、光标信号、Chromium 唤醒
         │   ├── uia_logic.rs            # 纯逻辑：逻辑深度钻取、交互父级提升、视口裁剪、浏览器 IsOffscreen 豁免
         │   └── fusion.rs               # 纯逻辑：UIA-first + IoU<0.30 视觉补盲、NMS、标签借用与阅读序编号
@@ -96,6 +111,23 @@ anything-to-prompt/
         │   ├── local_options.rs        # Antigravity / Codex / Claude 本机路径、选项探测与偏好原子写回
         │   ├── transcript.rs / focus.rs# 历史消息读取、会话状态还原与桌面端窗口聚焦
         └── orchestrator/               # 旧版宿主窗口编排器（全舞台激活时由 is_full_stage_bar_active 隔离）
+└── apps/setup-wizard/                  # 独立轻量双模式引导安装器（与 apps/desktop 零代码耦合）
+    ├── src/index.html                  # 【已提交产物】Single-file 向导前端包（由 scripts/build-setup-wizard-ui.mjs 构建）
+    ├── nsis/installer-hooks.nsi        # NSIS 外壳钩子与欢迎/完成页双模式引导说明（零触碰 DSH web profile）
+    ├── ui/src/                         # 4 步全中文引导前端（React 19 + TypeScript + Tailwind v4）
+    │   ├── WizardApp.tsx (+test)       # 模式选择、环境智能点亮、实时安装进度/单步重试跳过回滚、完成页一键起飞
+    │   ├── wizardState.ts              # 4 步状态机、极简/全能锁定不变量与 InstallPlanRequest 构造器
+    │   ├── wizardBridge.ts             # Tauri IPC（6 命令 + wizard://install-progress 事件）与无 Tauri 预览双模桥
+    │   └── types.ts                    # 与后端 types.rs 1:1 镜像的 camelCase 冻结契约类型
+    └── src-tauri/                      # 独立 Tauri v2 + Rust 安装器后端（atp-setup-wizard.exe）
+        ├── tauri.conf.json             # 独立打包配置（关联 nsis/installer-hooks.nsi 与 scripts/setup-modules/）
+        └── src/
+            ├── main.rs / lib.rs        # 6 个 wizard_* Tauri 命令、WizardHarnessRegistrar 桥接、Mutex+Condvar 失败恢复协调器
+            ├── types.rs                # 冻结 IPC 契约（InstallMode / ComponentId / HarnessId / InstallPlanRequest / InstallSummary）
+            ├── manifest.rs             # 7 大组件拓扑目录、McpServerSpec 映射、SHA256 完整性校验与本机环境只读探测
+            ├── installer.rs            # 极简/全能双模式步进状态机、中毒 ui-profiles 清理、离线包降级、回滚与一键卸载
+            ├── harness_config.rs       # DSH 独立合规 Bundle 生成（@local/atp-ecosystem-mcp）与 AGY / Codex / Claude 幂等合并
+            └── backup.rs               # 时间戳备份、UTF-8 无 BOM 原子写入、JSON/TOML 语法强校验与 ConfigTransaction 事务回滚
 ```
 
 ---
@@ -159,7 +191,9 @@ flowchart LR
 ### 常用 Tauri `invoke` 命令（定义在 `lib.rs`，同步登记在 `build.rs` 与 `capabilities/*.json`）
 - **窗口与舞台**：`bar_set_hit_rects`、`bar_set_visibility_state`、`bar_focus_window`、`bar_get_monitor_metrics`、`bar_capture_desktop_backdrop(active?: bool)`、`http://atpbackdrop.localhost/frame/{seq}` 自定义协议、`bar_report`
 - **Harness 读写**：`harness_list_available`、`harness_load_catalog`、`harness_list_options`、`harness_load_messages`、`harness_session_state`、`harness_sync_prefs`、`harness_send_message`、`harness_cancel_turn`、`harness_register_workspace`、`harness_create_session`、`harness_dispose_session`
+- **全盘秒搜**：`quick_search_query`（支持 `offset` / `limit` / `kind` 真分页）、`quick_search_status`、`quick_search_build_capsule`、`quick_search_open_path`（支持 `reveal` 目录定位）、`quick_search_refresh`
 - **配置与系统**：`app_get_settings`、`app_update_settings`、`app_pick_folder`
+- **独立安装向导（`apps/setup-wizard/src-tauri/src/lib.rs`）**：`wizard_detect_environment`、`wizard_list_components`、`wizard_pick_directory`、`wizard_start_install`、`wizard_resolve_step_failure`、`wizard_finish_launch`（配合实时进度事件 `wizard://install-progress`）
 
 ### Rust → Frontend 同步事件（`window.__ATP_LIFECYCLE__`，启动前暂存 `window.__ATP_PENDING_LIFECYCLE__`）
 - `double-ctrl` / `outside-click` / `single-ctrl` / `tray-toggle`
@@ -172,7 +206,7 @@ flowchart LR
 
 ---
 
-## 5. 硬性红线与 8 条历史避坑铁律
+## 5. 硬性红线与 9 条历史避坑铁律
 
 1. **禁止在全舞台窗调用 `bar_win.set_ignore_cursor_events()` 或 GDI `SetWindowRgn`**：`tao` 会误清 `WS_VISIBLE` 导致 107–187ms 闪烁；必须通过 `window.rs` 直改 `GWL_EXSTYLE`（`set_stage_ignore_cursor`）。
 2. **四大 Harness 六列同步边界与前端一致提示（见 [`docs/HARNESS_SYNC_MATRIX.md`](HARNESS_SYNC_MATRIX.md)）**：禁止外写 Codex `state_5.sqlite` 的 `projects` 表；Antigravity 与 Codex 已有桌面对话的模型/等级/授权均采用统一紧凑列头徽标（`双向`/`新对话`/`只读`）+ 禁用不可写项 + 单行底栏引导，绝不在窄列内堆砌多行警告框。
@@ -180,7 +214,7 @@ flowchart LR
 4. **任何悬停展开/浮层元素必须标注 `data-atp-hit="popup"`**（或 `drag-handle`）；否则 60Hz 热区轮询会判定鼠标离开并触发 `cursor-left` 误收起。
 5. **禁止在 `backdrop-filter` 里把 `url(#svg)` 放进滤镜链**：WebView2/Chromium 会整链丢弃导致 `getComputedStyle(el).backdropFilter === "none"`；SVG 折射只能写在独立底层元素的标准 `filter:` 上。
 6. **修改任何 UI 源码后必须跑 `npm run build` 更新并提交 `apps/desktop/src/bar-ui.html`**：Rust 用 `include_str!` 嵌入该文件，漏重建或错版本打包会导致交付旧界面（提交前跑 `npm run check` 自动拦截）。
-7. **新增 Tauri 命令必须四处同步**：`lib.rs`（`#[tauri::command]` + `generate_handler!`）、`build.rs`（`AppManifest::commands`）、`capabilities/local.json`、`capabilities/remote.json`。
+7. **新增 Tauri 命令必须四处同步**：`lib.rs`（`#[tauri::command]` + `generate_handler!`）、`build.rs`（`AppManifest::commands`）、`capabilities/local.json`、`capabilities/remote.json`（由 `lib.rs` 单测强制校验全部 70 命令 1:1 一致，且 `remote.json` 禁止再授权已停用的 `dsh-native` 窗口）。
 8. **拾取归属默认跳过 ATP 全舞台窗**：`allow_self_pick` 默认 `false`，`pick/mod.rs` 三阶段均检查 `is_own_bar_stage`，禁止无条件返回 `BAR_HWND_RAW`。
 9. **每个进入发布的修复必须在 `docs/FIX_HISTORY.md` 追加可回滚记录**，结构/决策变更须同步更新 `docs/CODEBASE_INDEX.md` 与 `docs/ADR.md`，并在完工前跑通 `npm run gate`。
 
@@ -206,4 +240,10 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib
 
 # 编译桌面 Release 产物（输出至 apps/desktop/src-tauri/target/release/anything-to-prompt.exe）
 cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --release
+
+# 独立引导安装器（apps/setup-wizard/）单文件 UI 构建、全量单测与 Release 产物编译
+node scripts/build-setup-wizard-ui.mjs build
+node scripts/run-ui-tests.mjs apps/setup-wizard/ui/src/WizardApp.test.tsx
+cargo test --manifest-path apps/setup-wizard/src-tauri/Cargo.toml
+cargo build --release --manifest-path apps/setup-wizard/src-tauri/Cargo.toml
 ```

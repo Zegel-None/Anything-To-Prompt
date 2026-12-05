@@ -82,8 +82,8 @@ const EDGE_OPTIONS: {
 ];
 
 const REASON_LABELS: Record<TriggerReason, string> = {
-  "hover-bar": "悬停柔和把手触发展开",
-  "hover-edge": "鼠标贴左/右隐形边缘即刻滑出",
+  "hover-bar": "悬停贴边细线触发展开",
+  "hover-edge": "悬停左/右贴边细线触发展开",
   "click-bar": "点击边缘热区立即展开",
   "double-ctrl-docked": "停靠态双击 Ctrl → 从当前停靠位置滑出/缩回",
   "double-ctrl-floating": "自由悬浮态双击 Ctrl → 原地缩放拉出/淡出",
@@ -258,8 +258,8 @@ export const DockMotionSimulator: FC<DockMotionSimulatorProps> = ({
             ? `${DOCK_EDGE_META[edge].shortLabel}已展开 · 交互/阅读中（暂停自动收起）`
             : `${DOCK_EDGE_META[edge].shortLabel}已展开 · 宽 ${currentWidthPx}px · 移出 ${motion.leaveRetractDelayMs}ms 后自动收起`
         : edge === "left" || edge === "right"
-          ? `${DOCK_EDGE_META[edge].shortLabel}完全隐身贴边 · 鼠标贴${edge === "left" ? "左" : "右"}边沿即滑出${unreadCount > 0 ? `（${unreadCount} 条未读微条已探出）` : ""}`
-          : `${DOCK_EDGE_META[edge].shortLabel}已收起为低存在感柔和把手 · 鼠标指上或双击 Ctrl 滑出`;
+          ? `${DOCK_EDGE_META[edge].shortLabel}已收起为 ${motion.sideHandleThicknessPx}px 贴边细线 · 悬停或点击即滑出${unreadCount > 0 ? `（${unreadCount} 条未读微亮提示）` : ""}`
+          : `${DOCK_EDGE_META[edge].shortLabel}已收起为 ${motion.handleThicknessPx}px 贴边细线 · 悬停或双击 Ctrl 滑出`;
 
   return (
     <div className="flex flex-col gap-4">
@@ -607,7 +607,7 @@ export const DOCK_MOTION = {
   edge: "${edge}", orientation: "${orientation}", widthPx: ${currentWidthPx},
   anchorOffset: { x: ${anchorOffset.x}, y: ${anchorOffset.y} }, // 自由停靠/悬浮坐标，可一键回正中
   pinned: ${pinned}, unreadCount: ${unreadCount}, // 固定=禁止自动收起/隐藏
-  sideEdgesHideHandle: ${motion.hideSideHandlesWhenIdle}, // 左右边无把手贴边隐藏；上下保留低存在感大把手
+  handle: { topBottom: "${motion.handleThicknessPx}->${motion.handleHoverThicknessPx}px x ${motion.handleLengthPx}px", side: "${motion.sideHandleThicknessPx}->${motion.sideHandleHoverThicknessPx}px x ${motion.sideHandleLengthPx}px", idleOpacity: ${motion.handleIdleOpacity} }, // 四边收起态常显淡淡细线便于定位
   expand: "${motion.expandDurationMs}ms ${motion.expandEasing}",
   retract: "${motion.retractDurationMs}ms ${motion.retractEasing}",
   summonFloat: "${motion.summonDurationMs}ms ${motion.summonEasing} (scale ${motion.summonScaleFrom} -> 1)",
@@ -950,10 +950,13 @@ export const DOCK_MOTION = {
           <span>展开曲线：{motion.expandEasing}</span>
           <span>收起曲线：{motion.retractEasing}</span>
           <span>当前宽：{currentWidthPx}px（可左右拖拉）</span>
-          <span>左右边：隐形贴边（无常驻把手）</span>
           <span>
-            顶/底把手：{motion.handleThicknessPx}px → {motion.handleHoverThicknessPx}px ×{" "}
-            {motion.handleLengthPx}px（淡化透明度 {motion.handleIdleOpacity}）
+            左/右细线：{motion.sideHandleThicknessPx}px → {motion.sideHandleHoverThicknessPx}px ×{" "}
+            {motion.sideHandleLengthPx}px
+          </span>
+          <span>
+            顶/底细线：{motion.handleThicknessPx}px → {motion.handleHoverThicknessPx}px ×{" "}
+            {motion.handleLengthPx}px（闲置透明度 {motion.handleIdleOpacity}）
           </span>
         </div>
       </div>

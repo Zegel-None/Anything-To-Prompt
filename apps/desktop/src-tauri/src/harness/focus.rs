@@ -533,6 +533,43 @@ pub fn build_dsh_focus_url(launch_url: &str, session_id: Option<&str>) -> String
     parsed.to_string()
 }
 
+pub(super) fn is_safe_claude_session_id(raw: &str) -> bool {
+    let sid = raw.trim();
+    !sid.is_empty()
+        && sid.len() <= 128
+        && sid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub(super) fn build_claude_cli_command(
+    claude_cli: &Path,
+    session_id: Option<&str>,
+    workspace_path: Option<&str>,
+) -> Result<Command, &'static str> {
+    let mut cmd = Command::new(claude_cli);
+    let sid = session_id.map(|s| s.trim()).unwrap_or("");
+    if !sid.is_empty() && !sid.ends_with(":new") {
+        if !is_safe_claude_session_id(sid) {
+            return Err("unsafe session_id rejected");
+        }
+        cmd.arg("--resume").arg(sid);
+    }
+    if let Some(cwd) = workspace_path
+        .map(clean_windows_path)
+        .filter(|p| !p.is_empty() && Path::new(p).exists())
+    {
+        cmd.current_dir(cwd);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        cmd.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    Ok(cmd)
+}
+
 pub fn focus_harness_desktop(
     app: AppHandle,
     kind: HarnessKind,
@@ -657,23 +694,21 @@ pub fn focus_harness_desktop(
                         }
                         freshly_launched = true;
                     } else if let Some(claude_cli) = resolve_claude_exe() {
-                        // Fallback when only Claude Code CLI is installed: open an interactive terminal resuming that session
-                        let sid = session_id.as_deref().map(|s| s.trim()).unwrap_or("");
-                        let cli_cmd = if !sid.is_empty() && !sid.ends_with(":new") {
-                            format!("\"{}\" --resume \"{}\"", claude_cli.to_string_lossy(), sid)
-                        } else {
-                            format!("\"{}\"", claude_cli.to_string_lossy())
-                        };
-                        let mut cmd = Command::new("cmd.exe");
-                        cmd.args(["/K", &cli_cmd]);
-                        if let Some(cwd) = workspace_path
-                            .as_deref()
-                            .map(clean_windows_path)
-                            .filter(|p| !p.is_empty() && Path::new(p).exists())
-                        {
-                            cmd.current_dir(cwd);
+                        // Fallback when only Claude Code CLI is installed: launch CLI directly (no cmd.exe string concat)
+                        match build_claude_cli_command(
+                            &claude_cli,
+                            session_id.as_deref(),
+                            workspace_path.as_deref(),
+                        ) {
+                            Ok(mut cmd) => {
+                                let _ = cmd.spawn();
+                            }
+                            Err(reason) => {
+                                log::warn!(
+                                    "focus_harness_desktop(claude_code): skipping CLI launch ({reason})"
+                                );
+                            }
                         }
-                        let _ = cmd.spawn();
                         return;
                     }
                 }
@@ -711,5 +746,67 @@ pub fn focus_harness_desktop(
     });
 
     Ok(format!("正在切换到 {}", kind.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_dsh_focus_url_strips_clone_params_and_encodes_session_fragment() {
+        assert_eq!(
+            build_dsh_focus_url(
+                "http://127.0.0.1:5140/?dsh_bar_clone=1&dsb_mode=bar&foo=bar",
+                Some("sess-01_ab")
+            ),
+            "http://127.0.0.1:5140/?foo=bar#atp_session=sess-01_ab"
+        );
+        assert_eq!(
+            build_dsh_focus_url("http://127.0.0.1:5140/?dsh_bar_clone=1", None),
+            "http://127.0.0.1:5140/"
+        );
+        assert_eq!(
+            build_dsh_focus_url("http://127.0.0.1:5140/", Some("  ")),
+            "http://127.0.0.1:5140/"
+        );
+        assert_eq!(
+            build_dsh_focus_url("http://127.0.0.1:5140/", Some("a b")),
+            "http://127.0.0.1:5140/#atp_session=a%20b"
+        );
+    }
+
+    #[test]
+    fn title_matches_target_scores_exact_prefix_substring_and_blank() {
+        assert_eq!(title_matches_target("Fix Build Error", "fix build error"), 3);
+        assert_eq!(title_matches_target("Fix Build...", "Fix Build Error"), 2);
+        assert_eq!(title_matches_target("Workspace: Fix Build Error", "Build Error"), 1);
+        assert_eq!(title_matches_target("", "Fix Build"), 0);
+        assert_eq!(title_matches_target("abc", "abcdef"), 0);
+    }
+
+    #[test]
+    fn claude_cli_command_validates_session_id_and_avoids_cmd_shell_injection() {
+        let exe = Path::new(r"C:\Tools\claude.exe");
+        let cmd = build_claude_cli_command(exe, Some("sess_01-ab"), None).expect("valid sid");
+        assert_eq!(cmd.get_program(), exe.as_os_str());
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, vec!["--resume", "sess_01-ab"]);
+
+        let fresh = build_claude_cli_command(exe, Some("ws:new"), None).expect("new sentinel");
+        assert_eq!(fresh.get_args().count(), 0);
+
+        for bad in [
+            "abc\" & calc.exe",
+            "abc|whoami",
+            "abc;dir",
+            "../escape",
+            "a\\b",
+            "%COMSPEC%",
+            "id\ncalc",
+        ] {
+            assert!(!is_safe_claude_session_id(bad), "must reject {bad:?}");
+            assert!(build_claude_cli_command(exe, Some(bad), None).is_err());
+        }
+    }
 }
 

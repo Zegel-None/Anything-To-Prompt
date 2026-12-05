@@ -615,13 +615,13 @@ pub fn detect_office_canvas_at(x: i32, y: i32) -> Option<OfficeCanvasHit> {
     Some(OfficeCanvasHit { kind, root_hwnd, pid, exe_name: exe, win_title, win_class, dpi_scale, in_canvas, canvas_rect, cef_rect })
 }
 
-/// Fast (~3-8ms) UIA `UITextPattern` character-level selection between two screen points in Word / WPS.
-/// When `do_select` is true, highlights the exact text natively inside Word/WPS in real time!
+/// Fast (~3-8ms) read-only UIA `UITextPattern` character-level extraction between two screen
+/// points in Word / WPS. Strictly read-only (never mutates native Word/WPS selection).
 pub fn select_word_text_uia(
     root_hwnd: HWND,
     start: (i32, i32),
     end: (i32, i32),
-    do_select: bool,
+    _do_select: bool,
 ) -> Option<String> {
     let auto = UIAutomation::new().ok()?;
     let pattern = find_text_pattern_at(&auto, root_hwnd, start)?;
@@ -656,10 +656,6 @@ pub fn select_word_text_uia(
         );
         r2
     };
-
-    if do_select {
-        let _ = chosen.select();
-    }
 
     let text = chosen.get_text(3000).ok()?;
     let cleaned = text.replace('\r', "\n").trim().to_string();
@@ -722,9 +718,8 @@ fn find_text_pattern_descendant(
     None
 }
 
-/// COM-backed Word / WPS Writer text selection between `(x1, y1)` and `(x2, y2)`.
-/// Selects the exact character range natively via `ActiveWindow.RangeFromPoint` (trying physical
-/// pixels then DPI-scaled fallback) and returns document path, page number, and selected text.
+/// Read-only COM-backed Word / WPS Writer text extraction between `(x1, y1)` and `(x2, y2)`.
+/// Resolves the character range via `ActiveWindow.RangeFromPoint` without mutating native selection.
 pub fn pick_word_text_com(
     broker: &BrokerClient,
     x1: i32,
@@ -774,7 +769,6 @@ if ($null -ne $r1 -and $null -ne $r2) {{
     $e = [Math]::Max($e1, $e2)
     if ($e -gt $s) {{
       $rng = $doc.Range($s, $e)
-      try {{ $rng.Select() }} catch {{}}
       $rangeStart = $s
       $rangeEnd = $e
       $selText = [string]$rng.Text
@@ -1169,7 +1163,6 @@ $addr = ''
 try {{ $addr = [string]$rng.Address($false, $false) }} catch {{ exit 0 }}
 if ([string]::IsNullOrWhiteSpace($addr)) {{ exit 0 }}
 
-try {{ [void]$rng.Select() }} catch {{}}
 $row = [int]$cell.Row
 $col = [int]$cell.Column
 $disp = ''; try {{ $disp = [string]$cell.Text }} catch {{}}
@@ -1294,7 +1287,6 @@ $c2 = $hit2.cell
 $usedSpace = [string]$hit1.space
 
 $rng = $sh.Range($c1, $c2)
-try {{ [void]$rng.Select() }} catch {{}}
 
 $addr = [string]$rng.Address($false, $false)
 $rowCount = [int]$rng.Rows.Count
@@ -1648,7 +1640,7 @@ if ($null -eq $target) {{
   }}
 }}
 if ($null -eq $target) {{ exit 0 }}
-if (-not $isMasterOrLayout) {{ try {{ [void]$target.Select() }} catch {{}} }}
+$null = $isMasterOrLayout
 
 $shapeTypeMap = @{{
   1='AutoShape'; 2='Callout'; 3='Chart'; 4='Comment'; 5='Freeform'; 6='Group';
@@ -1946,8 +1938,6 @@ if ($null -eq $chosenSp -or $chosenCi -lt 0) {{ $chosenSp = $spaces[1]; $chosenC
 
 $tMap = @{{ 1='AutoShape';2='Callout';3='Chart';4='Comment';5='Freeform';6='Group';7='EmbeddedOLE';8='FormControl';9='Line';10='LinkedOLE';11='LinkedPicture';12='OLEControl';13='Picture';14='Placeholder';15='TextEffect';16='Media';17='TextBox';19='Table';24='SmartArt';28='Graphic' }}
 $outShapes = New-Object System.Collections.Generic.List[object]
-$selObjs = New-Object System.Collections.Generic.List[object]
-$selNames = New-Object System.Collections.Generic.List[string]
 
 foreach ($it in $allItems) {{
   if ($chosenCi -ge $it.cands.Count) {{ continue }}
@@ -1993,19 +1983,8 @@ foreach ($it in $allItems) {{
     slideAreaRatio=[Math]::Round([double]$it.ratio, 4);
     screenRect=@{{ x=$rc.x; y=$rc.y; w=$rc.w; h=$rc.h }}
   }})
-  if ($null -ne $it.top -and -not [string]::IsNullOrWhiteSpace($sn)) {{ $selObjs.Add($it.top); $selNames.Add($sn) }}
 }}
 if ($outShapes.Count -eq 0) {{ exit 0 }}
-
-if ($selObjs.Count -eq 1) {{ try {{ [void]$selObjs[0].Select() }} catch {{}} }}
-elseif ($selObjs.Count -ge 2) {{
-  $okSel = $false
-  try {{ [void]$slide.Shapes.Range([string[]]$selNames.ToArray()).Select(); $okSel = $true }} catch {{}}
-  if (-not $okSel) {{
-    $fst = $true
-    foreach ($so in $selObjs) {{ try {{ if ($fst) {{ [void]$so.Select(-1); $fst=$false }} else {{ [void]$so.Select(0) }} }} catch {{}} }}
-  }}
-}}
 
 @{{
   progId=$usedProgId; fullName=[string]$pres.FullName; presName=[string]$pres.Name;
@@ -2196,6 +2175,9 @@ pub fn hit_test_ppt_hover_shapes(
 pub fn invalidate_ppt_hover_cache() {
     if let Ok(mut guard) = ppt_hover_cache().lock() { *guard = None; }
     if let Ok(mut guard) = ppt_hover_fail_at().lock() { *guard = None; }
+    crate::pick::adapters::ppt_com::invalidate_ppt_cache_all();
+    crate::pick::adapters::word_com::invalidate_word_hover_cache();
+    crate::pick::adapters::visio_com::invalidate_visio_hover_cache();
 }
 
 pub fn resolve_ppt_hover_slide_rect(
@@ -2476,6 +2458,28 @@ pub fn lookup_or_refresh_ppt_hover_at(root_hwnd: HWND, exe_name: &str, win_rect:
 pub fn run(ctx: &AdapterContext) -> Option<AdapterOutput> {
     let exe = ctx.proc_meta.exe_name.as_str();
     let kind = detect_office_app(exe, &ctx.window_title, &ctx.window_class, "");
+
+    // Wave M4 Stage-2: route Office / WPS deep adapter reads through dedicated persistent STA
+    // COM adapters first (`ppt_com` / `word_com` / `excel_com`), keeping read-only fallback below.
+    match kind {
+        Some(OfficeAppKind::PowerPoint) => {
+            if let Some(out) = crate::pick::adapters::ppt_com::run(ctx) {
+                return Some(out);
+            }
+        }
+        Some(OfficeAppKind::Word) => {
+            if let Some(out) = crate::pick::adapters::word_com::run_word_adapter(ctx) {
+                return Some(out);
+            }
+        }
+        Some(OfficeAppKind::Excel) => {
+            if let Some(out) = crate::pick::adapters::excel_com::run_excel_adapter(ctx) {
+                return Some(out);
+            }
+        }
+        None => {}
+    }
+
     let script = match kind {
         Some(OfficeAppKind::Excel) => excel_com_script(),
         Some(OfficeAppKind::PowerPoint) => ppt_com_script(),
@@ -2889,7 +2893,8 @@ $r3 = Resolve-ExcelRangeRect (New-MockWin 'freeze_shifted') $rng 1775 663 1946 8
 
     #[test]
     fn hit_tests_ppt_hover_shapes_skips_bg_and_separates_outside_chrome() {
-        let slide_rc = Some(ScreenRect { x: 281, y: 219, w: 1221, h: 686 });
+        let slide_rect = ScreenRect { x: 281, y: 219, w: 1221, h: 686 };
+        let slide_rc = Some(slide_rect);
         let shapes = vec![
             PptHoverShape { shape_id: 1, shape_name: "BgRect".into(), shape_type: "AutoShape".into(), text: String::new(), z_order: -1999, layer: "master".into(), rect: ScreenRect { x: 281, y: 219, w: 1221, h: 686 } },
             PptHoverShape { shape_id: 90, shape_name: "MasterLogo".into(), shape_type: "Picture".into(), text: "AMIES".into(), z_order: -1995, layer: "master".into(), rect: ScreenRect { x: 1300, y: 245, w: 160, h: 48 } },
@@ -2900,7 +2905,7 @@ $r3 = Resolve-ExcelRangeRect (New-MockWin 'freeze_shifted') $rng 1775 663 1946 8
         match hit_test_ppt_hover_shapes(3, slide_rc, &shapes, 1360, 270) { PptHoverLookup::Hit(h) => { assert_eq!(h.shape_id, 90); assert!(!h.is_background); assert!(h.label.contains("母版")); } other => panic!("got {other:?}") }
         match hit_test_ppt_hover_shapes(3, slide_rc, &shapes, 400, 845) { PptHoverLookup::Hit(h) => { assert_eq!(h.shape_id, 91); assert!(!h.is_background); assert!(h.label.contains("版式")); } other => panic!("got {other:?}") }
         match hit_test_ppt_hover_shapes(3, slide_rc, &shapes, 310, 860) { PptHoverLookup::Hit(h) => { assert_eq!(h.shape_id, 1); assert!(h.is_background); assert!(h.label.contains("背景")); } other => panic!("got {other:?}") }
-        assert_eq!(hit_test_ppt_hover_shapes(3, slide_rc, &shapes[1..], 310, 860), PptHoverLookup::InsideSlideEmpty { slide_index: 3, slide_rect: slide_rc.unwrap() });
+        assert_eq!(hit_test_ppt_hover_shapes(3, slide_rc, &shapes[1..], 310, 860), PptHoverLookup::InsideSlideEmpty { slide_index: 3, slide_rect });
         assert_eq!(hit_test_ppt_hover_shapes(3, slide_rc, &shapes, 120, 420), PptHoverLookup::OutsideSlideChrome(slide_rc));
         assert_eq!(hit_test_ppt_hover_shapes(3, slide_rc, &shapes, 600, 950), PptHoverLookup::OutsideSlideChrome(slide_rc));
     }
@@ -2947,5 +2952,16 @@ $r3 = Resolve-ExcelRangeRect (New-MockWin 'freeze_shifted') $rng 1775 663 1946 8
         assert!(!is_ppt_full_slide_backdrop("Table", "", 0.95));
         assert!(!is_ppt_full_slide_backdrop("Chart", "", 0.95));
         assert!(!is_ppt_full_slide_backdrop("SmartArt", "", 0.95));
+    }
+
+    #[test]
+    fn office_rs_production_source_contains_zero_select_side_effect_calls() {
+        let src = include_str!("office.rs");
+        let prod_code = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let lower = prod_code.to_ascii_lowercase();
+        assert!(
+            !lower.contains(".select("),
+            "office.rs production code must contain ZERO .Select( / .select( calls"
+        );
     }
 }

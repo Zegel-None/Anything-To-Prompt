@@ -97,6 +97,18 @@ pub struct SearchHit {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct QuickSearchPage {
+    pub items: Vec<SearchHit>,
+    pub total: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub has_more: bool,
+    pub engine_mode: String,
+    pub indexing: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchIndexStatus {
     pub ready: bool,
     pub indexing: bool,
@@ -123,6 +135,7 @@ pub struct SearchEngine {
     extra_roots: Mutex<Vec<String>>,
     ntfs_volumes: Mutex<Vec<NtfsVolumeState>>,
     started: AtomicBool,
+    use_everything_ipc: bool,
 }
 
 impl Default for SearchEngine {
@@ -148,6 +161,7 @@ impl SearchEngine {
             extra_roots: Mutex::new(extra_roots),
             ntfs_volumes: Mutex::new(Vec::new()),
             started: AtomicBool::new(false),
+            use_everything_ipc: true,
         }
     }
 
@@ -471,69 +485,129 @@ impl SearchEngine {
     }
 
     pub fn query(&self, raw_query: &str, limit: usize) -> Vec<SearchHit> {
+        self.query_paged(raw_query, 0, limit.clamp(1, 20), None)
+            .items
+    }
+
+    pub fn query_paged(
+        &self,
+        raw_query: &str,
+        offset: usize,
+        limit: usize,
+        kind_filter: Option<SearchEntryKind>,
+    ) -> QuickSearchPage {
+        let st = self.status();
+        let max_n = limit.clamp(1, 100);
+        let mut engine_mode = st.engine_mode;
+        let indexing = st.indexing;
+
         let q = raw_query.trim();
         if q.is_empty() || q.contains('\n') || q.contains('\r') || q.chars().count() > 80 {
-            return Vec::new();
+            return QuickSearchPage {
+                items: Vec::new(),
+                total: 0,
+                offset,
+                limit: max_n,
+                has_more: false,
+                engine_mode,
+                indexing,
+            };
         }
-        let max_n = limit.clamp(1, 20);
+
         let frec = self
             .frecency
             .lock()
             .map(|m| m.clone())
             .unwrap_or_default();
 
-        let mut hits = if let Ok(entries) = self.entries.read() {
+        let (mut items, mut total) = if let Ok(entries) = self.entries.read() {
             if entries.is_empty() {
-                Vec::new()
+                (Vec::new(), 0)
             } else {
-                score_entries_against_query(&entries, &frec, q, max_n)
+                score_entries_against_query_paged(&entries, &frec, q, offset, max_n, kind_filter)
             }
         } else {
-            Vec::new()
+            (Vec::new(), 0)
         };
 
-        // Optional Layer 0: if voidtools Everything is running, enrich with live Everything IPC hits
-        if q.chars().count() >= 2 && hits.len() < max_n {
-            if let Some(ev_hits) = everything_ipc::query_everything_ipc(q, max_n as u32) {
-                let mut seen: HashSet<String> =
-                    hits.iter().map(|h| h.path.to_ascii_lowercase()).collect();
-                for eh in ev_hits {
-                    if hits.len() >= max_n {
-                        break;
+        // Optional Layer 0: if voidtools Everything is running, enrich with live paged Everything IPC hits
+        if self.use_everything_ipc
+            && q.chars().count() >= 2
+            && kind_filter != Some(SearchEntryKind::App)
+        {
+            let ev_query = match kind_filter {
+                Some(SearchEntryKind::Dir) => format!("folder: {q}"),
+                Some(SearchEntryKind::File) => format!("file: {q}"),
+                _ => q.to_string(),
+            };
+            let need = max_n.saturating_sub(items.len());
+            let ev_offset = offset.min(u32::MAX as usize) as u32;
+            let ev_max = if need == 0 {
+                1u32
+            } else {
+                (need + items.len().min(32)).clamp(1, 250) as u32
+            };
+            if let Some(ev_page) =
+                everything_ipc::query_everything_ipc_paged(&ev_query, ev_offset, ev_max)
+            {
+                total = total.max(ev_page.total_items);
+                engine_mode = "everything_hybrid".to_string();
+                if items.len() < max_n {
+                    let mut seen: HashSet<String> =
+                        items.iter().map(|h| h.path.to_ascii_lowercase()).collect();
+                    for eh in ev_page.hits {
+                        if items.len() >= max_n {
+                            break;
+                        }
+                        let kind = if eh.is_dir {
+                            SearchEntryKind::Dir
+                        } else {
+                            SearchEntryKind::File
+                        };
+                        if let Some(kf) = kind_filter {
+                            if kind != kf {
+                                continue;
+                            }
+                        }
+                        let path_str = eh.path.to_string_lossy().to_string();
+                        let lower = path_str.to_ascii_lowercase();
+                        if !seen.insert(lower.clone()) {
+                            continue;
+                        }
+                        let ext = if eh.is_dir {
+                            String::new()
+                        } else {
+                            eh.path
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .map(|s| s.to_ascii_lowercase())
+                                .unwrap_or_default()
+                        };
+                        let freq = frec.get(&lower).copied().unwrap_or(0) as i64 * 160;
+                        items.push(SearchHit {
+                            kind,
+                            name: eh.name,
+                            parent_display: compact_parent_display(&eh.path),
+                            path: path_str,
+                            ext,
+                            score: 900 + freq,
+                        });
                     }
-                    let path_str = eh.path.to_string_lossy().to_string();
-                    let lower = path_str.to_ascii_lowercase();
-                    if !seen.insert(lower.clone()) {
-                        continue;
-                    }
-                    let kind = if eh.is_dir {
-                        SearchEntryKind::Dir
-                    } else {
-                        SearchEntryKind::File
-                    };
-                    let ext = if eh.is_dir {
-                        String::new()
-                    } else {
-                        eh.path
-                            .extension()
-                            .and_then(|s| s.to_str())
-                            .map(|s| s.to_ascii_lowercase())
-                            .unwrap_or_default()
-                    };
-                    let freq = frec.get(&lower).copied().unwrap_or(0) as i64 * 160;
-                    hits.push(SearchHit {
-                        kind,
-                        name: eh.name,
-                        parent_display: compact_parent_display(&eh.path),
-                        path: path_str,
-                        ext,
-                        score: 900 + freq,
-                    });
                 }
+                total = total.max(offset.saturating_add(items.len()));
             }
         }
 
-        hits
+        let has_more = !items.is_empty() && (offset.saturating_add(items.len()) < total);
+        QuickSearchPage {
+            items,
+            total,
+            offset,
+            limit: max_n,
+            has_more,
+            engine_mode,
+            indexing,
+        }
     }
 
     #[cfg(test)]
@@ -553,6 +627,7 @@ impl SearchEngine {
             extra_roots: Mutex::new(Vec::new()),
             ntfs_volumes: Mutex::new(Vec::new()),
             started: AtomicBool::new(true),
+            use_everything_ipc: false,
         }
     }
 }
@@ -858,14 +933,25 @@ pub fn score_entries_against_query(
     raw_query: &str,
     limit: usize,
 ) -> Vec<SearchHit> {
+    score_entries_against_query_paged(entries, frecency, raw_query, 0, limit, None).0
+}
+
+pub fn score_entries_against_query_paged(
+    entries: &[SearchEntry],
+    frecency: &HashMap<String, u32>,
+    raw_query: &str,
+    offset: usize,
+    limit: usize,
+    kind_filter: Option<SearchEntryKind>,
+) -> (Vec<SearchHit>, usize) {
     let q_lower = raw_query.trim().to_lowercase();
     if q_lower.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
 
     let tokens: Vec<&str> = q_lower.split_whitespace().collect();
     if tokens.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
 
     let now_secs = std::time::SystemTime::now()
@@ -889,6 +975,12 @@ pub fn score_entries_against_query(
     let mut scored: Vec<(i64, usize)> = Vec::new();
 
     for (idx, entry) in entries.iter().enumerate() {
+        if let Some(kf) = kind_filter {
+            if entry.kind != kf {
+                continue;
+            }
+        }
+
         let mut match_score: Option<i64> = None;
 
         if tokens.len() == 1 && !has_path_sep {
@@ -987,9 +1079,22 @@ pub fn score_entries_against_query(
         scored.push((total, idx));
     }
 
-    scored.sort_by_key(|&(score, idx)| (std::cmp::Reverse(score), entries[idx].name.len()));
-    scored
+    scored.sort_by(|&(sa, ia), &(sb, ib)| {
+        (
+            std::cmp::Reverse(sa),
+            entries[ia].name.len(),
+            entries[ia].path_lower.as_str(),
+        )
+            .cmp(&(
+                std::cmp::Reverse(sb),
+                entries[ib].name.len(),
+                entries[ib].path_lower.as_str(),
+            ))
+    });
+    let total_hits = scored.len();
+    let page_hits = scored
         .into_iter()
+        .skip(offset)
         .take(limit)
         .map(|(score, idx)| {
             let e = &entries[idx];
@@ -1002,7 +1107,8 @@ pub fn score_entries_against_query(
                 score,
             }
         })
-        .collect()
+        .collect();
+    (page_hits, total_hits)
 }
 
 pub fn build_quick_search_capsule(
@@ -1149,6 +1255,33 @@ pub fn open_search_path_medium(broker: &BrokerClient, path_str: &str) -> Result<
         Ok(())
     } else {
         Err(resp.error.unwrap_or_else(|| "打开路径失败".to_string()))
+    }
+}
+
+/// Builds `explorer.exe` arguments for revealing a path via `/select,`.
+/// Keeping `/select,` and the target path as two separate arguments prevents
+/// `Command::args` / `quote_windows_arg` from wrapping `/select,` inside quotes
+/// when the path contains spaces (e.g. `D:\Deepseek Bar\a.txt`).
+fn build_explorer_reveal_args(trimmed: &str) -> Vec<String> {
+    vec!["/select,".to_string(), trimmed.to_string()]
+}
+
+/// Reveals a matched file or folder in Windows Explorer via `/select,` strictly at medium integrity.
+pub fn reveal_search_path_medium(broker: &BrokerClient, path_str: &str) -> Result<(), String> {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return Err("路径为空".to_string());
+    }
+    let resp = broker.call(BrokerRequest::Spawn {
+        exe: "explorer.exe".to_string(),
+        args: build_explorer_reveal_args(trimmed),
+        cwd: None,
+        hidden: false,
+    });
+    if resp.ok {
+        Ok(())
+    } else {
+        Err(resp.error.unwrap_or_else(|| "在资源管理器中定位失败".to_string()))
     }
 }
 
@@ -1349,5 +1482,155 @@ mod tests {
         assert!(!st.ready);
         assert_eq!(st.entry_count, 0);
         assert!(engine.query("anything", 8).is_empty());
+    }
+
+    #[test]
+    fn query_paged_paginates_35_items_deterministically_across_4_pages_and_oob() {
+        let mut entries = Vec::new();
+        for i in 0..35 {
+            let name = format!("fixture_{i:02}.txt");
+            let path_str = format!(r"D:\PagedTest\fixture_{i:02}.txt");
+            entries.push(make_search_entry(
+                SearchEntryKind::File,
+                name,
+                Path::new(&path_str),
+                0,
+                100,
+            ));
+        }
+        let engine = SearchEngine::from_entries_for_test(entries);
+
+        let p0 = engine.query_paged("fixture_", 0, 10, None);
+        assert_eq!(p0.total, 35);
+        assert_eq!(p0.offset, 0);
+        assert_eq!(p0.limit, 10);
+        assert_eq!(p0.items.len(), 10);
+        assert!(p0.has_more);
+
+        let p1 = engine.query_paged("fixture_", 10, 10, None);
+        assert_eq!(p1.total, 35);
+        assert_eq!(p1.offset, 10);
+        assert_eq!(p1.items.len(), 10);
+        assert!(p1.has_more);
+
+        let p2 = engine.query_paged("fixture_", 20, 10, None);
+        assert_eq!(p2.total, 35);
+        assert_eq!(p2.offset, 20);
+        assert_eq!(p2.items.len(), 10);
+        assert!(p2.has_more);
+
+        let p3 = engine.query_paged("fixture_", 30, 10, None);
+        assert_eq!(p3.total, 35);
+        assert_eq!(p3.offset, 30);
+        assert_eq!(p3.items.len(), 5);
+        assert!(!p3.has_more);
+
+        let oob = engine.query_paged("fixture_", 40, 10, None);
+        assert_eq!(oob.total, 35);
+        assert_eq!(oob.offset, 40);
+        assert!(oob.items.is_empty());
+        assert!(!oob.has_more);
+
+        // Union across pages must contain all 35 unique items in deterministic path order
+        let all_names: Vec<String> = p0
+            .items
+            .iter()
+            .chain(p1.items.iter())
+            .chain(p2.items.iter())
+            .chain(p3.items.iter())
+            .map(|h| h.name.clone())
+            .collect();
+        assert_eq!(all_names.len(), 35);
+        let expected_names: Vec<String> = (0..35).map(|i| format!("fixture_{i:02}.txt")).collect();
+        assert_eq!(all_names, expected_names);
+
+        // Limit clamps to 1..=100
+        let clamped_low = engine.query_paged("fixture_", 0, 0, None);
+        assert_eq!(clamped_low.limit, 1);
+        assert_eq!(clamped_low.items.len(), 1);
+        let clamped_high = engine.query_paged("fixture_", 0, 500, None);
+        assert_eq!(clamped_high.limit, 100);
+        assert_eq!(clamped_high.items.len(), 35);
+        assert!(!clamped_high.has_more);
+    }
+
+    #[test]
+    fn query_paged_applies_kind_filter_and_computes_filtered_totals() {
+        let entries = vec![
+            make_search_entry(
+                SearchEntryKind::App,
+                "alpha_app".to_string(),
+                Path::new(r"C:\ProgramData\Start Menu\alpha_app.lnk"),
+                0,
+                240,
+            ),
+            make_search_entry(
+                SearchEntryKind::Dir,
+                "alpha_dir_a".to_string(),
+                Path::new(r"D:\Work\alpha_dir_a"),
+                0,
+                140,
+            ),
+            make_search_entry(
+                SearchEntryKind::Dir,
+                "alpha_dir_b".to_string(),
+                Path::new(r"D:\Work\alpha_dir_b"),
+                0,
+                140,
+            ),
+            make_search_entry(
+                SearchEntryKind::File,
+                "alpha_file_1.rs".to_string(),
+                Path::new(r"D:\Work\alpha_file_1.rs"),
+                0,
+                120,
+            ),
+            make_search_entry(
+                SearchEntryKind::File,
+                "alpha_file_2.rs".to_string(),
+                Path::new(r"D:\Work\alpha_file_2.rs"),
+                0,
+                120,
+            ),
+            make_search_entry(
+                SearchEntryKind::File,
+                "alpha_file_3.rs".to_string(),
+                Path::new(r"D:\Work\alpha_file_3.rs"),
+                0,
+                120,
+            ),
+        ];
+        let engine = SearchEngine::from_entries_for_test(entries);
+
+        let all = engine.query_paged("alpha", 0, 20, None);
+        assert_eq!(all.total, 6);
+        assert!(!all.has_more);
+
+        let apps = engine.query_paged("alpha", 0, 10, Some(SearchEntryKind::App));
+        assert_eq!(apps.total, 1);
+        assert_eq!(apps.items.len(), 1);
+        assert_eq!(apps.items[0].kind, SearchEntryKind::App);
+        assert!(!apps.has_more);
+
+        let dirs = engine.query_paged("alpha", 0, 1, Some(SearchEntryKind::Dir));
+        assert_eq!(dirs.total, 2);
+        assert_eq!(dirs.items.len(), 1);
+        assert_eq!(dirs.items[0].kind, SearchEntryKind::Dir);
+        assert!(dirs.has_more);
+
+        let files_p2 = engine.query_paged("alpha", 2, 2, Some(SearchEntryKind::File));
+        assert_eq!(files_p2.total, 3);
+        assert_eq!(files_p2.items.len(), 1);
+        assert_eq!(files_p2.items[0].kind, SearchEntryKind::File);
+        assert!(!files_p2.has_more);
+    }
+
+    #[test]
+    fn build_explorer_reveal_args_keeps_select_flag_separate_for_spaced_paths() {
+        let args = build_explorer_reveal_args(r"D:\Deepseek Bar\a.txt");
+        assert_eq!(
+            args,
+            vec!["/select,".to_string(), r"D:\Deepseek Bar\a.txt".to_string()]
+        );
     }
 }

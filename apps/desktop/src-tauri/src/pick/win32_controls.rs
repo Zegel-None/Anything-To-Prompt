@@ -7,6 +7,7 @@
 use crate::captures::ScreenRect;
 use crate::pick::hitmap::{HitMapEntry, HitMapSource};
 use std::ffi::c_void;
+use windows::core::BOOL;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
@@ -14,7 +15,8 @@ use windows::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+    IsWow64Process, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION,
+    PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetMenuItemCount, GetMenuItemInfoW, GetMenuItemRect, GetWindowThreadProcessId,
@@ -140,9 +142,18 @@ pub fn read_win32_popup_menu_entries(popup_hwnd: HWND) -> Vec<HitMapEntry> {
     out
 }
 
+fn should_allow_remote_alloc(is_wow64: Option<bool>) -> bool {
+    matches!(is_wow64, Some(false))
+}
+
+fn should_free_remote_buf(timed_out: bool, remote_ptr_is_null: bool) -> bool {
+    !timed_out && !remote_ptr_is_null
+}
+
 struct RemoteRectBuf {
     proc_handle: HANDLE,
     remote_ptr: *mut c_void,
+    timed_out: bool,
 }
 
 impl RemoteRectBuf {
@@ -156,12 +167,25 @@ impl RemoteRectBuf {
         }
         let proc_handle = unsafe {
             OpenProcess(
-                PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE,
+                PROCESS_QUERY_LIMITED_INFORMATION
+                    | PROCESS_VM_OPERATION
+                    | PROCESS_VM_READ
+                    | PROCESS_VM_WRITE,
                 false,
                 pid,
             )
             .ok()?
         };
+        let mut wow64 = BOOL(0);
+        let is_wow64 = unsafe { IsWow64Process(proc_handle, &mut wow64) }
+            .ok()
+            .map(|()| wow64.as_bool());
+        if !should_allow_remote_alloc(is_wow64) {
+            unsafe {
+                let _ = CloseHandle(proc_handle);
+            }
+            return None;
+        }
         let remote_ptr = unsafe {
             VirtualAllocEx(
                 proc_handle,
@@ -180,7 +204,12 @@ impl RemoteRectBuf {
         Some(Self {
             proc_handle,
             remote_ptr,
+            timed_out: false,
         })
+    }
+
+    fn mark_timed_out(&mut self) {
+        self.timed_out = true;
     }
 
     fn read_rect(&self) -> Option<RECT> {
@@ -206,7 +235,11 @@ impl RemoteRectBuf {
 impl Drop for RemoteRectBuf {
     fn drop(&mut self) {
         unsafe {
-            let _ = VirtualFreeEx(self.proc_handle, self.remote_ptr, 0, MEM_RELEASE);
+            // Never VirtualFreeEx after SendMessageTimeoutW timed out: the target process may
+            // still handle the queued message and write RECT into freed memory (remote UAF).
+            if should_free_remote_buf(self.timed_out, self.remote_ptr.is_null()) {
+                let _ = VirtualFreeEx(self.proc_handle, self.remote_ptr, 0, MEM_RELEASE);
+            }
             let _ = CloseHandle(self.proc_handle);
         }
     }
@@ -259,13 +292,14 @@ pub fn read_win32_toolbar_or_tab_entries(hwnd: HWND, class_lower: &str) -> Vec<H
     if raw_cnt == 0 || raw_cnt > 256 {
         return Vec::new();
     }
-    let Some(buf) = RemoteRectBuf::alloc_for_hwnd(hwnd) else {
+    let Some(mut buf) = RemoteRectBuf::alloc_for_hwnd(hwnd) else {
         return Vec::new();
     };
 
     let mut out = Vec::new();
     for i in 0..raw_cnt.min(MAX_READ_ITEMS) {
         let Some(ok) = send_msg_timeout(hwnd, rect_msg, i, buf.remote_ptr as isize) else {
+            buf.mark_timed_out();
             break;
         };
         if ok == 0 {
@@ -311,5 +345,29 @@ mod tests {
         assert_eq!(clean_win32_menu_label("&Open...\tCtrl+O"), "Open...");
         assert_eq!(clean_win32_menu_label("文件(&F)"), "文件(F)");
         assert_eq!(clean_win32_menu_label("Save && &Exit\tAlt+F4"), "Save & Exit");
+    }
+
+    #[test]
+    fn null_hwnd_and_unsupported_class_return_empty_entries() {
+        let null_hwnd = HWND(std::ptr::null_mut());
+        assert!(read_win32_popup_menu_entries(null_hwnd).is_empty());
+        assert!(read_win32_toolbar_or_tab_entries(null_hwnd, "toolbarwindow32").is_empty());
+        assert!(read_win32_toolbar_or_tab_entries(null_hwnd, "systabcontrol32").is_empty());
+        assert!(read_native_win32_control_entries(null_hwnd, "#32768").is_empty());
+        assert!(
+            read_native_win32_control_entries(HWND(0x1234 as *mut c_void), "Static").is_empty()
+        );
+    }
+
+    #[test]
+    fn rs02_wow64_and_timeout_uaf_safety_guards() {
+        assert!(should_allow_remote_alloc(Some(false)));
+        assert!(!should_allow_remote_alloc(Some(true)));
+        assert!(!should_allow_remote_alloc(None));
+
+        assert!(should_free_remote_buf(false, false));
+        assert!(!should_free_remote_buf(true, false));
+        assert!(!should_free_remote_buf(false, true));
+        assert!(!should_free_remote_buf(true, true));
     }
 }

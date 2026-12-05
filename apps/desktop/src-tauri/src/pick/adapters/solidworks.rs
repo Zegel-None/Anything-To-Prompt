@@ -259,147 +259,141 @@ impl SwAdaptiveProfiler {
 // =============================================================================
 // Exhaustive SolidWorks `swSelectType_e` -> (SelectByID2 Name, SwTargetFamily)
 // =============================================================================
-pub fn sw_select_type_meta(type_id: i32) -> (&'static str, SwTargetFamily) {
+const SW_SELECT_TYPE_TABLE: &[(i32, &str, SwTargetFamily)] = {
     use SwTargetFamily::*;
-    match type_id {
-        // 1. Topology
-        1 => ("EDGE", Topology),
-        2 => ("FACE", Topology),
-        3 => ("VERTEX", Topology),
-        24 => ("LOOP", Topology),
-        44 => ("SILHOUETTE", Topology),
-        147 => ("MESHEDGE", Topology),
-        148 => ("MESHFACET", Topology),
-        149 => ("MESHVERTEX", Topology),
+    &[
+        (1, "EDGE", Topology),
+        (2, "FACE", Topology),
+        (3, "VERTEX", Topology),
+        (4, "PLANE", FeatureOrRef),
+        (5, "AXIS", FeatureOrRef),
+        (6, "DATUMPOINT", FeatureOrRef),
+        (7, "OLEITEM", GenericObject),
+        (8, "ATTRIBUTE", FeatureOrRef),
+        (9, "SKETCH", FeatureOrRef),
+        (10, "SKETCHSEGMENT", SketchEntity),
+        (11, "SKETCHPOINT", SketchEntity),
+        (12, "DRAWINGVIEW", DrawingAnnotation),
+        (13, "GTOL", DrawingAnnotation),
+        (14, "DIMENSION", Dimension),
+        (15, "NOTE", DrawingAnnotation),
+        (16, "SECTIONLINE", DrawingAnnotation),
+        (17, "DETAILCIRCLE", DrawingAnnotation),
+        (18, "SECTIONTEXT", DrawingAnnotation),
+        (19, "SHEET", DrawingAnnotation),
+        (20, "COMPONENT", Assembly),
+        (21, "MATE", Assembly),
+        (22, "BODYFEATURE", FeatureOrRef),
+        (23, "REFCURVE", FeatureOrRef),
+        (24, "LOOP", Topology),
+        (25, "EXTSKETCHSEGMENT", SketchEntity),
+        (26, "EXTSKETCHPOINT", SketchEntity),
+        (27, "HELIX", FeatureOrRef),
+        (28, "REFERENCECURVES", FeatureOrRef),
+        (29, "REFSURFACE", FeatureOrRef),
+        (30, "CENTERMARKSYMS", DrawingAnnotation),
+        (31, "INCONTEXTFEAT", FeatureOrRef),
+        (32, "MATEGROUP", Assembly),
+        (33, "EXPLODEDVIEWS", Assembly),
+        (34, "MATE", Assembly),
+        (38, "SKETCHTEXT", SketchEntity),
+        (39, "SFSYMBOL", DrawingAnnotation),
+        (40, "DATUMTAG", DrawingAnnotation),
+        (41, "COMPPATTERN", Assembly),
+        (42, "WELD", FeatureOrRef),
+        (44, "SILHOUETTE", Topology),
+        (45, "CONFIGURATIONS", GenericObject),
+        (46, "OBJHANDLES", GenericObject),
+        (47, "ARROW", DrawingAnnotation),
+        (48, "ZONE", DrawingAnnotation),
+        (49, "COORDSYS", FeatureOrRef),
+        (50, "DATUM", FeatureOrRef),
+        (51, "ROUTE", GenericObject),
+        (52, "CONNECTIONPOINT", GenericObject),
+        (53, "ROUTINGPOINT", GenericObject),
+        (54, "BOMTEMP", DrawingAnnotation),
+        (55, "ROUTEPOINT", GenericObject),
+        (56, "BOM", DrawingAnnotation),
+        (57, "EQNFOLDER", FeatureOrRef),
+        (58, "SENSOR", FeatureOrRef),
+        (59, "CUSTOMSYMBOL", DrawingAnnotation),
+        (60, "BELTCHAINFEATS", FeatureOrRef),
+        (75, "SURFACEBODY", Body),
+        (76, "SOLIDBODY", Body),
+        (77, "FRAMEPOINT", GenericObject),
+        (78, "SURFBODIESFIRST", Body),
+        (79, "MANIPULATOR", GenericObject),
+        (80, "PICTUREBODIES", Body),
+        (81, "SOLIDBODIESFIRST", Body),
+        (82, "LEADER", DrawingAnnotation),
+        (83, "SKETCHHATCH", SketchEntity),
+        (84, "IMPORTFOLDER", FeatureOrRef),
+        (85, "VIEWERHYPERLINK", GenericObject),
+        (86, "MIDPOINT", SketchEntity),
+        (87, "CUSTOMSYM", DrawingAnnotation),
+        (88, "ROUTECURVE", GenericObject),
+        (96, "SKETCHREGION", SketchEntity),
+        (97, "SKETCHCONTOUR", SketchEntity),
+        (98, "ANNOTATIONTABLES", DrawingAnnotation),
+        (99, "BLOCKINST", DrawingAnnotation),
+        (103, "CENTERLINE", DrawingAnnotation),
+        (104, "HOLETABLEFEATS", DrawingAnnotation),
+        (105, "HOLETABLEAXES", DrawingAnnotation),
+        (106, "WELDMENT", FeatureOrRef),
+        (107, "SUBWELDFOLDER", FeatureOrRef),
+        (108, "EXCLUDELIST", GenericObject),
+        (109, "REVISIONTABLE", DrawingAnnotation),
+        (110, "SUBSKETCHINST", GenericObject),
+        (111, "WELDMENTTABLE", DrawingAnnotation),
+        (112, "BDYFOLDER", FeatureOrRef),
+        (113, "REVISIONTABLEFEAT", DrawingAnnotation),
+        (114, "SUBATOMFOLDER", FeatureOrRef),
+        (115, "WELDBEADS", FeatureOrRef),
+        (116, "EMBEDLINKDOC", GenericObject),
+        (117, "JOURNAL", GenericObject),
+        (118, "DOCSFOLDER", GenericObject),
+        (119, "COMMENTSFOLDER", GenericObject),
+        (120, "COMMENT", GenericObject),
+        (121, "SWIFTANNOTATION", DrawingAnnotation),
+        (122, "SWIFTFEATURE", FeatureOrRef),
+        (123, "CAMERAS", GenericObject),
+        (124, "MATESET", Assembly),
+        (125, "HOLESERIES", FeatureOrRef),
+        (126, "LEADERPOINTS", DrawingAnnotation),
+        (127, "SWIFTSCHEMA", GenericObject),
+        (128, "TITLEBLOCK", DrawingAnnotation),
+        (129, "TITLEBLOCKTABLEFEAT", DrawingAnnotation),
+        (130, "OBJGROUP", GenericObject),
+        (131, "COSMETICWELD", FeatureOrRef),
+        (132, "MAGNETICLINES", DrawingAnnotation),
+        (133, "PUNCHTABLEFEATS", DrawingAnnotation),
+        (134, "REVISIONCLOUDS", DrawingAnnotation),
+        (135, "BORDER", DrawingAnnotation),
+        (136, "SELECTIONSETFOLDER", FeatureOrRef),
+        (137, "SELECTIONSETNODE", FeatureOrRef),
+        (138, "HOLESERIESBOX", GenericObject),
+        (139, "BENDTABLE", DrawingAnnotation),
+        (140, "BENDTABLEFEAT", DrawingAnnotation),
+        (141, "MESHFACETEDBODY", Body),
+        (142, "GRAPHICSBODY", Body),
+        (143, "ADVSTRUCTURALMEMBER", FeatureOrRef),
+        (144, "STRUCTURALSYSTEM", FeatureOrRef),
+        (145, "CORNERMANAGEMENT", FeatureOrRef),
+        (146, "BOUNDINGBOX", FeatureOrRef),
+        (147, "MESHEDGE", Topology),
+        (148, "MESHFACET", Topology),
+        (149, "MESHVERTEX", Topology),
+    ]
+};
 
-        // 2. Sketch Entity
-        10 => ("SKETCHSEGMENT", SketchEntity),
-        11 => ("SKETCHPOINT", SketchEntity),
-        25 => ("EXTSKETCHSEGMENT", SketchEntity),
-        26 => ("EXTSKETCHPOINT", SketchEntity),
-        38 => ("SKETCHTEXT", SketchEntity),
-        83 => ("SKETCHHATCH", SketchEntity),
-        86 => ("MIDPOINT", SketchEntity),
-        96 => ("SKETCHREGION", SketchEntity),
-        97 => ("SKETCHCONTOUR", SketchEntity),
-
-        // 3. Feature or Reference Geometry
-        4 => ("PLANE", FeatureOrRef),
-        5 => ("AXIS", FeatureOrRef),
-        6 => ("DATUMPOINT", FeatureOrRef),
-        8 => ("ATTRIBUTE", FeatureOrRef),
-        9 => ("SKETCH", FeatureOrRef),
-        22 => ("BODYFEATURE", FeatureOrRef),
-        23 => ("REFCURVE", FeatureOrRef),
-        27 => ("HELIX", FeatureOrRef),
-        28 => ("REFERENCECURVES", FeatureOrRef),
-        29 => ("REFSURFACE", FeatureOrRef),
-        31 => ("INCONTEXTFEAT", FeatureOrRef),
-        42 => ("WELD", FeatureOrRef),
-        49 => ("COORDSYS", FeatureOrRef),
-        50 => ("DATUM", FeatureOrRef),
-        57 => ("EQNFOLDER", FeatureOrRef),
-        58 => ("SENSOR", FeatureOrRef),
-        60 => ("BELTCHAINFEATS", FeatureOrRef),
-        84 => ("IMPORTFOLDER", FeatureOrRef),
-        106 => ("WELDMENT", FeatureOrRef),
-        107 => ("SUBWELDFOLDER", FeatureOrRef),
-        112 => ("BDYFOLDER", FeatureOrRef),
-        114 => ("SUBATOMFOLDER", FeatureOrRef),
-        115 => ("WELDBEADS", FeatureOrRef),
-        122 => ("SWIFTFEATURE", FeatureOrRef),
-        125 => ("HOLESERIES", FeatureOrRef),
-        131 => ("COSMETICWELD", FeatureOrRef),
-        136 => ("SELECTIONSETFOLDER", FeatureOrRef),
-        137 => ("SELECTIONSETNODE", FeatureOrRef),
-        143 => ("ADVSTRUCTURALMEMBER", FeatureOrRef),
-        144 => ("STRUCTURALSYSTEM", FeatureOrRef),
-        145 => ("CORNERMANAGEMENT", FeatureOrRef),
-        146 => ("BOUNDINGBOX", FeatureOrRef),
-
-        // 4. Body
-        75 => ("SURFACEBODY", Body),
-        76 => ("SOLIDBODY", Body),
-        78 => ("SURFBODIESFIRST", Body),
-        80 => ("PICTUREBODIES", Body),
-        81 => ("SOLIDBODIESFIRST", Body),
-        141 => ("MESHFACETEDBODY", Body),
-        142 => ("GRAPHICSBODY", Body),
-
-        // 5. Dimension
-        14 => ("DIMENSION", Dimension),
-
-        // 6. Assembly
-        20 => ("COMPONENT", Assembly),
-        21 => ("MATE", Assembly),
-        32 => ("MATEGROUP", Assembly),
-        33 => ("EXPLODEDVIEWS", Assembly),
-        34 => ("MATE", Assembly),
-        41 => ("COMPPATTERN", Assembly),
-        124 => ("MATESET", Assembly),
-
-        // 7. Drawing & Annotations
-        12 => ("DRAWINGVIEW", DrawingAnnotation),
-        13 => ("GTOL", DrawingAnnotation),
-        15 => ("NOTE", DrawingAnnotation),
-        16 => ("SECTIONLINE", DrawingAnnotation),
-        17 => ("DETAILCIRCLE", DrawingAnnotation),
-        18 => ("SECTIONTEXT", DrawingAnnotation),
-        19 => ("SHEET", DrawingAnnotation),
-        30 => ("CENTERMARKSYMS", DrawingAnnotation),
-        39 => ("SFSYMBOL", DrawingAnnotation),
-        40 => ("DATUMTAG", DrawingAnnotation),
-        47 => ("ARROW", DrawingAnnotation),
-        48 => ("ZONE", DrawingAnnotation),
-        54 => ("BOMTEMP", DrawingAnnotation),
-        56 => ("BOM", DrawingAnnotation),
-        59 => ("CUSTOMSYMBOL", DrawingAnnotation),
-        82 => ("LEADER", DrawingAnnotation),
-        87 => ("CUSTOMSYM", DrawingAnnotation),
-        98 => ("ANNOTATIONTABLES", DrawingAnnotation),
-        99 => ("BLOCKINST", DrawingAnnotation),
-        103 => ("CENTERLINE", DrawingAnnotation),
-        104 => ("HOLETABLEFEATS", DrawingAnnotation),
-        105 => ("HOLETABLEAXES", DrawingAnnotation),
-        109 => ("REVISIONTABLE", DrawingAnnotation),
-        111 => ("WELDMENTTABLE", DrawingAnnotation),
-        113 => ("REVISIONTABLEFEAT", DrawingAnnotation),
-        121 => ("SWIFTANNOTATION", DrawingAnnotation),
-        126 => ("LEADERPOINTS", DrawingAnnotation),
-        128 => ("TITLEBLOCK", DrawingAnnotation),
-        129 => ("TITLEBLOCKTABLEFEAT", DrawingAnnotation),
-        132 => ("MAGNETICLINES", DrawingAnnotation),
-        133 => ("PUNCHTABLEFEATS", DrawingAnnotation),
-        134 => ("REVISIONCLOUDS", DrawingAnnotation),
-        135 => ("BORDER", DrawingAnnotation),
-        139 => ("BENDTABLE", DrawingAnnotation),
-        140 => ("BENDTABLEFEAT", DrawingAnnotation),
-
-        // 8. Generic Object Fallback (all remaining & future swSelectType_e IDs)
-        7 => ("OLEITEM", GenericObject),
-        45 => ("CONFIGURATIONS", GenericObject),
-        46 => ("OBJHANDLES", GenericObject),
-        51 => ("ROUTE", GenericObject),
-        52 => ("CONNECTIONPOINT", GenericObject),
-        53 => ("ROUTINGPOINT", GenericObject),
-        55 => ("ROUTEPOINT", GenericObject),
-        77 => ("FRAMEPOINT", GenericObject),
-        79 => ("MANIPULATOR", GenericObject),
-        85 => ("VIEWERHYPERLINK", GenericObject),
-        88 => ("ROUTECURVE", GenericObject),
-        108 => ("EXCLUDELIST", GenericObject),
-        110 => ("SUBSKETCHINST", GenericObject),
-        116 => ("EMBEDLINKDOC", GenericObject),
-        117 => ("JOURNAL", GenericObject),
-        118 => ("DOCSFOLDER", GenericObject),
-        119 => ("COMMENTSFOLDER", GenericObject),
-        120 => ("COMMENT", GenericObject),
-        123 => ("CAMERAS", GenericObject),
-        127 => ("SWIFTSCHEMA", GenericObject),
-        130 => ("OBJGROUP", GenericObject),
-        138 => ("HOLESERIESBOX", GenericObject),
-        _ => ("UNKNOWN", GenericObject),
-    }
+pub fn sw_select_type_meta(type_id: i32) -> (&'static str, SwTargetFamily) {
+    SW_SELECT_TYPE_TABLE
+        .binary_search_by_key(&type_id, |&(id, _, _)| id)
+        .map(|idx| {
+            let (_, name, family) = SW_SELECT_TYPE_TABLE[idx];
+            (name, family)
+        })
+        .unwrap_or(("UNKNOWN", SwTargetFamily::GenericObject))
 }
 
 pub fn is_solidworks_exe(exe_name: &str) -> bool {
@@ -2362,6 +2356,42 @@ mod tests {
         assert_eq!(sw_select_type_meta(13), ("GTOL", SwTargetFamily::DrawingAnnotation));
         // Obscure / future SolidWorks type ID never panics and falls back to generic_object
         assert_eq!(sw_select_type_meta(9999), ("UNKNOWN", SwTargetFamily::GenericObject));
+    }
+
+    #[test]
+    fn sw_select_type_table_is_strictly_sorted_exhaustive_and_matches_lookup() {
+        assert_eq!(SW_SELECT_TYPE_TABLE.len(), 121);
+        for pair in SW_SELECT_TYPE_TABLE.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "SW_SELECT_TYPE_TABLE must be strictly ascending: {} >= {}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+        for &(id, name, family) in SW_SELECT_TYPE_TABLE {
+            assert_eq!(sw_select_type_meta(id), (name, family));
+        }
+        let count_family = |target: SwTargetFamily| {
+            SW_SELECT_TYPE_TABLE.iter().filter(|&&(_, _, f)| f == target).count()
+        };
+        assert_eq!(count_family(SwTargetFamily::Topology), 8);
+        assert_eq!(count_family(SwTargetFamily::SketchEntity), 9);
+        assert_eq!(count_family(SwTargetFamily::FeatureOrRef), 32);
+        assert_eq!(count_family(SwTargetFamily::Body), 7);
+        assert_eq!(count_family(SwTargetFamily::Dimension), 1);
+        assert_eq!(count_family(SwTargetFamily::Assembly), 7);
+        assert_eq!(count_family(SwTargetFamily::DrawingAnnotation), 35);
+        assert_eq!(count_family(SwTargetFamily::GenericObject), 22);
+
+        // Verify key edge-boundary & unmapped IDs (including gaps, 0, negatives, and extreme i32)
+        assert_eq!(sw_select_type_meta(149), ("MESHVERTEX", SwTargetFamily::Topology));
+        assert_eq!(sw_select_type_meta(138), ("HOLESERIESBOX", SwTargetFamily::GenericObject));
+        assert_eq!(sw_select_type_meta(21), ("MATE", SwTargetFamily::Assembly));
+        assert_eq!(sw_select_type_meta(124), ("MATESET", SwTargetFamily::Assembly));
+        for unmapped in [i32::MIN, -1, 0, 35, 36, 37, 43, 61, 74, 89, 100, 150, i32::MAX] {
+            assert_eq!(sw_select_type_meta(unmapped), ("UNKNOWN", SwTargetFamily::GenericObject));
+        }
     }
 
     #[test]

@@ -1,4 +1,8 @@
-import type { PickAttachment, PickCapsuleCategory } from "./harnesses";
+import type {
+  CapturedGeometry,
+  PickAttachment,
+  PickCapsuleCategory,
+} from "./harnesses";
 
 export interface CapsuleCategoryMeta {
   id: PickCapsuleCategory;
@@ -107,7 +111,8 @@ export function normalizeCapsuleCategory(
     hay.includes("表格") ||
     hay.includes("明细") ||
     hay.includes("excel") ||
-    hay.includes("bom")
+    hay.includes("bom") ||
+    /[a-z0-9_]+![a-z]+\d+/i.test(hay)
   ) {
     return "table";
   }
@@ -160,13 +165,199 @@ export function normalizeCapsuleCategory(
   return "region";
 }
 
+export const DEFAULT_CAPSULE_MAX_VISUAL_UNITS = 24;
+
+const LEADING_CIRCLED_SEQ_RE =
+  /^[\u2460-\u2473\u3251-\u325F\u32B1-\u32BF]\s*/;
+const BRACKETED_CATEGORY_PREFIX_RE =
+  /^[\[【]\s*(?:红线标注|红笔标注|表格|文本|文字|区域|按钮|背景|图片|图像|图标|窗口|日志|代码|选区|元素|控件|红笔|截图|摘录|已选|table|text|region|button|background|image|icon|window|log|code|selection|element)\s*[\]】]\s*/i;
+const CN_CATEGORY_PREFIX_RE =
+  /^(?:红线标注|红笔标注|表格|文本|文字|区域|按钮|背景|图片|图像|图标|窗口|日志|代码|选区|元素|控件|红笔|截图|摘录|已选)(?:\s*[:：\-—·|/]\s*|\s+)/;
+const EN_CATEGORY_PREFIX_RE =
+  /^(?:table|text|region|button|background|image|icon|window|log|code|selection|element)\s*[:：\-—|/]\s*/i;
+const GENERIC_CATEGORY_PLACEHOLDER_RE =
+  /^(?:红线标注|红笔标注|表格|文本|文字|区域|按钮|背景|图片|图像|图标|窗口|日志|代码|选区|元素|控件|红笔|截图|摘录|已选|table|text|region|button|background|image|icon|window|log|code)(?:\s*#\d+|\s*[:：\-—·|/])?$/i;
+const BARE_SEQ_PLACEHOLDER_RE = /^#\d+$/;
+
+/**
+ * Formats a 1-based capsule sequence number as a circled numeral (`①`..`⑳`),
+ * falling back to `(N)` above 20 where cross-font circled glyphs vary.
+ */
+export function formatCircledSeq(seqNumber: number): string {
+  const n =
+    typeof seqNumber === "number" && Number.isFinite(seqNumber) && seqNumber > 0
+      ? Math.floor(seqNumber)
+      : 1;
+  if (n >= 1 && n <= 20) {
+    return String.fromCharCode(0x245f + n);
+  }
+  return `(${n})`;
+}
+
+/**
+ * Removes mechanical category prefixes (`表格:` / `表格：` / `文本:` / `文字：` / `区域：` / `Table:` etc.),
+ * duplicate leading circled digits, and bare legacy placeholders (`表格 #1`, `区域 #2`).
+ * Preserves authentic compound names like `文本框组件`, `表格视图`, `Code Review`, `PPT·第4页`.
+ */
+export function stripMechanicalPrefix(raw: string): string {
+  let text = raw.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!text) return "";
+
+  for (let pass = 0; pass < 3; pass += 1) {
+    if (
+      GENERIC_CATEGORY_PLACEHOLDER_RE.test(text) ||
+      BARE_SEQ_PLACEHOLDER_RE.test(text)
+    ) {
+      return "";
+    }
+    const next = text
+      .replace(LEADING_CIRCLED_SEQ_RE, "")
+      .replace(BRACKETED_CATEGORY_PREFIX_RE, "")
+      .replace(CN_CATEGORY_PREFIX_RE, "")
+      .replace(EN_CATEGORY_PREFIX_RE, "")
+      .trim();
+    if (next === text) break;
+    text = next;
+  }
+
+  if (
+    !text ||
+    GENERIC_CATEGORY_PLACEHOLDER_RE.test(text) ||
+    BARE_SEQ_PLACEHOLDER_RE.test(text)
+  ) {
+    return "";
+  }
+  return text;
+}
+
+function charVisualUnits(ch: string): number {
+  const cp = ch.codePointAt(0) ?? 0;
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0x9fff) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    cp >= 0x1f300
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+/**
+ * Visual-width-aware truncation (CJK/full-width = 2 units, ASCII = 1 unit) for narrow capsules.
+ * Appends `…` only when the label exceeds `maxVisualUnits`.
+ */
+export function truncateCapsuleLabel(
+  label: string,
+  maxVisualUnits = DEFAULT_CAPSULE_MAX_VISUAL_UNITS,
+): string {
+  const clean = label.trim();
+  if (!clean) return "";
+  const budget = Math.max(4, Math.floor(maxVisualUnits));
+  const chars = Array.from(clean);
+  let total = 0;
+  for (const ch of chars) {
+    total += charVisualUnits(ch);
+  }
+  if (total <= budget) return clean;
+
+  const target = Math.max(2, budget - 1);
+  let acc = 0;
+  let out = "";
+  for (const ch of chars) {
+    const w = charVisualUnits(ch);
+    if (acc + w > target) break;
+    out += ch;
+    acc += w;
+  }
+  const trimmed = out.replace(/[\s·\-—:/|]+$/, "").trim();
+  return `${trimmed || out}…`;
+}
+
+export function formatGeometryLabel(geometry?: CapturedGeometry): string {
+  if (!geometry) return "";
+  switch (geometry.shape) {
+    case "rotated_rect":
+      return Math.abs(geometry.angle_deg) >= 0.5
+        ? `旋转框 ${Math.round(geometry.angle_deg)}°`
+        : "旋转框";
+    case "polyline":
+      return geometry.closed ? "多边形轮廓" : "折线/直线";
+    case "edge_chain_3d":
+      return "3D 边线";
+    case "multi_node":
+      return `多节点 · ${geometry.nodes.length}`;
+    case "rect":
+    default:
+      return "";
+  }
+}
+
+function pickRefinedLine(raw?: string | null): string {
+  if (!raw) return "";
+  const lines = raw.split(/\r?\n/);
+  let inspected = 0;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    inspected += 1;
+    const cleaned = stripMechanicalPrefix(trimmed);
+    if (cleaned) return cleaned;
+    if (inspected >= 3) break;
+  }
+  return "";
+}
+
+/**
+ * Resolves the refined true name for a capsule without circled sequence numbers or mechanical prefixes.
+ */
+export function resolveCapsuleDisplayName(item: PickAttachment): string {
+  const fromDisplayName = pickRefinedLine(item.displayName);
+  if (fromDisplayName) return fromDisplayName;
+
+  const fromTitle = pickRefinedLine(item.title);
+  if (fromTitle) return fromTitle;
+
+  const fromSubtitle = pickRefinedLine(item.subtitle);
+  if (fromSubtitle) return fromSubtitle;
+
+  const fromSummary = pickRefinedLine(item.summary);
+  if (fromSummary) return fromSummary;
+
+  const appName = (item.appName ?? "").trim();
+  if (appName && appName !== "屏幕拾取") {
+    return stripMechanicalPrefix(appName) || appName;
+  }
+
+  return "屏幕目标";
+}
+
 export interface FormattedCapsule {
   category: PickCapsuleCategory;
   categoryLabel: string;
   seqNumber: number;
+  /** Circled sequence badge (e.g. "①") */
+  circledSeq: string;
+  /** Sequence display token aligned with `circledSeq` */
   seqText: string;
-  /** Compact default pill display text (e.g. "文字 #1") */
+  /** Refined untruncated true name (no mechanical prefix, no circled number) */
+  displayName: string;
+  /** Narrow-width-safe pill label (may end with `…` when long) */
+  pillLabel: string;
+  /** Compact default pill display text (e.g. "① Sheet1!E3:E8") */
   badgeText: string;
+  /** Full untruncated `circledSeq + displayName` for hover detail header & aria-label */
+  fullBadgeText: string;
+  /** Optional secondary metadata subtitle from backend (e.g. "Excel · 6 单元格") */
+  subtitle: string;
+  /** Whether backend attached a background CUA target hint */
+  cuaReady: boolean;
+  /** Optional non-rect geometry badge label (e.g. "3D 边线", "多节点 · 4") */
+  geometryLabel: string;
   /** Full untruncated description shown inside the hover detail popover */
   fullSummary: string;
   appLabel: string;
@@ -177,18 +368,19 @@ export interface FormattedCapsule {
 
 /**
  * Formats a `PickAttachment` into the two-tier presentation model:
- * - Default capsule: short category badge + monotonic `#N` sequence (zero ellipsis).
- * - Hover detail card: full untruncated description + app name + resolution.
+ * - Default capsule: `circledSeq + refined displayName` (e.g. `① Sheet1!E3:E8`, zero mechanical prefixes).
+ * - Hover detail card: untruncated title, optional subtitle/CUA/geometry metadata, and full summary.
  */
 export function formatCapsulePresentation(
   item: PickAttachment,
   fallbackIndex: number,
+  opts?: { maxVisualUnits?: number },
 ): FormattedCapsule {
   const category = normalizeCapsuleCategory(
     item.category,
     item.kind,
-    item.title,
-    item.summary,
+    `${item.displayName ?? ""} ${item.title ?? ""}`.trim(),
+    `${item.subtitle ?? ""} ${item.summary ?? ""}`.trim(),
   );
   const meta = CAPSULE_CATEGORY_META[category];
   const explicitLabel = (item.categoryLabel ?? "").trim();
@@ -200,18 +392,35 @@ export function formatCapsulePresentation(
     typeof item.seq === "number" && Number.isFinite(item.seq) && item.seq > 0
       ? Math.floor(item.seq)
       : Math.max(1, fallbackIndex + 1);
-  const seqText = `#${seqNumber}`;
+  const circledSeq = formatCircledSeq(seqNumber);
+  const displayName = resolveCapsuleDisplayName(item);
+  const pillLabel = truncateCapsuleLabel(
+    displayName,
+    opts?.maxVisualUnits ?? DEFAULT_CAPSULE_MAX_VISUAL_UNITS,
+  );
+  const badgeText = `${circledSeq} ${pillLabel}`;
+  const fullBadgeText = `${circledSeq} ${displayName}`;
+  const subtitle = (item.subtitle ?? "").trim();
+  const cuaReady = Boolean(item.cuaReady);
+  const geometryLabel = formatGeometryLabel(item.geometry);
 
   const rawSummary = (item.summary ?? "").trim();
   const rawTitle = (item.title ?? "").trim();
-  const fullSummary = rawSummary || rawTitle || `${categoryLabel} ${seqText}`;
+  const fullSummary = rawSummary || rawTitle || displayName;
 
   return {
     category,
     categoryLabel,
     seqNumber,
-    seqText,
-    badgeText: `${categoryLabel} ${seqText}`,
+    circledSeq,
+    seqText: circledSeq,
+    displayName,
+    pillLabel,
+    badgeText,
+    fullBadgeText,
+    subtitle,
+    cuaReady,
+    geometryLabel,
     fullSummary,
     appLabel: (item.appName ?? "").trim() || "屏幕拾取",
     resolutionLabel: (item.resolution ?? "").trim(),

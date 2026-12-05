@@ -31,16 +31,20 @@ export interface DockMotionParams {
   leaveRetractDelayMs: number;
   /** Maximum interval (ms) between two Ctrl presses to trigger double-Ctrl */
   doubleCtrlWindowMs: number;
-  /** Idle thickness (px) of the subtle top/bottom screen-edge handle */
+  /** Idle thickness (px) of the subtle top/bottom screen-edge slim line */
   handleThicknessPx: number;
-  /** Hover thickness (px) of the top/bottom screen-edge handle */
+  /** Hover thickness (px) of the top/bottom screen-edge slim line */
   handleHoverThicknessPx: number;
-  /** Length (px) of the top/bottom screen-edge handle (kept generous for effortless targeting) */
+  /** Length (px) of the top/bottom screen-edge slim line */
   handleLengthPx: number;
-  /** Low-profile idle opacity for top/bottom edge handles (0..1) */
+  /** Low-profile idle opacity for all four screen-edge slim lines (0..1) */
   handleIdleOpacity: number;
-  /** Left/Right docked edges stay 100% hidden when idle (invisible edge hotzone only; unread strip peeks on new msg) */
-  hideSideHandlesWhenIdle: boolean;
+  /** Idle thickness (px) of the subtle left/right screen-edge slim line */
+  sideHandleThicknessPx: number;
+  /** Hover thickness (px) of the left/right screen-edge slim line */
+  sideHandleHoverThicknessPx: number;
+  /** Length (px) of the left/right screen-edge slim line */
+  sideHandleLengthPx: number;
   /** Breathing gap (px) from monitor edge or taskbar when expanded */
   edgeGapPx: number;
   /** Windows 11 taskbar reservation height (px) for bottom dock clearance */
@@ -85,11 +89,13 @@ export const DEFAULT_MOTION_PARAMS: DockMotionParams = {
   hoverExpandDelayMs: 110,
   leaveRetractDelayMs: 420,
   doubleCtrlWindowMs: 320,
-  handleThicknessPx: 6,
-  handleHoverThicknessPx: 9,
-  handleLengthPx: 120,
-  handleIdleOpacity: 0.34,
-  hideSideHandlesWhenIdle: true,
+  handleThicknessPx: 2,
+  handleHoverThicknessPx: 4,
+  handleLengthPx: 88,
+  handleIdleOpacity: 0.32,
+  sideHandleThicknessPx: 2,
+  sideHandleHoverThicknessPx: 4,
+  sideHandleLengthPx: 52,
   edgeGapPx: 12,
   taskbarHeightPx: 44,
   horizontalWidthPx: 620,
@@ -152,21 +158,106 @@ export const DOCK_EDGE_META: Record<
   top: {
     label: "贴顶停靠",
     shortLabel: "贴顶 ↑",
-    hint: "保留大尺寸低存在感柔和把手；水平拖到哪里就从哪里收放，可一键回正中",
+    hint: "四边收起态常显 2px 淡淡细线便于定位，鼠标贴近或点击即展开；水平拖到哪里就从哪里收放，可一键回正中",
   },
   bottom: {
     label: "贴底停靠（任务栏上方）",
     shortLabel: "贴底 ↓",
-    hint: "任务栏上沿保留柔和低存在感把手；支持左右自由停靠位置与一键回正中，菜单/消息抽屉朝上展开",
+    hint: "任务栏上沿收起态常显 2px 淡淡细线便于定位，鼠标贴近或点击即展开；支持左右自由停靠位置与一键回正中，菜单/消息抽屉朝上展开",
   },
   left: {
     label: "贴左停靠",
     shortLabel: "贴左 ←",
-    hint: "无可见小把手（完全贴边隐藏，鼠标贴左边缘即滑出；仅新消息到达时微探出未读竖条），支持上下自由停靠",
+    hint: "收起态贴左常显 2px 淡淡细线便于定位，鼠标贴近或点击即展开；新消息到达时以品牌色微亮提示，支持上下自由停靠",
   },
   right: {
     label: "贴右停靠",
     shortLabel: "贴右 →",
-    hint: "无可见小把手（完全贴边隐藏，鼠标贴右边缘即滑出；仅新消息到达时微探出未读竖条），支持上下自由停靠",
+    hint: "收起态贴右常显 2px 淡淡细线便于定位，鼠标贴近或点击即展开；新消息到达时以品牌色微亮提示，支持上下自由停靠",
   },
 };
+
+export interface CollapsedHandleVisualParams {
+  edge: "top" | "bottom" | "left" | "right";
+  isLight: boolean;
+  hovered: boolean;
+  unreadCount: number;
+  accentColor: string;
+  motion: DockMotionParams;
+}
+
+export interface CollapsedHandleVisuals {
+  widthPx: number;
+  heightPx: number;
+  opacity: number;
+  backgroundColor: string;
+  boxShadow: string;
+}
+
+/**
+ * Pure visual calculation for the 4-edge collapsed screen-edge handle.
+ * - Idle (!hovered && unreadCount === 0): strict 2px hairline, low opacity, NO `0 0 0 1px` expanding ring.
+ * - Hovered: gently expands to 4px with a crisp contrast outline signaling imminent slide-out.
+ * - Unread: 3.5-4px brand accent highlight with a low-noise soft glow.
+ */
+export function computeCollapsedHandleVisuals(
+  params: CollapsedHandleVisualParams,
+): CollapsedHandleVisuals {
+  const { edge, isLight, hovered, unreadCount, accentColor, motion } = params;
+  const isHorizontal = edge === "top" || edge === "bottom";
+
+  if (unreadCount > 0) {
+    const hoverThickness = isHorizontal
+      ? motion.handleHoverThicknessPx
+      : motion.sideHandleHoverThicknessPx;
+    const thickness = hovered ? Math.min(4, Math.max(3.5, hoverThickness)) : 3.5;
+    const length = isHorizontal
+      ? motion.handleLengthPx + (hovered ? 10 : 6)
+      : motion.sideHandleLengthPx + (hovered ? 14 : 10);
+
+    return {
+      widthPx: isHorizontal ? length : thickness,
+      heightPx: isHorizontal ? thickness : length,
+      opacity: 0.9,
+      backgroundColor: accentColor,
+      boxShadow: `0 0 8px 1px ${accentColor}55`,
+    };
+  }
+
+  if (hovered) {
+    const thickness = isHorizontal
+      ? motion.handleHoverThicknessPx
+      : motion.sideHandleHoverThicknessPx;
+    const length = isHorizontal
+      ? motion.handleLengthPx + 10
+      : motion.sideHandleLengthPx + 14;
+
+    return {
+      widthPx: isHorizontal ? length : thickness,
+      heightPx: isHorizontal ? thickness : length,
+      opacity: 0.86,
+      backgroundColor: isLight
+        ? "rgba(30, 41, 59, 0.72)"
+        : "rgba(241, 245, 249, 0.80)",
+      boxShadow:
+        "0 1px 6px rgba(15, 23, 42, 0.28), 0 0 0 1px rgba(15, 23, 42, 0.22), inset 0 0 0 1px rgba(255, 255, 255, 0.52)",
+    };
+  }
+
+  const thickness = isHorizontal
+    ? motion.handleThicknessPx
+    : motion.sideHandleThicknessPx;
+  const length = isHorizontal
+    ? motion.handleLengthPx
+    : motion.sideHandleLengthPx;
+
+  return {
+    widthPx: isHorizontal ? length : thickness,
+    heightPx: isHorizontal ? thickness : length,
+    opacity: motion.handleIdleOpacity,
+    backgroundColor: isLight
+      ? "rgba(51, 65, 85, 0.44)"
+      : "rgba(226, 232, 240, 0.46)",
+    boxShadow: "0 0 1px rgba(15, 23, 42, 0.16)",
+  };
+}

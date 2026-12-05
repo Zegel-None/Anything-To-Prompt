@@ -13,7 +13,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -43,6 +43,10 @@ enum AgWatchDir {
     CliDir,
 }
 
+const WATCH_BUF_BYTES: usize = 16 * 1024;
+const WATCH_BUF_WORDS: usize = WATCH_BUF_BYTES / std::mem::size_of::<u32>();
+const WATCH_EVENT_QUEUE_CAP: usize = 256;
+
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
 
@@ -63,7 +67,7 @@ pub fn start_antigravity_state_watcher(app: tauri::AppHandle) {
         return;
     };
 
-    let (tx, rx) = channel::<AgChange>();
+    let (tx, rx) = sync_channel::<AgChange>(WATCH_EVENT_QUEUE_CAP);
     let targets = [
         (gemini_dir.join("antigravity"), AgWatchDir::AntigravityRoot),
         (
@@ -162,9 +166,10 @@ fn emit_change(change: AgChange) {
     }
 }
 
-fn spawn_dir_watcher(dir: PathBuf, tx: Sender<AgChange>, kind: AgWatchDir) {
+fn spawn_dir_watcher(dir: PathBuf, tx: SyncSender<AgChange>, kind: AgWatchDir) {
     std::thread::spawn(move || {
-        let mut buf = vec![0u8; 16 * 1024];
+        // DWORD-aligned buffer as required by Win32 ReadDirectoryChangesW.
+        let mut buf = vec![0u32; WATCH_BUF_WORDS];
         loop {
             let Some(handle) = open_dir_handle(&dir) else {
                 std::thread::sleep(Duration::from_secs(20));
@@ -176,7 +181,7 @@ fn spawn_dir_watcher(dir: PathBuf, tx: Sender<AgChange>, kind: AgWatchDir) {
                     ReadDirectoryChangesW(
                         handle,
                         buf.as_mut_ptr() as *mut _,
-                        buf.len() as u32,
+                        WATCH_BUF_BYTES as u32,
                         false,
                         FILE_NOTIFY_CHANGE_FILE_NAME
                             | FILE_NOTIFY_CHANGE_LAST_WRITE
@@ -189,10 +194,14 @@ fn spawn_dir_watcher(dir: PathBuf, tx: Sender<AgChange>, kind: AgWatchDir) {
                 if ok.is_err() || returned == 0 {
                     break;
                 }
+                let valid_bytes = (returned as usize).min(WATCH_BUF_BYTES);
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(buf.as_ptr() as *const u8, valid_bytes)
+                };
                 let recent_writeback =
                     now_ms().saturating_sub(crate::harness::last_antigravity_writeback_ms()) < 900;
-                for change in classify_notifications(&buf[..returned as usize], kind, recent_writeback) {
-                    let _ = tx.send(change);
+                for change in classify_notifications(bytes, kind, recent_writeback) {
+                    let _ = tx.try_send(change);
                 }
             }
             unsafe {
@@ -296,12 +305,20 @@ fn classify_notifications(
             buf[offset + 11],
         ]) as usize;
         let name_start = offset + 12;
-        let name_end = (name_start + name_len).min(buf.len());
+        let entry_limit = if next >= 12 {
+            offset.saturating_add(next).min(buf.len())
+        } else {
+            buf.len()
+        };
+        let name_end = name_start.saturating_add(name_len).min(entry_limit);
         if name_end > name_start {
-            let units: Vec<u16> = buf[name_start..name_end]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
+            let even_end = name_start + ((name_end - name_start) & !1);
+            let mut units = Vec::with_capacity((even_end - name_start) / 2);
+            let mut i = name_start;
+            while i + 1 < even_end {
+                units.push(u16::from_le_bytes([buf[i], buf[i + 1]]));
+                i += 2;
+            }
             let name = String::from_utf16_lossy(&units);
             if matches!(
                 action,
@@ -318,10 +335,16 @@ fn classify_notifications(
                 }
             }
         }
-        if next == 0 {
+        if next == 0 || next < 12 || !next.is_multiple_of(4) {
             break;
         }
-        offset += next;
+        let Some(next_offset) = offset.checked_add(next) else {
+            break;
+        };
+        if next_offset >= buf.len() {
+            break;
+        }
+        offset = next_offset;
     }
     out
 }
@@ -372,5 +395,31 @@ mod tests {
             classify_notifications(&cli_buf, AgWatchDir::CliDir, true).is_empty(),
             "self-writeback within echo window must be suppressed"
         );
+    }
+
+    #[test]
+    fn rs06_aligned_buffer_and_malformed_notify_bounds_guards() {
+        let aligned = vec![0u32; WATCH_BUF_WORDS];
+        assert_eq!(aligned.len() * std::mem::size_of::<u32>(), WATCH_BUF_BYTES);
+        assert!((aligned.as_ptr() as usize).is_multiple_of(4));
+
+        for (bad_next, bad_name_len, expected) in [
+            (4u32, 32u32, vec![AgChange::Settings]),
+            (14u32, 32u32, Vec::new()),
+            (u32::MAX, u32::MAX, vec![AgChange::Settings]),
+            (0u32, u32::MAX, vec![AgChange::Settings]),
+        ] {
+            let mut malformed = Vec::new();
+            malformed.extend_from_slice(&bad_next.to_le_bytes());
+            malformed.extend_from_slice(&FILE_ACTION_MODIFIED.0.to_le_bytes());
+            malformed.extend_from_slice(&bad_name_len.to_le_bytes());
+            for u in "settings.json".encode_utf16() {
+                malformed.extend_from_slice(&u.to_le_bytes());
+            }
+            assert_eq!(
+                classify_notifications(&malformed, AgWatchDir::CliDir, false),
+                expected
+            );
+        }
     }
 }

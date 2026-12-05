@@ -1,8 +1,9 @@
 use crate::captures::ScreenRect;
 use crate::pick::adapters::{office, solidworks};
 use crate::pick::profile::{
-    enforce_hard_invariants, get_effective_profile, normalize_exe_key, now_unix_secs,
-    AppUiProfile, GroundingLayer, ProfileSource, UiaPolicy, PROFILE_SCHEMA_VERSION,
+    enforce_hard_invariants, get_effective_profile, get_persisted_profile,
+    is_builtin_uia_preferred, normalize_exe_key, now_unix_secs, AppUiProfile, GroundingLayer,
+    ProfileSource, UiaPolicy, DEFAULT_UIA_TIMEOUT_MS, PROFILE_SCHEMA_VERSION,
 };
 use crate::win32_util::window_title_text;
 use serde::{Deserialize, Serialize};
@@ -495,7 +496,7 @@ pub fn probe_uia_with_watchdog(
 }
 
 pub fn synthesize_profile_from_probe(report: &ProbeReport) -> AppUiProfile {
-    let base = get_effective_profile(&report.exe_name);
+    let base = get_persisted_profile(&report.exe_name);
     let mut prof = AppUiProfile {
         schema_version: PROFILE_SCHEMA_VERSION,
         exe_name: normalize_exe_key(&report.exe_name),
@@ -542,33 +543,61 @@ pub fn synthesize_profile_from_probe(report: &ProbeReport) -> AppUiProfile {
         .max()
         .unwrap_or(0);
 
-    // Decide UIA policy & layer order from objective measurements
-    let uia_healthy = report.uia_summary.succeeded
+    // Decide UIA policy & layer order from objective measurements without ever poisoning an app
+    // from a single-point giant box or a single cold-start probe:
+    // - Never write `UiaPolicy::Forbidden` from onboarding (transient stalls are handled in-memory
+    //   by `self_heal::SessionBackoffState`).
+    // - Never demote responsive UIA to `WatchdogOnly` just because one sampled point landed on a
+    //   large document/canvas container.
+    // - Never place `StaticVisualHitMap` ahead of `Uia` for non-Forbidden apps.
+    let uia_budget_ms = prof.uia_timeout_ms.max(DEFAULT_UIA_TIMEOUT_MS);
+    let uia_responsive = report.uia_summary.succeeded
         && !report.uia_summary.timed_out
-        && report.uia_summary.elapsed_ms <= 90
-        && report.uia_summary.sample_rect.map_or(false, |r| {
-            r.w * 10 < report.window_rect.w * 8 || r.h * 10 < report.window_rect.h * 8
-        });
+        && report.uia_summary.elapsed_ms <= uia_budget_ms;
 
-    if prof.uia_policy != UiaPolicy::Forbidden {
-        if report.uia_summary.timed_out || report.uia_summary.elapsed_ms > 200 {
-            prof.uia_policy = UiaPolicy::Forbidden;
-        } else if uia_healthy {
-            prof.uia_policy = UiaPolicy::Preferred;
-            prof.preferred_layers.push(GroundingLayer::Uia);
+    if prof.uia_policy == UiaPolicy::Forbidden {
+        // Respect hard-forbidden zero-UIA profiles (e.g., SolidWorks, Blender, RDP).
+        if base.preferred_layers.first() == Some(&GroundingLayer::StaticVisualHitMap) {
+            prof.preferred_layers.push(GroundingLayer::StaticVisualHitMap);
+            if msaa_total_items > 0 && msaa_max_ms <= 300 {
+                prof.preferred_layers.push(GroundingLayer::MsaaHitMap);
+            }
         } else {
-            prof.uia_policy = UiaPolicy::WatchdogOnly;
+            if msaa_total_items > 0 && msaa_max_ms <= 300 {
+                prof.preferred_layers.push(GroundingLayer::MsaaHitMap);
+            }
+            prof.preferred_layers.push(GroundingLayer::StaticVisualHitMap);
         }
-    }
-
-    if msaa_total_items > 0 && msaa_max_ms <= 300 {
-        prof.preferred_layers.push(GroundingLayer::MsaaHitMap);
-    }
-    prof.preferred_layers.push(GroundingLayer::StaticVisualHitMap);
-    if prof.uia_policy == UiaPolicy::WatchdogOnly
-        && !prof.preferred_layers.contains(&GroundingLayer::Uia)
-    {
+    } else if is_builtin_uia_preferred(&prof.exe_name) {
+        prof.uia_policy = UiaPolicy::Preferred;
         prof.preferred_layers.push(GroundingLayer::Uia);
+        if (msaa_total_items > 0 && msaa_max_ms <= 300)
+            || base.preferred_layers.contains(&GroundingLayer::MsaaHitMap)
+        {
+            prof.preferred_layers.push(GroundingLayer::MsaaHitMap);
+        }
+        prof.preferred_layers.push(GroundingLayer::StaticVisualHitMap);
+    } else if uia_responsive {
+        prof.uia_policy = UiaPolicy::Preferred;
+        prof.preferred_layers.push(GroundingLayer::Uia);
+        if msaa_total_items > 0 && msaa_max_ms <= 300 {
+            prof.preferred_layers.push(GroundingLayer::MsaaHitMap);
+        }
+        prof.preferred_layers.push(GroundingLayer::StaticVisualHitMap);
+    } else {
+        // Keep `WatchdogOnly` (never `Forbidden`) and always keep `Uia` ahead of `StaticVisualHitMap`.
+        prof.uia_policy = UiaPolicy::WatchdogOnly;
+        if msaa_total_items >= 4 && msaa_max_ms <= 300 && !report.uia_summary.succeeded {
+            prof.preferred_layers.push(GroundingLayer::MsaaHitMap);
+            prof.preferred_layers.push(GroundingLayer::Uia);
+            prof.preferred_layers.push(GroundingLayer::StaticVisualHitMap);
+        } else {
+            prof.preferred_layers.push(GroundingLayer::Uia);
+            if msaa_total_items > 0 && msaa_max_ms <= 300 {
+                prof.preferred_layers.push(GroundingLayer::MsaaHitMap);
+            }
+            prof.preferred_layers.push(GroundingLayer::StaticVisualHitMap);
+        }
     }
 
     prof.notes = format!(
@@ -648,7 +677,7 @@ pub fn probe_window(
         root_hwnd,
         uia_pt,
         effective.uia_policy,
-        effective.uia_timeout_ms.max(180),
+        effective.uia_timeout_ms.max(DEFAULT_UIA_TIMEOUT_MS),
     );
 
     let mut report = ProbeReport {
@@ -710,7 +739,7 @@ fn find_top_window_for_target(target: &str) -> Option<(HWND, String)> {
             let mut rc = RECT::default();
             if GetWindowRect(hwnd, &mut rc).is_ok() {
                 let area = ((rc.right - rc.left).max(0) as i64) * ((rc.bottom - rc.top).max(0) as i64);
-                if area > 10_000 && ctx.best.as_ref().map_or(true, |b| area > b.2) {
+                if area > 10_000 && ctx.best.as_ref().is_none_or(|b| area > b.2) {
                     ctx.best = Some((hwnd, exe, area));
                 }
             }
@@ -788,5 +817,117 @@ mod tests {
         assert_eq!(role_id_to_name(0x3C), "Grip");
         assert_eq!(role_id_to_name(0x2B), "PushButton");
         assert_eq!(role_id_to_name(0x9999), "Control");
+    }
+
+    fn make_probe_report(
+        exe_name: &str,
+        win_rect: ScreenRect,
+        uia_summary: ProbeUiaSummary,
+    ) -> ProbeReport {
+        ProbeReport {
+            exe_name: exe_name.to_string(),
+            root_hwnd: 0,
+            window_title: String::new(),
+            window_class: String::new(),
+            window_rect: win_rect,
+            total_elapsed_ms: uia_summary.elapsed_ms,
+            win32_child_count: 5,
+            status_bars: vec![],
+            toolbar_candidates: vec![],
+            msaa_containers: vec![],
+            uia_summary,
+            synthesized_profile: get_persisted_profile(exe_name),
+        }
+    }
+
+    #[test]
+    fn onboarding_single_point_giant_box_does_not_demote_uia_or_promote_static_visual() {
+        let win = ScreenRect { x: 0, y: 0, w: 1920, h: 1080 };
+        let report = make_probe_report(
+            "unit_test_canvas_like_app.exe",
+            win,
+            ProbeUiaSummary {
+                attempted: true,
+                skipped_reason: None,
+                elapsed_ms: 5,
+                timed_out: false,
+                succeeded: true,
+                sample_control_type: "Pane".to_string(),
+                sample_name: "Main Canvas".to_string(),
+                // Full-window giant box from a single sample point must NOT poison the profile!
+                sample_rect: Some(win),
+            },
+        );
+        let prof = synthesize_profile_from_probe(&report);
+        assert_eq!(prof.uia_policy, UiaPolicy::Preferred);
+        assert_eq!(prof.preferred_layers.first(), Some(&GroundingLayer::Uia));
+        let uia_idx = prof
+            .preferred_layers
+            .iter()
+            .position(|l| *l == GroundingLayer::Uia)
+            .expect("uia layer present");
+        let sv_idx = prof
+            .preferred_layers
+            .iter()
+            .position(|l| *l == GroundingLayer::StaticVisualHitMap)
+            .expect("static visual layer present");
+        assert!(uia_idx < sv_idx);
+    }
+
+    #[test]
+    fn onboarding_single_probe_timeout_never_hardcodes_forbidden_or_puts_static_before_uia() {
+        let win = ScreenRect { x: 0, y: 0, w: 1600, h: 900 };
+        let report = make_probe_report(
+            "unit_test_cold_start_app.exe",
+            win,
+            ProbeUiaSummary {
+                attempted: true,
+                skipped_reason: None,
+                elapsed_ms: 350,
+                timed_out: true,
+                succeeded: false,
+                sample_control_type: String::new(),
+                sample_name: String::new(),
+                sample_rect: None,
+            },
+        );
+        let prof = synthesize_profile_from_probe(&report);
+        assert_ne!(prof.uia_policy, UiaPolicy::Forbidden);
+        assert_eq!(prof.uia_policy, UiaPolicy::WatchdogOnly);
+        let uia_idx = prof
+            .preferred_layers
+            .iter()
+            .position(|l| *l == GroundingLayer::Uia)
+            .expect("uia layer present");
+        let sv_idx = prof
+            .preferred_layers
+            .iter()
+            .position(|l| *l == GroundingLayer::StaticVisualHitMap)
+            .expect("static visual layer present");
+        assert!(uia_idx < sv_idx);
+    }
+
+    #[test]
+    fn onboarding_preserves_zero_uia_invariants_for_solidworks_and_blender() {
+        let win = ScreenRect { x: 0, y: 0, w: 1920, h: 1080 };
+        for exe in ["sldworks.exe", "blender.exe"] {
+            let report = make_probe_report(
+                exe,
+                win,
+                ProbeUiaSummary {
+                    attempted: false,
+                    skipped_reason: Some("uia_policy=forbidden".to_string()),
+                    elapsed_ms: 0,
+                    timed_out: false,
+                    succeeded: false,
+                    sample_control_type: String::new(),
+                    sample_name: String::new(),
+                    sample_rect: None,
+                },
+            );
+            let prof = synthesize_profile_from_probe(&report);
+            assert_eq!(prof.uia_policy, UiaPolicy::Forbidden);
+            assert!(!prof.preferred_layers.contains(&GroundingLayer::Uia));
+        }
     }
 }

@@ -12,7 +12,7 @@ use crate::harness_sync::{
     apply_external_sync_plugins, query_external_sync_status, send_control_to_pipe,
 };
 use serde_json::{json, Value};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{
@@ -125,7 +125,10 @@ pub(crate) fn spawn_bar_companion_if_needed(harness: Option<&str>) {
     }
 }
 
-fn read_mcp_message(reader: &mut BufReader<io::StdinLock<'_>>) -> Option<(Value, FramingMode)> {
+const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MCP_HEADER_LINES: usize = 32;
+
+fn read_mcp_message_from<R: BufRead>(reader: &mut R) -> Option<(Value, FramingMode)> {
     let mut line = String::new();
     loop {
         line.clear();
@@ -138,30 +141,43 @@ fn read_mcp_message(reader: &mut BufReader<io::StdinLock<'_>>) -> Option<(Value,
             continue;
         }
         // Check for LSP-style `Content-Length: N` header
-        if let Some(rest) = trimmed
-            .strip_prefix("Content-Length:")
-            .or_else(|| trimmed.strip_prefix("content-length:"))
-        {
-            let content_len: usize = rest.trim().parse().ok()?;
-            // Consume remaining header lines until empty line
-            loop {
-                line.clear();
-                let hn = reader.read_line(&mut line).ok()?;
-                if hn == 0 || line.trim().is_empty() {
-                    break;
+        if let Some((name, rest)) = trimmed.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                let content_len: usize = rest.trim().parse().ok()?;
+                if content_len == 0 || content_len > MAX_MCP_MESSAGE_BYTES {
+                    return None;
                 }
+                // Consume remaining header lines until empty line
+                let mut header_count = 0usize;
+                loop {
+                    line.clear();
+                    let hn = reader.read_line(&mut line).ok()?;
+                    if hn == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    header_count += 1;
+                    if header_count > MAX_MCP_HEADER_LINES {
+                        return None;
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                reader.read_exact(&mut body).ok()?;
+                let val = serde_json::from_slice::<Value>(&body).ok()?;
+                return Some((val, FramingMode::ContentLength));
             }
-            let mut body = vec![0u8; content_len];
-            reader.read_exact(&mut body).ok()?;
-            let val = serde_json::from_slice::<Value>(&body).ok()?;
-            return Some((val, FramingMode::ContentLength));
         }
 
         // Standard NDJSON line (used by modern MCP stdio clients)
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            return Some((val, FramingMode::LineJson));
+        if trimmed.len() <= MAX_MCP_MESSAGE_BYTES {
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                return Some((val, FramingMode::LineJson));
+            }
         }
     }
+}
+
+fn read_mcp_message(reader: &mut BufReader<io::StdinLock<'_>>) -> Option<(Value, FramingMode)> {
+    read_mcp_message_from(reader)
 }
 
 fn write_mcp_message(
@@ -402,5 +418,46 @@ mod tests {
         // Notifications without id must not produce responses
         let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
         assert!(handle_mcp_request(&notif).is_none());
+    }
+
+    #[test]
+    fn write_mcp_message_formats_content_length_and_line_json_modes() {
+        let msg = json!({ "jsonrpc": "2.0", "id": 7, "result": { "ok": true } });
+
+        let mut cl_buf = Vec::new();
+        write_mcp_message(&mut cl_buf, &msg, FramingMode::ContentLength).expect("write CL");
+        let cl_text = String::from_utf8(cl_buf).expect("utf8");
+        let body = serde_json::to_string(&msg).unwrap();
+        assert_eq!(cl_text, format!("Content-Length: {}\r\n\r\n{}", body.len(), body));
+
+        let mut line_buf = Vec::new();
+        write_mcp_message(&mut line_buf, &msg, FramingMode::LineJson).expect("write line");
+        let line_text = String::from_utf8(line_buf).expect("utf8");
+        assert_eq!(line_text, format!("{body}\n"));
+    }
+
+    #[test]
+    fn read_mcp_message_from_parses_valid_frames_and_rejects_oversized_or_invalid_content_length() {
+        let valid_cl = b"Content-Length: 24\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":1}";
+        let mut r = std::io::Cursor::new(&valid_cl[..]);
+        let (val, mode) = read_mcp_message_from(&mut r).expect("valid CL");
+        assert_eq!(val["id"], 1);
+        assert_eq!(mode, FramingMode::ContentLength);
+
+        let valid_ndjson = b"{\"jsonrpc\":\"2.0\",\"id\":2}\n";
+        let mut r2 = std::io::Cursor::new(&valid_ndjson[..]);
+        let (val2, mode2) = read_mcp_message_from(&mut r2).expect("valid NDJSON");
+        assert_eq!(val2["id"], 2);
+        assert_eq!(mode2, FramingMode::LineJson);
+
+        for bad in [
+            format!("Content-Length: {}\r\n\r\n{{}}", MAX_MCP_MESSAGE_BYTES + 1),
+            "Content-Length: 999999999999\r\n\r\n{}".to_string(),
+            "Content-Length: -1\r\n\r\n{}".to_string(),
+            "Content-Length: 0\r\n\r\n".to_string(),
+        ] {
+            let mut cur = std::io::Cursor::new(bad.as_bytes());
+            assert!(read_mcp_message_from(&mut cur).is_none(), "must reject {bad:?}");
+        }
     }
 }

@@ -23,6 +23,7 @@ import {
   MessageSquareText,
   Pin,
   RotateCcw,
+  Search,
   Square,
   X,
 } from "lucide-react";
@@ -38,10 +39,11 @@ import {
 } from "../commandMatrix";
 import type { DockEdge } from "../motionConfig";
 import type { PickAttachment } from "../harnesses";
-import type { HarnessAvailabilityDto } from "../tauriBridge";
+import type { HarnessAvailabilityDto, SearchHitDto } from "../tauriBridge";
 import { getBrandTokens } from "../brandThemes";
 import { CompanyLogo } from "./CompanyLogos";
 import { PickPillStrip } from "./PickPillStrip";
+import { QuickSearchPanel } from "./QuickSearchPanel";
 import { SixColumnPanel } from "./SixColumnPanel";
 
 export interface SchemeComponentProps {
@@ -68,6 +70,16 @@ export interface SchemeComponentProps {
   /** Optional controlled menu panel state (#12) */
   panelOpen?: boolean;
   onPanelOpenChange?: (open: boolean) => void;
+  /** Optional controlled Listary quick-search panel state */
+  searchOpen?: boolean;
+  onSearchOpenChange?: (open: boolean) => void;
+  /** Called when user cites a quick-search result into composer picks */
+  onQuickSearchCite?: (
+    hit: SearchHitDto,
+    opts: { keepOpen: boolean },
+  ) => void | Promise<void>;
+  /** Optional quick-search notification feedback */
+  onQuickSearchNotify?: (message: string) => void;
   /** Persistent "Hide bar during pick" mode toggle (#5, #13b) */
   hideBarDuringPick?: boolean;
   onToggleHideBarDuringPick?: () => void;
@@ -146,6 +158,10 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
   defaultPanelOpen = false,
   panelOpen: controlledPanelOpen,
   onPanelOpenChange,
+  searchOpen: controlledSearchOpen,
+  onSearchOpenChange,
+  onQuickSearchCite,
+  onQuickSearchNotify,
   hideBarDuringPick = false,
   onToggleHideBarDuringPick,
   allowSelfPick = false,
@@ -190,6 +206,26 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
     [isControlledPanel, onPanelOpenChange],
   );
 
+  const [internalSearchOpen, setInternalSearchOpen] = useState(false);
+  const isControlledSearch = controlledSearchOpen !== undefined;
+  const searchOpen = isControlledSearch
+    ? controlledSearchOpen
+    : internalSearchOpen;
+  const searchOpenRef = useRef(searchOpen);
+  searchOpenRef.current = searchOpen;
+
+  const setSearchOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved =
+        typeof next === "function" ? next(searchOpenRef.current) : next;
+      if (!isControlledSearch) {
+        setInternalSearchOpen(resolved);
+      }
+      onSearchOpenChange?.(resolved);
+    },
+    [isControlledSearch, onSearchOpenChange],
+  );
+
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [peekDismissed, setPeekDismissed] = useState(false);
   const [focused, setFocused] = useState(false);
@@ -200,8 +236,17 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
     if (!isControlledPanel) {
       setInternalPanelOpen(defaultPanelOpen);
     }
-    if (defaultPanelOpen) setDrawerOpen(false);
-  }, [defaultPanelOpen, isControlledPanel]);
+    if (defaultPanelOpen) {
+      setDrawerOpen(false);
+      setSearchOpen(false);
+    }
+  }, [defaultPanelOpen, isControlledPanel, setSearchOpen]);
+
+  useEffect(() => {
+    if (searchOpen) {
+      setDrawerOpen(false);
+    }
+  }, [searchOpen]);
 
   useEffect(() => {
     if (unreadCount > prevUnreadRef.current) {
@@ -211,21 +256,23 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
   }, [unreadCount]);
 
   useEffect(() => {
-    onInteractChange?.(panelOpen || drawerOpen || focused);
-  }, [panelOpen, drawerOpen, focused, onInteractChange]);
+    onInteractChange?.(panelOpen || drawerOpen || searchOpen || focused);
+  }, [panelOpen, drawerOpen, searchOpen, focused, onInteractChange]);
 
   useEffect(() => {
-    if (!panelOpen && !drawerOpen) return;
+    if (!panelOpen && !drawerOpen && !searchOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setPanelOpen(false);
         setDrawerOpen(false);
+        setSearchOpen(false);
       }
     };
     const onDown = (e: MouseEvent) => {
       if (nativePickerOpen) return;
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setPanelOpen(false);
+        setSearchOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -234,12 +281,26 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("mousedown", onDown);
     };
-  }, [panelOpen, drawerOpen, nativePickerOpen, setPanelOpen]);
+  }, [panelOpen, drawerOpen, searchOpen, nativePickerOpen, setPanelOpen, setSearchOpen]);
 
   const toggleMenuPanel = () => {
     setPanelOpen((prev) => {
       const next = !prev;
-      if (next) setDrawerOpen(false);
+      if (next) {
+        setDrawerOpen(false);
+        setSearchOpen(false);
+      }
+      return next;
+    });
+  };
+
+  const toggleSearchPanel = () => {
+    setSearchOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setPanelOpen(false);
+        setDrawerOpen(false);
+      }
       return next;
     });
   };
@@ -249,6 +310,7 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
       const next = !prev;
       if (next) {
         setPanelOpen(false);
+        setSearchOpen(false);
         onMarkRead?.();
       }
       return next;
@@ -368,7 +430,7 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
             items={picks}
             scheme={scheme}
             polarity={polarity}
-            maxVisible={5}
+            maxVisible={8}
             onRemove={onRemovePick}
             onClearAll={onClearPicks}
           />
@@ -416,6 +478,7 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
                 }
                 onFocus={() => {
                   if (panelOpenRef.current) setPanelOpen(false);
+                  if (searchOpenRef.current) setSearchOpen(false);
                 }}
                 className={`max-h-24 h-7 min-h-[28px] flex-1 resize-none overflow-x-hidden bg-transparent py-0.5 text-[14px] leading-6 whitespace-nowrap outline-none ${
                   scheme === "liquid"
@@ -438,6 +501,21 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                data-testid="quick-search-toggle"
+                onClick={toggleSearchPanel}
+                style={searchOpen ? tokens.pinnedStyle : undefined}
+                aria-pressed={searchOpen}
+                aria-label={searchOpen ? "关闭全盘秒搜" : "打开全盘秒搜"}
+                title="全盘秒搜 (Listary 模式 · Ctrl+K)"
+                className={`flex size-8 items-center justify-center transition-colors ${iconBtnRadiusCls} ${
+                  searchOpen ? "" : quietIconBtn
+                }`}
+              >
+                <Search className="size-4" />
+              </button>
+
               {onToggleHideBarDuringPick ? (
                 <button
                   type="button"
@@ -565,7 +643,7 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
       </div>
 
       {/* New Message Peek Banner (appears gently when unread reply arrives & drawer is collapsed) */}
-      {unreadCount > 0 && !drawerOpen && !panelOpen && !peekDismissed && (
+      {unreadCount > 0 && !drawerOpen && !panelOpen && !searchOpen && !peekDismissed && (
         <div
           data-atp-hit="popup"
           role="status"
@@ -754,6 +832,35 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
               </AuiIf>
             </ThreadPrimitive.Viewport>
           </ThreadPrimitive.Root>
+        </div>
+      )}
+
+      {/* Listary-style Quick Search Popover */}
+      {searchOpen && (
+        <div
+          className={`absolute z-50 w-[min(680px,96vw)] ${
+            panelDirection === "up" ? "bottom-full mb-2.5" : "top-full mt-2.5"
+          } ${
+            panelAlign === "left"
+              ? "left-0"
+              : panelAlign === "right"
+                ? "right-0"
+                : "left-1/2 -translate-x-1/2"
+          }`}
+        >
+          <QuickSearchPanel
+            harness={selection.harness}
+            scheme={scheme}
+            polarity={polarity}
+            onClose={() => setSearchOpen(false)}
+            onCite={(hit, opts) => {
+              if (onQuickSearchCite) {
+                return onQuickSearchCite(hit, opts);
+              }
+              if (!opts.keepOpen) setSearchOpen(false);
+            }}
+            onNotify={onQuickSearchNotify}
+          />
         </div>
       )}
 
@@ -1003,6 +1110,10 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
   defaultPanelOpen = false,
   panelOpen: controlledPanelOpen,
   onPanelOpenChange,
+  searchOpen: controlledSearchOpen,
+  onSearchOpenChange,
+  onQuickSearchCite,
+  onQuickSearchNotify,
   hideBarDuringPick = false,
   onToggleHideBarDuringPick,
   allowSelfPick = false,
@@ -1046,6 +1157,42 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
     [isControlledPanel, onPanelOpenChange],
   );
 
+  const [internalSearchOpen, setInternalSearchOpen] = useState(false);
+  const isControlledSearch = controlledSearchOpen !== undefined;
+  const searchOpen = isControlledSearch
+    ? controlledSearchOpen
+    : internalSearchOpen;
+  const searchOpenRef = useRef(searchOpen);
+  searchOpenRef.current = searchOpen;
+
+  const setSearchOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved =
+        typeof next === "function" ? next(searchOpenRef.current) : next;
+      if (!isControlledSearch) {
+        setInternalSearchOpen(resolved);
+      }
+      onSearchOpenChange?.(resolved);
+    },
+    [isControlledSearch, onSearchOpenChange],
+  );
+
+  const toggleVerticalPanel = () => {
+    setPanelOpen((prev) => {
+      const next = !prev;
+      if (next) setSearchOpen(false);
+      return next;
+    });
+  };
+
+  const toggleVerticalSearch = () => {
+    setSearchOpen((prev) => {
+      const next = !prev;
+      if (next) setPanelOpen(false);
+      return next;
+    });
+  };
+
   const [focused, setFocused] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
   const isLight = polarity === "light";
@@ -1059,21 +1206,28 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
     if (!isControlledPanel) {
       setInternalPanelOpen(defaultPanelOpen);
     }
-  }, [defaultPanelOpen, isControlledPanel]);
+    if (defaultPanelOpen) {
+      setSearchOpen(false);
+    }
+  }, [defaultPanelOpen, isControlledPanel, setSearchOpen]);
 
   useEffect(() => {
-    onInteractChange?.(panelOpen || focused);
-  }, [panelOpen, focused, onInteractChange]);
+    onInteractChange?.(panelOpen || searchOpen || focused);
+  }, [panelOpen, searchOpen, focused, onInteractChange]);
 
   useEffect(() => {
-    if (!panelOpen) return;
+    if (!panelOpen && !searchOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPanelOpen(false);
+      if (e.key === "Escape") {
+        setPanelOpen(false);
+        setSearchOpen(false);
+      }
     };
     const onDown = (e: MouseEvent) => {
       if (nativePickerOpen) return;
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
         setPanelOpen(false);
+        setSearchOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -1082,7 +1236,7 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("mousedown", onDown);
     };
-  }, [panelOpen, nativePickerOpen, setPanelOpen]);
+  }, [panelOpen, searchOpen, nativePickerOpen, setPanelOpen, setSearchOpen]);
 
   const shellCls =
     scheme === "liquid"
@@ -1194,6 +1348,29 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
     </div>
   ) : null;
 
+  const searchSidePopout = searchOpen ? (
+    <div
+      className={`absolute bottom-0 z-50 w-[min(480px,calc(100vw-396px))] min-w-[280px] max-w-[calc(100vw-24px)] ${
+        dockSide === "right" ? "right-full mr-2.5" : "left-full ml-2.5"
+      }`}
+    >
+      <QuickSearchPanel
+        harness={selection.harness}
+        scheme={scheme}
+        polarity={polarity}
+        compact
+        onClose={() => setSearchOpen(false)}
+        onCite={(hit, opts) => {
+          if (onQuickSearchCite) {
+            return onQuickSearchCite(hit, opts);
+          }
+          if (!opts.keepOpen) setSearchOpen(false);
+        }}
+        onNotify={onQuickSearchNotify}
+      />
+    </div>
+  ) : null;
+
   return (
     <div
       ref={wrapRef}
@@ -1205,8 +1382,9 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
       }
       className={`relative w-full ${verticalHeightPx ? "" : verticalHeightClass}`}
     >
-      {/* Dock-side-aware Vertical 6-Section Popout (LEFT when right-docked, RIGHT when left-docked) */}
+      {/* Dock-side-aware Vertical 6-Section Popout & Listary Quick Search Popout */}
       {sidePopout}
+      {searchSidePopout}
 
       {/* Main Vertical Dock Shell */}
       <div
@@ -1354,7 +1532,7 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setPanelOpen((o) => !o)}
+                  onClick={toggleVerticalPanel}
                   style={panelOpen ? tokens.logoOpenStyle : tokens.logoIdleStyle}
                   title={`${h.name} · ${model.label} · ${effort.label} · ${perm.label}（向${
                     dockSide === "right" ? "左" : "右"
@@ -1393,6 +1571,7 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
                   placeholder="输入指令…"
                   onFocus={() => {
                     if (panelOpenRef.current) setPanelOpen(false);
+                    if (searchOpenRef.current) setSearchOpen(false);
                   }}
                   className={`max-h-24 h-7 min-h-[26px] flex-1 resize-none bg-transparent py-0.5 text-[13.5px] leading-6 outline-none ${
                     isLight
@@ -1402,6 +1581,25 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
                         : "text-[#F3F4F6] placeholder:text-[#94A3B8]"
                   }`}
                 />
+
+                <button
+                  type="button"
+                  data-testid="quick-search-toggle"
+                  onClick={toggleVerticalSearch}
+                  style={searchOpen ? tokens.pinnedStyle : undefined}
+                  aria-pressed={searchOpen}
+                  aria-label={searchOpen ? "关闭全盘秒搜" : "打开全盘秒搜"}
+                  title="全盘秒搜 (Listary 模式 · Ctrl+K)"
+                  className={`flex size-7 shrink-0 items-center justify-center rounded-full transition-colors ${
+                    searchOpen
+                      ? ""
+                      : isLight
+                        ? "text-[#475569] hover:bg-black/[0.06]"
+                        : "text-[#9CA3B2] hover:bg-white/[0.10] hover:text-white"
+                  }`}
+                >
+                  <Search className="size-3.5" />
+                </button>
 
                 {onToggleHideBarDuringPick ? (
                   <button

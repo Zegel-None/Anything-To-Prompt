@@ -310,6 +310,12 @@ pub struct BackdropEnginePolicy {
     pub logged_fallback: bool,
 }
 
+impl Default for BackdropEnginePolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BackdropEnginePolicy {
     pub const MAX_ACCESS_LOST_BEFORE_FALLBACK: u32 = 5;
     pub const GDI_FALLBACK_PROBE_MS: u64 = 120_000;
@@ -431,11 +437,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetWindowRect, IsWindowVisible, SetLayeredWindowAttributes,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, HWND_BOTTOM, LWA_ALPHA, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetWindowRect, IsWindowVisible,
+    PeekMessageW, SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
+    TranslateMessage, HWND_BOTTOM, LWA_ALPHA, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_VISIBLE,
 };
 
 enum DxgiCaptureOutcome {
@@ -794,6 +801,55 @@ type MagSetWindowFilterListFn = unsafe extern "system" fn(hwnd: HWND, dw_filter_
 type MagSetImageScalingCallbackFn = unsafe extern "system" fn(hwnd: HWND, cb: Option<MagImageScalingCallbackFn>) -> BOOL;
 
 const MW_FILTERMODE_EXCLUDE: u32 = 0;
+const WIC_PIXEL_FORMAT_32BPP_BGR: GUID = GUID::from_u128(0x6fddc324_4e03_4bfe_b185_3d77768dc90e);
+const WIC_PIXEL_FORMAT_32BPP_BGRA: GUID = GUID::from_u128(0x6fddc324_4e03_4bfe_b185_3d77768dc90f);
+const WIC_PIXEL_FORMAT_32BPP_PBGRA: GUID = GUID::from_u128(0x6fddc324_4e03_4bfe_b185_3d77768dc910);
+// Windows 10/11 Magnification.dll commonly tags its 32bpp BGRA surface with GUID_WICPixelFormat32bppRGBA.
+const WIC_PIXEL_FORMAT_32BPP_RGBA: GUID = GUID::from_u128(0xf5c7ad2d_6a8d_43dd_a7a8_a29935261ae9);
+
+fn is_supported_mag_32bpp_format(format: GUID) -> bool {
+    format == WIC_PIXEL_FORMAT_32BPP_BGRA
+        || format == WIC_PIXEL_FORMAT_32BPP_PBGRA
+        || format == WIC_PIXEL_FORMAT_32BPP_BGR
+        || format == WIC_PIXEL_FORMAT_32BPP_RGBA
+}
+
+fn validate_mag_src_header(hdr: &MagImageHeader) -> Option<(usize, usize)> {
+    if !is_supported_mag_32bpp_format(hdr.format) || hdr.width == 0 || hdr.height == 0 {
+        return None;
+    }
+    let stride = hdr.stride as usize;
+    let min_row = (hdr.width as usize).checked_mul(4)?;
+    if stride < min_row {
+        return None;
+    }
+    let needed = stride.checked_mul(hdr.height as usize)?;
+    if needed == 0 || needed > isize::MAX as usize {
+        return None;
+    }
+    let offset = hdr.offset as usize;
+    let total = offset.checked_add(needed)?;
+    if total > isize::MAX as usize {
+        return None;
+    }
+    if hdr.cb_size > 0 && hdr.cb_size < total {
+        return None;
+    }
+    Some((offset, needed))
+}
+
+fn pump_thread_messages() {
+    unsafe {
+        let mut msg = MSG::default();
+        for _ in 0..64 {
+            if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                break;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
 
 struct MagCallbackSlot {
     dst_w: u16,
@@ -804,13 +860,15 @@ struct MagCallbackSlot {
 }
 
 thread_local! {
-    static MAG_CB_SLOT: std::cell::RefCell<MagCallbackSlot> = std::cell::RefCell::new(MagCallbackSlot {
-        dst_w: 0,
-        dst_h: 0,
-        rgba_buf: Vec::new(),
-        hash: 0,
-        received: false,
-    });
+    static MAG_CB_SLOT: std::cell::RefCell<MagCallbackSlot> = const {
+        std::cell::RefCell::new(MagCallbackSlot {
+            dst_w: 0,
+            dst_h: 0,
+            rgba_buf: Vec::new(),
+            hash: 0,
+            received: false,
+        })
+    };
 }
 
 unsafe extern "system" fn mag_scaling_trampoline(
@@ -823,18 +881,16 @@ unsafe extern "system" fn mag_scaling_trampoline(
     _clipped: RECT,
     _dirty: *mut std::ffi::c_void,
 ) -> BOOL {
-    if srcdata.is_null() || srcheader.width == 0 || srcheader.height == 0 {
+    if srcdata.is_null() {
         return BOOL(1);
     }
+    let Some((offset, needed)) = validate_mag_src_header(&srcheader) else {
+        return BOOL(1);
+    };
     let stride = srcheader.stride as usize;
     let w = srcheader.width;
     let h = srcheader.height;
-    let min_row = (w as usize).saturating_mul(4);
-    let needed = stride.saturating_mul(h as usize);
-    if stride < min_row || needed == 0 || (srcheader.cb_size > 0 && srcheader.cb_size < needed) {
-        return BOOL(1);
-    }
-    let slice = std::slice::from_raw_parts(srcdata as *const u8, needed);
+    let slice = std::slice::from_raw_parts((srcdata as *const u8).add(offset), needed);
     MAG_CB_SLOT.with(|cell| {
         if let Ok(mut slot) = cell.try_borrow_mut() {
             if slot.dst_w > 0 && slot.dst_h > 0 {
@@ -875,7 +931,7 @@ impl MagnifierRoiEngine {
             macro_rules! load_sym {
                 ($name:literal, $ty:ty) => {{
                     match GetProcAddress(module, windows::core::PCSTR(concat!($name, "\0").as_ptr())) {
-                        Some(f) => std::mem::transmute::<_, $ty>(f),
+                        Some(f) => std::mem::transmute::<unsafe extern "system" fn() -> isize, $ty>(f),
                         None => { let _ = FreeLibrary(module); return Err(format!("Missing symbol {}", $name)); }
                     }
                 }};
@@ -1191,6 +1247,7 @@ pub fn start_realtime_backdrop_stream(app: AppHandle) {
             let mut last_emit_at: Option<std::time::Instant> = None;
 
             loop {
+                pump_thread_messages();
                 let active = window::is_stage_backdrop_active();
                 let Some(bar_win) = app.get_webview_window("bar") else {
                     drop(excl_guard.take());
@@ -1387,7 +1444,9 @@ pub fn start_realtime_backdrop_stream(app: AppHandle) {
                         should_sample_mag = true;
                     }
                     if should_sample_mag && stream_still_allowed(bar_hwnd) {
-                        if let Some((pixel_w, pixel_h)) = mag_eng.capture_roi(bar_hwnd, abs_roi, force_emit) {
+                        let sample = mag_eng.capture_roi(bar_hwnd, abs_roi, force_emit);
+                        pump_thread_messages();
+                        if let Some((pixel_w, pixel_h)) = sample {
                             if !stream_still_allowed(bar_hwnd) {
                                 mag = None;
                                 continue;
@@ -1627,6 +1686,103 @@ mod tests {
         assert!(dxgi_frame_has_valid_desktop_image(false, 12345, 0));
         assert!(dxgi_frame_has_valid_desktop_image(false, 0, 1));
         assert!(dxgi_frame_has_valid_desktop_image(true, 0, 0));
+    }
+
+    #[test]
+    fn mag_src_header_validates_format_offset_and_bounds() {
+        let base_hdr = |format, offset, cb_size| MagImageHeader {
+            width: 2,
+            height: 2,
+            format,
+            stride: 8,
+            offset,
+            cb_size,
+        };
+
+        for fmt in [
+            WIC_PIXEL_FORMAT_32BPP_BGRA,
+            WIC_PIXEL_FORMAT_32BPP_PBGRA,
+            WIC_PIXEL_FORMAT_32BPP_BGR,
+            WIC_PIXEL_FORMAT_32BPP_RGBA,
+        ] {
+            assert_eq!(validate_mag_src_header(&base_hdr(fmt, 0, 16)), Some((0, 16)));
+        }
+
+        // Unsupported / 24bpp / zeroed pixel formats must be rejected
+        assert_eq!(validate_mag_src_header(&base_hdr(GUID::zeroed(), 0, 16)), None);
+        let bgr24 = GUID::from_u128(0x6fddc324_4e03_4bfe_b185_3d77768dc90c);
+        assert_eq!(validate_mag_src_header(&base_hdr(bgr24, 0, 16)), None);
+
+        // Non-zero offset must be checked against cb_size
+        assert_eq!(
+            validate_mag_src_header(&base_hdr(WIC_PIXEL_FORMAT_32BPP_RGBA, 16, 32)),
+            Some((16, 16))
+        );
+        assert_eq!(
+            validate_mag_src_header(&base_hdr(WIC_PIXEL_FORMAT_32BPP_RGBA, 16, 24)),
+            None
+        );
+
+        // Overflow and under-stride rejection
+        let overflow_hdr = MagImageHeader {
+            width: 2,
+            height: u32::MAX,
+            format: WIC_PIXEL_FORMAT_32BPP_BGRA,
+            stride: u32::MAX,
+            offset: 0,
+            cb_size: 0,
+        };
+        assert_eq!(validate_mag_src_header(&overflow_hdr), None);
+
+        // End-to-end trampoline verifies non-zero offset is respected and bad format ignored
+        let mut raw = vec![0u8; 32];
+        // First 16 bytes are sentinel zeros; bytes 16..32 hold 2x2 BGRA=(10, 20, 30, 0)
+        for i in (16..32).step_by(4) {
+            raw[i..i + 4].copy_from_slice(&[10, 20, 30, 0]);
+        }
+        MAG_CB_SLOT.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            slot.dst_w = 2;
+            slot.dst_h = 2;
+            slot.rgba_buf.clear();
+            slot.received = false;
+        });
+        let bad_hdr = base_hdr(GUID::zeroed(), 16, 32);
+        let _ = unsafe {
+            mag_scaling_trampoline(
+                HWND::default(),
+                raw.as_mut_ptr().cast(),
+                bad_hdr,
+                std::ptr::null_mut(),
+                bad_hdr,
+                RECT::default(),
+                RECT::default(),
+                std::ptr::null_mut(),
+            )
+        };
+        MAG_CB_SLOT.with(|cell| assert!(!cell.borrow().received));
+
+        let good_hdr = base_hdr(WIC_PIXEL_FORMAT_32BPP_RGBA, 16, 32);
+        let _ = unsafe {
+            mag_scaling_trampoline(
+                HWND::default(),
+                raw.as_mut_ptr().cast(),
+                good_hdr,
+                std::ptr::null_mut(),
+                good_hdr,
+                RECT::default(),
+                RECT::default(),
+                std::ptr::null_mut(),
+            )
+        };
+        MAG_CB_SLOT.with(|cell| {
+            let slot = cell.borrow();
+            assert!(slot.received);
+            assert_eq!(&slot.rgba_buf[0..4], &[30, 20, 10, 255]);
+        });
+
+        // Non-blocking message pump returns cleanly on an empty thread queue
+        pump_thread_messages();
     }
 }
 

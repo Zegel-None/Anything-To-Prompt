@@ -1,5 +1,20 @@
 use super::*;
 
+pub(super) fn sanitize_safe_session_id(raw: &str) -> Option<&str> {
+    let sid = raw.trim();
+    if sid.is_empty() || sid.len() > 128 {
+        return None;
+    }
+    if sid
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(sid)
+    } else {
+        None
+    }
+}
+
 pub fn load_external_messages(harness: HarnessKind, session_id: &str) -> Vec<ExternalChatMessage> {
     if session_id.trim().is_empty() {
         return Vec::new();
@@ -92,6 +107,9 @@ pub fn parse_antigravity_transcript_lines(raw: &str) -> Vec<ExternalChatMessage>
 }
 
 pub(super) fn load_antigravity_transcript(session_id: &str) -> Vec<ExternalChatMessage> {
+    let Some(sid) = sanitize_safe_session_id(session_id) else {
+        return Vec::new();
+    };
     let Some(gemini_dir) = resolve_antigravity_gemini_dir() else {
         return Vec::new();
     };
@@ -99,14 +117,14 @@ pub(super) fn load_antigravity_transcript(session_id: &str) -> Vec<ExternalChatM
         gemini_dir
             .join("antigravity")
             .join("brain")
-            .join(session_id)
+            .join(sid)
             .join(".system_generated")
             .join("logs")
             .join("transcript.jsonl"),
         gemini_dir
             .join("antigravity-cli")
             .join("brain")
-            .join(session_id)
+            .join(sid)
             .join(".system_generated")
             .join("logs")
             .join("transcript.jsonl"),
@@ -274,11 +292,14 @@ pub fn parse_claude_code_transcript_lines(raw: &str) -> Vec<ExternalChatMessage>
 }
 
 pub(super) fn load_claude_code_transcript(session_id: &str) -> Vec<ExternalChatMessage> {
+    let Some(sid) = sanitize_safe_session_id(session_id) else {
+        return Vec::new();
+    };
     let Some(claude_dir) = resolve_claude_home() else {
         return Vec::new();
     };
     let projects_root = claude_dir.join("projects");
-    let target_name = format!("{}.jsonl", session_id.trim());
+    let target_name = format!("{sid}.jsonl");
     let Ok(proj_dirs) = fs::read_dir(&projects_root) else {
         return Vec::new();
     };
@@ -399,15 +420,17 @@ pub fn load_session_stats(kind: HarnessKind, session_id: &str) -> HarnessSession
     }
     match kind {
         HarnessKind::ClaudeCode => {
-            if let Some(claude_dir) = resolve_claude_home() {
-                let projects_root = claude_dir.join("projects");
-                let target_name = format!("{sid}.jsonl");
-                if let Ok(proj_dirs) = fs::read_dir(&projects_root) {
-                    for proj in proj_dirs.flatten() {
-                        let candidate = proj.path().join(&target_name);
-                        if candidate.is_file() {
-                            if let Ok(raw) = fs::read_to_string(&candidate) {
-                                return parse_claude_session_stats_lines(sid, &raw);
+            if let Some(safe_sid) = sanitize_safe_session_id(sid) {
+                if let Some(claude_dir) = resolve_claude_home() {
+                    let projects_root = claude_dir.join("projects");
+                    let target_name = format!("{safe_sid}.jsonl");
+                    if let Ok(proj_dirs) = fs::read_dir(&projects_root) {
+                        for proj in proj_dirs.flatten() {
+                            let candidate = proj.path().join(&target_name);
+                            if candidate.is_file() {
+                                if let Ok(raw) = fs::read_to_string(&candidate) {
+                                    return parse_claude_session_stats_lines(safe_sid, &raw);
+                                }
                             }
                         }
                     }
@@ -998,9 +1021,9 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
             let Some(claude_dir) = resolve_claude_home() else {
                 return out;
             };
-            if !sid.is_empty() {
+            if let Some(safe_sid) = sanitize_safe_session_id(sid) {
                 let projects_root = claude_dir.join("projects");
-                let target_name = format!("{sid}.jsonl");
+                let target_name = format!("{safe_sid}.jsonl");
                 if let Ok(proj_dirs) = fs::read_dir(&projects_root) {
                     for proj in proj_dirs.flatten() {
                         let candidate = proj.path().join(&target_name);
@@ -1063,12 +1086,12 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
                     out.effort = desk_effort;
                 }
             }
-            if !sid.is_empty() {
+            if let Some(safe_sid) = sanitize_safe_session_id(sid) {
                 if let Some(gemini_dir) = resolve_antigravity_gemini_dir() {
                     let anno_path = gemini_dir
                         .join("antigravity")
                         .join("annotations")
-                        .join(format!("{sid}.pbtxt"));
+                        .join(format!("{safe_sid}.pbtxt"));
                     if let Ok(pbtxt) = fs::read_to_string(&anno_path) {
                         out.mode = parse_antigravity_permission_preset(&pbtxt);
                         out.plan_mode = parse_antigravity_plan_execute(&pbtxt);
@@ -1078,14 +1101,14 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
                             gemini_dir
                                 .join("antigravity")
                                 .join("brain")
-                                .join(sid)
+                                .join(safe_sid)
                                 .join(".system_generated")
                                 .join("logs")
                                 .join("transcript.jsonl"),
                             gemini_dir
                                 .join("antigravity-cli")
                                 .join("brain")
-                                .join(sid)
+                                .join(safe_sid)
                                 .join(".system_generated")
                                 .join("logs")
                                 .join("transcript.jsonl"),
@@ -1178,6 +1201,79 @@ pub(crate) fn build_prompt_with_file_attachments(
         lines.join("\n")
     } else {
         format!("{}\n\n{}", lines.join("\n"), prompt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_claude_transcript_stats_and_state_contracts() {
+        let claude_raw = concat!(
+            "{\"type\":\"user\",\"permissionMode\":\"acceptEdits\",\"message\":{\"content\":\"hello\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"world\"}],\"usage\":{\"input_tokens\":100,\"output_tokens\":25,\"cache_read_input_tokens\":10,\"cache_creation_input_tokens\":5}}}\n"
+        );
+        let msgs = parse_claude_code_transcript_lines(claude_raw);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].text, "hello");
+        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[1].text, "world");
+
+        let stats = parse_claude_session_stats_lines("sess-valid-1", claude_raw);
+        assert_eq!(stats.session_id, "sess-valid-1");
+        assert_eq!(stats.turns, 1);
+        assert_eq!(stats.input_tokens, 100);
+        assert_eq!(stats.output_tokens, 25);
+        assert_eq!(stats.total_tokens, 140);
+
+        let (model, mode) = parse_claude_session_state_from_jsonl(claude_raw);
+        assert_eq!(model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(mode.as_deref(), Some("acceptEdits"));
+    }
+
+    #[test]
+    fn read_file_tail_utf8_and_load_session_stats_baseline_contracts() {
+        let tmp = std::env::temp_dir().join(format!("atp-transcript-tail-{}.txt", std::process::id()));
+        fs::write(&tmp, "line1\nline2\n中文结尾").expect("write temp file");
+        let tail = read_file_tail_utf8(&tmp, 128).expect("read tail");
+        assert!(tail.contains("中文结尾"));
+        let _ = fs::remove_file(&tmp);
+
+        let empty = load_session_stats(HarnessKind::ClaudeCode, "   ");
+        assert_eq!(empty.turns, 0);
+        assert_eq!(empty.session_id, "");
+
+        let dsh = load_session_stats(HarnessKind::Dsh, "dsh-123");
+        assert_eq!(dsh.harness, "dsh");
+        assert_eq!(dsh.turns, 0);
+    }
+
+    #[test]
+    fn sanitize_safe_session_id_blocks_path_traversal_and_special_chars() {
+        assert_eq!(
+            sanitize_safe_session_id("  e24053d6-71df-41af-99e1-98c7ff7f6a10  "),
+            Some("e24053d6-71df-41af-99e1-98c7ff7f6a10")
+        );
+        assert_eq!(sanitize_safe_session_id("sess_01"), Some("sess_01"));
+        for bad in [
+            "",
+            "   ",
+            "..",
+            "../secret",
+            "..\\secret",
+            "a/b",
+            "a\\b",
+            "C:evil",
+            "id\0null",
+            "a.b",
+            &"x".repeat(129),
+        ] {
+            assert_eq!(sanitize_safe_session_id(bad), None, "must reject {bad:?}");
+        }
+        assert!(load_antigravity_transcript("../outside").is_empty());
+        assert!(load_claude_code_transcript("..\\outside").is_empty());
     }
 }
 
