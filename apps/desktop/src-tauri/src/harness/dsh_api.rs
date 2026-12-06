@@ -662,6 +662,190 @@ pub(crate) fn is_dsh_item_archived_or_deleted(item: &serde_json::Value) -> bool 
     false
 }
 
+/// Authoritative workspace entry read from `<dsh_home>/storages/workspace.json`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DshWorkspaceEntry {
+    #[allow(dead_code)]
+    pub workspace_id: String,
+    pub path: String,
+    pub title: String,
+    pub session_ids: Vec<String>,
+}
+
+/// Authoritative DSH workspace order, membership, archive set, and pin set.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DshWorkspaceRegistry {
+    pub workspaces: Vec<DshWorkspaceEntry>,
+    pub archived_session_ids: HashSet<String>,
+    pub pinned_session_ids: Vec<String>,
+}
+
+fn read_string_array(val: Option<&serde_json::Value>) -> Vec<String> {
+    val.and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn parse_dsh_workspace_registry_json(
+    val: &serde_json::Value,
+) -> Option<DshWorkspaceRegistry> {
+    let tables_ws = val.pointer("/tables/workspaces")?.as_object()?;
+    let archived_session_ids: HashSet<String> =
+        read_string_array(val.pointer("/global/archivedSessionIds"))
+            .into_iter()
+            .collect();
+    let pinned_session_ids = read_string_array(val.pointer("/global/pinnedSessionIds"));
+
+    let ordered_ids: Vec<String> = match val.pointer("/global/workspaceIds").and_then(|v| v.as_array()) {
+        Some(_) => read_string_array(val.pointer("/global/workspaceIds")),
+        None => tables_ws.keys().cloned().collect(),
+    };
+
+    let mut workspaces = Vec::new();
+    for wid in ordered_ids {
+        let Some(ws_obj) = tables_ws.get(&wid) else {
+            continue;
+        };
+        let raw_path = ws_obj
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if raw_path.is_empty() {
+            continue;
+        }
+        let cleaned = clean_windows_path(raw_path);
+        let title = ws_obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| basename_of_path(&cleaned));
+        let session_ids = read_string_array(ws_obj.get("sessionIds"));
+        workspaces.push(DshWorkspaceEntry {
+            workspace_id: wid,
+            path: cleaned,
+            title,
+            session_ids,
+        });
+    }
+
+    Some(DshWorkspaceRegistry {
+        workspaces,
+        archived_session_ids,
+        pinned_session_ids,
+    })
+}
+
+fn load_dsh_workspace_registry_from_disk(
+    dsh_home: &std::path::Path,
+) -> Option<DshWorkspaceRegistry> {
+    let path = dsh_home.join("storages").join("workspace.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    parse_dsh_workspace_registry_json(&val)
+}
+
+fn is_dsh_session_subagent_or_side(item: &serde_json::Value) -> bool {
+    if item
+        .get("parentSessionId")
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(origin) = item.get("origin") {
+        let kind = origin
+            .as_str()
+            .or_else(|| origin.get("kind").and_then(|v| v.as_str()))
+            .or_else(|| origin.get("type").and_then(|v| v.as_str()))
+            .map(str::trim)
+            .unwrap_or("");
+        if kind.eq_ignore_ascii_case("subagent") || kind.eq_ignore_ascii_case("side") {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_dsh_session_blank(item: &serde_json::Value) -> bool {
+    item.get("blank").and_then(|v| v.as_bool()) == Some(true)
+        || item
+            .pointer("/projections/sessionListMetadata/values/blank")
+            .and_then(|v| v.as_bool())
+            .or_else(|| {
+                item.pointer("/projections/values/sessionListMetadata/blank")
+                    .and_then(|v| v.as_bool())
+            })
+            == Some(true)
+}
+
+fn build_dsh_conversation(
+    item: &serde_json::Value,
+    sid: &str,
+    fallback_cwd: &str,
+) -> ExternalConversation {
+    let proj = item.get("projections").unwrap_or(&serde_json::Value::Null);
+    let raw_cwd = read_projection_value(proj, "workingDirectory")
+        .and_then(|v| v.as_str())
+        .or_else(|| item.get("cwd").and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .trim();
+    let cwd = if raw_cwd.is_empty() {
+        fallback_cwd.to_string()
+    } else {
+        clean_windows_path(raw_cwd)
+    };
+    let raw_title = read_projection_value(proj, "title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| sanitize_title(s, "新对话"))
+        .unwrap_or_else(|| {
+            if is_dsh_session_blank(item) {
+                "新对话".to_string()
+            } else {
+                format!("会话 {}", &sid[..sid.len().min(8)])
+            }
+        });
+    let updated_at = item.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0);
+    let blank = is_dsh_session_blank(item);
+    ExternalConversation {
+        id: sid.to_string(),
+        title: raw_title,
+        updated_at,
+        source: "dsh".to_string(),
+        cwd,
+        rollout_path: None,
+        empty: blank,
+    }
+}
+
+fn sort_dsh_convs(convs: &mut [ExternalConversation], pin_rank: &HashMap<&str, usize>) {
+    convs.sort_by(|a, b| {
+        let ap = pin_rank.get(a.id.as_str()).copied();
+        let bp = pin_rank.get(b.id.as_str()).copied();
+        match (ap, bp) {
+            (Some(ai), Some(bi)) => ai.cmp(&bi),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => b
+                .updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.cmp(&b.id)),
+        }
+    });
+}
+
 /// Parses active (non-archived, non-deleted) workspace paths returned by DSH `workspace/list`.
 pub(crate) fn parse_dsh_active_workspaces(
     ws_val: &serde_json::Value,
@@ -701,14 +885,24 @@ pub(crate) fn parse_dsh_active_workspaces(
     Some(active)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_dsh_catalog_from_session_list(
     list_val: &serde_json::Value,
 ) -> Vec<ExternalWorkspaceGroup> {
-    parse_dsh_catalog_from_session_list_with_workspaces(list_val, None)
+    parse_dsh_catalog_from_session_list_with_registry(list_val, None, None)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_dsh_catalog_from_session_list_with_workspaces(
     list_val: &serde_json::Value,
+    active_workspaces: Option<&[(String, String)]>,
+) -> Vec<ExternalWorkspaceGroup> {
+    parse_dsh_catalog_from_session_list_with_registry(list_val, None, active_workspaces)
+}
+
+pub(crate) fn parse_dsh_catalog_from_session_list_with_registry(
+    list_val: &serde_json::Value,
+    registry: Option<&DshWorkspaceRegistry>,
     active_workspaces: Option<&[(String, String)]>,
 ) -> Vec<ExternalWorkspaceGroup> {
     let items = list_val
@@ -717,7 +911,137 @@ pub(crate) fn parse_dsh_catalog_from_session_list_with_workspaces(
         .cloned()
         .unwrap_or_default();
 
-    let active_ws_keys: Option<std::collections::HashSet<String>> = active_workspaces.map(|list| {
+    for (idx, item) in items.iter().take(2).enumerate() {
+        let top_keys: Vec<&str> = item
+            .as_object()
+            .map(|m| m.keys().map(|k| k.as_str()).collect())
+            .unwrap_or_default();
+        let proj_keys: Vec<&str> = item
+            .get("projections")
+            .and_then(|p| p.get("values").or(Some(p)))
+            .and_then(|v| v.as_object())
+            .map(|m| m.keys().map(|k| k.as_str()).collect())
+            .unwrap_or_default();
+        log::info!(
+            "[DSH-CATALOG-DIAG] sample[{idx}] keys={top_keys:?} proj_keys={proj_keys:?} archived={:?} deleted={:?} status={:?}",
+            item.get("archived"),
+            item.get("deleted"),
+            item.get("status")
+        );
+    }
+
+    // IMPORTANT: Do NOT drop `agentAvailable == false` sessions!
+    // In DSH (`@deepseek-ai/dsh-api-session-controller`), `agentAvailable` only tracks whether a
+    // session currently has an attached in-memory Agent instance; persisted historical sessions stay
+    // `agentAvailable: false` until lazily resumed when opened/prompted.
+
+    if let Some(reg) = registry {
+        let mut items_by_id: HashMap<&str, &serde_json::Value> = HashMap::new();
+        for item in &items {
+            if let Some(sid) = item
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                items_by_id.insert(sid, item);
+            }
+        }
+
+        let pin_rank: HashMap<&str, usize> = reg
+            .pinned_session_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i))
+            .collect();
+        let mut accounted: HashSet<&str> = HashSet::new();
+        let mut groups: Vec<ExternalWorkspaceGroup> = Vec::with_capacity(reg.workspaces.len() + 1);
+        let mut skipped_subagent = 0usize;
+        let mut skipped_blank = 0usize;
+        let mut skipped_archived = 0usize;
+
+        for ws in &reg.workspaces {
+            let mut convs = Vec::new();
+            for sid in &ws.session_ids {
+                let Some(item) = items_by_id.get(sid.as_str()) else {
+                    continue;
+                };
+                // Claim workspace membership before visibility checks so archived or blank
+                // workspace sessions never leak into `未分组`.
+                accounted.insert(sid.as_str());
+                if is_dsh_session_subagent_or_side(item) {
+                    skipped_subagent += 1;
+                    continue;
+                }
+                if is_dsh_session_blank(item) {
+                    skipped_blank += 1;
+                    continue;
+                }
+                if reg.archived_session_ids.contains(sid) || is_dsh_item_archived_or_deleted(item) {
+                    skipped_archived += 1;
+                    continue;
+                }
+                convs.push(build_dsh_conversation(item, sid, &ws.path));
+            }
+            sort_dsh_convs(&mut convs, &pin_rank);
+            groups.push(ExternalWorkspaceGroup {
+                workspace_id: ws.path.clone(),
+                label: ws.title.clone(),
+                path: ws.path.clone(),
+                convs,
+            });
+        }
+
+        let mut ungrouped_convs = Vec::new();
+        for item in &items {
+            let sid = item
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if sid.is_empty() || accounted.contains(sid) {
+                continue;
+            }
+            if is_dsh_session_subagent_or_side(item) {
+                skipped_subagent += 1;
+                continue;
+            }
+            if is_dsh_session_blank(item) {
+                skipped_blank += 1;
+                continue;
+            }
+            if reg.archived_session_ids.contains(sid) || is_dsh_item_archived_or_deleted(item) {
+                skipped_archived += 1;
+                continue;
+            }
+            ungrouped_convs.push(build_dsh_conversation(item, sid, ""));
+        }
+        let ungrouped_count = ungrouped_convs.len();
+        if !ungrouped_convs.is_empty() {
+            sort_dsh_convs(&mut ungrouped_convs, &pin_rank);
+            groups.push(ExternalWorkspaceGroup {
+                workspace_id: "dsh-ungrouped".to_string(),
+                label: "未分组".to_string(),
+                path: String::new(),
+                convs: ungrouped_convs,
+            });
+        }
+
+        log::info!(
+            "[DSH-CATALOG-DIAG] raw_items={} skipped_subagent={} skipped_blank={} skipped_archived={} registry_ws={} registry_archived={} ungrouped={} final_groups={}",
+            items.len(),
+            skipped_subagent,
+            skipped_blank,
+            skipped_archived,
+            reg.workspaces.len(),
+            reg.archived_session_ids.len(),
+            ungrouped_count,
+            groups.len()
+        );
+        return groups;
+    }
+
+    let active_ws_keys: Option<HashSet<String>> = active_workspaces.map(|list| {
         list.iter()
             .map(|(p, _)| p.to_ascii_lowercase())
             .collect()
@@ -737,52 +1061,23 @@ pub(crate) fn parse_dsh_catalog_from_session_list_with_workspaces(
     }
 
     let mut skipped_subagent = 0usize;
+    let mut skipped_blank = 0usize;
     let mut skipped_archived = 0usize;
     let mut skipped_deleted_ws = 0usize;
-    let mut skipped_unavailable = 0usize;
 
-    for (idx, item) in items.iter().enumerate() {
-        if idx < 2 {
-            let top_keys: Vec<&str> = item
-                .as_object()
-                .map(|m| m.keys().map(|k| k.as_str()).collect())
-                .unwrap_or_default();
-            let proj_keys: Vec<&str> = item
-                .get("projections")
-                .and_then(|p| p.get("values").or(Some(p)))
-                .and_then(|v| v.as_object())
-                .map(|m| m.keys().map(|k| k.as_str()).collect())
-                .unwrap_or_default();
-            log::info!(
-                "[DSH-CATALOG-DIAG] sample[{idx}] keys={top_keys:?} proj_keys={proj_keys:?} archived={:?} deleted={:?} status={:?}",
-                item.get("archived"),
-                item.get("deleted"),
-                item.get("status")
-            );
-        }
-        // Hide child subagent sessions from top-level sidebar list
-        if item
-            .get("parentSessionId")
-            .and_then(|v| v.as_str())
-            .map(|s| !s.trim().is_empty())
-            .unwrap_or(false)
-        {
+    for item in &items {
+        if is_dsh_session_subagent_or_side(item) {
             skipped_subagent += 1;
             continue;
         }
-          // Filter archived / deleted / hidden sessions (#8)
-          if is_dsh_item_archived_or_deleted(item) {
-              skipped_archived += 1;
-              continue;
-          }
-          // `agentAvailable` is the field DSH actually uses to tell live sessions from the rest:
-          // it is false once the workspace is deleted, the conversation is archived, or the session
-          // needs migration. The fields checked above (`archived`/`deleted`/`projections.*`) do not
-          // exist in the live payload at all, which is why the history kept showing.
-          if item.get("agentAvailable").and_then(|v| v.as_bool()) == Some(false) {
-              skipped_unavailable += 1;
-              continue;
-          }
+        if is_dsh_session_blank(item) {
+            skipped_blank += 1;
+            continue;
+        }
+        if is_dsh_item_archived_or_deleted(item) {
+            skipped_archived += 1;
+            continue;
+        }
         let sid = item
             .get("sessionId")
             .and_then(|v| v.as_str())
@@ -791,24 +1086,13 @@ pub(crate) fn parse_dsh_catalog_from_session_list_with_workspaces(
         if sid.is_empty() {
             continue;
         }
-        let proj = item.get("projections").unwrap_or(&serde_json::Value::Null);
-        let raw_cwd = read_projection_value(proj, "workingDirectory")
-            .and_then(|v| v.as_str())
-            .or_else(|| item.get("cwd").and_then(|v| v.as_str()))
-            .unwrap_or("")
-            .trim();
-        let cwd = if raw_cwd.is_empty() {
-            String::new()
-        } else {
-            clean_windows_path(raw_cwd)
-        };
+        let conv = build_dsh_conversation(item, sid, "");
+        let cwd = conv.cwd.clone();
         let ws_key = if cwd.is_empty() {
             "dsh-default-workspace".to_string()
         } else {
             cwd.to_ascii_lowercase()
         };
-        // If DSH returned an authoritative active workspace list, drop sessions whose workspace
-        // has been deleted in DSH Desktop (#8).
         if let Some(ref active_keys) = active_ws_keys {
             if !active_keys.is_empty() && !cwd.is_empty() && !active_keys.contains(&ws_key) {
                 skipped_deleted_ws += 1;
@@ -820,23 +1104,6 @@ pub(crate) fn parse_dsh_catalog_from_session_list_with_workspaces(
         } else {
             basename_of_path(&cwd)
         };
-        let raw_title = read_projection_value(proj, "title")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| sanitize_title(s, "新对话"))
-            .unwrap_or_else(|| {
-                if item.get("blank").and_then(|v| v.as_bool()) == Some(true) {
-                    "新对话".to_string()
-                } else {
-                    format!("会话 {}", &sid[..sid.len().min(8)])
-                }
-            });
-        let updated_at = item
-            .get("updatedAt")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-
         let entry = groups_map
             .entry(ws_key.clone())
             .or_insert_with(|| ExternalWorkspaceGroup {
@@ -846,30 +1113,18 @@ pub(crate) fn parse_dsh_catalog_from_session_list_with_workspaces(
                     cwd.clone()
                 },
                 label: ws_label,
-                path: cwd.clone(),
+                path: cwd,
                 convs: Vec::new(),
             });
-        let blank = item
-            .pointer("/projections/sessionListMetadata/values/blank")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        entry.convs.push(ExternalConversation {
-            id: sid.to_string(),
-            title: raw_title,
-            updated_at,
-            source: "dsh".to_string(),
-            cwd,
-            rollout_path: None,
-            empty: blank,
-        });
+        entry.convs.push(conv);
     }
 
     log::info!(
-        "[DSH-CATALOG-DIAG] raw_items={} skipped_subagent={} skipped_archived={} skipped_unavailable={} skipped_deleted_ws={} active_ws_list={} final_groups={}",
+        "[DSH-CATALOG-DIAG] raw_items={} skipped_subagent={} skipped_blank={} skipped_archived={} skipped_deleted_ws={} active_ws_list={} final_groups={}",
         items.len(),
         skipped_subagent,
+        skipped_blank,
         skipped_archived,
-        skipped_unavailable,
         skipped_deleted_ws,
         active_workspaces.map(|w| w.len()).unwrap_or(0),
         groups_map.len()
@@ -898,17 +1153,22 @@ pub fn load_dsh_catalog(preferred_url: Option<&str>) -> ExternalHarnessCatalog {
         serde_json::json!({ "_request": {} }),
     ) {
         Ok((port, url, val)) => {
-            // Best-effort fetch of active workspaces from DSH so deleted workspaces are pruned (#8).
-            let active_ws = call_dsh_rpc_smart(
-                Some(&url),
-                "workspace/list",
-                serde_json::json!({ "_request": {} }),
-            )
-            .ok()
-            .and_then(|(_, _, ws_val)| parse_dsh_active_workspaces(&ws_val));
+            let registry = load_dsh_workspace_registry_from_disk(&AppConfig::dsh_home_dir());
+            let active_ws = if registry.is_none() {
+                call_dsh_rpc_smart(
+                    Some(&url),
+                    "workspace/list",
+                    serde_json::json!({ "_request": {} }),
+                )
+                .ok()
+                .and_then(|(_, _, ws_val)| parse_dsh_active_workspaces(&ws_val))
+            } else {
+                None
+            };
 
-            let groups = parse_dsh_catalog_from_session_list_with_workspaces(
+            let groups = parse_dsh_catalog_from_session_list_with_registry(
                 &val,
+                registry.as_ref(),
                 active_ws.as_deref(),
             );
             // Logged without the token: this is the line that tells a future reader whether the bar
@@ -1369,8 +1629,10 @@ pub(crate) fn parse_dsh_session_state_from_projections(
         .or_else(|| proj_val.get("modelSelection"))
     {
         // Support both flat (`{ provider, model, reasoningEffort }`) and wrapped DSH projection
-        // shapes (`{ currentValue: { ... } }`, `{ selected: { ... } }`, `{ effective: { ... } }`) (#11).
+        // shapes (`{ next, lastUsed }`, `{ currentValue }`, `{ selected }`, `{ effective }`).
         let candidates: Vec<&serde_json::Value> = [
+            ms.get("next"),
+            ms.get("lastUsed"),
             ms.get("currentValue"),
             ms.get("effective"),
             ms.get("selected"),
@@ -1449,6 +1711,104 @@ pub(crate) fn parse_dsh_session_state_from_projections(
     state
 }
 
+pub(crate) fn parse_dsh_running_from_state(val: &serde_json::Value) -> Option<bool> {
+    for ptr in ["/running", "/state/running", "/isRunning", "/state/isRunning"] {
+        if let Some(b) = val.pointer(ptr).and_then(|v| v.as_bool()) {
+            return Some(b);
+        }
+    }
+    for ptr in ["/status", "/state/status", "/runState", "/state/runState"] {
+        if let Some(s) = val.pointer(ptr).and_then(|v| v.as_str()) {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "running" | "in_progress" | "thinking" | "streaming" | "working" | "busy" => {
+                    return Some(true);
+                }
+                "idle" | "completed" | "done" | "input-required" | "stopped" | "error" => {
+                    return Some(false);
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_dsh_running_from_session_list(
+    list_val: &serde_json::Value,
+    session_id: &str,
+) -> Option<bool> {
+    let target = session_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let items = list_val.get("items").and_then(|v| v.as_array())?;
+    for item in items {
+        let sid = item
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if sid == target {
+            if let Some(b) = parse_dsh_running_from_state(item) {
+                return Some(b);
+            }
+            return Some(false);
+        }
+    }
+    None
+}
+
+fn has_active_dsh_turn_for_session(session_id: &str) -> bool {
+    let target = session_id.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let Ok(map) = active_dsh_turns().lock() else {
+        return false;
+    };
+    map.values().any(|turn| {
+        if turn.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        turn.session_id
+            .lock()
+            .map(|sid| sid.trim() == target)
+            .unwrap_or(false)
+    })
+}
+
+pub fn is_dsh_session_running(preferred_url: Option<&str>, session_id: &str) -> bool {
+    let sid = session_id.trim();
+    if sid.is_empty() || sid == "__new__" {
+        return false;
+    }
+    if has_active_dsh_turn_for_session(sid) {
+        return true;
+    }
+    if collect_live_dsh_launch_candidates(preferred_url).is_empty() {
+        return false;
+    }
+    if let Ok((_, url, val)) = call_dsh_rpc_smart(
+        preferred_url,
+        "session/state",
+        serde_json::json!({ "request": { "sessionId": sid } }),
+    ) {
+        if let Some(running) = parse_dsh_running_from_state(&val) {
+            return running;
+        }
+        if let Ok((_, _, list_val)) = call_dsh_rpc_smart(
+            Some(&url),
+            "session/list",
+            serde_json::json!({ "_request": {} }),
+        ) {
+            if let Some(running) = parse_dsh_running_from_session_list(&list_val, sid) {
+                return running;
+            }
+        }
+    }
+    false
+}
+
 pub fn load_dsh_session_state(preferred_url: Option<&str>, session_id: &str) -> HarnessSessionState {
     let sid = session_id.trim();
     if sid.is_empty() || sid == "__new__" {
@@ -1487,6 +1847,7 @@ pub fn load_dsh_session_state(preferred_url: Option<&str>, session_id: &str) -> 
                 st.mode
             );
             // Fallback: if session/projections did not populate modelSelection, inspect session/state (#11)
+            let mut parsed_running: Option<bool> = None;
             if st.model.is_none() || st.effort.is_none() {
                 if let Ok((_, _, state_val)) = call_dsh_rpc_smart(
                     Some(&url),
@@ -1494,6 +1855,7 @@ pub fn load_dsh_session_state(preferred_url: Option<&str>, session_id: &str) -> 
                     serde_json::json!({ "request": { "sessionId": sid } }),
                 ) {
                     if !state_val.is_null() {
+                        parsed_running = parse_dsh_running_from_state(&state_val);
                         let fallback = parse_dsh_session_state_from_projections(sid, &state_val);
                         log::info!(
                             "[DSH-SESSION-DIAG] session/state fallback sid={sid} model={:?} effort={:?} mode={:?}",
@@ -1513,6 +1875,8 @@ pub fn load_dsh_session_state(preferred_url: Option<&str>, session_id: &str) -> 
                     }
                 }
             }
+            st.running = parsed_running
+                .unwrap_or_else(|| is_dsh_session_running(Some(&url), sid));
             st
         }
         _ => HarnessSessionState {
@@ -2276,5 +2640,212 @@ mod tests {
         assert_eq!(st.model.as_deref(), Some("deepseek::deepseek-reasoner"));
         assert_eq!(st.effort.as_deref(), Some("high"));
         assert_eq!(st.mode.as_deref(), Some("full-access"));
+    }
+
+    #[test]
+    fn parses_dsh_running_flags_from_state_and_session_list() {
+        assert_eq!(
+            parse_dsh_running_from_state(&serde_json::json!({ "running": true })),
+            Some(true)
+        );
+        assert_eq!(
+            parse_dsh_running_from_state(&serde_json::json!({ "state": { "running": false } })),
+            Some(false)
+        );
+        assert_eq!(
+            parse_dsh_running_from_state(&serde_json::json!({ "state": { "status": "thinking" } })),
+            Some(true)
+        );
+        assert_eq!(
+            parse_dsh_running_from_state(&serde_json::json!({ "status": "idle" })),
+            Some(false)
+        );
+        assert_eq!(parse_dsh_running_from_state(&serde_json::json!({})), None);
+
+        let list = serde_json::json!({
+            "items": [
+                { "sessionId": "s-busy", "running": true },
+                { "sessionId": "s-idle", "running": false }
+            ]
+        });
+        assert_eq!(parse_dsh_running_from_session_list(&list, "s-busy"), Some(true));
+        assert_eq!(parse_dsh_running_from_session_list(&list, "s-idle"), Some(false));
+        assert_eq!(parse_dsh_running_from_session_list(&list, "s-missing"), None);
+    }
+
+    #[test]
+    fn keeps_persisted_dsh_sessions_with_agent_available_false_and_groups_by_workspace_registry() {
+        let workspace_json = serde_json::json!({
+            "unit": { "name": "workspace", "version": 2 },
+            "global": {
+                "initialized": true,
+                "workspaceIds": ["ws-1", "ws-2", "ws-empty"],
+                "archivedSessionIds": ["sess-arch-1", "sess-ungrouped-arch"],
+                "pinnedSessionIds": ["sess-a-pinned"]
+            },
+            "tables": {
+                "workspaces": {
+                    "ws-1": {
+                        "path": "D:\\Agent-Studio\\Deepseek-Harness\\DSH-Oss-Research-and-Deployments",
+                        "title": "开源项目调研部署",
+                        "sessionIds": ["sess-a-pinned", "sess-a-newer", "sess-arch-1", "sess-blank-1"]
+                    },
+                    "ws-2": {
+                        "path": "D:\\Agent-Studio\\DSH-Workspace\\Solidworks",
+                        "title": "Solidworks",
+                        "sessionIds": ["sess-b-live", "sess-sub-1", "sess-side-1"]
+                    },
+                    "ws-empty": {
+                        "path": "D:\\Agent-Studio\\DSH-Workspace\\EmptyProj",
+                        "title": "EmptyProj",
+                        "sessionIds": ["sess-gone-from-disk"]
+                    }
+                }
+            }
+        });
+
+        let reg = parse_dsh_workspace_registry_json(&workspace_json).expect("valid registry");
+        let list = serde_json::json!({
+            "items": [
+                {
+                    "sessionId": "sess-a-pinned",
+                    "updatedAt": 1000i64,
+                    "agentAvailable": false,
+                    "blank": false,
+                    "cwd": "D:\\Agent-Studio\\Deepseek-Harness\\DSH-Oss-Research-and-Deployments",
+                    "projections": { "title": "置顶历史会话" }
+                },
+                {
+                    "sessionId": "sess-a-newer",
+                    "updatedAt": 9000i64,
+                    "agentAvailable": false,
+                    "blank": false,
+                    "cwd": "D:\\Agent-Studio\\Deepseek-Harness\\DSH-Oss-Research-and-Deployments",
+                    "projections": { "title": "较新历史会话" }
+                },
+                {
+                    "sessionId": "sess-arch-1",
+                    "updatedAt": 9500i64,
+                    "agentAvailable": false,
+                    "blank": false,
+                    "cwd": "D:\\Agent-Studio\\Deepseek-Harness\\DSH-Oss-Research-and-Deployments",
+                    "projections": { "title": "已归档工作区会话" }
+                },
+                {
+                    "sessionId": "sess-blank-1",
+                    "updatedAt": 9600i64,
+                    "agentAvailable": false,
+                    "blank": true,
+                    "cwd": "D:\\Agent-Studio\\Deepseek-Harness\\DSH-Oss-Research-and-Deployments"
+                },
+                {
+                    "sessionId": "sess-b-live",
+                    "updatedAt": 5000i64,
+                    "agentAvailable": true,
+                    "blank": false,
+                    "cwd": "D:\\Agent-Studio\\DSH-Workspace\\Solidworks",
+                    "projections": { "title": "当前活跃会话" }
+                },
+                {
+                    "sessionId": "sess-sub-1",
+                    "parentSessionId": "sess-b-live",
+                    "updatedAt": 8000i64,
+                    "agentAvailable": false,
+                    "blank": false
+                },
+                {
+                    "sessionId": "sess-side-1",
+                    "origin": "side",
+                    "updatedAt": 8100i64,
+                    "agentAvailable": false,
+                    "blank": false
+                },
+                {
+                    "sessionId": "sess-ungrouped-vis",
+                    "updatedAt": 3000i64,
+                    "agentAvailable": false,
+                    "blank": false,
+                    "cwd": "C:\\AI\\eval\\wt-maxun",
+                    "projections": { "title": "未归属工作区的孤立会话" }
+                },
+                {
+                    "sessionId": "sess-ungrouped-arch",
+                    "updatedAt": 9999i64,
+                    "agentAvailable": false,
+                    "blank": false,
+                    "cwd": "C:\\AI\\eval\\wt-maxun",
+                    "projections": { "title": "未归属且已归档" }
+                }
+            ]
+        });
+
+        let groups = parse_dsh_catalog_from_session_list_with_registry(&list, Some(&reg), None);
+        assert_eq!(groups.len(), 4);
+
+        // Order and custom title preserved from workspace.json
+        assert_eq!(groups[0].label, "开源项目调研部署");
+        assert_eq!(groups[0].convs.len(), 2);
+        // Pinned leads ahead of newer updatedAt
+        assert_eq!(groups[0].convs[0].id, "sess-a-pinned");
+        assert_eq!(groups[0].convs[1].id, "sess-a-newer");
+
+        assert_eq!(groups[1].label, "Solidworks");
+        assert_eq!(groups[1].convs.len(), 1);
+        assert_eq!(groups[1].convs[0].id, "sess-b-live");
+
+        // Empty registered workspace preserved
+        assert_eq!(groups[2].label, "EmptyProj");
+        assert!(groups[2].convs.is_empty());
+
+        // Trailing ungrouped group carries only unowned non-archived visible sessions
+        assert_eq!(groups[3].workspace_id, "dsh-ungrouped");
+        assert_eq!(groups[3].label, "未分组");
+        assert_eq!(groups[3].path, "");
+        assert_eq!(groups[3].convs.len(), 1);
+        assert_eq!(groups[3].convs[0].id, "sess-ungrouped-vis");
+    }
+
+    #[test]
+    fn parses_dsh_model_selection_next_and_last_used_shapes() {
+        let proj_next = serde_json::json!({
+            "values": {
+                "modelSelection": {
+                    "lastUsed": {
+                        "provider": "commandcode",
+                        "model": "deepseek/old-model",
+                        "reasoningEffort": "low"
+                    },
+                    "next": {
+                        "provider": "commandcode",
+                        "model": "deepseek/deepseek-v4.1-flash",
+                        "reasoningEffort": "high"
+                    }
+                }
+            }
+        });
+        let st_next = parse_dsh_session_state_from_projections("sess-next", &proj_next);
+        assert_eq!(
+            st_next.model.as_deref(),
+            Some("commandcode::deepseek/deepseek-v4.1-flash")
+        );
+        assert_eq!(st_next.effort.as_deref(), Some("high"));
+
+        let proj_last_only = serde_json::json!({
+            "values": {
+                "modelSelection": {
+                    "lastUsed": {
+                        "provider": "commandcode",
+                        "model": "deepseek/deepseek-v4.1-flash",
+                        "reasoningEffort": "medium"
+                    }
+                }
+            }
+        });
+        let st_last = parse_dsh_session_state_from_projections("sess-last", &proj_last_only);
+        assert_eq!(
+            st_last.model.as_deref(),
+            Some("commandcode::deepseek/deepseek-v4.1-flash")
+        );
+        assert_eq!(st_last.effort.as_deref(), Some("medium"));
     }
 }

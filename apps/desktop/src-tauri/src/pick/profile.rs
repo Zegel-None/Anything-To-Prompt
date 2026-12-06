@@ -366,7 +366,7 @@ fn builtin_entries_raw() -> Vec<AppUiProfile> {
             false,
             Some("office"),
             &[],
-            &[],
+            &["mdiclass", "paneclassdc"],
             "WPS Ribbon + canvas semantic adapter.",
         ),
         builtin_entry_raw(
@@ -377,7 +377,7 @@ fn builtin_entries_raw() -> Vec<AppUiProfile> {
             false,
             Some("office"),
             &[],
-            &[],
+            &["mdiclass", "excel7", "xldesk"],
             "WPS Spreadsheets semantic adapter.",
         ),
         builtin_entry_raw(
@@ -388,7 +388,7 @@ fn builtin_entries_raw() -> Vec<AppUiProfile> {
             false,
             Some("office"),
             &[],
-            &[],
+            &["mdiclass", "paneclassdc"],
             "WPS Presentation Ribbon via UIA + slide canvas via Office semantic adapter.",
         ),
         builtin_entry_raw(

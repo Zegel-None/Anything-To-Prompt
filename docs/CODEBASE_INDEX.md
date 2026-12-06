@@ -19,7 +19,7 @@
 | Codex 工作区/会话同步、文件监听与边界红线 | `docs/CODEX_INTEGRATION_BOUNDARY.md`<br>`apps/desktop/src-tauri/src/codex_watch.rs`<br>`apps/desktop/src-tauri/src/harness/catalog.rs`<br>`apps/desktop/src-tauri/src/harness/executors.rs` | `start_codex_state_watcher`、`load_codex_sqlite_projects`、`sync_codex_thread_to_global_state`、`run_codex_app_server_turn_in_medium` |
 | DeepSeek Harness (DSH) 鉴权 Cookie、会话列表与发送 | `apps/desktop/src-tauri/src/harness/dsh_api.rs`<br>`apps/desktop/src-tauri/src/dsh.rs` | `resolve_cookie`、`collect_live_dsh_launch_candidates`、`load_catalog`、`start_dsh_turn`、`DshTurnTarget` |
 | Antigravity / Claude Code 本机同步与 ACP 执行 | `apps/desktop/src-tauri/src/antigravity_watch.rs`<br>`apps/desktop/src-tauri/src/harness/local_options.rs`<br>`apps/desktop/src-tauri/src/harness/transcript.rs`<br>`apps/desktop/src-tauri/src/acp.rs`<br>`apps/desktop/src-tauri/src/harness_sync.rs` | `start_antigravity_state_watcher`、`parse_antigravity_state_last_model`、`load_antigravity_options_local`、`register_antigravity_workspace`、`call_conversation_service_create` |
-| 全盘瞬时秒搜（Listary 分页）与 SolidWorks / Office 专项适配 | `apps/desktop/src-tauri/src/search.rs`<br>`apps/desktop/src-tauri/src/everything_ipc.rs`<br>`apps/desktop/ui/src/quickSearchLogic.ts`<br>`apps/desktop/ui/src/components/QuickSearchPanel.tsx`<br>`apps/desktop/src-tauri/src/pick/adapters/`<br>`apps/desktop/src-tauri/src/pick/office_flow.rs`<br>`apps/desktop/src-tauri/src/broker.rs` | `SearchEngine`、`query_paged`、`build_explorer_reveal_args`、`QuickSearchPanel`、`resolveQuickSearchKeyCommand`、`solidworks.rs`、`pick_excel_range_com`、`pick_ppt_elements_in_rect_com`、`filter_ppt_shapes_for_drag`、`try_execute_office_drag_pick`、`execute_ps51_local` |
+| 全盘瞬时秒搜（Listary 分页 / 打字默认直出）与 SolidWorks / Office 专项适配 | `apps/desktop/src-tauri/src/search.rs`<br>`apps/desktop/src-tauri/src/everything_ipc.rs`<br>`apps/desktop/ui/src/quickSearchLogic.ts`<br>`apps/desktop/ui/src/useInlineQuickSearch.ts`<br>`apps/desktop/ui/src/components/QuickSearchPanel.tsx`<br>`apps/desktop/src-tauri/src/pick/adapters/`<br>`apps/desktop/src-tauri/src/pick/office_flow.rs`<br>`apps/desktop/src-tauri/src/broker.rs` | `SearchEngine`、`query_paged`、`compute_usn_poll_interval_secs`、`should_allow_fuzzy_fallback`、`build_explorer_reveal_args`、`QuickSearchPanel`、`useInlineQuickSearch`、`normalizeInlineSearchQuery`、`solidworks.rs`、`pick_excel_range_com`、`pick_ppt_elements_in_rect_com`、`filter_ppt_shapes_for_drag`、`try_execute_office_drag_pick`、`execute_ps51_local` |
 | EXE 直接启动残留清理、孤儿 WebView2 锁回收与提权保护 | `apps/desktop/src-tauri/src/process_guard.rs`<br>`apps/desktop/src-tauri/src/elevation.rs` | `cleanup_stale_processes_on_direct_launch`、`classify_candidate_process`、`should_kill_webview_process`、`build_elevated_relaunch_args`、`try_relaunch_elevated`、`spawn_medium` |
 | 持久化配置与 Tauri 命令注册 / ACL 权限 | `apps/desktop/src-tauri/src/config.rs`<br>`apps/desktop/src-tauri/src/lib.rs`<br>`apps/desktop/src-tauri/build.rs`<br>`apps/desktop/src-tauri/capabilities/` | `AppConfig`、`AppSettingsPatch`、`generate_handler!`、`AppManifest::commands` |
 | 独立双模式引导安装器、生态 MCP 预检与四大 Harness 无损配置合并 | `apps/setup-wizard/src-tauri/src/lib.rs`<br>`apps/setup-wizard/src-tauri/src/installer.rs`<br>`apps/setup-wizard/src-tauri/src/harness_config.rs`<br>`apps/setup-wizard/src-tauri/src/manifest.rs`<br>`apps/setup-wizard/ui/src/WizardApp.tsx`<br>`scripts/build-setup-wizard-ui.mjs`<br>`scripts/setup-modules/` | `WizardHarnessRegistrar`、`WizardRuntimeState`、`run_coordinated_install`、`InstallSession`、`execute_install_plan`、`StatefulHarnessSession`、`register_dsh_bundle`、`detect_host_environment`、`WizardApp` |
@@ -58,7 +58,7 @@ anything-to-prompt/
     ├── src/bar-ui.html                 # 【已提交产物】Single-file UI 包，Rust include_str! 嵌入
     ├── ui/src/                         # React 19 + TypeScript + Tailwind v4 前端源码
     │   ├── main.tsx                    # 入口：?mode=desktop 挂 DesktopBarApp，否则挂预览台 App
-    │   ├── DesktopBarApp.tsx (+test)   # 桌面主控：生命周期桥、热区上报、背景截图、Harness 会话编排
+    │   ├── DesktopBarApp.tsx (+test)   # 桌面主控：生命周期桥、热区上报、每 Harness 上次对话记忆、IME 输入去抖、Harness 会话编排
     │   ├── dockStateLogic.ts (+test)   # 纯函数停靠/方向/热区/任务栏/调尺寸几何引擎
     │   ├── capsuleFormat.ts (+test)    # 纯函数 10 类拾取胶囊两级文案格式化 + 视口钳位定位
     │   ├── liquidGlassEngine.ts (+test)# 纯函数 inset-SDF 折射图、果冻弹簧、安全滤镜链拼装
@@ -66,19 +66,22 @@ anything-to-prompt/
     │   ├── commandMatrix.ts            # SchemeId / HarnessMatrixDef / 空态实时目录构造
     │   ├── harnessSyncPolicy.ts (+test)# 纯函数 4 家 Harness × 6 列统一同步策略与底栏提示
     │   ├── motionConfig.ts (+test)     # 停靠动效时长/阻尼/尺寸与 2px 收起态细线视觉常量（含 motionConfig.test.ts）
-    │   ├── quickSearchLogic.ts (+test) # 纯函数 Listary 分页秒搜键盘命令/页码/分类/回退胶囊引擎（含 quickSearchLogic.test.ts）
+    │   ├── quickSearchLogic.ts (+test) # 纯函数 Listary 分页秒搜逻辑：前缀剪枝/长句收敛/键盘命令/回退胶囊（含 quickSearchLogic.test.ts）
+    │   ├── useInlineQuickSearch.ts     # 主输入框默认直出秒搜 Hook（40ms 防抖、IME 保护、无命中自动隐身）
     │   ├── harnesses.ts                # 共享类型（HarnessId / PickCapsuleCategory / PickAttachment / ChatTurn）
+    │   ├── inlineComposerModel.ts (+test) # 行内胶囊分段模型、Bidi/控制符净化与 `[DSB-PICK #N]` 语序序列化
     │   ├── tauriBridge.ts (+test)      # 强类型 Tauri invoke + 同步生命周期桥声明（含 __ATP_BACKDROP_PING__）与契约单测
     │   ├── overlay.test.ts             # apps/desktop/src/overlay.js 离线沙箱 characterization 单测
     │   ├── index.css                   # 5 套皮肤样式、透明窗折射背景层与滚动条/Markdown 样式
     │   ├── App.tsx                     # 浏览器多方案预览工作台（配合 DockMotionSimulator）
     │   └── components/
     │       ├── DockMotionShell.tsx     # 全屏舞台停靠壳：2px 低存在感贴边细线把手、三段紧凑药丸、拖拽吸附、四边调尺寸
-    │       ├── FourSchemes.tsx         # 横版悬浮条 (SchemeHorizontalBar) & 竖版侧栏 (SchemeVerticalDock)
-    │       ├── QuickSearchPanel.tsx    # Listary 风格全盘秒搜真分页面板（Ctrl+K / 滚轮&PgDn 翻页 / 引用&打开&定位）
+    │       ├── FourSchemes.tsx         # 横版悬浮条 (SchemeHorizontalBar) & 竖版侧栏 (SchemeVerticalDock，独立主题滚动条)
+    │       ├── QuickSearchPanel.tsx    # Listary 风格全盘秒搜真分页面板（inlineMode 默认随主输入浮现/归零自隐、滚轮&PgDn 翻页 / 引用&打开&定位）
     │       ├── SixColumnPanel.tsx      # 7 列横向 / 2 级竖向设置面板（含 Codex 边界与拾取开关）
-    │       ├── PickPillStrip.tsx       # 拾取胶囊条（默认分类 #N，悬停展开不截断详情弹窗+热区桥）
-    │       ├── LiquidGlassSvgDefs.tsx (+test)  # 动态挂接 SVG feDisplacementMap 与 60fps 屏幕坐标桌面折射层
+    │       ├── PickPillStrip.tsx       # 拾取胶囊条与共享胶囊皮肤/悬浮详情卡组件（供历史消息与弹出预览复用）
+    │       ├── InlineCapsuleComposer.tsx # 主输入框内嵌胶囊编辑器（contentEditable + createPortal + IME 保护 + `[DSB-PICK #N]` 原位绑定）
+    │       ├── LiquidGlassSvgDefs.tsx (+test)  # 动态挂接 SVG feDisplacementMap、IME/输入期帧节流与 60fps 屏幕坐标桌面折射层
     │       ├── HarnessRuntime.tsx      # @assistant-ui/react 外部存储适配器
     │       ├── CompanyLogos.tsx        # 四大 Harness 官方矢量标
     │       └── DockMotionSimulator.tsx # 浏览器预览壳
@@ -99,11 +102,16 @@ anything-to-prompt/
         ├── acp.rs                      # Antigravity ACP 探测与会话执行
         ├── harness_sync.rs             # Hooks / Sidecar 命名管道总线与 ConversationService CreateConversation
         ├── dsh.rs                      # DSH 本地实例扫描、PID 映像校验与进程拉起
-        ├── search.rs / everything_ipc.rs # 惰性按需索引（Everything IPC 真分页 + NTFS USN，空闲 0 扫描）与中权打开/资源管理器定位
+        ├── search.rs / everything_ipc.rs # 错峰预热索引 + 自适应 USN (2s/10s) + Top-K 部分排序 + 长句收敛 + 中权打开/资源管理器定位
         ├── pick/                       # 屏幕拾取引擎（UIA6、红蓝笔迹、SolidWorks、Office、Hover-Diff）
         │   ├── uia_fast.rs             # 原生 IUIAutomation6 批量缓存、超时恢复、UWP 穿透、光标信号、Chromium 唤醒
         │   ├── uia_logic.rs            # 纯逻辑：逻辑深度钻取、交互父级提升、视口裁剪、浏览器 IsOffscreen 豁免
-        │   └── fusion.rs               # 纯逻辑：UIA-first + IoU<0.30 视觉补盲、NMS、标签借用与阅读序编号
+        │   ├── fusion.rs               # 纯逻辑：UIA-first + IoU<0.30 视觉补盲、NMS、标签借用与阅读序编号
+        │   ├── adapters/               # Office / SolidWorks / Browser CDP+Fiber (`browser_cdp.rs` + `web_source_locate.rs`) 专精适配器
+        │   ├── tree_snapshot.rs        # 精简缩进 UIA 上下文树、冗余节点裁剪、[ref=eN]（含 Auto-SoM 索引）与重复兄弟 [nth=K] 消歧
+        │   ├── frozen_session.rs       # P1-3 瞬态弹窗/菜单冻结帧采集与命中回查
+        │   ├── redaction.rs / annotation_store.rs # P1-4 敏感凭据自动脱敏与 MCP 批注状态闭环台账 (`annotations.json`)
+        │   └── hitmap.rs / self_heal.rs / office_flow.rs # 视觉网格聚类（wps-slide-thumbs）、进程自愈豁免与 Office 选区/套索流程
         ├── harness/                    # 多 Harness 纯本机目录/转录/执行/选项同步
         │   ├── mod.rs / catalog.rs     # 目录加载（Antigravity projects/*.json、Codex 只读 state_5.sqlite）
         │   ├── dsh_api.rs              # DSH HTTP RPC、v1 Cookie 持久化、agentAvailable 过滤

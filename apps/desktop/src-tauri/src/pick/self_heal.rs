@@ -598,7 +598,7 @@ pub fn record_hover_box_core(
     let prof = get_persisted_profile(&key);
     if matches!(
         prof.semantic_adapter.as_deref(),
-        Some("terminal") | Some("ide") | Some("browser")
+        Some("terminal") | Some("ide") | Some("browser") | Some("office")
     ) {
         return false;
     }
@@ -898,6 +898,31 @@ mod tests {
         assert_eq!(prof.preferred_layers[0], GroundingLayer::MsaaHitMap);
         assert!(!profile::is_known_profile(exe));
         clear_runtime_health(exe);
+    }
+
+    #[test]
+    fn detector_giant_box_exempts_office_semantic_adapter() {
+        let win = ScreenRect { x: 0, y: 0, w: 2560, h: 1380 };
+        let kxwpp = ScreenRect { x: 364, y: 185, w: 1705, h: 1124 };
+        for exe in [
+            "wps.exe",
+            "wpp.exe",
+            "powerpnt.exe",
+            "winword.exe",
+            "excel.exe",
+            "et.exe",
+        ] {
+            clear_runtime_health(exe);
+            for _ in 0..5 {
+                assert!(
+                    !record_hover_box_core(exe, kxwpp, win, false),
+                    "{exe} with semantic_adapter=office must not fire GiantBoxMonolith"
+                );
+            }
+            let prof = get_effective_profile(exe);
+            assert_eq!(prof.preferred_layers.first(), Some(&GroundingLayer::Uia));
+            clear_runtime_health(exe);
+        }
     }
 
     #[test]

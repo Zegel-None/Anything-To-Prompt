@@ -1236,26 +1236,25 @@ pub(super) fn execute_blue_selection_pick(
             lasso_poly,
         ) {
             let n = shared.allocate_pick_number();
+            let capsule_id = next_pick_capsule_id(n);
             let item_rects: Vec<ScreenRect> = match &visio_sel.geometry {
                 CapturedGeometry::MultiNode { nodes } => nodes.clone(),
                 _ => vec![visio_sel.bounding_rect],
             };
-            if let Some(ov) = app.get_webview_window("overlay") {
-                let pts_json: Vec<serde_json::Value> = points
-                    .iter()
-                    .map(|&(px, py)| serde_json::json!({ "x": px, "y": py }))
-                    .collect();
-                let picked_payload = serde_json::json!({
-                    "n": n,
-                    "mode": if gesture == BlueGestureKind::Lasso { "blue_lasso" } else { "blue_box" },
-                    "color": "blue",
-                    "strokes": pts_json,
-                    "rect": visio_sel.bounding_rect,
-                    "itemRects": item_rects,
-                    "geometry": serde_json::to_value(&visio_sel.geometry).unwrap_or(serde_json::Value::Null),
-                });
-                let _ = ov.emit("pen:picked", picked_payload);
-            }
+            let pts_json: Vec<serde_json::Value> = points
+                .iter()
+                .map(|&(px, py)| serde_json::json!({ "x": px, "y": py }))
+                .collect();
+            let picked_payload = serde_json::json!({
+                "n": n,
+                "mode": if gesture == BlueGestureKind::Lasso { "blue_lasso" } else { "blue_box" },
+                "color": "blue",
+                "strokes": pts_json,
+                "rect": visio_sel.bounding_rect,
+                "itemRects": item_rects,
+                "geometry": serde_json::to_value(&visio_sel.geometry).unwrap_or(serde_json::Value::Null),
+            });
+            emit_overlay_picked(app, picked_payload, &capsule_id, root_hwnd, target_pid);
             let raw_cap = pre_capture
                 .or_else(|| capture_target_window_bitblt(root_hwnd, center_x, center_y).ok());
             let stroke_slice: &[(i32, i32)] =
@@ -1324,7 +1323,7 @@ pub(super) fn execute_blue_selection_pick(
                 visio_sel.bounding_rect.h,
                 screenshots.annotated
             );
-            inject_capsule_into_bar_with_meta(app, &capsule, None, Some(meta));
+            inject_capsule_into_bar_with_meta(app, &capsule, Some(&capsule_id), Some(meta));
             return;
         }
     }
@@ -1342,28 +1341,27 @@ pub(super) fn execute_blue_selection_pick(
             lasso_poly,
         ) {
             let n = shared.allocate_pick_number();
+            let capsule_id = next_pick_capsule_id(n);
             let item_rects: Vec<ScreenRect> = match &acad_sel.geometry {
                 CapturedGeometry::MultiNode { nodes } => nodes.clone(),
                 _ => vec![acad_sel.bounding_rect],
             };
             let raw_cap = pre_capture
                 .or_else(|| capture_target_window_bitblt(root_hwnd, center_x, center_y).ok());
-            if let Some(ov) = app.get_webview_window("overlay") {
-                let pts_json: Vec<serde_json::Value> = points
-                    .iter()
-                    .map(|&(px, py)| serde_json::json!({ "x": px, "y": py }))
-                    .collect();
-                let picked_payload = serde_json::json!({
-                    "n": n,
-                    "mode": if gesture == BlueGestureKind::Lasso { "blue_lasso" } else { "blue_box" },
-                    "color": "blue",
-                    "strokes": pts_json,
-                    "rect": acad_sel.bounding_rect,
-                    "itemRects": item_rects,
-                    "geometry": serde_json::to_value(&acad_sel.geometry).unwrap_or(serde_json::Value::Null),
-                });
-                let _ = ov.emit("pen:picked", picked_payload);
-            }
+            let pts_json: Vec<serde_json::Value> = points
+                .iter()
+                .map(|&(px, py)| serde_json::json!({ "x": px, "y": py }))
+                .collect();
+            let picked_payload = serde_json::json!({
+                "n": n,
+                "mode": if gesture == BlueGestureKind::Lasso { "blue_lasso" } else { "blue_box" },
+                "color": "blue",
+                "strokes": pts_json,
+                "rect": acad_sel.bounding_rect,
+                "itemRects": item_rects,
+                "geometry": serde_json::to_value(&acad_sel.geometry).unwrap_or(serde_json::Value::Null),
+            });
+            emit_overlay_picked(app, picked_payload, &capsule_id, root_hwnd, target_pid);
             let stroke_slice: &[(i32, i32)] =
                 if gesture == BlueGestureKind::Lasso { &points } else { &[] };
             let screenshots = if is_conformal_geometry(&acad_sel.geometry) {
@@ -1431,7 +1429,7 @@ pub(super) fn execute_blue_selection_pick(
                 acad_sel.bounding_rect.h,
                 screenshots.annotated
             );
-            inject_capsule_into_bar_with_meta(app, &capsule, None, Some(meta));
+            inject_capsule_into_bar_with_meta(app, &capsule, Some(&capsule_id), Some(meta));
             return;
         }
     }
@@ -1505,21 +1503,20 @@ pub(super) fn execute_blue_selection_pick(
                 });
             if let Some(res) = pdf_res {
                 let n = shared.allocate_pick_number();
-                if let Some(ov) = app.get_webview_window("overlay") {
-                    let pts_json: Vec<serde_json::Value> = points
-                        .iter()
-                        .map(|&(px, py)| serde_json::json!({ "x": px, "y": py }))
-                        .collect();
-                    let picked_payload = serde_json::json!({
-                        "n": n,
-                        "mode": if gesture == BlueGestureKind::Lasso { "blue_lasso" } else { "blue_box" },
-                        "color": "blue",
-                        "strokes": pts_json,
-                        "rect": res.region_rect,
-                        "geometry": serde_json::to_value(&res.geometry).unwrap_or(serde_json::Value::Null),
-                    });
-                    let _ = ov.emit("pen:picked", picked_payload);
-                }
+                let capsule_id = next_pick_capsule_id(n);
+                let pts_json: Vec<serde_json::Value> = points
+                    .iter()
+                    .map(|&(px, py)| serde_json::json!({ "x": px, "y": py }))
+                    .collect();
+                let picked_payload = serde_json::json!({
+                    "n": n,
+                    "mode": if gesture == BlueGestureKind::Lasso { "blue_lasso" } else { "blue_box" },
+                    "color": "blue",
+                    "strokes": pts_json,
+                    "rect": res.region_rect,
+                    "geometry": serde_json::to_value(&res.geometry).unwrap_or(serde_json::Value::Null),
+                });
+                emit_overlay_picked(app, picked_payload, &capsule_id, root_hwnd, target_pid);
                 let stroke_slice: &[(i32, i32)] =
                     if gesture == BlueGestureKind::Lasso { &points } else { &[] };
                 let screenshots = save_blue_dual_paths(
@@ -1565,7 +1562,7 @@ pub(super) fn execute_blue_selection_pick(
                     res.region_rect.h,
                     screenshots.annotated
                 );
-                inject_capsule_into_bar_with_meta(app, &capsule, None, Some(meta));
+                inject_capsule_into_bar_with_meta(app, &capsule, Some(&capsule_id), Some(meta));
                 return;
             }
         }
@@ -1608,22 +1605,21 @@ pub(super) fn execute_blue_selection_pick(
                 },
                 900,
             );
-            if let Some(ov) = app.get_webview_window("overlay") {
-                let pts_json: Vec<serde_json::Value> = points
-                    .iter()
-                    .map(|&(px, py)| serde_json::json!({ "x": px, "y": py }))
-                    .collect();
-                let picked_payload = serde_json::json!({
-                    "n": n,
-                    "mode": if gesture == BlueGestureKind::Lasso { "blue_lasso" } else { "blue_box" },
-                    "color": "blue",
-                    "strokes": pts_json,
-                    "rect": bbox,
-                    "itemRects": node_rects,
-                    "geometry": serde_json::to_value(&geometry).unwrap_or(serde_json::Value::Null),
-                });
-                let _ = ov.emit("pen:picked", picked_payload);
-            }
+            let capsule_id = next_pick_capsule_id(n);
+            let pts_json: Vec<serde_json::Value> = points
+                .iter()
+                .map(|&(px, py)| serde_json::json!({ "x": px, "y": py }))
+                .collect();
+            let picked_payload = serde_json::json!({
+                "n": n,
+                "mode": if gesture == BlueGestureKind::Lasso { "blue_lasso" } else { "blue_box" },
+                "color": "blue",
+                "strokes": pts_json,
+                "rect": bbox,
+                "itemRects": node_rects,
+                "geometry": serde_json::to_value(&geometry).unwrap_or(serde_json::Value::Null),
+            });
+            emit_overlay_picked(app, picked_payload, &capsule_id, root_hwnd, target_pid);
             let screenshots = save_geometry_dual_paths(
                 app,
                 raw_cap.as_ref(),
@@ -1668,7 +1664,7 @@ pub(super) fn execute_blue_selection_pick(
                 screenshots.annotated,
                 screenshots.clean
             );
-            inject_capsule_into_bar_with_meta(app, &capsule, None, Some(meta));
+            inject_capsule_into_bar_with_meta(app, &capsule, Some(&capsule_id), Some(meta));
             return;
         }
 
@@ -1719,31 +1715,30 @@ pub(super) fn execute_blue_selection_pick(
 
         let adapter_outputs = collect_deep_adapter_outputs(adapter_ctx, 1200);
         let adapter_geometry = adapter_outputs.iter().find_map(|o| o.geometry.clone());
+        let capsule_id = next_pick_capsule_id(n);
 
-        if let Some(ov) = app.get_webview_window("overlay") {
-            let pts_json: Vec<serde_json::Value> = points
-                .iter()
-                .map(|&(px, py)| serde_json::json!({ "x": px, "y": py }))
-                .collect();
-            let mut picked_payload = serde_json::json!({
-                "n": n,
-                "mode": "blue_box",
-                "color": "blue",
-                "strokes": pts_json,
-            });
-            if let Some(ref geom) = adapter_geometry {
-                picked_payload["geometry"] =
-                    serde_json::to_value(geom).unwrap_or(serde_json::Value::Null);
-                if !matches!(geom, CapturedGeometry::EdgeChain3D { .. }) {
-                    picked_payload["rect"] =
-                        serde_json::to_value(text_bbox).unwrap_or(serde_json::Value::Null);
-                }
-            } else {
+        let pts_json: Vec<serde_json::Value> = points
+            .iter()
+            .map(|&(px, py)| serde_json::json!({ "x": px, "y": py }))
+            .collect();
+        let mut picked_payload = serde_json::json!({
+            "n": n,
+            "mode": "blue_box",
+            "color": "blue",
+            "strokes": pts_json,
+        });
+        if let Some(ref geom) = adapter_geometry {
+            picked_payload["geometry"] =
+                serde_json::to_value(geom).unwrap_or(serde_json::Value::Null);
+            if !matches!(geom, CapturedGeometry::EdgeChain3D { .. }) {
                 picked_payload["rect"] =
                     serde_json::to_value(text_bbox).unwrap_or(serde_json::Value::Null);
             }
-            let _ = ov.emit("pen:picked", picked_payload);
+        } else {
+            picked_payload["rect"] =
+                serde_json::to_value(text_bbox).unwrap_or(serde_json::Value::Null);
         }
+        emit_overlay_picked(app, picked_payload, &capsule_id, root_hwnd, target_pid);
 
         let raw_cap =
             pre_capture.or_else(|| capture_target_window_bitblt(root_hwnd, center_x, center_y).ok());
@@ -1786,7 +1781,7 @@ pub(super) fn execute_blue_selection_pick(
 
         let mut lines = Vec::new();
         lines.push(format!(
-            "[DSB-PICK seq={n} badge={badge} kind=blue_text_select gesture=box chars={char_count} app=\"{}\"]",
+            "[DSB-PICK #{n} badge={badge} kind=blue_text_select gesture=box chars={char_count} app=\"{}\"]",
             proc_meta.exe_name
         ));
         lines.push(format!("window_title: {}", win_title.trim()));
@@ -1804,7 +1799,7 @@ pub(super) fn execute_blue_selection_pick(
             ));
         }
         lines.push("selected_text:".to_string());
-        lines.push(truncate_chars(&excerpt, 6000));
+        lines.push(truncate_chars(&super::redaction::redact_sensitive_text(&excerpt), 6000));
         for ad in &adapter_outputs {
             lines.push(format!("adapter[{}]:", ad.adapter));
             for l in &ad.lines {
@@ -1884,7 +1879,7 @@ pub(super) fn execute_blue_selection_pick(
             text_bbox.w,
             text_bbox.h
         );
-        inject_capsule_into_bar_with_meta(app, &capsule, None, Some(meta));
+        inject_capsule_into_bar_with_meta(app, &capsule, Some(&capsule_id), Some(meta));
         return;
     }
 
@@ -1954,32 +1949,31 @@ pub(super) fn execute_blue_selection_pick(
     );
     let adapter_outputs = collect_deep_adapter_outputs(group_adapter_ctx, 1200);
     let adapter_geometry = adapter_outputs.iter().find_map(|o| o.geometry.clone());
+    let capsule_id = next_pick_capsule_id(n);
 
-    if let Some(ov) = app.get_webview_window("overlay") {
-        let pts_json: Vec<serde_json::Value> = points
-            .iter()
-            .map(|&(px, py)| serde_json::json!({ "x": px, "y": py }))
-            .collect();
-        let mut picked_payload = serde_json::json!({
-            "n": n,
-            "mode": if gesture == BlueGestureKind::Lasso { "blue_lasso" } else { "blue_box" },
-            "color": "blue",
-            "strokes": pts_json,
-            "itemRects": item_rects,
-        });
-        if let Some(ref geom) = adapter_geometry {
-            picked_payload["geometry"] =
-                serde_json::to_value(geom).unwrap_or(serde_json::Value::Null);
-            if !matches!(geom, CapturedGeometry::EdgeChain3D { .. }) {
-                picked_payload["rect"] =
-                    serde_json::to_value(capture_rect.unwrap_or(bbox)).unwrap_or(serde_json::Value::Null);
-            }
-        } else {
+    let pts_json: Vec<serde_json::Value> = points
+        .iter()
+        .map(|&(px, py)| serde_json::json!({ "x": px, "y": py }))
+        .collect();
+    let mut picked_payload = serde_json::json!({
+        "n": n,
+        "mode": if gesture == BlueGestureKind::Lasso { "blue_lasso" } else { "blue_box" },
+        "color": "blue",
+        "strokes": pts_json,
+        "itemRects": item_rects,
+    });
+    if let Some(ref geom) = adapter_geometry {
+        picked_payload["geometry"] =
+            serde_json::to_value(geom).unwrap_or(serde_json::Value::Null);
+        if !matches!(geom, CapturedGeometry::EdgeChain3D { .. }) {
             picked_payload["rect"] =
                 serde_json::to_value(capture_rect.unwrap_or(bbox)).unwrap_or(serde_json::Value::Null);
         }
-        let _ = ov.emit("pen:picked", picked_payload);
+    } else {
+        picked_payload["rect"] =
+            serde_json::to_value(capture_rect.unwrap_or(bbox)).unwrap_or(serde_json::Value::Null);
     }
+    emit_overlay_picked(app, picked_payload, &capsule_id, root_hwnd, target_pid);
 
     let raw_cap =
         pre_capture.or_else(|| capture_target_window_bitblt(root_hwnd, center_x, center_y).ok());
@@ -2165,7 +2159,7 @@ pub(super) fn execute_blue_selection_pick(
         screenshots.annotated,
         screenshots.clean
     );
-    inject_capsule_into_bar_with_meta(app, &capsule, None, Some(meta));
+    inject_capsule_into_bar_with_meta(app, &capsule, Some(&capsule_id), Some(meta));
 }
 
 pub(super) struct CanvasNodesCapsuleInput<'a> {
@@ -2232,7 +2226,7 @@ pub(super) fn build_canvas_nodes_capsule(
 
     let mut lines = Vec::new();
     lines.push(format!(
-        "[DSB-PICK seq={} badge={badge} kind=canvas_nodes gesture={gesture_tag} count={count} app=\"{}\"]",
+        "[DSB-PICK #{} badge={badge} kind=canvas_nodes gesture={gesture_tag} count={count} app=\"{}\"]",
         input.n, input.proc_meta.exe_name
     ));
     lines.push(format!("window_title: {}", input.win_title.trim()));
@@ -2333,7 +2327,7 @@ pub(super) fn build_visio_selection_capsule(
 
     let mut lines = Vec::new();
     lines.push(format!(
-        "[DSB-PICK seq={} badge={badge} kind={} gesture={} count={} app=\"{}\"]",
+        "[DSB-PICK #{} badge={badge} kind={} gesture={} count={} app=\"{}\"]",
         input.n,
         input.kind,
         input.gesture_tag,
@@ -2561,7 +2555,7 @@ pub(super) fn build_autocad_selection_capsule(
 
     let mut lines = Vec::new();
     lines.push(format!(
-        "[DSB-PICK seq={} badge={badge} kind={} gesture={} count={} app=\"{}\"]",
+        "[DSB-PICK #{} badge={badge} kind={} gesture={} count={} app=\"{}\"]",
         input.n,
         input.kind,
         input.gesture_tag,
@@ -2662,7 +2656,7 @@ pub(super) fn build_pdf_region_capsule(
 
     let mut lines = Vec::new();
     lines.push(format!(
-        "[DSB-PICK seq={} badge={badge} kind=pdf_region_ocr gesture={gesture_tag} ocr_status={} app=\"{}\"]",
+        "[DSB-PICK #{} badge={badge} kind=pdf_region_ocr gesture={gesture_tag} ocr_status={} app=\"{}\"]",
         input.n,
         pdf.ocr_status.as_str(),
         input.proc_meta.exe_name
@@ -2676,7 +2670,7 @@ pub(super) fn build_pdf_region_capsule(
     lines.extend(input.grounding_lines.iter().cloned());
     if !pdf.text.trim().is_empty() {
         lines.push("selected_text:".to_string());
-        lines.push(truncate_chars(pdf.text.trim(), 6000));
+        lines.push(truncate_chars(&super::redaction::redact_sensitive_text(pdf.text.trim()), 6000));
     }
     lines.push(format!("adapter[{}]:", pdf.adapter_output.adapter));
     for detail in &pdf.adapter_output.lines {
@@ -2992,7 +2986,7 @@ pub(super) fn build_blue_element_group_capsule_with_text(
 
     let mut lines = Vec::new();
     lines.push(format!(
-        "[DSB-PICK seq={n} badge={badge} kind=element_group gesture={gesture_tag} count={count} app=\"{}\"]",
+        "[DSB-PICK #{n} badge={badge} kind=element_group gesture={gesture_tag} count={count} app=\"{}\"]",
         proc_meta.exe_name
     ));
     lines.push(format!("window_title: {}", win_title.trim()));
@@ -3024,9 +3018,20 @@ pub(super) fn build_blue_element_group_capsule_with_text(
         }
         lines.push(desc);
     }
+    if elements.len() >= 2 {
+        let som_shown = elements.len().min(24);
+        lines.push(format!(
+            "som_index_legend: 截图蓝框内已自动标注青色角标 1..{som_shown}，与下方 [1]..[{som_shown}] / [ref=e1]..[ref=e{som_shown}] 一一对应"
+        ));
+        let tree_lines = super::tree_snapshot::build_compact_tree_with_som_indices(elements, 24);
+        if !tree_lines.is_empty() {
+            lines.push("ui_tree_snapshot:".to_string());
+            lines.extend(tree_lines);
+        }
+    }
     if let Some(txt) = inline_text_excerpt.map(str::trim).filter(|s| !s.is_empty()) {
         lines.push("box_text_excerpt:".to_string());
-        lines.push(truncate_chars(txt, 2400));
+        lines.push(truncate_chars(&super::redaction::redact_sensitive_text(txt), 2400));
     }
 
     for out in adapter_outputs {

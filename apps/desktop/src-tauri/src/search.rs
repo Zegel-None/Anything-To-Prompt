@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Instant, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const MAX_TIER1_ENTRIES: usize = 20_000;
 const MAX_TOTAL_ENTRIES: usize = 100_000;
@@ -128,13 +128,77 @@ pub struct QuickSearchCapsule {
     pub text: String,
 }
 
+const USN_POLL_ACTIVE_SECS: u64 = 2;
+const USN_POLL_IDLE_SECS: u64 = 10;
+const USN_ACTIVE_WINDOW_MS: u64 = 30_000;
+const SEARCH_MAX_QUERY_CHARS: usize = 64;
+
+/// Adaptive USN incremental polling cadence: fast 2s polling during active search/typing,
+/// backing off to 10s when idle for >= 30s to cut volume handle opens by 5x.
+pub fn compute_usn_poll_interval_secs(idle_ms: u64) -> u64 {
+    if idle_ms < USN_ACTIVE_WINDOW_MS {
+        USN_POLL_ACTIVE_SECS
+    } else {
+        USN_POLL_IDLE_SECS
+    }
+}
+
+/// Returns `true` when `q` looks like a natural-language sentence/multi-line prompt rather than
+/// a file/folder/app search query.
+pub fn is_natural_sentence_query(q: &str) -> bool {
+    let trimmed = q.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.chars().count() > SEARCH_MAX_QUERY_CHARS
+    {
+        return true;
+    }
+    trimmed.chars().any(|c| {
+        matches!(
+            c,
+            '，' | '。'
+                | '！'
+                | '？'
+                | '；'
+                | '：'
+                | '、'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '《'
+                | '》'
+        )
+    })
+}
+
+/// Restricts subsequence `nucleo` fuzzy matching to short non-sentence keywords so longer CJK
+/// sentences converge monotonically to 0 hits instead of spuriously matching scattered chars.
+pub fn should_allow_fuzzy_fallback(q_lower: &str) -> bool {
+    let chars_cnt = q_lower.chars().count();
+    if chars_cnt < 2 || is_natural_sentence_query(q_lower) {
+        return false;
+    }
+    if q_lower.is_ascii() {
+        chars_cnt <= 16
+    } else {
+        chars_cnt <= 4
+    }
+}
+
 pub struct SearchEngine {
     entries: RwLock<Vec<SearchEntry>>,
-    frecency: Mutex<HashMap<String, u32>>,
+    frecency: RwLock<HashMap<String, u32>>,
     status: Mutex<SearchIndexStatus>,
     extra_roots: Mutex<Vec<String>>,
     ntfs_volumes: Mutex<Vec<NtfsVolumeState>>,
     started: AtomicBool,
+    last_query_ms: AtomicU64,
     use_everything_ipc: bool,
 }
 
@@ -149,7 +213,7 @@ impl SearchEngine {
         let frecency = load_frecency_map();
         Self {
             entries: RwLock::new(Vec::new()),
-            frecency: Mutex::new(frecency),
+            frecency: RwLock::new(frecency),
             status: Mutex::new(SearchIndexStatus {
                 ready: false,
                 indexing: false,
@@ -161,6 +225,7 @@ impl SearchEngine {
             extra_roots: Mutex::new(extra_roots),
             ntfs_volumes: Mutex::new(Vec::new()),
             started: AtomicBool::new(false),
+            last_query_ms: AtomicU64::new(0),
             use_everything_ipc: true,
         }
     }
@@ -169,16 +234,30 @@ impl SearchEngine {
         self.started.load(Ordering::Acquire)
     }
 
-    /// Lazily starts background Tier 1 + Tier 2 NTFS indexing on first quick-search use
-    /// so ATP keeps minimal idle RAM until quick search is actually invoked.
+    /// Starts background Tier 1 + Tier 2 NTFS indexing immediately when triggered by a live query.
     pub fn ensure_started(self: &Arc<Self>) {
-        if !self.started.swap(true, Ordering::AcqRel) {
-            self.spawn_background_indexer();
-        }
+        self.spawn_background_indexer_deferred(Duration::from_millis(0));
     }
 
     pub fn spawn_background_indexer(self: &Arc<Self>) {
-        self.started.store(true, Ordering::Release);
+        self.spawn_background_indexer_with_delay(Duration::from_millis(350), true);
+    }
+
+    /// Defers startup pre-warming so WebView2 UI & input hooks finish initializing first,
+    /// then silently populates Tier 1 + Tier 2 before the user begins typing.
+    pub fn spawn_background_indexer_deferred(self: &Arc<Self>, initial_delay: Duration) {
+        self.spawn_background_indexer_with_delay(initial_delay, false);
+    }
+
+    fn spawn_background_indexer_with_delay(
+        self: &Arc<Self>,
+        initial_delay: Duration,
+        force_spawn: bool,
+    ) {
+        let already_started = self.started.swap(true, Ordering::AcqRel);
+        if already_started && !force_spawn {
+            return;
+        }
         let engine = Arc::clone(self);
         let _ = std::thread::Builder::new()
             .name("atp-quick-search-indexer".to_string())
@@ -191,12 +270,14 @@ impl SearchEngine {
                     };
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(350));
+                if !initial_delay.is_zero() {
+                    std::thread::sleep(initial_delay);
+                }
 
-                // Phase 1 (<0.5s): Tier 1 high-value curated roots + Start Menu apps live immediately
+                // Phase 1 (<0.2s): Tier 1 high-value curated roots + Start Menu apps live immediately
                 let seen_t1 = engine.rebuild_tier1_index();
 
-                // Phase 2 (~1-2.5s): Everything IPC check OR native NTFS USN/MFT full-drive merge
+                // Phase 2: Everything IPC check OR native NTFS USN/MFT full-drive merge
                 if everything_ipc::is_everything_running() {
                     if let Ok(mut st) = engine.status.lock() {
                         st.engine_mode = "everything_ipc".to_string();
@@ -206,10 +287,10 @@ impl SearchEngine {
                     engine.merge_tier2_ntfs_volumes(seen_t1);
                 }
 
-                // Phase 3: Live incremental USN journal watcher (every 2s) + Tier 1 refresh every 5 min
+                // Phase 3: Adaptive incremental USN watcher (2s active / 10s idle) + 5min Tier 1 non-NTFS fallback
                 let mut tick = 0u64;
                 loop {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    std::thread::sleep(Duration::from_secs(USN_POLL_ACTIVE_SECS));
                     tick += 1;
 
                     let has_ntfs = engine
@@ -218,10 +299,20 @@ impl SearchEngine {
                         .map(|v| !v.is_empty())
                         .unwrap_or(false);
                     if has_ntfs {
-                        engine.apply_ntfs_incremental_updates();
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        let last_q = engine.last_query_ms.load(Ordering::Relaxed);
+                        let idle_ms = now_ms.saturating_sub(last_q);
+                        let poll_every_ticks =
+                            (compute_usn_poll_interval_secs(idle_ms) / USN_POLL_ACTIVE_SECS).max(1);
+                        if tick.is_multiple_of(poll_every_ticks) {
+                            engine.apply_ntfs_incremental_updates();
+                        }
                     }
 
-                    // Every 5 minutes (150 * 2s), quietly refresh Tier 1 curated roots
+                    // Every 5 minutes (150 * 2s), quietly refresh Tier 1 curated roots when USN is unavailable
                     if tick.is_multiple_of(150) && !has_ntfs {
                         let _ = engine.rebuild_tier1_index();
                     }
@@ -337,19 +428,45 @@ impl SearchEngine {
         let mut vol_states: Vec<NtfsVolumeState> = Vec::new();
         let mut indexed_drive_labels: Vec<String> = Vec::new();
 
-        // Scan all NTFS volumes in parallel (e.g. C: and D: concurrently)
-        type DriveScanResult = (char, Option<(Vec<ntfs_usn::NtfsItem>, NtfsVolumeState)>);
+        // Scan all NTFS volumes and build SearchEntry items in parallel across fixed drives
+        type PreparedItem = (String, SearchEntry);
+        type DriveScanResult = (char, Option<(Vec<PreparedItem>, NtfsVolumeState)>);
         let scanned: Vec<DriveScanResult> = std::thread::scope(|s| {
-                let handles: Vec<_> = drives
-                    .iter()
-                    .copied()
-                    .map(|drive| s.spawn(move || (drive, ntfs_usn::scan_ntfs_volume(drive, per_drive_cap))))
-                    .collect();
-                handles
-                    .into_iter()
-                    .filter_map(|h| h.join().ok())
-                    .collect()
-            });
+            let handles: Vec<_> = drives
+                .iter()
+                .copied()
+                .map(|drive| {
+                    s.spawn(move || {
+                        let res = ntfs_usn::scan_ntfs_volume(drive, per_drive_cap).map(
+                            |(items, vol_state)| {
+                                let prepared = items
+                                    .into_iter()
+                                    .map(|item| {
+                                        let key = item.path.to_string_lossy().to_ascii_lowercase();
+                                        let kind = if item.is_dir {
+                                            SearchEntryKind::Dir
+                                        } else {
+                                            SearchEntryKind::File
+                                        };
+                                        let entry = make_search_entry(
+                                            kind,
+                                            item.name,
+                                            &item.path,
+                                            0,
+                                            item.priority,
+                                        );
+                                        (key, entry)
+                                    })
+                                    .collect();
+                                (prepared, vol_state)
+                            },
+                        );
+                        (drive, res)
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
 
         for (drive, maybe_res) in scanned {
             if seen_paths.len() + merged_extra.len() >= MAX_TOTAL_ENTRIES {
@@ -358,26 +475,14 @@ impl SearchEngine {
             if let Some((items, vol_state)) = maybe_res {
                 indexed_drive_labels.push(format!("{drive}:"));
                 vol_states.push(vol_state);
-                for item in items {
+                for (key, entry) in items {
                     if seen_paths.len() + merged_extra.len() >= MAX_TOTAL_ENTRIES {
                         break;
                     }
-                    let key = item.path.to_string_lossy().to_ascii_lowercase();
                     if !seen_paths.insert(key) {
                         continue;
                     }
-                    let kind = if item.is_dir {
-                        SearchEntryKind::Dir
-                    } else {
-                        SearchEntryKind::File
-                    };
-                    merged_extra.push(make_search_entry(
-                        kind,
-                        item.name,
-                        &item.path,
-                        0,
-                        item.priority,
-                    ));
+                    merged_extra.push(entry);
                 }
             }
         }
@@ -441,28 +546,43 @@ impl SearchEngine {
                 guard.retain(|e| !all_removed.contains(&e.path_lower));
             }
             if !all_added.is_empty() {
-                let existing: HashSet<String> =
-                    guard.iter().map(|e| e.path_lower.clone()).collect();
+                // Zero-clone dedup against existing 100k index: track only pending delta keys.
+                let mut pending_added: Vec<(String, ntfs_usn::NtfsItem)> =
+                    Vec::with_capacity(all_added.len());
+                let mut pending_keys: HashSet<String> = HashSet::with_capacity(all_added.len());
                 for item in all_added {
-                    if guard.len() >= MAX_TOTAL_ENTRIES {
+                    let key = item.path.to_string_lossy().to_ascii_lowercase();
+                    if pending_keys.insert(key.clone()) {
+                        pending_added.push((key, item));
+                    }
+                }
+                for e in guard.iter() {
+                    pending_keys.remove(&e.path_lower);
+                    if pending_keys.is_empty() {
                         break;
                     }
-                    let key = item.path.to_string_lossy().to_ascii_lowercase();
-                    if existing.contains(&key) {
-                        continue;
+                }
+                if !pending_keys.is_empty() {
+                    for (key, item) in pending_added {
+                        if guard.len() >= MAX_TOTAL_ENTRIES {
+                            break;
+                        }
+                        if !pending_keys.contains(&key) {
+                            continue;
+                        }
+                        let kind = if item.is_dir {
+                            SearchEntryKind::Dir
+                        } else {
+                            SearchEntryKind::File
+                        };
+                        guard.push(make_search_entry(
+                            kind,
+                            item.name,
+                            &item.path,
+                            now_secs,
+                            item.priority,
+                        ));
                     }
-                    let kind = if item.is_dir {
-                        SearchEntryKind::Dir
-                    } else {
-                        SearchEntryKind::File
-                    };
-                    guard.push(make_search_entry(
-                        kind,
-                        item.name,
-                        &item.path,
-                        now_secs,
-                        item.priority,
-                    ));
                 }
             }
             let total = guard.len();
@@ -477,7 +597,7 @@ impl SearchEngine {
         if key.is_empty() {
             return;
         }
-        if let Ok(mut map) = self.frecency.lock() {
+        if let Ok(mut map) = self.frecency.write() {
             let entry = map.entry(key).or_insert(0);
             *entry = entry.saturating_add(1).min(500);
             save_frecency_map(&map);
@@ -496,13 +616,19 @@ impl SearchEngine {
         limit: usize,
         kind_filter: Option<SearchEntryKind>,
     ) -> QuickSearchPage {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.last_query_ms.store(now_ms, Ordering::Relaxed);
+
         let st = self.status();
         let max_n = limit.clamp(1, 100);
         let mut engine_mode = st.engine_mode;
         let indexing = st.indexing;
 
         let q = raw_query.trim();
-        if q.is_empty() || q.contains('\n') || q.contains('\r') || q.chars().count() > 80 {
+        if is_natural_sentence_query(q) {
             return QuickSearchPage {
                 items: Vec::new(),
                 total: 0,
@@ -514,17 +640,17 @@ impl SearchEngine {
             };
         }
 
-        let frec = self
-            .frecency
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
+        static EMPTY_FREC: OnceLock<HashMap<String, u32>> = OnceLock::new();
+        let frec_guard = self.frecency.read().ok();
+        let frec: &HashMap<String, u32> = frec_guard
+            .as_deref()
+            .unwrap_or_else(|| EMPTY_FREC.get_or_init(HashMap::new));
 
         let (mut items, mut total) = if let Ok(entries) = self.entries.read() {
             if entries.is_empty() {
                 (Vec::new(), 0)
             } else {
-                score_entries_against_query_paged(&entries, &frec, q, offset, max_n, kind_filter)
+                score_entries_against_query_paged(&entries, frec, q, offset, max_n, kind_filter)
             }
         } else {
             (Vec::new(), 0)
@@ -615,7 +741,7 @@ impl SearchEngine {
         let count = entries.len();
         Self {
             entries: RwLock::new(entries),
-            frecency: Mutex::new(HashMap::new()),
+            frecency: RwLock::new(HashMap::new()),
             status: Mutex::new(SearchIndexStatus {
                 ready: true,
                 indexing: false,
@@ -627,6 +753,7 @@ impl SearchEngine {
             extra_roots: Mutex::new(Vec::new()),
             ntfs_volumes: Mutex::new(Vec::new()),
             started: AtomicBool::new(true),
+            last_query_ms: AtomicU64::new(0),
             use_everything_ipc: false,
         }
     }
@@ -690,14 +817,20 @@ pub fn make_search_entry(
     }
 }
 
+fn cached_home_dir_str() -> Option<&'static str> {
+    static HOME_DIR_STR: OnceLock<Option<String>> = OnceLock::new();
+    HOME_DIR_STR
+        .get_or_init(|| dirs::home_dir().map(|h| h.to_string_lossy().to_string()))
+        .as_deref()
+}
+
 fn compact_parent_display(path: &Path) -> String {
     let Some(parent) = path.parent() else {
         return String::new();
     };
     let s = parent.to_string_lossy().to_string();
-    if let Some(home) = dirs::home_dir() {
-        let home_s = home.to_string_lossy().to_string();
-        if let Some(rest) = s.strip_prefix(&home_s) {
+    if let Some(home_s) = cached_home_dir_str() {
+        if let Some(rest) = s.strip_prefix(home_s) {
             if rest.is_empty() {
                 return "~".to_string();
             }
@@ -962,15 +1095,20 @@ pub fn score_entries_against_query_paged(
     let single_char = q_lower.chars().count() == 1;
     let is_ascii_query = q_lower.is_ascii();
     let has_path_sep = q_lower.contains('\\') || q_lower.contains('/');
+    let allow_fuzzy = tokens.len() == 1 && !has_path_sep && should_allow_fuzzy_fallback(&q_lower);
 
-    let mut matcher = Matcher::new(NucleoConfig::DEFAULT.match_paths());
-    let nucleo_pattern = Pattern::new(
-        raw_query.trim(),
-        CaseMatching::Ignore,
-        Normalization::Smart,
-        AtomKind::Fuzzy,
-    );
-    let mut utf32_buf = Vec::with_capacity(128);
+    let mut fuzzy_ctx = allow_fuzzy.then(|| {
+        (
+            Matcher::new(NucleoConfig::DEFAULT.match_paths()),
+            Pattern::new(
+                raw_query.trim(),
+                CaseMatching::Ignore,
+                Normalization::Smart,
+                AtomKind::Fuzzy,
+            ),
+            Vec::with_capacity(128),
+        )
+    });
 
     let mut scored: Vec<(i64, usize)> = Vec::new();
 
@@ -1003,13 +1141,15 @@ pub fn score_entries_against_query_paged(
                 }
             }
 
-            // Use Helix nucleo fuzzy matcher for >= 2-char queries when literal/pinyin didn't match
-            if match_score.is_none() && !single_char {
-                utf32_buf.clear();
-                let hay = Utf32Str::new(&entry.name, &mut utf32_buf);
-                if let Some(ns) = nucleo_pattern.score(hay, &mut matcher) {
-                    if ns >= 48 {
-                        match_score = Some(700 + (ns as i64).min(900));
+            // Use Helix nucleo fuzzy matcher only on short non-sentence keywords when literal/pinyin didn't match
+            if match_score.is_none() {
+                if let Some((matcher, nucleo_pattern, utf32_buf)) = fuzzy_ctx.as_mut() {
+                    utf32_buf.clear();
+                    let hay = Utf32Str::new(&entry.name, utf32_buf);
+                    if let Some(ns) = nucleo_pattern.score(hay, matcher) {
+                        if ns >= 48 {
+                            match_score = Some(700 + (ns as i64).min(900));
+                        }
                     }
                 }
             }
@@ -1079,23 +1219,23 @@ pub fn score_entries_against_query_paged(
         scored.push((total, idx));
     }
 
-    scored.sort_by(|&(sa, ia), &(sb, ib)| {
-        (
-            std::cmp::Reverse(sa),
-            entries[ia].name.len(),
-            entries[ia].path_lower.as_str(),
-        )
-            .cmp(&(
-                std::cmp::Reverse(sb),
-                entries[ib].name.len(),
-                entries[ib].path_lower.as_str(),
-            ))
-    });
     let total_hits = scored.len();
+    let cmp = |&(sa, ia): &(i64, usize), &(sb, ib): &(i64, usize)| {
+        sb.cmp(&sa)
+            .then_with(|| entries[ia].name.len().cmp(&entries[ib].name.len()))
+            .then_with(|| entries[ia].path_lower.cmp(&entries[ib].path_lower))
+    };
+    let target_end = offset.saturating_add(limit).min(total_hits);
+    if target_end > 0 {
+        if target_end < total_hits {
+            scored.select_nth_unstable_by(target_end - 1, cmp);
+        }
+        scored[..target_end].sort_by(cmp);
+    }
     let page_hits = scored
         .into_iter()
+        .take(target_end)
         .skip(offset)
-        .take(limit)
         .map(|(score, idx)| {
             let e = &entries[idx];
             SearchHit {
@@ -1632,5 +1772,45 @@ mod tests {
             args,
             vec!["/select,".to_string(), r"D:\Deepseek Bar\a.txt".to_string()]
         );
+    }
+
+    #[test]
+    fn adaptive_usn_poll_and_sentence_fuzzy_cutoff_work_as_designed() {
+        assert_eq!(compute_usn_poll_interval_secs(0), 2);
+        assert_eq!(compute_usn_poll_interval_secs(29_999), 2);
+        assert_eq!(compute_usn_poll_interval_secs(30_000), 10);
+        assert_eq!(compute_usn_poll_interval_secs(120_000), 10);
+
+        assert!(is_natural_sentence_query("帮我改一下这个文件，然后跑测试"));
+        assert!(is_natural_sentence_query("第一行\n第二行"));
+        assert!(!is_natural_sentence_query("支架"));
+        assert!(!is_natural_sentence_query("Cargo.toml"));
+
+        assert!(should_allow_fuzzy_fallback("wx"));
+        assert!(should_allow_fuzzy_fallback("支架"));
+        assert!(!should_allow_fuzzy_fallback("帮我找支架图纸"));
+        assert!(!should_allow_fuzzy_fallback("config，请检查"));
+
+        // Long Chinese sentence whose individual characters exist scattered across filenames must yield 0 hits
+        let entries = vec![
+            make_search_entry(
+                SearchEntryKind::File,
+                "帮手_请看_这本_按钮_样本.md".to_string(),
+                Path::new(r"D:\Docs\帮手_请看_这本_按钮_样本.md"),
+                0,
+                150,
+            ),
+            make_search_entry(
+                SearchEntryKind::File,
+                "支架.SLDPRT".to_string(),
+                Path::new(r"D:\CAD\支架.SLDPRT"),
+                0,
+                150,
+            ),
+        ];
+        let engine = SearchEngine::from_entries_for_test(entries);
+        assert_eq!(engine.query("支架", 8).len(), 1);
+        assert!(engine.query("帮看这个样本", 8).is_empty());
+        assert!(engine.query("支架，帮我看下尺寸", 8).is_empty());
     }
 }

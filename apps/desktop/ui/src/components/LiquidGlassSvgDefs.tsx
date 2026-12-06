@@ -24,10 +24,10 @@ const LIQUID_SELECTOR =
   ".liquid-glass-light, .liquid-glass-dark, .liquid-glass-pill-light, .liquid-glass-pill-dark, .liquid-panel-light, .liquid-panel-dark";
 
 const PILL_PRESS_SHADOW_LIGHT =
-  "0 2px 4px rgba(0,0,0,0.22), inset 0 -8px 18px rgba(0,0,0,0.16), 0 0 18px 4px rgba(255,255,255,0.85), 0 0 46px 10px rgba(255,255,255,0.38), inset 0 0 14px 2px rgba(255,255,255,0.55)";
+  "0 2px 5px rgba(15,23,42,0.16), inset 0 -6px 14px rgba(0,0,0,0.13), 0 0 6px 1px rgba(255,255,255,0.22), inset 0 1px 0 rgba(255,255,255,0.92), inset 0 0 8px 1px rgba(255,255,255,0.24)";
 
 const PILL_PRESS_SHADOW_DARK =
-  "0 2px 4px rgba(0,0,0,0.36), inset 0 -8px 18px rgba(0,0,0,0.26), 0 0 18px 4px rgba(255,255,255,0.45), 0 0 42px 10px rgba(255,255,255,0.20), inset 0 0 14px 2px rgba(255,255,255,0.34)";
+  "0 2px 6px rgba(0,0,0,0.34), inset 0 -6px 16px rgba(0,0,0,0.24), 0 0 6px 1px rgba(255,255,255,0.11), inset 0 1px 0 rgba(255,255,255,0.52), inset 0 0 8px 1px rgba(255,255,255,0.14)";
 
 export interface CachedDisplacementEntry {
   dataUrl: string;
@@ -123,6 +123,7 @@ interface GlassBinding {
   lastStrength: number;
   lastRole: LiquidGlassRole;
   rafId: number | null;
+  roTimerId: number | null;
   jellyRafId: number | null;
   pointerActive: boolean;
   startX: number;
@@ -171,23 +172,36 @@ function prefersReducedMotion(): boolean {
 }
 
 /**
- * Emits elliptical 2.6x silhouette volumetric light from a pressed glass pill/button
- * (docs-算法与参数.md §2). Completely pointer-events: none and self-cleans after 1450ms.
+ * Emits a subtle glass-clipped 420ms specular press ripple inside a pressed glass pill/button.
+ * Completely pointer-events: none and self-cleans after 480ms.
  */
 function emitVolumetricLight(
   el: HTMLElement,
   registerCleanup?: (cleanup: () => void) => () => void,
+  clientX?: number,
+  clientY?: number,
 ): void {
   if (prefersReducedMotion() || isLowSpecActive(el)) return;
   const r = el.getBoundingClientRect();
   if (r.width < 12 || r.height < 12) return;
 
-  const { scaleX, scaleY } = computeVolumetricLightScale(r.width, r.height);
+  const localW = Math.max(12, el.offsetWidth || r.width);
+  const localH = Math.max(12, el.offsetHeight || r.height);
+  const localX =
+    clientX !== undefined && r.width > 0
+      ? Math.max(0, Math.min(localW, ((clientX - r.left) / r.width) * localW))
+      : localW / 2;
+  const localY =
+    clientY !== undefined && r.height > 0
+      ? Math.max(0, Math.min(localH, ((clientY - r.top) / r.height) * localH))
+      : localH / 2;
+
+  const { scaleX, scaleY } = computeVolumetricLightScale(localW, localH);
   const wrap = document.createElement("div");
   wrap.className = "liquid-vl-wrap";
   wrap.setAttribute("aria-hidden", "true");
-  wrap.style.left = `${r.left + r.width / 2}px`;
-  wrap.style.top = `${r.top + r.height / 2}px`;
+  wrap.style.left = `${localX.toFixed(1)}px`;
+  wrap.style.top = `${localY.toFixed(1)}px`;
   wrap.style.transform = `translate(-50%, -50%) scale(${scaleX.toFixed(4)}, ${scaleY.toFixed(4)})`;
 
   const core = document.createElement("div");
@@ -197,7 +211,7 @@ function emitVolumetricLight(
 
   wrap.appendChild(core);
   wrap.appendChild(rays);
-  document.body.appendChild(wrap);
+  el.appendChild(wrap);
 
   let playRafId: number | null = null;
   let removeTimerId: number | null = null;
@@ -210,7 +224,7 @@ function emitVolumetricLight(
   };
   if (registerCleanup) unregister = registerCleanup(cleanup);
   playRafId = requestAnimationFrame(() => { playRafId = null; wrap.classList.add("is-playing"); });
-  removeTimerId = window.setTimeout(() => { removeTimerId = null; cleanup(); }, 1480);
+  removeTimerId = window.setTimeout(() => { removeTimerId = null; cleanup(); }, 480);
 }
 
 /**
@@ -308,8 +322,10 @@ export const LiquidGlassSvgDefs: React.FC = () => {
 
       if (
         !force &&
-        cssW === binding.lastW &&
-        cssH === binding.lastH &&
+        binding.lastW > 0 &&
+        binding.lastH > 0 &&
+        Math.abs(cssW - binding.lastW) < 2 &&
+        Math.abs(cssH - binding.lastH) < 2 &&
         binding.strength === binding.lastStrength &&
         binding.role === binding.lastRole
       ) {
@@ -410,6 +426,20 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       });
     };
 
+    const scheduleResizeRasterize = (binding: GlassBinding) => {
+      if (binding.roTimerId !== null) {
+        window.clearTimeout(binding.roTimerId);
+      }
+      binding.roTimerId = window.setTimeout(() => {
+        binding.roTimerId = null;
+        scheduleRasterize(binding, false);
+        wakePosLoop();
+        if (sharedHeader) {
+          scheduleStreamBlit();
+        }
+      }, 90);
+    };
+
     const runJellyBack = (binding: GlassBinding, fromK: number) => {
       if (binding.jellyRafId !== null) {
         cancelAnimationFrame(binding.jellyRafId);
@@ -467,8 +497,8 @@ export const LiquidGlassSvgDefs: React.FC = () => {
         binding.el,
         e.clientX,
         e.clientY,
-        binding.isPill ? 720 : 480,
-        binding.isPill ? 0.9 : 0.4,
+        binding.isPill ? 280 : 240,
+        binding.isPill ? 0.30 : 0.18,
       );
       if (binding.isPill && !prefersReducedMotion()) {
         const stretch = computePressStretch(
@@ -592,6 +622,7 @@ export const LiquidGlassSvgDefs: React.FC = () => {
         lastStrength: 1.0,
         lastRole: detected.role,
         rafId: null,
+        roTimerId: null,
         jellyRafId: null,
         pointerActive: false,
         startX: 0,
@@ -622,8 +653,8 @@ export const LiquidGlassSvgDefs: React.FC = () => {
           el,
           e.clientX,
           e.clientY,
-          binding.isPill ? 720 : 520,
-          binding.isPill ? 0.92 : 0.45,
+          binding.isPill ? 280 : 240,
+          binding.isPill ? 0.34 : 0.20,
         );
 
         // Jelly squash + elliptical volumetric light on interactive pills/buttons
@@ -637,7 +668,7 @@ export const LiquidGlassSvgDefs: React.FC = () => {
             : PILL_PRESS_SHADOW_LIGHT;
           el.style.transformOrigin = "50% 50%";
           el.style.transform = "scale(1.05, 0.93)";
-          emitVolumetricLight(el, registerVolumetricCleanup);
+          emitVolumetricLight(el, registerVolumetricCleanup, e.clientX, e.clientY);
         }
       };
 
@@ -648,11 +679,7 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       };
 
       const ro = new ResizeObserver(() => {
-        scheduleRasterize(binding, false);
-        wakePosLoop();
-        if (sharedHeader) {
-          scheduleStreamBlit();
-        }
+        scheduleResizeRasterize(binding);
       });
       ro.observe(el);
       binding.resizeObserver = ro;
@@ -668,6 +695,7 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       pointerTracker.release(binding);
 
       if (binding.rafId !== null) cancelAnimationFrame(binding.rafId);
+      if (binding.roTimerId !== null) window.clearTimeout(binding.roTimerId);
       if (binding.jellyRafId !== null) cancelAnimationFrame(binding.jellyRafId);
       binding.resizeObserver.disconnect();
       binding.cleanupListeners();
@@ -740,11 +768,71 @@ export const LiquidGlassSvgDefs: React.FC = () => {
     };
 
     const scheduleStreamBlit = () => {
+      if (isInputBusy()) {
+        deferredBlitPending = true;
+        return;
+      }
       if (streamBlitRaf !== null || disposed) return;
       streamBlitRaf = requestAnimationFrame(() => {
         streamBlitRaf = null;
         blitAllStreamBindings();
       });
+    };
+
+    let imeComposing = false;
+    let typingQuietUntil = 0;
+    let deferredPingSeq: number | null = null;
+    let deferredBlitPending = false;
+    let typingFlushTimer: number | null = null;
+    const isInputBusy = () => imeComposing || performance.now() < typingQuietUntil;
+    const isEditableInputTarget = (target: EventTarget | null) =>
+      target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement;
+
+    const flushDeferredBackdropWork = () => {
+      typingFlushTimer = null;
+      if (disposed || isInputBusy()) return;
+      const root = document.documentElement;
+      if (
+        deferredPingSeq !== null &&
+        root.getAttribute("data-atp-backdrop-wanted") === "1"
+      ) {
+        const pingSeq = deferredPingSeq;
+        deferredPingSeq = null;
+        const target = backpressure.onPing(pingSeq);
+        if (target !== null) {
+          deferredBlitPending = false;
+          fetchBackdropFrame(target);
+          return;
+        }
+      }
+      deferredPingSeq = null;
+      if (deferredBlitPending && sharedHeader) {
+        deferredBlitPending = false;
+        scheduleStreamBlit();
+      }
+    };
+
+    const scheduleTypingFlush = (delayMs: number) => {
+      if (typingFlushTimer !== null) {
+        window.clearTimeout(typingFlushTimer);
+      }
+      typingFlushTimer = window.setTimeout(flushDeferredBackdropWork, delayMs);
+    };
+
+    const onInputCompositionStart = (e: CompositionEvent) => {
+      if (!isEditableInputTarget(e.target)) return;
+      imeComposing = true;
+    };
+    const onInputCompositionEnd = (e: CompositionEvent) => {
+      if (!isEditableInputTarget(e.target)) return;
+      imeComposing = false;
+      typingQuietUntil = performance.now() + 140;
+      scheduleTypingFlush(160);
+    };
+    const onInputActivity = (e: Event) => {
+      if (!isEditableInputTarget(e.target)) return;
+      typingQuietUntil = performance.now() + 260;
+      scheduleTypingFlush(280);
     };
 
     const fetchBackdropFrame = (seq: number) => {
@@ -802,6 +890,10 @@ export const LiquidGlassSvgDefs: React.FC = () => {
     winWithPing.__ATP_BACKDROP_PING__ = (seq: number) => {
       if (disposed) return;
       if (document.documentElement.getAttribute("data-atp-backdrop-wanted") !== "1") return;
+      if (isInputBusy()) {
+        deferredPingSeq = seq;
+        return;
+      }
       const target = backpressure.onPing(seq);
       if (target !== null) {
         fetchBackdropFrame(target);
@@ -906,6 +998,10 @@ export const LiquidGlassSvgDefs: React.FC = () => {
     window.addEventListener("resize", wakePosLoop, { passive: true });
     window.addEventListener("transitionrun", wakePosLoop, true);
     window.addEventListener("animationstart", wakePosLoop, true);
+    window.addEventListener("compositionstart", onInputCompositionStart, true);
+    window.addEventListener("compositionend", onInputCompositionEnd, true);
+    window.addEventListener("keydown", onInputActivity, true);
+    window.addEventListener("input", onInputActivity, true);
 
     syncAll();
 
@@ -918,20 +1014,50 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       });
     };
 
+    const nodeMatchesOrContainsGlass = (node: Node | null | undefined): boolean => {
+      if (!(node instanceof HTMLElement)) return false;
+      if (detectRole(node) !== null) return true;
+      return Boolean(node.querySelector(LIQUID_SELECTOR));
+    };
+
     const mo = new MutationObserver((mutations) => {
       for (const m of mutations) {
-        // Ignore our own inline filter/glow/backdrop updates
-        if (
-          m.type === "attributes" &&
-          m.attributeName === "class" &&
-          m.target instanceof HTMLElement &&
-          (m.target.classList.contains("liquid-vl-wrap") ||
-            m.target.classList.contains("liquid-refract-backdrop"))
-        ) {
+        if (m.type === "attributes") {
+          const t = m.target;
+          if (!(t instanceof HTMLElement)) continue;
+          if (
+            t.classList.contains("liquid-vl-wrap") ||
+            t.classList.contains("liquid-refract-backdrop")
+          ) {
+            continue;
+          }
+          if (m.attributeName === "data-liquid-low-spec" || detectRole(t) !== null) {
+            scheduleSync();
+            break;
+          }
           continue;
         }
-        scheduleSync();
-        break;
+        if (m.type === "childList") {
+          let relevant = false;
+          for (let i = 0; i < m.addedNodes.length; i++) {
+            if (nodeMatchesOrContainsGlass(m.addedNodes[i])) {
+              relevant = true;
+              break;
+            }
+          }
+          if (!relevant) {
+            for (let i = 0; i < m.removedNodes.length; i++) {
+              if (nodeMatchesOrContainsGlass(m.removedNodes[i])) {
+                relevant = true;
+                break;
+              }
+            }
+          }
+          if (relevant) {
+            scheduleSync();
+            break;
+          }
+        }
       }
     });
 
@@ -983,12 +1109,17 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       if (streamBlitRaf !== null) cancelAnimationFrame(streamBlitRaf);
       if (syncRaf !== null) cancelAnimationFrame(syncRaf);
       if (posRaf !== null) cancelAnimationFrame(posRaf);
+      if (typingFlushTimer !== null) window.clearTimeout(typingFlushTimer);
       window.removeEventListener("pointermove", onWindowPointerMove);
       window.removeEventListener("pointerup", onWindowPointerEnd);
       window.removeEventListener("pointercancel", onWindowPointerEnd);
       window.removeEventListener("resize", wakePosLoop);
       window.removeEventListener("transitionrun", wakePosLoop, true);
       window.removeEventListener("animationstart", wakePosLoop, true);
+      window.removeEventListener("compositionstart", onInputCompositionStart, true);
+      window.removeEventListener("compositionend", onInputCompositionEnd, true);
+      window.removeEventListener("keydown", onInputActivity, true);
+      window.removeEventListener("input", onInputActivity, true);
       Array.from(activeVolumetricCleanups).forEach((fn) => fn());
       activeVolumetricCleanups.clear();
       pointerTracker.release();

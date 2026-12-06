@@ -36,6 +36,54 @@ pub(super) fn strip_antigravity_user_wrappers(raw: &str) -> String {
     text
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AntigravityReplySnapshot {
+    pub assistant_reply_count: usize,
+    pub latest_step_index: Option<u64>,
+    pub latest_reply_text: String,
+    pub latest_reply_done: bool,
+}
+
+/// Scans every line of an Antigravity `transcript.jsonl` string WITHOUT the 40-message UI cap,
+/// returning the true assistant text reply count, latest step index, latest text, and whether
+/// that latest `PLANNER_RESPONSE` already reached `status == "DONE"` without pending `tool_calls`.
+pub fn inspect_antigravity_reply_snapshot(raw: &str) -> AntigravityReplySnapshot {
+    let mut snap = AntigravityReplySnapshot::default();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if v.get("type").and_then(|t| t.as_str()) != Some("PLANNER_RESPONSE") {
+            continue;
+        }
+        let content = v
+            .get("content")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .trim();
+        if content.is_empty() {
+            continue;
+        }
+        snap.assistant_reply_count += 1;
+        if let Some(step_idx) = v.get("step_index").and_then(|s| s.as_u64()) {
+            snap.latest_step_index = Some(step_idx);
+        }
+        snap.latest_reply_text = content.to_string();
+        let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+        let has_tool_calls = v
+            .get("tool_calls")
+            .and_then(|a| a.as_array())
+            .map(|arr| !arr.is_empty())
+            .unwrap_or(false);
+        snap.latest_reply_done = status.eq_ignore_ascii_case("DONE") && !has_tool_calls;
+    }
+    snap
+}
+
 pub fn parse_antigravity_transcript_lines(raw: &str) -> Vec<ExternalChatMessage> {
     let mut out = Vec::new();
     for (idx, line) in raw.lines().enumerate() {
@@ -920,6 +968,249 @@ pub fn parse_claude_session_state_from_jsonl(raw_tail: &str) -> (Option<String>,
     (model, mode)
 }
 
+/// Strictly read-only inference of whether a Codex rollout is currently mid-turn.
+/// Tracks the latest `event_msg` lifecycle marker (`task_started` vs `task_complete`/`turn_aborted`)
+/// and bounds stale crashed sessions via `mtime_age_secs`.
+pub fn infer_codex_rollout_running(raw_tail: &str, mtime_age_secs: u64) -> bool {
+    if mtime_age_secs > 900 {
+        return false;
+    }
+    let mut in_flight: Option<bool> = None;
+    for line in raw_tail.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if v.get("type").and_then(|t| t.as_str()) != Some("event_msg") {
+            continue;
+        }
+        let ev_type = v
+            .pointer("/payload/type")
+            .and_then(|t| t.as_str())
+            .unwrap_or("");
+        match ev_type {
+            "task_started" | "turn_started" => in_flight = Some(true),
+            "task_complete" | "turn_complete" | "turn_aborted" | "task_aborted" | "task_failed" => {
+                in_flight = Some(false);
+            }
+            _ => {}
+        }
+    }
+    in_flight == Some(true)
+}
+
+/// Strictly read-only inference of whether a Claude Code JSONL transcript is mid-turn.
+pub fn infer_claude_jsonl_running(raw_tail: &str, mtime_age_secs: u64) -> bool {
+    if mtime_age_secs > 900 {
+        return false;
+    }
+    let mut in_flight: Option<bool> = None;
+    for line in raw_tail.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        if v.get("isSidechain").and_then(|b| b.as_bool()) == Some(true)
+            || v.get("isMeta").and_then(|b| b.as_bool()) == Some(true)
+        {
+            continue;
+        }
+        let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        match kind {
+            "user" | "progress" => in_flight = Some(true),
+            "assistant" => {
+                let stop_reason = v
+                    .pointer("/message/stop_reason")
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.trim());
+                if matches!(
+                    stop_reason,
+                    Some("end_turn" | "stop_sequence" | "max_tokens" | "refusal")
+                ) {
+                    in_flight = Some(false);
+                } else {
+                    in_flight = Some(true);
+                }
+            }
+            "system" => {
+                if v.get("subtype").and_then(|s| s.as_str()) == Some("turn_duration") {
+                    in_flight = Some(false);
+                }
+            }
+            "last-prompt" => in_flight = Some(false),
+            _ => {}
+        }
+    }
+    in_flight == Some(true)
+}
+
+/// Strictly read-only inference of whether an Antigravity `transcript.jsonl` is mid-turn.
+pub fn infer_antigravity_transcript_running(raw_tail: &str, mtime_age_secs: u64) -> bool {
+    if mtime_age_secs > 180 {
+        return false;
+    }
+    let mut in_flight: Option<bool> = None;
+    for line in raw_tail.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("");
+        let step_type = v.get("type").and_then(|s| s.as_str()).unwrap_or("");
+        if status.eq_ignore_ascii_case("RUNNING") {
+            in_flight = Some(true);
+            continue;
+        }
+        match step_type {
+            "PLANNER_RESPONSE" => {
+                let has_tool_calls = v
+                    .get("tool_calls")
+                    .and_then(|a| a.as_array())
+                    .map(|arr| !arr.is_empty())
+                    .unwrap_or(false);
+                in_flight = Some(has_tool_calls);
+            }
+            "USER_INPUT" | "GENERIC" => {
+                in_flight = Some(true);
+            }
+            _ => {}
+        }
+    }
+    in_flight == Some(true)
+}
+
+fn file_mtime_age_secs(path: &Path) -> u64 {
+    let Ok(meta) = fs::metadata(path) else {
+        return u64::MAX;
+    };
+    let Ok(modified) = meta.modified() else {
+        return u64::MAX;
+    };
+    std::time::SystemTime::now()
+        .duration_since(modified)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn find_claude_session_jsonl(claude_dir: &Path, safe_sid: &str) -> Option<PathBuf> {
+    let projects_root = claude_dir.join("projects");
+    let target_name = format!("{safe_sid}.jsonl");
+    let proj_dirs = fs::read_dir(&projects_root).ok()?;
+    for proj in proj_dirs.flatten() {
+        let candidate = proj.path().join(&target_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn find_antigravity_transcript_path(gemini_dir: &Path, safe_sid: &str) -> Option<PathBuf> {
+    let candidates = [
+        gemini_dir
+            .join("antigravity")
+            .join("brain")
+            .join(safe_sid)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl"),
+        gemini_dir
+            .join("antigravity-cli")
+            .join("brain")
+            .join(safe_sid)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn check_antigravity_transcript_running_on_disk(sid: &str) -> bool {
+    let Some(safe_sid) = sanitize_safe_session_id(sid) else {
+        return false;
+    };
+    let Some(gemini_dir) = resolve_antigravity_gemini_dir() else {
+        return false;
+    };
+    let Some(path) = find_antigravity_transcript_path(&gemini_dir, safe_sid) else {
+        return false;
+    };
+    let age_secs = file_mtime_age_secs(&path);
+    read_file_tail_utf8(&path, 65_536)
+        .map(|tail| infer_antigravity_transcript_running(&tail, age_secs))
+        .unwrap_or(false)
+}
+
+/// Authoritative read-only probe returning whether the bound conversation is currently
+/// working / thinking / generating across all four Harnesses.
+pub fn is_session_running(
+    kind: HarnessKind,
+    session_id: &str,
+    preferred_dsh_url: Option<&str>,
+) -> bool {
+    let sid = session_id.trim();
+    if sid.is_empty() || sid == "__new__" {
+        return false;
+    }
+    match kind {
+        HarnessKind::Dsh => dsh_api::is_dsh_session_running(preferred_dsh_url, sid),
+        HarnessKind::Antigravity => {
+            crate::harness_sync::query_antigravity_conversation_running(sid)
+                .unwrap_or_else(|| check_antigravity_transcript_running_on_disk(sid))
+        }
+        HarnessKind::Codex => {
+            let Some(codex_dir) = resolve_codex_home() else {
+                return false;
+            };
+            let db_path = codex_dir.join("state_5.sqlite");
+            let Some(conn) = open_sqlite_readonly(&db_path) else {
+                return false;
+            };
+            let rollout_path: Option<String> = conn
+                .query_row(
+                    "SELECT COALESCE(rollout_path, '') FROM threads WHERE id = ?1 LIMIT 1",
+                    [sid],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .map(|s| clean_windows_path(&s))
+                .filter(|s| !s.is_empty());
+            let Some(rp) = rollout_path else {
+                return false;
+            };
+            let path = PathBuf::from(rp);
+            let age_secs = file_mtime_age_secs(&path);
+            read_file_tail_utf8(&path, 65_536)
+                .map(|tail| infer_codex_rollout_running(&tail, age_secs))
+                .unwrap_or(false)
+        }
+        HarnessKind::ClaudeCode => {
+            let Some(safe_sid) = sanitize_safe_session_id(sid) else {
+                return false;
+            };
+            let Some(claude_dir) = resolve_claude_home() else {
+                return false;
+            };
+            let Some(path) = find_claude_session_jsonl(&claude_dir, safe_sid) else {
+                return false;
+            };
+            let age_secs = file_mtime_age_secs(&path);
+            read_file_tail_utf8(&path, 65_536)
+                .map(|tail| infer_claude_jsonl_running(&tail, age_secs))
+                .unwrap_or(false)
+        }
+    }
+}
+
 /// Strictly read-only per-conversation & live-config state lookup for the bound external Harness session.
 /// Never writes to any Harness config, SQLite DB, or client state.
 pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSessionState {
@@ -984,6 +1275,9 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
                 .as_deref()
                 .and_then(|p| read_file_tail_utf8(Path::new(p), 131_072))
                 .unwrap_or_default();
+            if let Some(ref rp) = rollout_path {
+                out.running = infer_codex_rollout_running(&raw_tail, file_mtime_age_secs(Path::new(rp)));
+            }
             let (thread_model, thread_effort, thread_mode, plan_mode) =
                 parse_codex_session_state_from_turn_context(
                     &raw_tail,
@@ -1022,19 +1316,12 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
                 return out;
             };
             if let Some(safe_sid) = sanitize_safe_session_id(sid) {
-                let projects_root = claude_dir.join("projects");
-                let target_name = format!("{safe_sid}.jsonl");
-                if let Ok(proj_dirs) = fs::read_dir(&projects_root) {
-                    for proj in proj_dirs.flatten() {
-                        let candidate = proj.path().join(&target_name);
-                        if candidate.is_file() {
-                            if let Some(raw_tail) = read_file_tail_utf8(&candidate, 131_072) {
-                                let (model, mode) = parse_claude_session_state_from_jsonl(&raw_tail);
-                                out.model = model;
-                                out.mode = mode;
-                            }
-                            break;
-                        }
+                if let Some(candidate) = find_claude_session_jsonl(&claude_dir, safe_sid) {
+                    if let Some(raw_tail) = read_file_tail_utf8(&candidate, 131_072) {
+                        out.running = infer_claude_jsonl_running(&raw_tail, file_mtime_age_secs(&candidate));
+                        let (model, mode) = parse_claude_session_state_from_jsonl(&raw_tail);
+                        out.model = model;
+                        out.mode = mode;
                     }
                 }
             }
@@ -1138,6 +1425,9 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
             }
             if out.mode.is_none() {
                 out.mode = cfg_mode;
+            }
+            if !sid.is_empty() && sid != "__new__" {
+                out.running = is_session_running(HarnessKind::Antigravity, sid, None);
             }
             out.source_note = if is_cli_session || sid.is_empty() {
                 "Antigravity 新对话与工作区支持配置写入（CLI / ConversationService）".to_string()
@@ -1274,6 +1564,70 @@ mod tests {
         }
         assert!(load_antigravity_transcript("../outside").is_empty());
         assert!(load_claude_code_transcript("..\\outside").is_empty());
+    }
+
+    #[test]
+    fn infers_live_running_state_for_codex_claude_and_antigravity_transcripts() {
+        let cx_busy = concat!(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[]}}\n"
+        );
+        let cx_done = concat!(
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n",
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n"
+        );
+        assert!(infer_codex_rollout_running(cx_busy, 5));
+        assert!(!infer_codex_rollout_running(cx_busy, 901));
+        assert!(!infer_codex_rollout_running(cx_done, 5));
+
+        let cc_busy = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n";
+        let cc_tool = "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"tool_use\",\"content\":[]}}\n";
+        let cc_done = "{\"type\":\"assistant\",\"message\":{\"stop_reason\":\"end_turn\",\"content\":[]}}\n";
+        assert!(infer_claude_jsonl_running(cc_busy, 5));
+        assert!(infer_claude_jsonl_running(cc_tool, 5));
+        assert!(!infer_claude_jsonl_running(cc_done, 5));
+        assert!(!infer_claude_jsonl_running(cc_busy, 901));
+
+        let ag_busy = "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"read_file\"}]}\n{\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"tool output\"}\n";
+        let ag_done = "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"final answer\"}\n";
+        let ag_streaming = "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"RUNNING\",\"content\":\"thinking\"}\n";
+        assert!(infer_antigravity_transcript_running(ag_busy, 5));
+        assert!(infer_antigravity_transcript_running(ag_streaming, 5));
+        assert!(!infer_antigravity_transcript_running(ag_done, 5));
+        assert!(!infer_antigravity_transcript_running(ag_busy, 181));
+    }
+
+    #[test]
+    fn inspect_antigravity_reply_snapshot_handles_over_40_messages_and_done_flag() {
+        let mut lines = String::new();
+        for i in 0..35 {
+            lines.push_str(&format!(
+                "{{\"step_index\":{},\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"content\":\"question {i}\"}}\n",
+                i * 2
+            ));
+            lines.push_str(&format!(
+                "{{\"step_index\":{},\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"answer {i}\"}}\n",
+                i * 2 + 1
+            ));
+        }
+        assert_eq!(parse_antigravity_transcript_lines(&lines).len(), 40);
+        let base = inspect_antigravity_reply_snapshot(&lines);
+        assert_eq!(base.assistant_reply_count, 35);
+        assert_eq!(base.latest_reply_text, "answer 34");
+        assert!(base.latest_reply_done);
+
+        // Intermediate tool-call step (no text content) should not trigger text completion
+        lines.push_str("{\"step_index\":70,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"run_command\"}]}\n");
+        let after_tool = inspect_antigravity_reply_snapshot(&lines);
+        assert_eq!(after_tool.assistant_reply_count, 35);
+
+        // Final reply (#36 assistant / >70 total lines) must be detected cleanly without 40-msg cap
+        lines.push_str("{\"step_index\":71,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"answer 35\"}\n");
+        let after_reply = inspect_antigravity_reply_snapshot(&lines);
+        assert_eq!(after_reply.assistant_reply_count, 36);
+        assert_eq!(after_reply.latest_step_index, Some(71));
+        assert_eq!(after_reply.latest_reply_text, "answer 35");
+        assert!(after_reply.latest_reply_done);
     }
 }
 

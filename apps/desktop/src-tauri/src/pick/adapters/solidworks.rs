@@ -662,6 +662,59 @@ pub fn is_generic_sw_container_label(label: &str) -> bool {
     ) || lower.starts_with("afx:")
 }
 
+/// Extracts a concise command label from SolidWorks's status-bar help description
+/// (e.g. `"绘制中心点圆弧。使用三次单击..."` -> `Some("中心点圆弧")`), ignoring generic app
+/// banners and internal `win32_menu_id=` tags.
+pub fn derive_sw_label_from_description(desc: &str) -> Option<String> {
+    let trimmed = desc.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("win32_menu_id=")
+        || lower.starts_with("solidworks design")
+        || lower.starts_with("solidworks ")
+        || matches!(trimmed, "就绪" | "正在编辑")
+    {
+        return None;
+    }
+    let lead = trimmed
+        .split(['。', '.', '；', ';', '—', '–', '\n', '\r'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let extract_candidate = |s: &str| -> Option<String> {
+        let stripped = ["绘制", "创建", "生成", "插入", "添加", "打开", "切换"]
+            .iter()
+            .find_map(|prefix| s.strip_prefix(prefix))
+            .map(str::trim)
+            .filter(|t| (2..=18).contains(&t.chars().count()));
+        if let Some(noun) = stripped {
+            return Some(noun.to_string());
+        }
+        let cnt = s.chars().count();
+        if (2..=18).contains(&cnt) {
+            Some(s.to_string())
+        } else {
+            None
+        }
+    };
+    if let Some(res) = extract_candidate(lead) {
+        return Some(res);
+    }
+    if lead.chars().count() > 18 {
+        if let Some(clause) = lead
+            .split(['，', ','])
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return extract_candidate(clause);
+        }
+    }
+    None
+}
+
 /// Sanitizes WinRT OCR output on SolidWorks ribbon/toolbar buttons by stripping stray leading or
 /// trailing icon artifacts (e.g., `@`, `。`, `0` misread from circular icons, dropdown triangles).
 pub fn clean_sw_ocr_label(raw: &str) -> String {
@@ -1208,6 +1261,125 @@ pub fn read_solidworks_status_bar_text(root_hwnd: HWND) -> String {
     String::new()
 }
 
+/// Pure helper deciding when a live pixel-crisp native SolidWorks hover rect should replace a
+/// coarser unlabeled `StaticVisualHitMap` cell (e.g. snapping a 26x83 3-icon column or 31px tall
+/// stacked band down to the exact active 24-26px button).
+pub fn should_prefer_native_sw_hover_rect(
+    hit_rect: ScreenRect,
+    hit_source: crate::pick::hitmap::HitMapSource,
+    hit_label: &str,
+    exact_rect: ScreenRect,
+    x: i32,
+    y: i32,
+) -> bool {
+    if hit_source != crate::pick::hitmap::HitMapSource::StaticVisual
+        || !hit_label.trim().is_empty()
+    {
+        return false;
+    }
+    if x < exact_rect.x - 2
+        || x > exact_rect.x + exact_rect.w + 2
+        || y < exact_rect.y - 2
+        || y > exact_rect.y + exact_rect.h + 2
+    {
+        return false;
+    }
+    if exact_rect.w > hit_rect.w + 6 || exact_rect.h > hit_rect.h {
+        return false;
+    }
+    let hit_area = (hit_rect.w.max(1) as i64) * (hit_rect.h.max(1) as i64);
+    let exact_area = (exact_rect.w.max(1) as i64) * (exact_rect.h.max(1) as i64);
+    exact_area * 10 <= hit_area * 8
+}
+
+/// Detects the blank vertical gutter separating a left icon from label text in horizontal SolidWorks
+/// `#32768` menu items and compact ribbon rows (`h <= 38`, `w >= h + 24`).
+/// Returns the absolute screen X coordinate right inside the blank gutter so OCR never ingests icon strokes.
+pub fn find_horizontal_icon_text_split_x(
+    img: &image::RgbaImage,
+    origin_x: i32,
+    origin_y: i32,
+    rect: ScreenRect,
+) -> Option<i32> {
+    if rect.h > 38 || rect.w < rect.h + 24 {
+        return None;
+    }
+    let img_w = img.width() as i32;
+    let img_h = img.height() as i32;
+    let rx0 = (rect.x - origin_x).clamp(0, img_w.saturating_sub(1));
+    let ry0 = (rect.y + 3 - origin_y).clamp(0, img_h.saturating_sub(1));
+    let rx1 = (rect.x + rect.w - 3 - origin_x).clamp(rx0, img_w);
+    let ry1 = (rect.y + rect.h - 3 - origin_y).clamp(ry0, img_h);
+    let rw = rx1 - rx0;
+    let rh = ry1 - ry0;
+    if rw < 32 || rh < 8 {
+        return None;
+    }
+
+    // Estimate interior background color from right-half interior samples (avoids outer blue border)
+    let mut bg_samples = Vec::with_capacity(12);
+    for fy in [ry0, ry0 + rh - 1] {
+        for fx in [rx0 + rw / 2, rx0 + (rw * 3) / 4, rx1 - 1] {
+            let p = img.get_pixel(fx as u32, fy as u32).0;
+            bg_samples.push((p[0], p[1], p[2]));
+        }
+    }
+    if bg_samples.is_empty() {
+        return None;
+    }
+    let mut rs: Vec<u8> = bg_samples.iter().map(|s| s.0).collect();
+    let mut gs: Vec<u8> = bg_samples.iter().map(|s| s.1).collect();
+    let mut bs: Vec<u8> = bg_samples.iter().map(|s| s.2).collect();
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = bg_samples.len() / 2;
+    let bg = (rs[mid] as i32, gs[mid] as i32, bs[mid] as i32);
+
+    let max_dx = 46.min(rw / 2);
+    let mut col_ink = vec![false; max_dx as usize];
+    for dx in 0..max_dx {
+        let px_x = (rx0 + dx) as u32;
+        for py in ry0..ry1 {
+            let p = img.get_pixel(px_x, py as u32).0;
+            let diff = (p[0] as i32 - bg.0)
+                .abs()
+                .max((p[1] as i32 - bg.1).abs())
+                .max((p[2] as i32 - bg.2).abs());
+            if diff >= 22 {
+                col_ink[dx as usize] = true;
+                break;
+            }
+        }
+    }
+
+    let mut seen_icon_cols = 0usize;
+    let mut blank_start: Option<usize> = None;
+    let mut blank_len = 0usize;
+    let mut best_gutter: Option<usize> = None;
+    for dx in 2..col_ink.len() {
+        if col_ink[dx] {
+            if seen_icon_cols >= 4 && blank_len >= if dx >= 24 { 2 } else { 3 } {
+                if let Some(bs_dx) = blank_start {
+                    best_gutter = Some(bs_dx + blank_len / 2);
+                }
+            }
+            seen_icon_cols += 1;
+            blank_start = None;
+            blank_len = 0;
+        } else if seen_icon_cols >= 4 {
+            if blank_start.is_none() {
+                blank_start = Some(dx);
+            }
+            blank_len += 1;
+            if dx >= 24 && blank_len >= 4 {
+                best_gutter = Some(blank_start.unwrap_or(dx) + blank_len / 2);
+            }
+        }
+    }
+    best_gutter.map(|dx| origin_x + rx0 + dx as i32)
+}
+
 /// Pure local Windows WinRT OCR fallback (`Windows.Media.Ocr`, ~15ms, zero process touch) on a
 /// small BGRA crop around a SolidWorks toolbar/ribbon button.
 ///
@@ -1234,17 +1406,26 @@ pub fn ocr_crop_from_raw_capture(
 
     // Compute crop bounds in image coordinates
     let (rx0, ry0, rx1, ry1) = if is_exact_button && crop_rect.w >= 20 && crop_rect.h >= 16 {
-        let mut bx0 = crop_rect.x + 1;
-        let mut by0 = crop_rect.y + 1;
-        let bx1 = crop_rect.x + crop_rect.w - 1;
-        let mut by1 = crop_rect.y + crop_rect.h - 1;
+        let trim_border = if crop_rect.h >= 20 && crop_rect.w >= 36 { 2 } else { 1 };
+        let mut bx0 = crop_rect.x + trim_border;
+        let mut by0 = crop_rect.y + trim_border;
+        let bx1 = crop_rect.x + crop_rect.w - trim_border;
+        let mut by1 = crop_rect.y + crop_rect.h - trim_border;
 
-        if crop_rect.h <= 36 && crop_rect.w > crop_rect.h + 14 {
-            // Small horizontal ribbon button (e.g. `扫描切除`, `放样切除`, `边界切除`):
-            // 16x16 icon sits on the left ~20..24px; strip it so OCR sees ONLY the clean text!
-            let icon_skip = (crop_rect.h - 2).clamp(18, 26);
-            if bx0 + icon_skip + 10 < bx1 {
-                bx0 += icon_skip;
+        if crop_rect.h <= 38 && crop_rect.w > crop_rect.h + 14 {
+            // Small horizontal ribbon button or `#32768` menu item:
+            // Detect the blank vertical gutter after the left icon (falls back to ~h-2 clamp 18..26).
+            if let Some(split_x) =
+                find_horizontal_icon_text_split_x(&raw.image, raw.origin_x, raw.origin_y, crop_rect)
+            {
+                if split_x > bx0 && split_x + 10 < bx1 {
+                    bx0 = split_x;
+                }
+            } else {
+                let icon_skip = (crop_rect.h - 2).clamp(18, 26);
+                if bx0 + icon_skip + 10 < bx1 {
+                    bx0 += icon_skip;
+                }
             }
         } else if crop_rect.h >= 44 && crop_rect.w <= 128 {
             // Large vertical ribbon button (e.g. `线性阵列`, `异型孔向导`, `拉伸凸台/基体`):
@@ -1299,9 +1480,19 @@ pub fn ocr_crop_from_raw_capture(
         image::imageops::FilterType::CatmullRom,
     );
 
-    // Estimate uniform padding luminance from crop top-left corner so Dark & Light themes both pad cleanly
-    let corner_px = cropped.get_pixel(0, 0);
-    let pad_lum = ((corner_px[0] as u32 * 77 + corner_px[1] as u32 * 150 + corner_px[2] as u32 * 29) >> 8) as u8;
+    // Estimate uniform padding luminance from median of interior right-half edge samples
+    // so Dark & Light themes pad cleanly and outer selection borders never tint padding blue.
+    let mut lum_samples = Vec::with_capacity(6);
+    for sy in [1u32.min(ch.saturating_sub(1)), ch.saturating_sub(2).max(0)] {
+        for sx in [cw / 3, cw / 2, (cw * 2 / 3).min(cw.saturating_sub(1))] {
+            let p = cropped.get_pixel(sx, sy);
+            lum_samples.push(
+                ((p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8) as u8,
+            );
+        }
+    }
+    lum_samples.sort_unstable();
+    let pad_lum = lum_samples[lum_samples.len() / 2];
     let mut bgra = vec![pad_lum; (ow * oh * 4) as usize];
     for a in bgra.iter_mut().skip(3).step_by(4) {
         *a = 255;
@@ -1758,6 +1949,18 @@ pub fn inspect_win32_ui_control_at(
         // results are NEVER shadowed by coarse MsaaHitMap layers!
         let mut hit_entry: Option<crate::pick::hitmap::HitMapEntry> =
             crate::pick::hitmap::lookup_cached_any_source(target.0 as isize, x, y);
+        if hit_entry.is_none() && cls_lower == "#32768" {
+            let win32_entries = crate::pick::win32_controls::read_win32_popup_menu_entries(target);
+            if !win32_entries.is_empty() {
+                crate::pick::hitmap::merge_entries_into_hitmap(
+                    target.0 as isize,
+                    container_srect,
+                    crate::pick::hitmap::HitMapSource::MsaaSnapshot,
+                    win32_entries.clone(),
+                );
+                hit_entry = crate::pick::hitmap::find_entry_at(&win32_entries, x, y);
+            }
+        }
         if hit_entry.is_none() {
             for layer in &sw_prof.preferred_layers {
                 match layer {
@@ -1799,7 +2002,26 @@ pub fn inspect_win32_ui_control_at(
             if role == "Control" || role == "Toolbar" {
                 role = entry.role;
             }
-            (entry.rect, false)
+            let resolved_rect = if !is_popup_menu
+                && entry.source == crate::pick::hitmap::HitMapSource::StaticVisual
+                && (entry.rect.h >= 28 || entry.rect.w >= 80)
+            {
+                detect_sw_toolbar_hovered_button_rect(target.0 as isize, rc, x, y)
+                    .filter(|&exact_rc| {
+                        should_prefer_native_sw_hover_rect(
+                            entry.rect,
+                            entry.source,
+                            &text,
+                            exact_rc,
+                            x,
+                            y,
+                        )
+                    })
+                    .unwrap_or(entry.rect)
+            } else {
+                entry.rect
+            };
+            (resolved_rect, false)
         } else if let Some(exact_rc) =
             detect_sw_toolbar_hovered_button_rect(target.0 as isize, rc, x, y)
         {
@@ -2787,5 +3009,97 @@ mod tests {
                 "button rect drifted at cursor ({tx},{ty})"
             );
         }
+    }
+
+    #[test]
+    fn sw_description_label_native_hover_snap_and_menu_gutter_helpers() {
+        assert_eq!(
+            derive_sw_label_from_description(
+                "绘制中心点圆弧。使用三次单击放置圆弧中心点，然后定义其半径和长度。"
+            )
+            .as_deref(),
+            Some("中心点圆弧")
+        );
+        assert_eq!(
+            derive_sw_label_from_description(
+                "插入各种类型的自定义孔，例如沉头孔、锥形沉头孔或螺纹孔。孔的类型和尺寸会出现在 FeatureManager 设计树中。"
+            )
+            .as_deref(),
+            Some("各种类型的自定义孔")
+        );
+        assert_eq!(
+            derive_sw_label_from_description("SOLIDWORKS Design Premium 2026 SP4.1"),
+            None
+        );
+        assert_eq!(derive_sw_label_from_description("win32_menu_id=33633"), None);
+
+        let coarse = ScreenRect {
+            x: 153,
+            y: 42,
+            w: 26,
+            h: 83,
+        };
+        let tight = ScreenRect {
+            x: 153,
+            y: 44,
+            w: 26,
+            h: 26,
+        };
+        assert!(should_prefer_native_sw_hover_rect(
+            coarse,
+            crate::pick::hitmap::HitMapSource::StaticVisual,
+            "",
+            tight,
+            165,
+            56,
+        ));
+        assert!(!should_prefer_native_sw_hover_rect(
+            coarse,
+            crate::pick::hitmap::HitMapSource::MsaaSnapshot,
+            "圆弧",
+            tight,
+            165,
+            56,
+        ));
+
+        // Synthetic 199x25 `#32768` menu item with 2px blue border, icon (dx=8..28), gutter (29..34), text (36..120)
+        let bg = image::Rgba([255, 255, 255, 255]);
+        let border = image::Rgba([0, 120, 215, 255]);
+        let ink = image::Rgba([28, 32, 38, 255]);
+        let mut menu_img = image::RgbaImage::from_pixel(199, 25, bg);
+        for x in 0..199u32 {
+            menu_img.put_pixel(x, 0, border);
+            menu_img.put_pixel(x, 24, border);
+        }
+        for y in 0..25u32 {
+            menu_img.put_pixel(0, y, border);
+            menu_img.put_pixel(198, y, border);
+        }
+        for y in 5..20u32 {
+            for x in 8..28u32 {
+                menu_img.put_pixel(x, y, ink);
+            }
+            for x in 36..120u32 {
+                if x % 3 != 2 {
+                    menu_img.put_pixel(x, y, ink);
+                }
+            }
+        }
+        let split_x = find_horizontal_icon_text_split_x(
+            &menu_img,
+            473,
+            94,
+            ScreenRect {
+                x: 473,
+                y: 94,
+                w: 199,
+                h: 25,
+            },
+        )
+        .expect("should locate blank icon-text gutter inside #32768 item");
+        assert!(
+            (473 + 28..=473 + 36).contains(&split_x),
+            "split_x={split_x} must land cleanly inside 28..36 gutter"
+        );
     }
 }

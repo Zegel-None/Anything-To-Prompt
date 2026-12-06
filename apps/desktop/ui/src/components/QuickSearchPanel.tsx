@@ -57,6 +57,17 @@ export interface QuickSearchPanelProps {
   scheme: SchemeId;
   polarity: ThemePolarity;
   compact?: boolean;
+  inlineMode?: boolean;
+  externalQuery?: string;
+  externalKind?: QuickSearchFilterKind;
+  externalPage?: number;
+  externalSelectedIndex?: number;
+  externalPageData?: QuickSearchPageDto;
+  externalIndexStatus?: SearchIndexStatusDto | null;
+  onExternalSelectIndex?: (idx: number) => void;
+  onExternalSelectKind?: (kind: QuickSearchFilterKind) => void;
+  onExternalGoPage?: (page: number, selectEdge?: "first" | "last") => void;
+  onExternalRefresh?: () => void | Promise<void>;
   onClose: () => void;
   onCite: (
     hit: SearchHitDto,
@@ -132,6 +143,16 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
   scheme,
   polarity,
   compact = false,
+  inlineMode = false,
+  externalKind,
+  externalPage,
+  externalSelectedIndex,
+  externalPageData,
+  externalIndexStatus,
+  onExternalSelectIndex,
+  onExternalSelectKind,
+  onExternalGoPage,
+  onExternalRefresh,
   onClose,
   onCite,
   onNotify,
@@ -204,25 +225,27 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
     };
   }, []);
 
-  // Auto-focus search input when panel opens
+  // Auto-focus search input when standalone panel opens
   useEffect(() => {
+    if (inlineMode) return;
     const id = window.requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
     return () => window.cancelAnimationFrame(id);
-  }, []);
+  }, [inlineMode]);
 
-  // 80ms debounce for search query
+  // 80ms debounce for standalone search query
   useEffect(() => {
+    if (inlineMode) return;
     const timer = window.setTimeout(() => {
       setDebouncedQuery(query);
     }, DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
-  }, [query]);
+  }, [inlineMode, query]);
 
-  // Fetch engine status on mount & after manual refresh
+  // Fetch engine status on mount & after manual refresh (standalone mode)
   useEffect(() => {
-    if (!tauriMode) return;
+    if (!tauriMode || inlineMode) return;
     let alive = true;
     void quickSearchStatus().then((st) => {
       if (alive && st) setIndexStatus(st);
@@ -230,10 +253,11 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
     return () => {
       alive = false;
     };
-  }, [tauriMode, refreshTick]);
+  }, [inlineMode, tauriMode, refreshTick]);
 
-  // Execute paginated query whenever debouncedQuery, kind, page, or refreshTick changes
+  // Execute paginated query in standalone mode
   useEffect(() => {
+    if (inlineMode) return;
     const seq = ++requestSeqRef.current;
     const offset = page * QUICK_SEARCH_PAGE_SIZE;
 
@@ -287,18 +311,36 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
       );
       pendingSelectEdgeRef.current = "first";
     });
-  }, [debouncedQuery, kind, page, refreshTick, tauriMode]);
+  }, [debouncedQuery, inlineMode, kind, page, refreshTick, tauriMode]);
 
-  const items = pageData.items;
-  const total = pageData.total;
+  const effectiveKind = inlineMode ? (externalKind ?? kind) : kind;
+  const effectivePage = inlineMode ? (externalPage ?? page) : page;
+  const effectiveSelectedIndex = inlineMode
+    ? (externalSelectedIndex ?? -1)
+    : selectedIndex;
+  const effectivePageData =
+    inlineMode && externalPageData ? externalPageData : pageData;
+  const effectiveIndexStatus =
+    inlineMode && externalIndexStatus !== undefined
+      ? externalIndexStatus
+      : indexStatus;
+
+  const items = effectivePageData.items;
+  const total = effectivePageData.total;
   const totalPages = computeTotalPages(total, QUICK_SEARCH_PAGE_SIZE);
-  const canGoPrev = page > 0;
-  const canGoNext = Boolean(pageData.hasMore) || page + 1 < totalPages;
-  const statusLabel = formatEngineStatusLabel(indexStatus, pageData);
+  const canGoPrev = effectivePage > 0;
+  const canGoNext =
+    Boolean(effectivePageData.hasMore) || effectivePage + 1 < totalPages;
+  const statusLabel = formatEngineStatusLabel(
+    effectiveIndexStatus,
+    effectivePageData,
+  );
 
   const focusInput = useCallback(() => {
-    inputRef.current?.focus();
-  }, []);
+    if (!inlineMode) {
+      inputRef.current?.focus();
+    }
+  }, [inlineMode]);
 
   const handleQueryChange = useCallback((nextVal: string) => {
     setQuery(nextVal);
@@ -318,38 +360,66 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
 
   const handleSelectKind = useCallback(
     (nextKind: QuickSearchFilterKind) => {
+      if (inlineMode && onExternalSelectKind) {
+        onExternalSelectKind(nextKind);
+        return;
+      }
       setKind(nextKind);
       pendingSelectEdgeRef.current = "first";
       setPage(0);
       setSelectedIndex(0);
       focusInput();
     },
-    [focusInput],
+    [focusInput, inlineMode, onExternalSelectKind],
   );
 
   const handleGoPage = useCallback(
     (nextPage: number, selectEdge: "first" | "last" = "first") => {
       const clamped = clampPageIndex(nextPage, total, QUICK_SEARCH_PAGE_SIZE);
-      if (clamped === page && !(nextPage > page && pageData.hasMore)) return;
+      if (
+        clamped === effectivePage &&
+        !(nextPage > effectivePage && effectivePageData.hasMore)
+      ) {
+        return;
+      }
+      const targetPage = Math.max(
+        0,
+        nextPage > effectivePage && effectivePageData.hasMore ? nextPage : clamped,
+      );
+      if (inlineMode && onExternalGoPage) {
+        onExternalGoPage(targetPage, selectEdge);
+        return;
+      }
       pendingSelectEdgeRef.current = selectEdge;
-      setPage(Math.max(0, nextPage > page && pageData.hasMore ? nextPage : clamped));
+      setPage(targetPage);
       focusInput();
     },
-    [focusInput, page, pageData.hasMore, total],
+    [
+      effectivePage,
+      effectivePageData.hasMore,
+      focusInput,
+      inlineMode,
+      onExternalGoPage,
+      total,
+    ],
   );
 
   const handleRefreshIndex = useCallback(async () => {
     setRefreshing(true);
-    if (tauriMode) {
+    if (inlineMode && onExternalRefresh) {
+      await onExternalRefresh();
+    } else if (tauriMode) {
       await quickSearchRefresh();
       const st = await quickSearchStatus();
       if (st) setIndexStatus(st);
     }
-    setRefreshTick((n) => n + 1);
+    if (!inlineMode) {
+      setRefreshTick((n) => n + 1);
+    }
     setRefreshing(false);
     showFeedback(tauriMode ? "已触发索引刷新" : "已刷新预览索引");
     focusInput();
-  }, [focusInput, showFeedback, tauriMode]);
+  }, [focusInput, inlineMode, onExternalRefresh, showFeedback, tauriMode]);
 
   const handleCiteHit = useCallback(
     async (hit: SearchHitDto, keepOpen: boolean) => {
@@ -406,12 +476,12 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
         altKey: e.altKey,
         isComposing: Boolean(nativeEvt?.isComposing),
         itemCount: items.length,
-        selectedIndex,
-        page,
+        selectedIndex: effectiveSelectedIndex,
+        page: effectivePage,
         total,
         pageSize: QUICK_SEARCH_PAGE_SIZE,
-        hasMore: pageData.hasMore,
-        activeKind: kind,
+        hasMore: effectivePageData.hasMore,
+        activeKind: effectiveKind,
       });
 
       if (cmd.type === "noop") return;
@@ -424,7 +494,11 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
           onClose();
           break;
         case "select":
-          setSelectedIndex(cmd.index);
+          if (inlineMode) {
+            onExternalSelectIndex?.(cmd.index);
+          } else {
+            setSelectedIndex(cmd.index);
+          }
           break;
         case "page":
           handleGoPage(cmd.page, cmd.selectEdge);
@@ -450,24 +524,26 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
       }
     },
     [
+      effectiveKind,
+      effectivePage,
+      effectivePageData.hasMore,
+      effectiveSelectedIndex,
       handleCiteHit,
       handleCopyPath,
       handleGoPage,
       handleOpenHit,
       handleSelectKind,
+      inlineMode,
       items,
-      kind,
       onClose,
-      page,
-      pageData.hasMore,
-      selectedIndex,
+      onExternalSelectIndex,
       total,
     ],
   );
 
   const handleListWheel = useCallback(
     (e: ReactWheelEvent<HTMLDivElement>) => {
-      if (totalPages <= 1 && !pageData.hasMore) return;
+      if (totalPages <= 1 && !effectivePageData.hasMore) return;
       const now = performance.now();
       const dir = shouldFlipWheelPage(
         e.deltaY,
@@ -479,14 +555,21 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
       if (dir > 0 && canGoNext) {
         e.stopPropagation();
         lastWheelFlipAtRef.current = now;
-        handleGoPage(page + 1, "first");
+        handleGoPage(effectivePage + 1, "first");
       } else if (dir < 0 && canGoPrev) {
         e.stopPropagation();
         lastWheelFlipAtRef.current = now;
-        handleGoPage(page - 1, "first");
+        handleGoPage(effectivePage - 1, "first");
       }
     },
-    [canGoNext, canGoPrev, handleGoPage, page, pageData.hasMore, totalPages],
+    [
+      canGoNext,
+      canGoPrev,
+      effectivePage,
+      effectivePageData.hasMore,
+      handleGoPage,
+      totalPages,
+    ],
   );
 
   const panelSurfaceCls =
@@ -560,6 +643,12 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
       data-testid="quick-search-panel"
       role="dialog"
       aria-label="全盘秒搜面板"
+      onMouseDown={(e) => {
+        if (inlineMode) {
+          // Keep focus inside the main Bar composer input while interacting with inline results
+          e.preventDefault();
+        }
+      }}
       onKeyDown={handleKeyDown}
       style={scheme === "liquid" ? undefined : tokens.shellStyle}
       className={`animate-panel flex w-full flex-col overflow-hidden select-none ${panelSurfaceCls}`}
@@ -573,97 +662,101 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
         />
       )}
 
-      {/* Top Search Input + Engine Status Badge */}
+      {/* Top Header: Standalone input+tabs OR Inline compact tabs+status header */}
       <div
-        className={`flex flex-col gap-2 px-3 pt-2.5 pb-2 ${
-          dividerCls ? `border-b ${dividerCls}` : ""
-        }`}
+        className={`flex flex-col gap-2 px-3 ${
+          inlineMode ? "pt-2 pb-1.5" : "pt-2.5 pb-2"
+        } ${dividerCls ? `border-b ${dividerCls}` : ""}`}
       >
-        <div className="flex items-center gap-2">
-          <div className={`flex min-w-0 flex-1 items-center gap-2 ${inputWrapCls}`}>
-            <Search
-              className="size-4 shrink-0"
-              style={{ color: tokens.accentColor }}
-            />
-            <input
-              ref={inputRef}
-              type="text"
-              data-testid="qs-search-input"
-              value={query}
-              onChange={(e) => handleQueryChange(e.target.value)}
-              placeholder={
-                compact
-                  ? "秒搜应用/文件夹/文件（支持拼音如 wx）"
-                  : "Listary 全盘秒搜：输入名称或拼音首字母（如 wx、zjdz）…"
-              }
-              aria-label="全盘秒搜输入框"
-              autoComplete="off"
-              spellCheck={false}
-              className={`min-w-0 flex-1 bg-transparent text-[13px] leading-5 outline-none select-text ${
-                isLight
-                  ? "text-[#0F172A] placeholder:text-[#64748B]/80"
-                  : "text-[#F8FAFC] placeholder:text-[#94A3B8]/80"
-              }`}
-            />
-            {query.length > 0 && (
+        {!inlineMode && (
+          <div className="flex items-center gap-2">
+            <div className={`flex min-w-0 flex-1 items-center gap-2 ${inputWrapCls}`}>
+              <Search
+                className="size-4 shrink-0"
+                style={{ color: tokens.accentColor }}
+              />
+              <input
+                ref={inputRef}
+                type="text"
+                data-testid="qs-search-input"
+                value={query}
+                onChange={(e) => handleQueryChange(e.target.value)}
+                placeholder={
+                  compact
+                    ? "秒搜应用/文件夹/文件（支持拼音如 wx）"
+                    : "Listary 全盘秒搜：输入名称或拼音首字母（如 wx、zjdz）…"
+                }
+                aria-label="全盘秒搜输入框"
+                autoComplete="off"
+                spellCheck={false}
+                className={`min-w-0 flex-1 bg-transparent text-[13px] leading-5 outline-none select-text ${
+                  isLight
+                    ? "text-[#0F172A] placeholder:text-[#64748B]/80"
+                    : "text-[#F8FAFC] placeholder:text-[#94A3B8]/80"
+                }`}
+              />
+              {query.length > 0 && (
+                <button
+                  type="button"
+                  data-testid="qs-clear-query"
+                  onClick={handleClearQuery}
+                  aria-label="清空搜索词"
+                  title="清空搜索词"
+                  className={`flex size-5 shrink-0 items-center justify-center rounded-full transition-colors ${
+                    isLight
+                      ? "text-[#64748B] hover:bg-black/[0.08] hover:text-[#0F172A]"
+                      : "text-[#94A3B8] hover:bg-white/[0.12] hover:text-white"
+                  }`}
+                >
+                  <X className="size-3.5" />
+                </button>
+              )}
+            </div>
+
+            {/* Engine status badge + refresh + close */}
+            <div className="flex shrink-0 items-center gap-1">
+              <span
+                data-testid="qs-engine-status"
+                style={tokens.softBadgeStyle}
+                className={`inline-flex h-6 max-w-[148px] items-center truncate px-2 text-[10.5px] font-semibold whitespace-nowrap ${chipRadiusCls}`}
+                title={statusLabel}
+              >
+                {statusLabel}
+              </span>
               <button
                 type="button"
-                data-testid="qs-clear-query"
-                onClick={handleClearQuery}
-                aria-label="清空搜索词"
-                title="清空搜索词"
-                className={`flex size-5 shrink-0 items-center justify-center rounded-full transition-colors ${
+                data-testid="qs-refresh-index"
+                onClick={() => void handleRefreshIndex()}
+                title="手动刷新全盘索引"
+                aria-label="手动刷新全盘索引"
+                className={`flex size-6 shrink-0 items-center justify-center border transition-colors ${chipRadiusCls} ${actionBtnIdleCls}`}
+              >
+                <RefreshCw
+                  className={`size-3.5 ${
+                    refreshing ||
+                    effectivePageData.indexing ||
+                    effectiveIndexStatus?.indexing
+                      ? "animate-spin"
+                      : ""
+                  }`}
+                />
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                title="关闭秒搜面板 (Esc)"
+                aria-label="关闭秒搜面板"
+                className={`flex size-6 shrink-0 items-center justify-center rounded-md transition-colors ${
                   isLight
-                    ? "text-[#64748B] hover:bg-black/[0.08] hover:text-[#0F172A]"
-                    : "text-[#94A3B8] hover:bg-white/[0.12] hover:text-white"
+                    ? "text-[#64748B] hover:bg-black/[0.06] hover:text-[#0F172A]"
+                    : "text-[#94A3B8] hover:bg-white/[0.10] hover:text-white"
                 }`}
               >
                 <X className="size-3.5" />
               </button>
-            )}
+            </div>
           </div>
-
-          {/* Engine status badge + refresh + close */}
-          <div className="flex shrink-0 items-center gap-1">
-            <span
-              data-testid="qs-engine-status"
-              style={tokens.softBadgeStyle}
-              className={`inline-flex h-6 max-w-[148px] items-center truncate px-2 text-[10.5px] font-semibold whitespace-nowrap ${chipRadiusCls}`}
-              title={statusLabel}
-            >
-              {statusLabel}
-            </span>
-            <button
-              type="button"
-              data-testid="qs-refresh-index"
-              onClick={() => void handleRefreshIndex()}
-              title="手动刷新全盘索引"
-              aria-label="手动刷新全盘索引"
-              className={`flex size-6 shrink-0 items-center justify-center border transition-colors ${chipRadiusCls} ${actionBtnIdleCls}`}
-            >
-              <RefreshCw
-                className={`size-3.5 ${
-                  refreshing || pageData.indexing || indexStatus?.indexing
-                    ? "animate-spin"
-                    : ""
-                }`}
-              />
-            </button>
-            <button
-              type="button"
-              onClick={onClose}
-              title="关闭秒搜面板 (Esc)"
-              aria-label="关闭秒搜面板"
-              className={`flex size-6 shrink-0 items-center justify-center rounded-md transition-colors ${
-                isLight
-                  ? "text-[#64748B] hover:bg-black/[0.06] hover:text-[#0F172A]"
-                  : "text-[#94A3B8] hover:bg-white/[0.10] hover:text-white"
-              }`}
-            >
-              <X className="size-3.5" />
-            </button>
-          </div>
-        </div>
+        )}
 
         {/* Listary Category Filter Tabs */}
         <div className="flex items-center justify-between gap-2">
@@ -673,7 +766,7 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
             className="flex flex-wrap items-center gap-1"
           >
             {QUICK_SEARCH_TABS.map((tab) => {
-              const active = kind === tab.id;
+              const active = effectiveKind === tab.id;
               return (
                 <button
                   key={tab.id}
@@ -702,14 +795,58 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
               <span
                 data-testid="qs-feedback"
                 style={{ color: tokens.accentColor }}
-                className="max-w-[190px] truncate font-medium"
+                className="max-w-[160px] truncate font-medium"
               >
                 {feedbackText}
               </span>
-            ) : (
+            ) : !inlineMode ? (
               <span className="whitespace-nowrap opacity-80">
                 <kbd className="font-mono text-[10px]">Tab</kbd> 切分类
               </span>
+            ) : null}
+
+            {inlineMode && (
+              <>
+                <span
+                  data-testid="qs-engine-status"
+                  style={tokens.softBadgeStyle}
+                  className={`inline-flex h-6 max-w-[140px] items-center truncate px-2 text-[10.5px] font-semibold whitespace-nowrap ${chipRadiusCls}`}
+                  title={statusLabel}
+                >
+                  {statusLabel}
+                </span>
+                <button
+                  type="button"
+                  data-testid="qs-refresh-index"
+                  onClick={() => void handleRefreshIndex()}
+                  title="手动刷新全盘索引"
+                  aria-label="手动刷新全盘索引"
+                  className={`flex size-6 shrink-0 items-center justify-center border transition-colors ${chipRadiusCls} ${actionBtnIdleCls}`}
+                >
+                  <RefreshCw
+                    className={`size-3.5 ${
+                      refreshing ||
+                      effectivePageData.indexing ||
+                      effectiveIndexStatus?.indexing
+                        ? "animate-spin"
+                        : ""
+                    }`}
+                  />
+                </button>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  title="收起当前匹配列表 (Esc)"
+                  aria-label="收起匹配列表"
+                  className={`flex size-6 shrink-0 items-center justify-center rounded-md transition-colors ${
+                    isLight
+                      ? "text-[#64748B] hover:bg-black/[0.06] hover:text-[#0F172A]"
+                      : "text-[#94A3B8] hover:bg-white/[0.10] hover:text-white"
+                  }`}
+                >
+                  <X className="size-3.5" />
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -721,20 +858,20 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
         role="listbox"
         aria-label="秒搜结果列表"
         onWheel={handleListWheel}
-        className={`flex min-h-[268px] flex-col gap-0.5 px-2 py-1.5 ${
+        className={`flex ${inlineMode ? "max-h-[380px]" : "min-h-[268px]"} flex-col gap-0.5 px-2 py-1.5 ${
           isLight ? "atp-scroll-light" : "atp-scroll-dark"
         }`}
       >
-        {loading && items.length === 0 ? (
+        {!inlineMode && loading && items.length === 0 ? (
           <div className={`my-auto flex flex-col items-center gap-1.5 py-8 text-xs ${mutedTextCls}`}>
             <RefreshCw className="size-4 animate-spin" style={{ color: tokens.accentColor }} />
             <span>正在检索全盘索引…</span>
           </div>
-        ) : items.length === 0 ? (
+        ) : !inlineMode && items.length === 0 ? (
           <div className={`my-auto flex flex-col items-center gap-1.5 py-8 text-center text-xs ${mutedTextCls}`}>
             <Search className="size-4 opacity-60" />
             <p className="font-medium">
-              {pageData.indexing || indexStatus?.indexing
+              {effectivePageData.indexing || effectiveIndexStatus?.indexing
                 ? "索引正在构建中，稍候自动就绪…"
                 : !debouncedQuery.trim() && tauriMode
                   ? "输入关键词或拼音首字母（如 wx、zjdz）开始全盘秒搜 · 支持滚轮 / PgDn 翻页"
@@ -746,9 +883,32 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
                 : "尝试更短的关键词、拼音首字母，或按 Tab 切换全部分类"}
             </p>
           </div>
+        ) : inlineMode && items.length === 0 ? (
+          effectiveKind === "all" ? (
+            <div
+              data-testid="qs-inline-switching-kind"
+              className={`flex items-center justify-center gap-1.5 py-4 text-center text-xs ${mutedTextCls}`}
+            >
+              <span>正在切换分类…</span>
+            </div>
+          ) : (
+            <div
+              data-testid="qs-inline-empty-kind"
+              className={`flex items-center justify-center gap-1.5 py-4 text-center text-xs ${mutedTextCls}`}
+            >
+              <span>
+                当前「
+                {QUICK_SEARCH_TABS.find((t) => t.id === effectiveKind)?.label ??
+                  "当前"}
+                」分类无匹配 · 按{" "}
+                <kbd className="font-mono text-[10.5px]">Tab</kbd>{" "}
+                切换其他分类或回「全部」
+              </span>
+            </div>
+          )
         ) : (
           items.map((hit, idx) => {
-            const isSelected = idx === selectedIndex;
+            const isSelected = idx === effectiveSelectedIndex;
             const isCopied = copiedPath === hit.path;
             const extLabel = hit.ext ? hit.ext.replace(/^\./, "").toUpperCase() : "";
 
@@ -758,7 +918,13 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
                 role="option"
                 aria-selected={isSelected}
                 data-testid={`qs-hit-row-${idx}`}
-                onMouseEnter={() => setSelectedIndex(idx)}
+                onMouseEnter={() => {
+                  if (inlineMode) {
+                    onExternalSelectIndex?.(idx);
+                  } else {
+                    setSelectedIndex(idx);
+                  }
+                }}
                 onClick={() => void handleCiteHit(hit, false)}
                 style={isSelected ? tokens.panelActiveRowStyle : undefined}
                 className={`group flex min-h-[42px] cursor-pointer items-center gap-2 px-2.5 py-1.5 transition-colors ${chipRadiusCls} ${
@@ -898,14 +1064,30 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
         <div
           className={`flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 ${mutedTextCls}`}
         >
-          <span className="whitespace-nowrap">↑↓ 跨页</span>
-          <span className="whitespace-nowrap">↵ 引用</span>
-          {!compact && (
+          {inlineMode ? (
             <>
-              <span className="whitespace-nowrap">Shift+↵ 连选</span>
-              <span className="whitespace-nowrap">Ctrl+↵ 打开</span>
-              <span className="whitespace-nowrap">Alt+↵ 定位</span>
-              <span className="whitespace-nowrap">滚轮翻页</span>
+              <span className="whitespace-nowrap">Tab切分类</span>
+              <span className="whitespace-nowrap">↓选 · 点击/↵引用</span>
+              {!compact && (
+                <>
+                  <span className="whitespace-nowrap">Ctrl+↵打开</span>
+                  <span className="whitespace-nowrap">Alt+↵定位</span>
+                  <span className="whitespace-nowrap">Esc收起</span>
+                </>
+              )}
+            </>
+          ) : (
+            <>
+              <span className="whitespace-nowrap">↑↓ 跨页</span>
+              <span className="whitespace-nowrap">↵ 引用</span>
+              {!compact && (
+                <>
+                  <span className="whitespace-nowrap">Shift+↵ 连选</span>
+                  <span className="whitespace-nowrap">Ctrl+↵ 打开</span>
+                  <span className="whitespace-nowrap">Alt+↵ 定位</span>
+                  <span className="whitespace-nowrap">滚轮翻页</span>
+                </>
+              )}
             </>
           )}
         </div>
@@ -915,7 +1097,7 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
             type="button"
             data-testid="qs-prev-page"
             disabled={!canGoPrev}
-            onClick={() => handleGoPage(page - 1, "first")}
+            onClick={() => handleGoPage(effectivePage - 1, "first")}
             className={pageBtnCls(!canGoPrev)}
           >
             <ChevronLeft className="size-3" />
@@ -928,14 +1110,14 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
               isLight ? "text-[#334155]" : "text-[#CBD5E1]"
             }`}
           >
-            第 {page + 1} / {totalPages} 页 · 共 {total} 项
+            第 {effectivePage + 1} / {totalPages} 页 · 共 {total} 项
           </span>
 
           <button
             type="button"
             data-testid="qs-next-page"
             disabled={!canGoNext}
-            onClick={() => handleGoPage(page + 1, "first")}
+            onClick={() => handleGoPage(effectivePage + 1, "first")}
             className={pageBtnCls(!canGoNext)}
           >
             <span>下一页</span>

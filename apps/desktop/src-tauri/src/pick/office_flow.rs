@@ -11,7 +11,8 @@ pub(super) fn resolve_office_drag_gesture(
 }
 
 /// Computes Excel drag start/end sample points and fallback bounding rect honoring `gesture`.
-/// For locked `Lasso` circles whose start/end may be adjacent, spans the full stroke bounding box.
+/// Touch-inclusive for both gestures: `Lasso` spans exact `full_bbox` corners without inward inset,
+/// and `Box` normalizes `(start, end)` to top-left / bottom-right corners.
 pub(super) fn resolve_excel_drag_endpoints(
     start: (i32, i32),
     end: (i32, i32),
@@ -21,33 +22,39 @@ pub(super) fn resolve_excel_drag_endpoints(
 ) -> ((i32, i32), (i32, i32), ScreenRect) {
     if gesture == BlueGestureKind::Lasso {
         (
-            (full_bbox.x + 2, full_bbox.y + 2),
-            (full_bbox.x + full_bbox.w - 2, full_bbox.y + full_bbox.h - 2),
+            (full_bbox.x, full_bbox.y),
+            (full_bbox.x + full_bbox.w, full_bbox.y + full_bbox.h),
             full_bbox,
         )
     } else {
-        (start, end, bbox)
+        (
+            (start.0.min(end.0), start.1.min(end.1)),
+            (start.0.max(end.0), start.1.max(end.1)),
+            bbox,
+        )
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_picked_with_geometry(
     app: &AppHandle,
     n: usize,
+    capsule_id: &str,
+    root_hwnd: HWND,
+    target_pid: u32,
     mode: &str,
     rect: ScreenRect,
     geometry: Option<&CapturedGeometry>,
 ) {
-    if let Some(ov) = app.get_webview_window("overlay") {
-        let mut payload = serde_json::json!({
-            "n": n,
-            "mode": mode,
-            "rect": rect,
-        });
-        if let Some(geom) = geometry {
-            payload["geometry"] = serde_json::to_value(geom).unwrap_or(serde_json::Value::Null);
-        }
-        let _ = ov.emit("pen:picked", payload);
+    let mut payload = serde_json::json!({
+        "n": n,
+        "mode": mode,
+        "rect": rect,
+    });
+    if let Some(geom) = geometry {
+        payload["geometry"] = serde_json::to_value(geom).unwrap_or(serde_json::Value::Null);
     }
+    emit_overlay_picked(app, payload, capsule_id, root_hwnd, target_pid);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -245,7 +252,17 @@ fn emit_excel_floating_pick(
 ) {
     let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
     let n = shared.allocate_pick_number();
-    emit_picked_with_geometry(app, n, "excel_floating", f.screen_rect, Some(&f.geometry));
+    let capsule_id = next_pick_capsule_id(n);
+    emit_picked_with_geometry(
+        app,
+        n,
+        &capsule_id,
+        hit.root_hwnd,
+        hit.pid,
+        "excel_floating",
+        f.screen_rect,
+        Some(&f.geometry),
+    );
     let owned_cap;
     let raw_ref = match pre_capture {
         Some(r) => Some(r),
@@ -280,7 +297,7 @@ fn emit_excel_floating_pick(
         f.screen_rect.h,
         screenshots.annotated
     );
-    inject_capsule_into_bar_with_meta(app, &capsule, None, Some(meta));
+    inject_capsule_into_bar_with_meta(app, &capsule, Some(&capsule_id), Some(meta));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -514,6 +531,7 @@ pub(super) fn try_execute_office_tap_pick(
                 excel_com::ExcelPickOutcome::CellOrRange(ex) => {
                     let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
                     let n = shared.allocate_pick_number();
+                    let capsule_id = next_pick_capsule_id(n);
                     let badge = circled_badge(n);
                     let rect = ex.screen_rect.unwrap_or(ScreenRect {
                         x: x - 42,
@@ -525,7 +543,16 @@ pub(super) fn try_execute_office_tap_pick(
                         .geometry
                         .clone()
                         .unwrap_or(CapturedGeometry::Rect { rect });
-                    emit_picked_with_geometry(app, n, "excel_cell", rect, Some(&geometry));
+                    emit_picked_with_geometry(
+                        app,
+                        n,
+                        &capsule_id,
+                        hit.root_hwnd,
+                        hit.pid,
+                        "excel_cell",
+                        rect,
+                        Some(&geometry),
+                    );
                     let owned_cap;
                     let raw_ref = match pre_capture {
                         Some(r) => Some(r),
@@ -541,7 +568,10 @@ pub(super) fn try_execute_office_tap_pick(
                         office_app_display_name(&proc_meta.exe_name, OfficeAppKind::Excel);
                     let cell_ref = if !ex.display_name.is_empty() {
                         ex.display_name.clone()
-                    } else if ex.sheet.is_empty() {
+                    } else {
+                        excel_com::format_excel_cell_display_name(&ex.sheet, &ex.address)
+                    };
+                    let full_target_ref = if ex.sheet.is_empty() {
                         ex.address.clone()
                     } else {
                         format!("{}!{}", ex.sheet, ex.address)
@@ -591,9 +621,9 @@ pub(super) fn try_execute_office_tap_pick(
                         lines.push(format!("excel_formula: {}", ex.formula));
                     }
                     let target_locator = if ex.full_name.is_empty() {
-                        format!("{} | {cell_ref}", ex.workbook_name)
+                        format!("{} | {full_target_ref}", ex.workbook_name)
                     } else {
-                        format!("{} | {cell_ref}", ex.full_name)
+                        format!("{} | {full_target_ref}", ex.full_name)
                     };
                     lines.extend(office::format_live_edit_guidance(
                         "excel",
@@ -649,7 +679,7 @@ pub(super) fn try_execute_office_tap_pick(
                         truncate_chars(&ex.display_text, 40),
                         screenshots.annotated
                     );
-                    inject_capsule_into_bar_with_meta(app, &capsule, None, Some(meta));
+                    inject_capsule_into_bar_with_meta(app, &capsule, Some(&capsule_id), Some(meta));
                     true
                 }
             }
@@ -691,9 +721,19 @@ pub(super) fn try_execute_office_tap_pick(
                     }
                     let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
                     let n = shared.allocate_pick_number();
+                    let capsule_id = next_pick_capsule_id(n);
                     let badge = circled_badge(n);
                     let geom = CapturedGeometry::Rect { rect: slide_rect };
-                    emit_picked_with_geometry(app, n, "ppt_slide_bg", slide_rect, Some(&geom));
+                    emit_picked_with_geometry(
+                        app,
+                        n,
+                        &capsule_id,
+                        hit.root_hwnd,
+                        hit.pid,
+                        "ppt_slide_bg",
+                        slide_rect,
+                        Some(&geom),
+                    );
                     let owned_cap;
                     let raw_ref = match pre_capture {
                         Some(r) => Some(r),
@@ -769,7 +809,7 @@ pub(super) fn try_execute_office_tap_pick(
                         mon.dpi_scale as f32,
                         &mut meta,
                     );
-                    inject_capsule_into_bar_with_meta(app, &capsule, None, Some(meta));
+                    inject_capsule_into_bar_with_meta(app, &capsule, Some(&capsule_id), Some(meta));
                     return true;
                 }
                 return false;
@@ -786,6 +826,7 @@ pub(super) fn try_execute_office_tap_pick(
 
             let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
             let n = shared.allocate_pick_number();
+            let capsule_id = next_pick_capsule_id(n);
             let badge = circled_badge(n);
             let rect = outcome.rect;
             let mode = if outcome.hit_shape.is_none() {
@@ -793,7 +834,16 @@ pub(super) fn try_execute_office_tap_pick(
             } else {
                 "ppt_element"
             };
-            emit_picked_with_geometry(app, n, mode, rect, Some(&outcome.geometry));
+            emit_picked_with_geometry(
+                app,
+                n,
+                &capsule_id,
+                hit.root_hwnd,
+                hit.pid,
+                mode,
+                rect,
+                Some(&outcome.geometry),
+            );
 
             let owned_cap;
             let raw_ref = match pre_capture {
@@ -1004,7 +1054,7 @@ pub(super) fn try_execute_office_tap_pick(
                 outcome.is_background,
                 screenshots.annotated
             );
-            inject_capsule_into_bar_with_meta(app, &capsule, None, Some(meta));
+            inject_capsule_into_bar_with_meta(app, &capsule, Some(&capsule_id), Some(meta));
             true
         }
         OfficeAppKind::Word => {
@@ -1029,12 +1079,22 @@ pub(super) fn try_execute_office_tap_pick(
             };
             let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
             let n = shared.allocate_pick_number();
+            let capsule_id = next_pick_capsule_id(n);
             let mode = if page.is_blank_page {
                 "word_blank_page"
             } else {
                 "word_page"
             };
-            emit_picked_with_geometry(app, n, mode, page.page_rect, Some(&page.geometry));
+            emit_picked_with_geometry(
+                app,
+                n,
+                &capsule_id,
+                hit.root_hwnd,
+                hit.pid,
+                mode,
+                page.page_rect,
+                Some(&page.geometry),
+            );
             let owned_cap;
             let raw_ref = match pre_capture {
                 Some(r) => Some(r),
@@ -1071,7 +1131,7 @@ pub(super) fn try_execute_office_tap_pick(
                 page.page_rect.h,
                 screenshots.annotated
             );
-            inject_capsule_into_bar_with_meta(app, &capsule, None, Some(meta));
+            inject_capsule_into_bar_with_meta(app, &capsule, Some(&capsule_id), Some(meta));
             true
         }
     }
@@ -1146,39 +1206,44 @@ pub(super) fn try_execute_office_drag_pick(
             };
             let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
             let n = shared.allocate_pick_number();
+            let capsule_id = next_pick_capsule_id(n);
             let badge = circled_badge(n);
             let item_rects: Vec<ScreenRect> = multi.shapes.iter().map(|s| s.rect).collect();
             let union_rect = multi.union_rect;
 
-            if let Some(ov) = app.get_webview_window("overlay") {
-                if multi.shapes.len() == 1 {
-                    let _ = ov.emit(
-                        "pen:picked",
-                        serde_json::json!({
-                            "n": n,
-                            "rect": union_rect,
-                            "mode": "ppt_element",
-                            "geometry": serde_json::to_value(&multi.geometry).unwrap_or(serde_json::Value::Null),
-                        }),
-                    );
-                } else {
-                    let pts_json: Vec<serde_json::Value> = points
-                        .iter()
-                        .map(|&(px, py)| serde_json::json!({ "x": px, "y": py }))
-                        .collect();
-                    let _ = ov.emit(
-                        "pen:picked",
-                        serde_json::json!({
-                            "n": n,
-                            "mode": if is_lasso { "blue_lasso" } else { "blue_box" },
-                            "color": "blue",
-                            "strokes": pts_json,
-                            "rect": union_rect,
-                            "itemRects": item_rects,
-                            "geometry": serde_json::to_value(&multi.geometry).unwrap_or(serde_json::Value::Null),
-                        }),
-                    );
-                }
+            if multi.shapes.len() == 1 {
+                emit_overlay_picked(
+                    app,
+                    serde_json::json!({
+                        "n": n,
+                        "rect": union_rect,
+                        "mode": "ppt_element",
+                        "geometry": serde_json::to_value(&multi.geometry).unwrap_or(serde_json::Value::Null),
+                    }),
+                    &capsule_id,
+                    hit.root_hwnd,
+                    hit.pid,
+                );
+            } else {
+                let pts_json: Vec<serde_json::Value> = points
+                    .iter()
+                    .map(|&(px, py)| serde_json::json!({ "x": px, "y": py }))
+                    .collect();
+                emit_overlay_picked(
+                    app,
+                    serde_json::json!({
+                        "n": n,
+                        "mode": if is_lasso { "blue_lasso" } else { "blue_box" },
+                        "color": "blue",
+                        "strokes": pts_json,
+                        "rect": union_rect,
+                        "itemRects": item_rects,
+                        "geometry": serde_json::to_value(&multi.geometry).unwrap_or(serde_json::Value::Null),
+                    }),
+                    &capsule_id,
+                    hit.root_hwnd,
+                    hit.pid,
+                );
             }
 
             let owned_cap;
@@ -1448,7 +1513,7 @@ pub(super) fn try_execute_office_drag_pick(
                 gesture,
                 screenshots.annotated
             );
-            inject_capsule_into_bar_with_meta(app, &capsule, None, Some(meta));
+            inject_capsule_into_bar_with_meta(app, &capsule, Some(&capsule_id), Some(meta));
             true
         }
         OfficeAppKind::Word => {
@@ -1475,6 +1540,7 @@ pub(super) fn try_execute_office_drag_pick(
 
             let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
             let n = shared.allocate_pick_number();
+            let capsule_id = next_pick_capsule_id(n);
             let badge = circled_badge(n);
             let target_rect = com_res
                 .as_ref()
@@ -1484,7 +1550,16 @@ pub(super) fn try_execute_office_drag_pick(
                 .as_ref()
                 .and_then(|r| r.geometry.clone())
                 .unwrap_or(CapturedGeometry::Rect { rect: target_rect });
-            emit_picked_with_geometry(app, n, "word_text", target_rect, Some(&geometry));
+            emit_picked_with_geometry(
+                app,
+                n,
+                &capsule_id,
+                hit.root_hwnd,
+                hit.pid,
+                "word_text",
+                target_rect,
+                Some(&geometry),
+            );
 
             let owned_cap;
             let raw_ref = match pre_capture {
@@ -1678,7 +1753,7 @@ pub(super) fn try_execute_office_drag_pick(
                 gesture,
                 screenshots.annotated
             );
-            inject_capsule_into_bar_with_meta(app, &capsule, None, Some(meta));
+            inject_capsule_into_bar_with_meta(app, &capsule, Some(&capsule_id), Some(meta));
             true
         }
         OfficeAppKind::Excel => {
@@ -1713,13 +1788,23 @@ pub(super) fn try_execute_office_drag_pick(
                 excel_com::ExcelPickOutcome::CellOrRange(ex) => {
                     let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
                     let n = shared.allocate_pick_number();
+                    let capsule_id = next_pick_capsule_id(n);
                     let badge = circled_badge(n);
                     let rect = ex.screen_rect.unwrap_or(ex_fallback_rect);
                     let geometry = ex
                         .geometry
                         .clone()
                         .unwrap_or(CapturedGeometry::Rect { rect });
-                    emit_picked_with_geometry(app, n, "excel_box", rect, Some(&geometry));
+                    emit_picked_with_geometry(
+                        app,
+                        n,
+                        &capsule_id,
+                        hit.root_hwnd,
+                        hit.pid,
+                        "excel_box",
+                        rect,
+                        Some(&geometry),
+                    );
                     let owned_cap;
                     let raw_ref = match pre_capture {
                         Some(r) => Some(r),
@@ -1740,7 +1825,10 @@ pub(super) fn try_execute_office_drag_pick(
                         office_app_display_name(&proc_meta.exe_name, OfficeAppKind::Excel);
                     let range_ref = if !ex.display_name.is_empty() {
                         ex.display_name.clone()
-                    } else if ex.sheet.is_empty() {
+                    } else {
+                        excel_com::format_excel_cell_display_name(&ex.sheet, &ex.address)
+                    };
+                    let full_target_ref = if ex.sheet.is_empty() {
                         ex.address.clone()
                     } else {
                         format!("{}!{}", ex.sheet, ex.address)
@@ -1784,9 +1872,9 @@ pub(super) fn try_execute_office_drag_pick(
                         lines.push(format!("excel_formulas: {}", ex.formulas_preview));
                     }
                     let target_locator = if ex.full_name.is_empty() {
-                        format!("{} | {range_ref}", ex.workbook_name)
+                        format!("{} | {full_target_ref}", ex.workbook_name)
                     } else {
-                        format!("{} | {range_ref}", ex.full_name)
+                        format!("{} | {full_target_ref}", ex.full_name)
                     };
                     lines.extend(office::format_live_edit_guidance(
                         "excel",
@@ -1843,7 +1931,7 @@ pub(super) fn try_execute_office_drag_pick(
                         gesture,
                         screenshots.annotated
                     );
-                    inject_capsule_into_bar_with_meta(app, &capsule, None, Some(meta));
+                    inject_capsule_into_bar_with_meta(app, &capsule, Some(&capsule_id), Some(meta));
                     true
                 }
             }
@@ -1901,13 +1989,13 @@ mod tests {
             start_end_bbox,
             BlueGestureKind::Lasso,
         );
-        assert_eq!(p1_l, (102, 102));
-        assert_eq!(p2_l, (218, 198));
+        assert_eq!(p1_l, (100, 100));
+        assert_eq!(p2_l, (220, 200));
         assert_eq!(fb_l, full_bbox);
 
         let (p1_b, p2_b, fb_b) = resolve_excel_drag_endpoints(
-            (100, 100),
             (220, 180),
+            (100, 100),
             full_bbox,
             start_end_bbox,
             BlueGestureKind::Box,

@@ -8,6 +8,84 @@ import type {
 } from "./tauriBridge";
 
 export const QUICK_SEARCH_PAGE_SIZE = 8;
+export const INLINE_QUICK_SEARCH_DEBOUNCE_MS = 40;
+export const INLINE_QUICK_SEARCH_MAX_CHARS = 64;
+
+const CJK_SENTENCE_PUNCT_RE = /[，。！？；：、“”‘’（）【】《》]/;
+const DEAD_PREFIX_RESET_RE = /[\\/*?]/;
+
+/**
+ * Extracts a searchable query from the main composer text.
+ * Returns `null` for empty text, multi-line drafts, natural-language punctuation,
+ * or long sentences (> 64 chars) so normal chatting never triggers search IPCs.
+ */
+export function normalizeInlineSearchQuery(rawText: string): string | null {
+  if (!rawText) return null;
+  if (rawText.includes("\n") || rawText.includes("\r")) return null;
+  const trimmed = rawText.trim();
+  if (!trimmed || trimmed.length > INLINE_QUICK_SEARCH_MAX_CHARS) return null;
+  if (CJK_SENTENCE_PUNCT_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+/**
+ * Monotonic prefix pruning: if a shorter prefix already yielded 0 hits (and neither
+ * the old prefix nor the new query uses path separators/wildcards), extending that
+ * prefix cannot produce hits under substring/pinyin matching, allowing 0ms client bailout.
+ */
+export function isPrunedByDeadPrefix(
+  query: string,
+  deadPrefix: string | null,
+): boolean {
+  if (!deadPrefix || !query || query.length < deadPrefix.length) return false;
+  if (DEAD_PREFIX_RESET_RE.test(query) || DEAD_PREFIX_RESET_RE.test(deadPrefix)) {
+    return false;
+  }
+  return query.toLowerCase().startsWith(deadPrefix.toLowerCase());
+}
+
+export function shouldShowInlineQuickSearch(args: {
+  normalizedQuery: string | null;
+  dismissedQuery: string | null;
+  itemCount: number;
+  suppressed: boolean;
+  activeKind?: QuickSearchFilterKind;
+  kindPinnedQuery?: string | null;
+  isTabSwitching?: boolean;
+}): boolean {
+  if (
+    args.suppressed ||
+    args.normalizedQuery === null ||
+    args.normalizedQuery === args.dismissedQuery
+  ) {
+    return false;
+  }
+  if (args.itemCount > 0) {
+    return true;
+  }
+  if (args.isTabSwitching) {
+    return true;
+  }
+  return (
+    args.activeKind !== undefined &&
+    args.activeKind !== "all" &&
+    args.kindPinnedQuery !== undefined &&
+    args.kindPinnedQuery !== null &&
+    args.kindPinnedQuery === args.normalizedQuery
+  );
+}
+
+export function shouldResetInlineKindOnQueryChange(args: {
+  prevQuery: string | null;
+  nextQuery: string | null;
+  activeKind: QuickSearchFilterKind;
+  prevItemCount: number;
+}): boolean {
+  if (args.activeKind === "all") return false;
+  if (args.nextQuery === null || args.prevQuery === null) return true;
+  if (args.prevItemCount <= 0) return true;
+  return !args.nextQuery.toLowerCase().startsWith(args.prevQuery.toLowerCase());
+}
 
 export interface QuickSearchTabDef {
   id: QuickSearchFilterKind;
@@ -178,6 +256,122 @@ export function resolveQuickSearchKeyCommand(
       return { type: "noop" };
     }
     return { type: "copy-path", index: input.selectedIndex };
+  }
+
+  return { type: "noop" };
+}
+
+export type InlineQuickSearchKeyCommand = QuickSearchKeyCommand | { type: "unselect" };
+
+/**
+ * Inline auto-search key dispatcher when focus remains in the main Bar composer.
+ * Preserves plain `Enter` for normal message submission unless the user has explicitly
+ * navigated into a result row (`selectedIndex >= 0` via ArrowDown/hover).
+ */
+export function resolveInlineQuickSearchKeyCommand(
+  input: QuickSearchKeyInput,
+): InlineQuickSearchKeyCommand {
+  if (input.isComposing) {
+    return { type: "noop" };
+  }
+
+  const pageSize = input.pageSize ?? QUICK_SEARCH_PAGE_SIZE;
+  const safeItemCount = Math.max(0, Math.floor(input.itemCount));
+  const safePage = Math.max(0, Math.floor(input.page));
+  const totalPages = computeTotalPages(input.total, pageSize);
+  const canGoNext = Boolean(input.hasMore) || safePage + 1 < totalPages;
+  const hasExplicitSelection =
+    safeItemCount > 0 &&
+    input.selectedIndex >= 0 &&
+    input.selectedIndex < safeItemCount;
+
+  if (input.key === "Escape") {
+    return { type: "close" };
+  }
+
+  if (input.key === "Tab") {
+    return {
+      type: "switch-kind",
+      kind: cycleQuickSearchTab(input.activeKind, input.shiftKey ? -1 : 1),
+    };
+  }
+
+  if (input.key === "ArrowDown") {
+    if (safeItemCount <= 0) {
+      return { type: "noop" };
+    }
+    if (input.selectedIndex < 0) {
+      return { type: "select", index: 0 };
+    }
+    if (input.selectedIndex < safeItemCount - 1) {
+      return { type: "select", index: input.selectedIndex + 1 };
+    }
+    if (canGoNext) {
+      return { type: "page", page: safePage + 1, selectEdge: "first" };
+    }
+    return { type: "noop" };
+  }
+
+  if (input.key === "ArrowUp") {
+    if (hasExplicitSelection && input.selectedIndex > 0) {
+      return { type: "select", index: input.selectedIndex - 1 };
+    }
+    if (hasExplicitSelection && input.selectedIndex === 0) {
+      if (safePage > 0) {
+        return { type: "page", page: safePage - 1, selectEdge: "last" };
+      }
+      return { type: "unselect" };
+    }
+    return { type: "noop" };
+  }
+
+  if (input.key === "PageDown") {
+    if (canGoNext) {
+      return { type: "page", page: safePage + 1, selectEdge: "first" };
+    }
+    return { type: "noop" };
+  }
+
+  if (input.key === "PageUp") {
+    if (safePage > 0) {
+      return { type: "page", page: safePage - 1, selectEdge: "first" };
+    }
+    return { type: "noop" };
+  }
+
+  if (input.key === "Enter") {
+    if (safeItemCount <= 0) {
+      return { type: "noop" };
+    }
+    const targetIdx = hasExplicitSelection ? input.selectedIndex : 0;
+    if (input.ctrlKey || input.metaKey) {
+      return { type: "open", index: targetIdx, reveal: false };
+    }
+    if (input.altKey) {
+      return { type: "open", index: targetIdx, reveal: true };
+    }
+    if (hasExplicitSelection) {
+      return {
+        type: "cite",
+        index: input.selectedIndex,
+        keepOpen: Boolean(input.shiftKey),
+      };
+    }
+    return { type: "noop" };
+  }
+
+  if (
+    (input.ctrlKey || input.metaKey) &&
+    input.shiftKey &&
+    input.key.toLowerCase() === "c"
+  ) {
+    if (safeItemCount <= 0) {
+      return { type: "noop" };
+    }
+    return {
+      type: "copy-path",
+      index: hasExplicitSelection ? input.selectedIndex : 0,
+    };
   }
 
   return { type: "noop" };

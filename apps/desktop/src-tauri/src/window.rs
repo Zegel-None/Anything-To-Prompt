@@ -23,11 +23,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetWindowDisplayAffinity, EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsWindowVisible,
+    GetWindow, GetWindowDisplayAffinity, EnumWindows, GetClassNameW, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
     SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOPMOST, SC_KEYMENU, STYLESTRUCT,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOP,
+    HWND_TOPMOST,
+    SC_KEYMENU, STYLESTRUCT,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE,
     SW_SHOW,
     SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS, WINDOW_DISPLAY_AFFINITY,
     WM_DPICHANGED, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
@@ -1551,7 +1554,16 @@ pub fn raise_overlay_topmost_if_visible() {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+            let _ = SetWindowPos(
+                ov_hwnd,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             );
         }
     }
@@ -2687,7 +2699,21 @@ pub fn init_overlay_window(overlay_win: &WebviewWindow, exclude_from_capture: bo
         // Overlay is excluded from screen captures by default so pen strokes never pollute raw screenshots
         // (honors `--dev-allow-capture` when explicitly requested for visual demo/E2E verification).
         if exclude_from_capture {
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            match SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
+                Ok(()) => log::info!(
+                    "[OVERLAY] WDA_EXCLUDEFROMCAPTURE enabled on overlay hwnd=0x{:x}",
+                    hwnd.0 as usize
+                ),
+                Err(e) => log::warn!(
+                    "[OVERLAY] SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed on hwnd=0x{:x}: {e}",
+                    hwnd.0 as usize
+                ),
+            }
+        } else {
+            log::info!(
+                "[OVERLAY] WDA_EXCLUDEFROMCAPTURE skipped (--dev-allow-capture) on overlay hwnd=0x{:x}",
+                hwnd.0 as usize
+            );
         }
     }
 }
@@ -3525,7 +3551,7 @@ pub fn position_and_show_overlay(overlay_win: &WebviewWindow) -> (MonitorGeometr
             SWP_NOACTIVATE | SWP_NOCOPYBITS,
         );
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        // Re-assert topmost AFTER ShowWindow so Overlay always renders strictly above Bar
+        // Re-assert topmost + top of topmost band AFTER ShowWindow so Overlay renders strictly above Bar & popups
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -3533,7 +3559,16 @@ pub fn position_and_show_overlay(overlay_win: &WebviewWindow) -> (MonitorGeometr
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
         );
     }
     let space = MonitorSpace::for_point(pt.x, pt.y, hwnd);
@@ -3628,6 +3663,68 @@ pub fn hide_overlay(overlay_win: &WebviewWindow) {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
+    }
+}
+
+/// Ensures our click-through `overlay` window sits above any newly created external topmost
+/// popup windows (such as Win32 `#32768` dropdown menus or cascading submenus opened during
+/// Pick Mode). Fast-paths with zero `SetWindowPos` calls whenever no external visible window
+/// currently sits above `overlay` in Z-order.
+pub fn ensure_overlay_above_topmost_popups(app: &AppHandle, own_pid: u32) -> bool {
+    let Some(overlay_win) = app.get_webview_window("overlay") else {
+        return false;
+    };
+    let Some(ov_hwnd) = hwnd_of(&overlay_win) else {
+        return false;
+    };
+    unsafe {
+        if !IsWindowVisible(ov_hwnd).as_bool() {
+            return false;
+        }
+        let mut needs_promote = false;
+        let mut cur = GetWindow(ov_hwnd, GW_HWNDPREV).unwrap_or_default();
+        for _ in 0..256 {
+            if cur.0.is_null() {
+                break;
+            }
+            if IsWindowVisible(cur).as_bool() {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(cur, Some(&mut pid));
+                if pid != 0 && (own_pid == 0 || pid != own_pid) {
+                    let mut rc = RECT::default();
+                    if GetWindowRect(cur, &mut rc).is_ok()
+                        && (rc.right - rc.left) > 2
+                        && (rc.bottom - rc.top) > 2
+                    {
+                        needs_promote = true;
+                        break;
+                    }
+                }
+            }
+            cur = GetWindow(cur, GW_HWNDPREV).unwrap_or_default();
+        }
+        if !needs_promote {
+            return false;
+        }
+        let _ = SetWindowPos(
+            ov_hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+        let _ = SetWindowPos(
+            ov_hwnd,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+        true
     }
 }
 

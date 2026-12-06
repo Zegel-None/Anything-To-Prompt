@@ -22,7 +22,7 @@ import {
 import type { SchemeId, ThemePolarity } from "../commandMatrix";
 import type { PickAttachment, PickCapsuleCategory } from "../harnesses";
 
-const CategoryMicroIcon: FC<{ category: PickCapsuleCategory; color: string }> = ({
+export const CategoryMicroIcon: FC<{ category: PickCapsuleCategory; color: string }> = ({
   category,
   color,
 }) => {
@@ -129,58 +129,11 @@ export const PickCapsuleHoverDetailCard: FC<{
   );
 };
 
-export const PickPillStrip: FC<{
-  items: PickAttachment[];
-  scheme: SchemeId;
-  polarity: ThemePolarity;
-  maxVisible?: number;
-  readonly?: boolean;
-  onRemove?: (id: string) => void;
-  onClearAll?: () => void;
-}> = ({
-  items,
-  scheme,
-  polarity,
-  maxVisible = 8,
-  readonly = false,
-  onRemove,
-  onClearAll,
-}) => {
-  const [expanded, setExpanded] = useState(false);
-  const [hoverDetail, setHoverDetail] = useState<HoverDetailState | null>(null);
-  const closeTimerRef = useRef<number | undefined>(undefined);
-
-  const cancelCloseTimer = useCallback(() => {
-    if (closeTimerRef.current !== undefined) {
-      window.clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = undefined;
-    }
-  }, []);
-
-  const scheduleClose = useCallback(() => {
-    cancelCloseTimer();
-    closeTimerRef.current = window.setTimeout(() => {
-      closeTimerRef.current = undefined;
-      setHoverDetail(null);
-    }, 140);
-  }, [cancelCloseTimer]);
-
-  useEffect(() => cancelCloseTimer, [cancelCloseTimer]);
-
-  // Clear hover card if its item was removed
-  useEffect(() => {
-    if (hoverDetail && !items.some((i) => i.id === hoverDetail.itemId)) {
-      setHoverDetail(null);
-    }
-  }, [items, hoverDetail]);
-
-  if (items.length === 0) return null;
-
+export function getPickCapsuleSkinClasses(
+  scheme: SchemeId,
+  polarity: ThemePolarity,
+) {
   const isLight = polarity === "light";
-  const overflowCount = items.length > maxVisible ? items.length - maxVisible : 0;
-  const visibleItems =
-    expanded || overflowCount === 0 ? items : items.slice(0, maxVisible);
-
   const radiusCls =
     scheme === "terminal"
       ? "rounded-[3px]"
@@ -238,6 +191,62 @@ export const PickPillStrip: FC<{
         : isLight
           ? "rounded-xl border border-black/12 bg-white/96 text-[#0F172A] shadow-[0_14px_34px_rgba(15,23,42,0.20)] backdrop-blur-md"
           : "rounded-xl border border-white/16 bg-[#141822]/96 text-[#F1F5F9] shadow-[0_16px_38px_rgba(0,0,0,0.74)] backdrop-blur-md";
+
+  return { isLight, radiusCls, pillCls, metaBtnCls, hoverCardCls };
+}
+
+export const PickPillStrip: FC<{
+  items: PickAttachment[];
+  scheme: SchemeId;
+  polarity: ThemePolarity;
+  maxVisible?: number;
+  readonly?: boolean;
+  onRemove?: (id: string) => void;
+  onClearAll?: () => void;
+}> = ({
+  items,
+  scheme,
+  polarity,
+  maxVisible = 8,
+  readonly = false,
+  onRemove,
+  onClearAll,
+}) => {
+  const [expanded, setExpanded] = useState(false);
+  const [hoverDetail, setHoverDetail] = useState<HoverDetailState | null>(null);
+  const closeTimerRef = useRef<number | undefined>(undefined);
+
+  const cancelCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== undefined) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = undefined;
+    }
+  }, []);
+
+  const scheduleClose = useCallback(() => {
+    cancelCloseTimer();
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = undefined;
+      setHoverDetail(null);
+    }, 140);
+  }, [cancelCloseTimer]);
+
+  useEffect(() => cancelCloseTimer, [cancelCloseTimer]);
+
+  // Clear hover card if its item was removed
+  useEffect(() => {
+    if (hoverDetail && !items.some((i) => i.id === hoverDetail.itemId)) {
+      setHoverDetail(null);
+    }
+  }, [items, hoverDetail]);
+
+  if (items.length === 0) return null;
+
+  const { isLight, radiusCls, pillCls, metaBtnCls, hoverCardCls } =
+    getPickCapsuleSkinClasses(scheme, polarity);
+  const overflowCount = items.length > maxVisible ? items.length - maxVisible : 0;
+  const visibleItems =
+    expanded || overflowCount === 0 ? items : items.slice(0, maxVisible);
 
   return (
     <>

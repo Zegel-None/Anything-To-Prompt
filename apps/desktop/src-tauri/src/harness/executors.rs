@@ -119,7 +119,7 @@ pub(super) fn try_run_antigravity_via_desktop_sidecar(
     let cancel_flag = register_sidecar_cancel(turn_id);
     let target_sid = session_id.map(|s| s.trim()).filter(|s| !s.is_empty());
     let home = dirs::home_dir();
-    let baseline_assistant_count = match (&home, target_sid) {
+    let (baseline_byte_offset, baseline_reply_count) = match (&home, target_sid) {
         (Some(h), Some(sid)) => {
             let tp = h
                 .join(".gemini")
@@ -129,17 +129,14 @@ pub(super) fn try_run_antigravity_via_desktop_sidecar(
                 .join(".system_generated")
                 .join("logs")
                 .join("transcript.jsonl");
-            fs::read_to_string(&tp)
+            let len = fs::metadata(&tp).map(|m| m.len()).unwrap_or(0);
+            let cnt = fs::read_to_string(&tp)
                 .ok()
-                .map(|raw| {
-                    parse_antigravity_transcript_lines(&raw)
-                        .into_iter()
-                        .filter(|m| m.role == "assistant")
-                        .count()
-                })
-                .unwrap_or(0)
+                .map(|raw| inspect_antigravity_reply_snapshot(&raw).assistant_reply_count)
+                .unwrap_or(0);
+            (len, cnt)
         }
-        _ => 0,
+        _ => (0, 0),
     };
 
     let clean_prompt = prompt.replace('\0', "");
@@ -305,8 +302,10 @@ pub(super) fn try_run_antigravity_via_desktop_sidecar(
         },
     );
 
-    // Tail transcript.jsonl silently in the background until Antigravity writes a new PLANNER_RESPONSE
+    // Tail transcript.jsonl silently in the background until Antigravity finishes the turn
     if let (Some(h), Some(ref sid)) = (home, &resolved_sid) {
+        use std::io::{Read, Seek, SeekFrom};
+
         let tp = h
             .join(".gemini")
             .join("antigravity")
@@ -317,9 +316,45 @@ pub(super) fn try_run_antigravity_via_desktop_sidecar(
             .join("transcript.jsonl");
         let start = std::time::Instant::now();
         let mut last_reply = String::new();
+        let mut last_reply_done = false;
         let mut last_change_at: Option<std::time::Instant> = None;
+        let mut offset_reset = false;
+        let mut saw_running = false;
+        let mut idle_streak: u8 = 0;
+        let mut last_ag_running: Option<bool> = None;
+        let mut tick: u32 = 0;
 
-        while start.elapsed() < std::time::Duration::from_secs(180) {
+        let read_turn_snapshot = |reset_flag: &mut bool| -> Option<AntigravityReplySnapshot> {
+            let file_len = fs::metadata(&tp).map(|m| m.len()).unwrap_or(0);
+            if !*reset_flag && file_len < baseline_byte_offset {
+                *reset_flag = true;
+            }
+            if !*reset_flag {
+                if file_len <= baseline_byte_offset {
+                    return None;
+                }
+                let mut f = fs::File::open(&tp).ok()?;
+                f.seek(SeekFrom::Start(baseline_byte_offset)).ok()?;
+                let mut buf = Vec::new();
+                f.read_to_end(&mut buf).ok()?;
+                let delta = String::from_utf8_lossy(&buf);
+                Some(inspect_antigravity_reply_snapshot(&delta))
+            } else {
+                let raw = fs::read_to_string(&tp).ok()?;
+                let snap = inspect_antigravity_reply_snapshot(&raw);
+                if snap.assistant_reply_count > baseline_reply_count {
+                    Some(snap)
+                } else {
+                    None
+                }
+            }
+        };
+
+        while start.elapsed() < std::time::Duration::from_secs(600)
+            && (saw_running
+                || last_ag_running == Some(true)
+                || start.elapsed() < std::time::Duration::from_secs(180))
+        {
             if cancel_flag.load(Ordering::Acquire) {
                 emit_stream_event(
                     pipe_writer,
@@ -335,36 +370,51 @@ pub(super) fn try_run_antigravity_via_desktop_sidecar(
                 );
                 return true;
             }
-            std::thread::sleep(std::time::Duration::from_millis(350));
-            if let Ok(raw) = fs::read_to_string(&tp) {
-                let assts: Vec<ExternalChatMessage> = parse_antigravity_transcript_lines(&raw)
-                    .into_iter()
-                    .filter(|m| m.role == "assistant")
-                    .collect();
-                if assts.len() > baseline_assistant_count {
-                    if let Some(newest) = assts.last() {
-                        if newest.text != last_reply && !newest.text.trim().is_empty() {
-                            last_reply = newest.text.clone();
-                            last_change_at = Some(std::time::Instant::now());
-                            emit_stream_event(
-                                pipe_writer,
-                                &HarnessStreamEvent {
-                                    turn_id: turn_id.to_string(),
-                                    harness: "antigravity".to_string(),
-                                    kind: "replace".to_string(),
-                                    session_id: Some(sid.clone()),
-                                    text: Some(last_reply.clone()),
-                                    tool_name: None,
-                                    error: None,
-                                },
-                            );
-                        }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            tick = tick.wrapping_add(1);
+
+            if let Some(snap) = read_turn_snapshot(&mut offset_reset) {
+                saw_running = true;
+                if !snap.latest_reply_text.is_empty() {
+                    if snap.latest_reply_text != last_reply {
+                        last_reply = snap.latest_reply_text;
+                        last_reply_done = snap.latest_reply_done;
+                        last_change_at = Some(std::time::Instant::now());
+                        emit_stream_event(
+                            pipe_writer,
+                            &HarnessStreamEvent {
+                                turn_id: turn_id.to_string(),
+                                harness: "antigravity".to_string(),
+                                kind: "replace".to_string(),
+                                session_id: Some(sid.clone()),
+                                text: Some(last_reply.clone()),
+                                tool_name: None,
+                                error: None,
+                            },
+                        );
+                    } else {
+                        last_reply_done = snap.latest_reply_done;
                     }
                 }
             }
-            // Once a reply has arrived and remained stable for 1.5s, complete the turn cleanly
+
+            if last_change_at.is_some() || tick % 2 == 0 {
+                let ag_running = crate::harness_sync::query_antigravity_conversation_running(sid);
+                last_ag_running = ag_running;
+                if ag_running == Some(true) {
+                    saw_running = true;
+                    idle_streak = 0;
+                }
+            }
+
             if let Some(changed) = last_change_at {
-                if changed.elapsed() >= std::time::Duration::from_millis(1500) {
+                let ready = (last_reply_done && last_ag_running == Some(false))
+                    || (last_reply_done
+                        && last_ag_running.is_none()
+                        && changed.elapsed() >= std::time::Duration::from_millis(500))
+                    || (last_ag_running != Some(true)
+                        && changed.elapsed() >= std::time::Duration::from_millis(1200));
+                if ready {
                     emit_stream_event(
                         pipe_writer,
                         &HarnessStreamEvent {
@@ -379,6 +429,31 @@ pub(super) fn try_run_antigravity_via_desktop_sidecar(
                     );
                     return true;
                 }
+            } else if saw_running
+                && start.elapsed() >= std::time::Duration::from_secs(2)
+                && last_ag_running == Some(false)
+            {
+                idle_streak = idle_streak.saturating_add(1);
+                if idle_streak >= 2 {
+                    let final_text = read_turn_snapshot(&mut offset_reset)
+                        .map(|s| s.latest_reply_text)
+                        .filter(|s| !s.trim().is_empty());
+                    emit_stream_event(
+                        pipe_writer,
+                        &HarnessStreamEvent {
+                            turn_id: turn_id.to_string(),
+                            harness: "antigravity".to_string(),
+                            kind: "completed".to_string(),
+                            session_id: Some(sid.clone()),
+                            text: final_text,
+                            tool_name: None,
+                            error: None,
+                        },
+                    );
+                    return true;
+                }
+            } else {
+                idle_streak = 0;
             }
         }
 
@@ -1073,7 +1148,7 @@ pub fn sync_codex_prefs_via_app_server(
                     "clientInfo": {
                         "name": "anything-to-prompt",
                         "title": "Anything-to-Prompt",
-                        "version": "0.13.0"
+                        "version": env!("CARGO_PKG_VERSION")
                     },
                     "capabilities": {
                         "experimentalApi": true
@@ -1240,7 +1315,7 @@ pub fn archive_codex_thread_via_app_server(thread_id: &str) -> Result<(), String
                     "clientInfo": {
                         "name": "anything-to-prompt",
                         "title": "Anything-to-Prompt",
-                        "version": "0.13.0"
+                        "version": env!("CARGO_PKG_VERSION")
                     },
                     "capabilities": { "experimentalApi": true }
                 }

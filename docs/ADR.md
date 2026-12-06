@@ -196,3 +196,19 @@
   3. **事务级备份合并与 DSH 独立 Bundle 硬红线**：Antigravity（`mcp_config.json`）、Codex（`config.toml`，经 `toml_edit::DocumentMut` 100% 保留既有注释与格式）与 Claude Code（`.claude.json` + 只读校验 `settings.json`）统一纳入 `ConfigTransaction`（修改前生成时间戳 `.bak-<timestamp>`、全 UTF-8 无 BOM 原子写、语法校验失败或用户中止时跨文件完整回滚）；针对 DeepSeek Harness，严禁写入 `$DSH_HOME/profiles/web/`，改为在独立目录 `%LOCALAPPDATA%\AnythingToPrompt\dsh-bundles\atp-ecosystem-mcp\` 生成符合规范的纯配置扩展包 `@local/atp-ecosystem-mcp`（仅可选调只读 `dsh --profile web --patch ... --dump-config` 校验），并在第 4 步完成页引导用户通过 DSH `Plugins -> Add plugin` 或 `plugin_manager(action="install_bundle")` 安全挂载，同时提供一键打开 `http://127.0.0.1:3080` 登录页与伴随拉起 ATP 悬浮条入口。
 - **后果与红线**：新手获得 4 步大白话一键配齐体验，极简用户获得严格零副作用承诺，核心桌面悬浮条二进制体积与权限面零膨胀；严禁在任何安装器代码或脚本中手改 `~/.dsh/profiles/web/package.json`、`~/.dsh/profiles/web/cordis.patch.yml` 或在 profile 内执行 `pnpm add`；修改 `apps/setup-wizard/ui/src/**` 后须运行 `node scripts/build-setup-wizard-ui.mjs build` 同步更新 `apps/setup-wizard/src/index.html`。
 
+---
+
+## ADR-017 · 胶囊按框内余量计数、每 Harness 对话持久化与 IME 输入静默节流
+
+- **日期**：2026-12-06
+- **状态**：已采纳（现行）
+- **背景**：1）删除部分胶囊后旧 `PickCounterState` 仍按单调峰值续编且前端未在 `pick-captured` 同步回报后端计数，导致序号与输入框内残留元素数量脱节；2）重启或切换 Harness 会通过 `makeDefaultSelection` 丢失上次工作区与会话；3）`FourSchemes.tsx` 外壳 `transition-all` 与 `ComposerPrimitive.Input` 固定 `h-7` 触发高频布局重算，并在输入与拼音 IME 组合期间与 DXGI 背景流、`ResizeObserver`/`MutationObserver` 及后台 `antigravity-state-changed(catalog)` 抢占主线程；4）SolidWorks 草图 `ISketch` 在 COM 上不暴露 `GetFeature` 且 WPS 演示/表格在缩略图窗格、`.Address` 重载与 `mdiClass` 画布上需专属边界守卫。
+- **决策**：
+  1. `PickCounterState::allocate_next` 严格按输入框现存胶囊数 `composer_count + in_flight + 1` 分配，前端在插入/移除/清零/发送时同步更新 `pickSeqRef` 与 `reportCapsulesCount`。
+  2. `PersistedPrefs` 增加 `harnessSelections` 映射持久化各 Harness 的 `{ workspace, session }`，启动与切栏通过 `buildRestoredSelection` / `resolveCatalogRefreshSelection` 无损还原。
+  3. 移除输入外壳 `transition-all` 与冲突 `h-7`，在 `LiquidGlassSvgDefs.tsx` 与 `DesktopBarApp.tsx` 建立 `compositionstart`/`compositionend`/输入突发静默窗口暂缓 DXGI 帧抓取与后台目录刷新，并将 `antigravity_watch.rs` 的 `CATALOG_COOLDOWN` 调至 `8000ms`（保持 `Settings`/`Annotations` `220ms` 实时推送）。
+  4. SolidWorks 草图尺寸枚举改经 `doc.FeatureByName(sketch_name)` 与有界特征树兜底并匹配 `IAnnotation::GetPosition` 文本框锚区；WPS/Office 统一执行 `ppViewSlide` 安全投影、`office` `self_heal` 豁免、`mdiClass` OCR 拦截与多形态 `Address`/`Range` 回退。
+  5. 针对 Antigravity 等多 `Document` Electron 应用：`uia_fast.rs::find_target_light` 若直接命中未下钻 `Window`/`Document`/`Pane` 壳层，须继续落入 `root_hwnd` 树钻取并屏蔽 `RootWebArea` 空壳截断回溯；健康 UIA 优先的 `ide`/`browser` Chromium 渲染区禁止退入 `StaticVisualHitMap` 盲切；`BarReportPayload` 前后端统一使用 camelCase 并保留 `serde(alias)` 兼容。
+- **后果与红线**：禁止恢复不按输入框实际余量计数的高水位胶囊分配，禁止在全屏舞台外壳或输入框上恢复 `transition-all` / 固定 `h-7`，且继续严守 `sldworks.exe`/`blender.exe` 零 UIA 与零 `.Select()` 红线。
+
+

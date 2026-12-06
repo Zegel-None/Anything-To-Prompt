@@ -796,9 +796,88 @@ impl CaptureAnnotationColor {
     }
 }
 
-fn draw_badge_in_rust(img: &mut RgbaImage, cx: i32, cy: i32, number: usize, badge_color: Rgba<u8>) {
-    let white = Rgba([255, 255, 255, 255]);
-    put_thick_pixel(img, cx, cy, 13, badge_color);
+/// Selects high-contrast foreground text RGBA (dark slate vs white) for a badge background using
+/// BT.601 perceptual luminance.
+pub fn contrast_text_rgba_for_bg(bg: Rgba<u8>) -> Rgba<u8> {
+    let luma = (0.299 * f32::from(bg[0]) + 0.587 * f32::from(bg[1]) + 0.114 * f32::from(bg[2]))
+        / 255.0;
+    if luma > 0.55 {
+        Rgba([15, 23, 42, 255])
+    } else {
+        Rgba([255, 255, 255, 255])
+    }
+}
+
+/// Evaluates 6 corner/edge badge placements around `target` (already in image/viewport pixels),
+/// clamps inside `[radius + 2, dim - radius - 2]`, and picks the candidate minimizing both
+/// overlap with already-`placed` badges and viewport-edge clipping displacement.
+pub fn choose_optimal_badge_pos(
+    target: ScreenRect,
+    img_w: i32,
+    img_h: i32,
+    radius: i32,
+    placed: &[(i32, i32)],
+) -> (i32, i32) {
+    let min_x = radius + 2;
+    let min_y = radius + 2;
+    let max_x = (img_w - radius - 2).max(min_x);
+    let max_y = (img_h - radius - 2).max(min_y);
+
+    let x0 = target.x;
+    let y0 = target.y;
+    let x1 = target.x + target.w.max(2);
+    let y1 = target.y + target.h.max(2);
+    let off = (radius - 3).max(4);
+
+    let raw_candidates = [
+        (x1 + off, y0 - off + 2), // top-right outer (preferred)
+        (x0 - off, y0 - off + 2), // top-left outer
+        (x1 + off, y1 + off - 2), // bottom-right outer
+        (x0 - off, y1 + off - 2), // bottom-left outer
+        (x1 - off - 2, y0 + off), // top-right inner
+        (x0 + off + 2, y0 + off), // top-left inner
+    ];
+
+    let min_sep = i64::from(radius * 2 + 4);
+    let min_sep_sq = min_sep * min_sep;
+
+    let mut best = (x1.clamp(min_x, max_x), y0.clamp(min_y, max_y));
+    let mut best_score = i64::MAX;
+
+    for (rank_idx, &(rx, ry)) in raw_candidates.iter().enumerate() {
+        let cx = rx.clamp(min_x, max_x);
+        let cy = ry.clamp(min_y, max_y);
+        let mut score = (rank_idx as i64) * 5;
+        let clamp_dist = i64::from((cx - rx).abs() + (cy - ry).abs());
+        score += clamp_dist * 10;
+
+        for &(px, py) in placed {
+            let dx = i64::from(cx - px);
+            let dy = i64::from(cy - py);
+            let d2 = dx * dx + dy * dy;
+            if d2 < min_sep_sq {
+                score += 10_000 + (min_sep_sq - d2);
+            }
+        }
+        if score < best_score {
+            best_score = score;
+            best = (cx, cy);
+        }
+    }
+    best
+}
+
+fn draw_badge_with_radius(
+    img: &mut RgbaImage,
+    cx: i32,
+    cy: i32,
+    number: usize,
+    badge_color: Rgba<u8>,
+    radius: i32,
+    forced_scale: Option<i32>,
+) {
+    let text_rgba = contrast_text_rgba_for_bg(badge_color);
+    put_thick_pixel(img, cx, cy, radius, badge_color);
 
     let digits: Vec<usize> = number
         .to_string()
@@ -809,10 +888,10 @@ fn draw_badge_in_rust(img: &mut RgbaImage, cx: i32, cy: i32, number: usize, badg
         return;
     }
 
-    let scale = if digits.len() == 1 { 2 } else { 1 };
+    let scale = forced_scale.unwrap_or_else(|| if digits.len() == 1 { 2 } else { 1 });
     let glyph_w = 5 * scale;
     let glyph_h = 7 * scale;
-    let gap = 2;
+    let gap = if scale > 1 { 2 } else { 1 };
     let total_w = (digits.len() as i32) * glyph_w + ((digits.len() as i32 - 1).max(0)) * gap;
     let start_x = cx - total_w / 2;
     let start_y = cy - glyph_h / 2;
@@ -832,7 +911,7 @@ fn draw_badge_in_rust(img: &mut RgbaImage, cx: i32, cy: i32, number: usize, badg
                                 && py >= 0
                                 && py < img.height() as i32
                             {
-                                img.put_pixel(px as u32, py as u32, white);
+                                img.put_pixel(px as u32, py as u32, text_rgba);
                             }
                         }
                     }
@@ -840,6 +919,21 @@ fn draw_badge_in_rust(img: &mut RgbaImage, cx: i32, cy: i32, number: usize, badg
             }
         }
     }
+}
+
+fn draw_badge_in_rust(img: &mut RgbaImage, cx: i32, cy: i32, number: usize, badge_color: Rgba<u8>) {
+    draw_badge_with_radius(img, cx, cy, number, badge_color, 13, None);
+}
+
+/// Compact Auto-SoM micro badge (`radius = 8`) for per-item numbering inside multi-element groups (P1-2).
+pub fn draw_micro_som_badge_in_rust(
+    img: &mut RgbaImage,
+    cx: i32,
+    cy: i32,
+    index: usize,
+    bg_color: Rgba<u8>,
+) {
+    draw_badge_with_radius(img, cx, cy, index, bg_color, 8, Some(1));
 }
 
 fn draw_rect_in_rust(img: &mut RgbaImage, r: ScreenRect, ox: i32, oy: i32, radius: i32, color: Rgba<u8>) {
@@ -1227,12 +1321,31 @@ pub fn annotate_geometry_rgba_in_rust(
 ) -> RgbaImage {
     let mut img = raw.image.clone();
     let accent = color.rgba();
-    let anchor = draw_geometry_annotation(&mut img, geometry, raw.origin_x, raw.origin_y, color);
-    let max_x = (img.width() as i32 - 16).max(16);
-    let max_y = (img.height() as i32 - 16).max(16);
-    let (bx, by) = anchor.unwrap_or((24, 24));
-    let badge_x = bx.clamp(16, max_x);
-    let badge_y = by.clamp(16, max_y);
+    let ox = raw.origin_x;
+    let oy = raw.origin_y;
+    let img_w = img.width() as i32;
+    let img_h = img.height() as i32;
+    let anchor = draw_geometry_annotation(&mut img, geometry, ox, oy, color);
+    let (badge_x, badge_y) = match geometry {
+        CapturedGeometry::Rect { rect } if rect.w > 0 && rect.h > 0 => choose_optimal_badge_pos(
+            ScreenRect {
+                x: rect.x - ox,
+                y: rect.y - oy,
+                w: rect.w,
+                h: rect.h,
+            },
+            img_w,
+            img_h,
+            13,
+            &[],
+        ),
+        _ => {
+            let max_x = (img_w - 16).max(16);
+            let max_y = (img_h - 16).max(16);
+            let (bx, by) = anchor.unwrap_or((24, 24));
+            (bx.clamp(16, max_x), by.clamp(16, max_y))
+        }
+    };
     draw_badge_in_rust(&mut img, badge_x, badge_y, number, accent);
     img
 }
@@ -1249,6 +1362,8 @@ pub fn annotate_rgba_in_rust_with_color(
     let accent = color.rgba();
     let ox = raw.origin_x;
     let oy = raw.origin_y;
+    let img_w = img.width() as i32;
+    let img_h = img.height() as i32;
     let mut badge_x = 24;
     let mut badge_y = 24;
 
@@ -1265,14 +1380,41 @@ pub fn annotate_rgba_in_rust_with_color(
             let (x1, y1) = (pair[1].0 - ox, pair[1].1 - oy);
             draw_line_thick(&mut img, x0, y0, x1, y1, 2, accent);
         }
-        badge_x = (strokes[0].0 - ox + 14).clamp(16, (img.width() as i32 - 16).max(16));
-        badge_y = (strokes[0].1 - oy - 14).clamp(16, (img.height() as i32 - 16).max(16));
+        badge_x = (strokes[0].0 - ox + 14).clamp(16, (img_w - 16).max(16));
+        badge_y = (strokes[0].1 - oy - 14).clamp(16, (img_h - 16).max(16));
     } else if let Some(r) = rect {
         draw_rect_in_rust(&mut img, r, ox, oy, 2, accent);
-        let x1 = (r.x - ox) + r.w.max(2);
-        let y0 = r.y - oy;
-        badge_x = (x1 + 10).clamp(16, (img.width() as i32 - 16).max(16));
-        badge_y = (y0 - 8).clamp(16, (img.height() as i32 - 16).max(16));
+        (badge_x, badge_y) = choose_optimal_badge_pos(
+            ScreenRect {
+                x: r.x - ox,
+                y: r.y - oy,
+                w: r.w,
+                h: r.h,
+            },
+            img_w,
+            img_h,
+            13,
+            &[],
+        );
+    }
+
+    if item_rects.len() >= 2 {
+        let som_bg = Rgba([2, 132, 199, 255]); // #0284C7 Auto-SoM cyan-blue
+        let mut placed = vec![(badge_x, badge_y)];
+        for (idx, &ir) in item_rects.iter().take(24).enumerate() {
+            if ir.w <= 8 || ir.h <= 8 {
+                continue;
+            }
+            let local_ir = ScreenRect {
+                x: ir.x - ox,
+                y: ir.y - oy,
+                w: ir.w,
+                h: ir.h,
+            };
+            let (mx, my) = choose_optimal_badge_pos(local_ir, img_w, img_h, 8, &placed);
+            draw_micro_som_badge_in_rust(&mut img, mx, my, idx + 1, som_bg);
+            placed.push((mx, my));
+        }
     }
 
     draw_badge_in_rust(&mut img, badge_x, badge_y, number, accent);
@@ -1959,5 +2101,84 @@ mod tests {
         assert_eq!(*out.get_pixel(210, 20), bg);
         // Source clean capture remains completely unmutated
         assert_eq!(*raw.image.get_pixel(40, 20), bg);
+    }
+
+    #[test]
+    fn som_contrast_text_and_6corner_anti_overlap_badge_placement() {
+        // Bright yellow badge gets dark slate text; saturated red/blue get crisp white text
+        assert_eq!(
+            contrast_text_rgba_for_bg(Rgba([250, 204, 21, 255])),
+            Rgba([15, 23, 42, 255])
+        );
+        assert_eq!(
+            contrast_text_rgba_for_bg(Rgba([239, 68, 68, 255])),
+            Rgba([255, 255, 255, 255])
+        );
+        assert_eq!(
+            contrast_text_rgba_for_bg(Rgba([0, 132, 255, 255])),
+            Rgba([255, 255, 255, 255])
+        );
+
+        let target = ScreenRect {
+            x: 100,
+            y: 100,
+            w: 120,
+            h: 40,
+        };
+        let p1 = choose_optimal_badge_pos(target, 800, 600, 13, &[]);
+        // Top-right outer candidate is preferred when free
+        assert!(p1.0 >= 220 && p1.1 <= 100);
+
+        // When top-right outer is occupied by a prior badge, it pivots cleanly to another corner
+        let p2 = choose_optimal_badge_pos(target, 800, 600, 13, &[p1]);
+        let dx = p2.0 - p1.0;
+        let dy = p2.1 - p1.1;
+        assert!(
+            dx * dx + dy * dy >= 28 * 28,
+            "second badge {p2:?} must avoid overlapping first badge {p1:?}"
+        );
+
+        // Target flush with top-right viewport corner stays strictly clamped inside viewport
+        let edge_target = ScreenRect {
+            x: 760,
+            y: 2,
+            w: 38,
+            h: 30,
+        };
+        let pe = choose_optimal_badge_pos(edge_target, 800, 600, 13, &[]);
+        assert!(pe.0 >= 15 && pe.0 <= 785);
+        assert!(pe.1 >= 15 && pe.1 <= 585);
+    }
+
+    #[test]
+    fn auto_som_renders_non_overlapping_micro_badges_on_multi_item_groups() {
+        let bg = Rgba([18, 20, 26, 255]);
+        let raw = RawScreenCapture {
+            image: RgbaImage::from_pixel(320, 200, bg),
+            origin_x: 0,
+            origin_y: 0,
+        };
+        let group_rect = ScreenRect {
+            x: 20,
+            y: 30,
+            w: 240,
+            h: 120,
+        };
+        let items = vec![
+            ScreenRect { x: 30, y: 50, w: 60, h: 30 },
+            ScreenRect { x: 120, y: 50, w: 60, h: 30 },
+            ScreenRect { x: 200, y: 50, w: 50, h: 30 },
+        ];
+        let out = annotate_rgba_in_rust_with_color(
+            &raw,
+            Some(group_rect),
+            &items,
+            &[],
+            1,
+            CaptureAnnotationColor::Blue,
+        );
+        // Micro badges are drawn onto `out` near item corners while `raw.image` remains untouched
+        assert_ne!(out, raw.image);
+        assert_eq!(*raw.image.get_pixel(95, 45), bg);
     }
 }

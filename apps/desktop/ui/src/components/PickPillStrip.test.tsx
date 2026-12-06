@@ -273,9 +273,9 @@ test("PickCapsuleHoverDetailCard renders untruncated title, subtitle, CUA badge,
   assert.ok(cardHtml.includes(longSummary), "hover card must include untruncated fullSummary");
 });
 
-test("SchemeHorizontalBar renders 8 visible capsules and folds the 9th into +1", () => {
+test("SchemeHorizontalBar renders all capsules inline inside the composer and shows clear-all only when picks.length > 2", () => {
   const selection = makeDefaultSelection("antigravity");
-  const html8 = withReactGlobal(() =>
+  const html2 = withReactGlobal(() =>
     renderToStaticMarkup(
       <HarnessRuntime
         messages={[]}
@@ -287,7 +287,7 @@ test("SchemeHorizontalBar renders 8 visible capsules and folds the 9th into +1",
           scheme="liquid"
           polarity="dark"
           selection={selection}
-          picks={SAMPLE_9_PICKS.slice(0, 8)}
+          picks={SAMPLE_9_PICKS.slice(0, 2)}
           pinned={false}
           onSelectionChange={() => {}}
           onRemovePick={() => {}}
@@ -297,10 +297,10 @@ test("SchemeHorizontalBar renders 8 visible capsules and folds the 9th into +1",
       </HarnessRuntime>,
     ),
   );
-  for (let i = 1; i <= 8; i += 1) {
-    assert.ok(html8.includes(`data-testid="pick-capsule-${i}"`));
-  }
-  assert.doesNotMatch(html8, /data-testid="pick-capsule-overflow"/);
+  assert.match(html2, /data-testid="inline-capsule-composer"/);
+  assert.ok(html2.includes('data-testid="pick-capsule-1"'));
+  assert.ok(html2.includes('data-testid="pick-capsule-2"'));
+  assert.doesNotMatch(html2, /data-testid="inline-picks-clear-all"/);
 
   const html9 = withReactGlobal(() =>
     renderToStaticMarkup(
@@ -324,7 +324,12 @@ test("SchemeHorizontalBar renders 8 visible capsules and folds the 9th into +1",
       </HarnessRuntime>,
     ),
   );
-  assert.match(html9, /data-testid="pick-capsule-8"/);
-  assert.doesNotMatch(html9, /data-testid="pick-capsule-9"/);
-  assert.match(html9, /data-testid="pick-capsule-overflow"[^>]*>\+1<\/button>/);
+  for (let i = 1; i <= 9; i += 1) {
+    assert.ok(
+      html9.includes(`data-testid="pick-capsule-${i}"`),
+      `expected inline capsule ${i} to render inside composer`,
+    );
+  }
+  assert.doesNotMatch(html9, /data-testid="pick-capsule-overflow"/);
+  assert.match(html9, /data-testid="inline-picks-clear-all"[^>]*>清空<\/button>/);
 });

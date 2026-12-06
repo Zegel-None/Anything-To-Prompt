@@ -255,11 +255,14 @@ pub(super) fn commit_solidworks_v2_capsule(
     app: &AppHandle,
     shared: &AppShared,
     sw: &solidworks::SwTargetV2Payload,
+    owner_hwnd: HWND,
+    owner_pid: u32,
     click_pt: Option<(i32, i32)>,
     raw_cap: Option<&RawScreenCapture>,
 ) {
     let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
     let n = shared.allocate_pick_number();
+    let capsule_id = next_pick_capsule_id(n);
     let badge = circled_badge(n);
 
     let refined_name = resolve_solidworks_display_name(sw);
@@ -267,9 +270,7 @@ pub(super) fn commit_solidworks_v2_capsule(
     if let Some(ev_payload) =
         build_solidworks_picked_event_payload_with_label(n, pick_geometry.as_ref(), Some(&refined_name))
     {
-        if let Some(ov) = app.get_webview_window("overlay") {
-            let _ = ov.emit("pen:picked", ev_payload);
-        }
+        emit_overlay_picked(app, ev_payload, &capsule_id, owner_hwnd, owner_pid);
     }
 
     let screenshots =
@@ -323,7 +324,7 @@ pub(super) fn commit_solidworks_v2_capsule(
         &refined_name,
         &chip_detail,
     ));
-    inject_capsule_into_bar_with_meta(app, &capsule, None, meta);
+    inject_capsule_into_bar_with_meta(app, &capsule, Some(&capsule_id), meta);
 }
 
 /// Auto-attaches SolidWorks pre-selected entities (features, faces, edges, components, etc.)
@@ -378,7 +379,15 @@ pub fn maybe_auto_attach_solidworks_selection(app: &AppHandle, fg_hwnd_raw: isiz
     let center_x = win_rc.x + win_rc.w / 2;
     let center_y = win_rc.y + win_rc.h / 2;
     let raw_cap = capture_target_window_bitblt(hit.root_hwnd, center_x, center_y).ok();
-    commit_solidworks_v2_capsule(app, &shared, &sw, None, raw_cap.as_ref());
+    commit_solidworks_v2_capsule(
+        app,
+        &shared,
+        &sw,
+        hit.root_hwnd,
+        hit.pid,
+        None,
+        raw_cap.as_ref(),
+    );
     emit_pick_toast(
         app,
         &format!("已加入 SolidWorks 当前选中的 {} 项", sw.targets.len()),
@@ -406,34 +415,21 @@ pub(super) fn try_execute_solidworks_tap_pick(
         solidworks::SwWindowRegion::ToolbarOrMenu | solidworks::SwWindowRegion::Other
     ) {
         if let Some(mut ctrl) = solidworks::inspect_win32_ui_control_at(hit.root_hwnd, x, y, true) {
-            // Do NOT invalidate HITMAP_CACHE on swallowed Selection Mode tap picks — clicks never reach
-            // SolidWorks during Selection Mode, so keeping woken OmniParser boxes alive makes multi-pick instant!
-            let enriched_fast = crate::pick::enricher::enrich_box_semantics(
-                HWND(ctrl.hwnd_raw as *mut std::ffi::c_void),
-                hit.pid,
-                "sldworks.exe",
-                ctrl.rect,
-                &ctrl.text,
-                &ctrl.description,
-                &ctrl.role,
-                None,
-                false,
-            );
-            if !enriched_fast.label.is_empty() {
-                ctrl.text = enriched_fast.label;
-            }
-            ctrl.description = enriched_fast.description;
-
             let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
             let n = shared.allocate_pick_number();
             let badge = circled_badge(n);
+            let capsule_id = format!(
+                "cap-sw-ui-{n}-{}",
+                crate::pick::profile::now_unix_secs()
+            );
 
-            if let Some(ov) = app.get_webview_window("overlay") {
-                let _ = ov.emit(
-                    "pen:picked",
-                    serde_json::json!({ "n": n, "rect": ctrl.rect }),
-                );
-            }
+            emit_overlay_picked(
+                app,
+                serde_json::json!({ "n": n, "rect": ctrl.rect }),
+                &capsule_id,
+                hit.root_hwnd,
+                hit.pid,
+            );
 
             let owned_cap;
             let raw_ref = match pre_capture {
@@ -444,27 +440,60 @@ pub(super) fn try_execute_solidworks_tap_pick(
                 }
             };
 
+            // Synchronous Stage B enrichment (cached MSAA + live tooltip <=20ms + WinRT OCR ~10ms)
+            // BEFORE committing the capsule so Full-Stage Bar and prompt text never stall at "识别中…".
+            let enriched = crate::pick::enricher::enrich_box_semantics(
+                HWND(ctrl.hwnd_raw as *mut std::ffi::c_void),
+                hit.pid,
+                "sldworks.exe",
+                ctrl.rect,
+                &ctrl.text,
+                &ctrl.description,
+                &ctrl.role,
+                raw_ref,
+                true,
+            );
+            if !enriched.label.is_empty() && !solidworks::is_generic_sw_container_label(&enriched.label)
+            {
+                ctrl.text = enriched.label;
+            }
+            if !enriched.description.is_empty() {
+                ctrl.description = enriched.description;
+            }
+            if solidworks::is_generic_sw_container_label(&ctrl.text) {
+                if let Some(raw) = raw_ref {
+                    if let Some(ocr_lbl) = solidworks::ocr_crop_from_raw_capture(
+                        raw,
+                        ctrl.rect,
+                        (x, y),
+                        !ctrl.is_composite,
+                    ) {
+                        if !solidworks::is_generic_sw_container_label(&ocr_lbl) {
+                            ctrl.text = ocr_lbl;
+                        }
+                    }
+                }
+            }
+            if solidworks::is_generic_sw_container_label(&ctrl.text) {
+                if let Some(derived) = solidworks::derive_sw_label_from_description(&ctrl.description)
+                {
+                    ctrl.text = derived;
+                }
+            }
+            if ctrl.description.is_empty() {
+                ctrl.description = solidworks::read_solidworks_status_bar_text(hit.root_hwnd);
+            }
+
             let screenshots =
                 save_blue_dual_paths(app, raw_ref, Some(ctrl.rect), &[], &[], n, &cfg);
 
-            let needs_progressive_ocr =
-                solidworks::is_generic_sw_container_label(&ctrl.text) && raw_ref.is_some();
-            let capsule_id = format!(
-                "cap-sw-ui-{n}-{}",
-                crate::pick::profile::now_unix_secs()
-            );
-
-            let initial_label = if needs_progressive_ocr {
-                "按钮 · 识别中…".to_string()
-            } else {
-                ctrl.display_label()
-            };
+            let final_label = ctrl.display_label();
             let mut lines = vec![
                 format!("[DSB-PICK #{n} | kind=solidworks_ui]"),
                 format!(
                     "SolidWorks 界面控件: role={} label=\"{}\" class=\"{}\" ctrl_id={} rect=({},{},{}x{})",
                     ctrl.role,
-                    initial_label,
+                    final_label,
                     ctrl.class_name,
                     ctrl.ctrl_id,
                     ctrl.rect.x,
@@ -501,18 +530,17 @@ pub(super) fn try_execute_solidworks_tap_pick(
             let capsule = CapsulePayload {
                 summary: CapsuleQuoteSummary {
                     label: badge.clone(),
-                    title: truncate_chars(&format!("{badge} {initial_label}"), 44),
+                    title: truncate_chars(&format!("{badge} {final_label}"), 44),
                     detail: truncate_chars(&detail, 44),
-                    body: truncate_chars(&format!("{} ({})", initial_label, ctrl.class_name), 110),
+                    body: truncate_chars(&format!("{} ({})", final_label, ctrl.class_name), 110),
                 },
                 text: lines.join("\n"),
             };
             log::info!(
-                "Committed SolidWorks Win32 UI Pick #{n}: role={} class={} label='{}' progressive={} screenshot={:?} clean_screenshot={:?}",
+                "Committed SolidWorks Win32 UI Pick #{n}: role={} class={} label='{}' screenshot={:?} clean_screenshot={:?}",
                 ctrl.role,
                 ctrl.class_name,
-                initial_label,
-                needs_progressive_ocr,
+                final_label,
                 screenshots.annotated,
                 screenshots.clean
             );
@@ -522,120 +550,11 @@ pub(super) fn try_execute_solidworks_tap_pick(
                 Some(&capsule_id),
                 Some(serde_json::json!({
                     "exe": "sldworks.exe",
+                    "displayName": final_label,
+                    "subtitle": detail,
                     "containerClass": ctrl.class_name,
                 })),
             );
-            if needs_progressive_ocr {
-                emit_pick_toast(app, "已抓取按钮 · 后台补全名称…");
-                if let Some(raw_cloned) = raw_ref.cloned() {
-                    let app_bg = app.clone();
-                    let cap_id_bg = capsule_id.clone();
-                    let ctrl_rect = ctrl.rect;
-                    let is_exact = !ctrl.is_composite;
-                    let badge_bg = badge.clone();
-                    let ctrl_role = ctrl.role.clone();
-                    let ctrl_class = ctrl.class_name.clone();
-                    let ctrl_id = ctrl.ctrl_id;
-                    let ctrl_checked = ctrl.checked;
-                    let ctrl_parents = ctrl.parent_chain.clone();
-                    let ctrl_role_zh = ctrl.role_zh().to_string();
-                    let ctrl_desc = ctrl.description.clone();
-                    let win_title_bg = hit.win_title.clone();
-                    let shots_bg = screenshots.clone();
-                    let root_raw = hit.root_hwnd.0 as isize;
-                    let ctrl_hwnd_raw = ctrl.hwnd_raw;
-                    let sw_pid = hit.pid;
-                    let _ = std::thread::Builder::new()
-                        .name(format!("atp-sw-ocr-{n}"))
-                        .spawn(move || {
-                            let enriched_bg = crate::pick::enricher::enrich_box_semantics(
-                                windows::Win32::Foundation::HWND(
-                                    ctrl_hwnd_raw as *mut std::ffi::c_void,
-                                ),
-                                sw_pid,
-                                "sldworks.exe",
-                                ctrl_rect,
-                                "",
-                                &ctrl_desc,
-                                &ctrl_role,
-                                Some(&raw_cloned),
-                                true,
-                            );
-                            let ocr_opt = if !enriched_bg.label.is_empty() {
-                                Some(enriched_bg.label)
-                            } else {
-                                solidworks::ocr_crop_from_raw_capture(
-                                    &raw_cloned,
-                                    ctrl_rect,
-                                    (x, y),
-                                    is_exact,
-                                )
-                            };
-                            let desc = if enriched_bg.description.is_empty() {
-                                solidworks::read_solidworks_status_bar_text(
-                                    windows::Win32::Foundation::HWND(
-                                        root_raw as *mut std::ffi::c_void,
-                                    ),
-                                )
-                            } else {
-                                enriched_bg.description
-                            };
-                            let final_label = ocr_opt
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| format!("SolidWorks {ctrl_role_zh}"));
-
-                            let mut plines = vec![
-                                format!("[DSB-PICK #{n} | kind=solidworks_ui]"),
-                                format!(
-                                    "SolidWorks 界面控件: role={} label=\"{}\" class=\"{}\" ctrl_id={} rect=({},{},{}x{})",
-                                    ctrl_role,
-                                    final_label,
-                                    ctrl_class,
-                                    ctrl_id,
-                                    ctrl_rect.x,
-                                    ctrl_rect.y,
-                                    ctrl_rect.w,
-                                    ctrl_rect.h
-                                ),
-                            ];
-                            if !desc.is_empty() {
-                                plines.push(format!("description: \"{desc}\""));
-                            }
-                            if let Some(chk) = ctrl_checked {
-                                plines.push(format!("checked: {chk}"));
-                            }
-                            if !ctrl_parents.is_empty() {
-                                plines.push(format!("panel_chain: {}", ctrl_parents.join(" > ")));
-                            }
-                            if !win_title_bg.trim().is_empty() {
-                                plines.push(format!("window: \"{}\"", win_title_bg.trim()));
-                            }
-                            push_blue_dual_screenshot_lines(&mut plines, &shots_bg);
-                            plines.push("[/DSB-PICK]".to_string());
-
-                            let pdetail = ctrl_parents
-                                .first()
-                                .map(|p| format!("SolidWorks · {p}"))
-                                .unwrap_or_else(|| format!("SolidWorks · {ctrl_role_zh}"));
-                            let patched = CapsulePayload {
-                                summary: CapsuleQuoteSummary {
-                                    label: badge_bg.clone(),
-                                    title: truncate_chars(
-                                        &format!("{badge_bg} {final_label}"),
-                                        44,
-                                    ),
-                                    detail: truncate_chars(&pdetail, 44),
-                                    body: truncate_chars(
-                                        &format!("{} ({})", final_label, ctrl_class),
-                                        110,
-                                    ),
-                                },
-                                text: plines.join("\n"),
-                            };
-                            patch_capsule_in_bar(&app_bg, &cap_id_bg, &patched);
-                        });
-                }
-            }
             return true;
         }
         return true;
@@ -764,7 +683,7 @@ pub(super) fn try_execute_solidworks_tap_pick(
             owned_cap.as_ref()
         }
     };
-    commit_solidworks_v2_capsule(app, shared, &sw, Some((x, y)), raw_ref);
+    commit_solidworks_v2_capsule(app, shared, &sw, hit.root_hwnd, hit.pid, Some((x, y)), raw_ref);
     true
 }
 

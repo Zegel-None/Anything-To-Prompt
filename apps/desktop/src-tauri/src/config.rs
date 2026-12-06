@@ -164,9 +164,11 @@ pub struct AppConfig {
     pub ctrl_hold_ms: u64,
     pub capture_keep_messages: usize,
     pub capture_orphan_ttl_minutes: u64,
-    /// Opt-in privacy flag: when true, applies WDA_EXCLUDEFROMCAPTURE to Bar & Overlay.
+    /// Opt-in privacy flag: when true, applies `WDA_EXCLUDEFROMCAPTURE` to the floating **Bar**.
     /// Defaults to `false` so remote desktop / virtual display / screen-streaming users
-    /// (GameViewer, Parsec, Moonlight, ToDesk, RustDesk, OBS) can see the Bar & selection overlay!
+    /// (GameViewer, Parsec, Moonlight, ToDesk, RustDesk, OBS) can see the Bar.
+    /// Note: the pick **Overlay** always keeps `WDA_EXCLUDEFROMCAPTURE` (unless `--dev-allow-capture`)
+    /// so hover boxes and numbered badges never pollute `BitBlt` visual hit-maps or `-clean.png`.
     pub hide_from_screen_capture: bool,
     /// Play a gentle ~1.5s electric-blue cursor breathing pulse when the app starts ready.
     pub startup_breath_pulse: bool,
@@ -227,6 +229,13 @@ pub struct AppConfig {
     /// User-added workspace directories per harness (`dsh` / `codex` / `claude_code` / `antigravity`).
     #[serde(default)]
     pub custom_workspaces: HashMap<String, Vec<String>>,
+    /// Automatically capture a frozen monitor frame before showing the pick overlay on transient popups/menus.
+    #[serde(default = "default_auto_freeze_popups")]
+    pub auto_freeze_popups: bool,
+}
+
+fn default_auto_freeze_popups() -> bool {
+    true
 }
 
 fn default_side_width() -> i32 {
@@ -273,6 +282,7 @@ impl Default for AppConfig {
             custom_native_hosts: Vec::new(),
             explicit_user_quit: false,
             custom_workspaces: HashMap::new(),
+            auto_freeze_popups: true,
         }
     }
 }

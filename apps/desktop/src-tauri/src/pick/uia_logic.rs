@@ -548,6 +548,59 @@ impl DrillBudget {
     }
 }
 
+/// Hard-bounded node + depth + deadline budget for deep UIA tree walks (P0-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkStopReason {
+    MaxDepth,
+    MaxNodes,
+    Deadline,
+}
+
+#[derive(Debug, Clone)]
+pub struct UiaWalkBudget {
+    max_depth: usize,
+    max_nodes: usize,
+    visited_nodes: usize,
+    deadline: Option<std::time::Instant>,
+}
+
+impl UiaWalkBudget {
+    pub fn new(
+        max_depth: usize,
+        max_nodes: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> Self {
+        Self {
+            max_depth,
+            max_nodes,
+            visited_nodes: 0,
+            deadline,
+        }
+    }
+
+    pub fn try_visit(
+        &mut self,
+        depth: usize,
+        now: std::time::Instant,
+    ) -> Result<(), WalkStopReason> {
+        if depth > self.max_depth {
+            return Err(WalkStopReason::MaxDepth);
+        }
+        if self.deadline.is_some_and(|dl| now >= dl) {
+            return Err(WalkStopReason::Deadline);
+        }
+        if self.visited_nodes >= self.max_nodes {
+            return Err(WalkStopReason::MaxNodes);
+        }
+        self.visited_nodes += 1;
+        Ok(())
+    }
+
+    pub fn visited_nodes(&self) -> usize {
+        self.visited_nodes
+    }
+}
+
 /* ==================== Algorithm B: Interactive Parent Promotion ==================== */
 
 /// Leaf/presentation control types eligible to be promoted to a compact interactive parent.
@@ -991,6 +1044,41 @@ pub struct DrillCandidateMeta {
     pub is_offscreen: bool,
 }
 
+/// Returns `true` for generic Chromium accessibility root IDs that every `Document`
+/// carries even when empty (such as `"RootWebArea"`), so an unnamed `data:text/html` splash
+/// Document does not masquerade as a concrete named semantic target over the real Document.
+pub fn is_generic_document_automation_id(aid: &str) -> bool {
+    aid.trim().eq_ignore_ascii_case("RootWebArea")
+}
+
+/// Evaluates whether a drilled child hit represents a concrete, meaningful element rather than
+/// an undrilled container shell (`Window`, `Document`, or unnamed/generic `Pane`/`Group`/`Custom`).
+pub fn is_meaningful_drill_hit(
+    control_type_id: i32,
+    name: &str,
+    automation_id: &str,
+    is_dead: bool,
+    descended_deeper: bool,
+) -> bool {
+    use crate::pick::uia_fast::{CT_CUSTOM, CT_DOCUMENT, CT_GROUP, CT_PANE, CT_WINDOW};
+
+    if is_dead {
+        return false;
+    }
+    if matches!(control_type_id, CT_WINDOW | CT_DOCUMENT) {
+        return descended_deeper;
+    }
+    if matches!(control_type_id, CT_PANE | CT_GROUP | CT_CUSTOM) {
+        let aid = automation_id.trim();
+        return descended_deeper
+            || !name.trim().is_empty()
+            || (!aid.is_empty()
+                && !is_likely_dynamic_id(aid)
+                && !is_generic_document_automation_id(aid));
+    }
+    true
+}
+
 /// Returns `true` if a candidate child is likely a concrete interactive/content node rather than
 /// an anonymous container wrapper.
 pub fn is_semantic_leaf_or_control(meta: &DrillCandidateMeta) -> bool {
@@ -1002,7 +1090,9 @@ pub fn is_semantic_leaf_or_control(meta: &DrillCandidateMeta) -> bool {
         meta.control_type.as_str(),
         "Pane" | "Group" | "Custom" | "Generic" | "Window" | "Document" | ""
     ) || !meta.name.trim().is_empty()
-        || (!aid.is_empty() && !is_likely_dynamic_id(aid))
+        || (!aid.is_empty()
+            && !is_likely_dynamic_id(aid)
+            && !is_generic_document_automation_id(aid))
         || is_compact_button_class_hint(&meta.class_name, meta.rect)
         || select_stable_class_token(&meta.class_name).is_some()
 }
@@ -2841,5 +2931,73 @@ mod tests {
             .expect("adjacent inline spans should coalesce");
         assert_eq!(merged_snap.name, "Antigravity Engine");
         assert_eq!(merged_snap.rect, ScreenRect { x: 100, y: 50, w: 131, h: 18 });
+    }
+
+    #[test]
+    fn electron_multi_document_ranks_named_doc_first_and_rejects_undrilled_empty_shell() {
+        use crate::pick::uia_fast::{CT_BUTTON, CT_DOCUMENT, CT_TEXT};
+
+        let empty_splash_doc = DrillCandidateMeta {
+            index: 0,
+            control_type: "Document".into(),
+            name: String::new(),
+            automation_id: "RootWebArea".into(),
+            class_name: String::new(),
+            rect: ScreenRect { x: 0, y: 0, w: 2560, h: 1440 },
+            is_offscreen: false,
+        };
+        let named_app_doc = DrillCandidateMeta {
+            index: 1,
+            control_type: "Document".into(),
+            name: "Debug V0.13.0 Issue - Deepseek Bar - Antigravity".into(),
+            automation_id: "RootWebArea".into(),
+            class_name: String::new(),
+            rect: ScreenRect { x: 0, y: 0, w: 2560, h: 1440 },
+            is_offscreen: false,
+        };
+
+        // Even when the named Document is placed BEFORE an unnamed empty Document, semantic ranking wins
+        let ranked_a = rank_drill_candidates(
+            &[empty_splash_doc.clone(), named_app_doc.clone()],
+            690,
+            458,
+        );
+        assert_eq!(ranked_a[0], 1, "named Document must outrank unnamed empty Document");
+
+        let ranked_b = rank_drill_candidates(
+            &[
+                DrillCandidateMeta { index: 0, ..named_app_doc },
+                DrillCandidateMeta { index: 1, ..empty_splash_doc },
+            ],
+            690,
+            458,
+        );
+        assert_eq!(ranked_b[0], 0, "named Document stays #1 even when index=0");
+
+        // An undrilled Document or generic Pane shell must NOT short-circuit backtracking
+        assert!(!is_meaningful_drill_hit(CT_DOCUMENT, "", "RootWebArea", false, false));
+        assert!(!is_meaningful_drill_hit(CT_DOCUMENT, "Antigravity", "RootWebArea", false, false));
+        assert!(is_meaningful_drill_hit(CT_TEXT, "效果变差了", "", false, false));
+        assert!(is_meaningful_drill_hit(CT_BUTTON, "发送", "", false, false));
+        assert!(is_meaningful_drill_hit(CT_DOCUMENT, "Antigravity", "RootWebArea", false, true));
+    }
+
+    #[test]
+    fn uia_walk_budget_enforces_depth_node_count_and_deadline() {
+        let now = std::time::Instant::now();
+        let dl = now + std::time::Duration::from_millis(50);
+        let mut budget = UiaWalkBudget::new(3, 2, Some(dl));
+
+        assert_eq!(budget.try_visit(0, now), Ok(()));
+        assert_eq!(budget.try_visit(3, now), Ok(()));
+        assert_eq!(budget.visited_nodes(), 2);
+
+        // MaxDepth fires before incrementing visited_nodes
+        assert_eq!(budget.try_visit(4, now), Err(WalkStopReason::MaxDepth));
+        // Deadline fires when clock reaches deadline
+        assert_eq!(budget.try_visit(1, dl), Err(WalkStopReason::Deadline));
+        // MaxNodes fires once visited_nodes == max_nodes
+        assert_eq!(budget.try_visit(1, now), Err(WalkStopReason::MaxNodes));
+        assert_eq!(budget.visited_nodes(), 2);
     }
 }

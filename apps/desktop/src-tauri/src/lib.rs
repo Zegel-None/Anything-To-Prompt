@@ -289,11 +289,20 @@ pub struct PickCounterState {
 }
 
 impl PickCounterState {
-    /// Strictly monotonic session-level badge allocator (#4):
-    /// Deleting one capsule mid-session never restarts numbering back to ①;
-    /// numbering only resets to 0 when all capsules are explicitly cleared or submitted.
+    /// Box-count-driven badge allocator:
+    /// Always allocates sequentially from how many capsules currently remain in the composer box
+    /// (`composer_count + in_flight + 1`), so deleting or clearing capsules immediately resets
+    /// subsequent badges to match the remaining elements inside the box.
     pub fn allocate_next(&mut self) -> usize {
-        let next = self.last_issued.max(self.composer_count) + 1;
+        if self.in_flight > 0
+            && self
+                .last_alloc_at
+                .map(|t| t.elapsed() > Duration::from_millis(600))
+                .unwrap_or(true)
+        {
+            self.in_flight = 0;
+        }
+        let next = self.composer_count + self.in_flight + 1;
         self.last_issued = next;
         self.in_flight += 1;
         self.last_alloc_at = Some(std::time::Instant::now());
@@ -304,17 +313,15 @@ impl PickCounterState {
         self.composer_count = live_count;
         if after_insert {
             self.in_flight = self.in_flight.saturating_sub(1);
-            self.last_issued = self.last_issued.max(live_count);
-        } else if live_count == 0
-            && (self.in_flight == 0
-                || self
-                    .last_alloc_at
-                    .map(|t| t.elapsed() > Duration::from_millis(600))
-                    .unwrap_or(true))
+        } else if self.in_flight > 0
+            && self
+                .last_alloc_at
+                .map(|t| t.elapsed() > Duration::from_millis(600))
+                .unwrap_or(true)
         {
             self.in_flight = 0;
-            self.last_issued = 0;
         }
+        self.last_issued = live_count + self.in_flight;
     }
 
     pub fn reset(&mut self) {
@@ -389,22 +396,73 @@ pub fn was_recently_hidden_by_outside_click(app: &AppHandle, window_ms: u64) -> 
 #[serde(rename_all = "camelCase", default)]
 pub struct BarReportPayload {
     pub kind: String,
+    #[serde(alias = "target_height")]
     pub target_height: i32,
     pub width: i32,
     pub shapes: Vec<ShapeRectDip>,
+    #[serde(alias = "session_id")]
     pub session_id: String,
+    #[serde(alias = "latest_assistant_id")]
     pub latest_assistant_id: String,
     pub streaming: bool,
+    #[serde(alias = "user_message_count")]
     pub user_message_count: usize,
     pub hovered: bool,
     pub pinned: bool,
+    #[serde(alias = "popup_open")]
     pub popup_open: bool,
     pub modal: bool,
+    #[serde(alias = "composer_focused")]
     pub composer_focused: bool,
+    #[serde(alias = "capsule_count")]
     pub capsule_count: usize,
+    #[serde(alias = "after_insert")]
     pub after_insert: bool,
+    #[serde(alias = "sw_entity_keys")]
     pub sw_entity_keys: Option<Vec<String>>,
+    #[serde(alias = "active_pick_ids")]
+    pub active_pick_ids: Option<Vec<String>>,
+    #[serde(alias = "removed_pick_id")]
+    pub removed_pick_id: Option<String>,
+    #[serde(alias = "clear_all_picks")]
+    pub clear_all_picks: bool,
     pub detail: String,
+}
+
+pub fn build_pen_sync_picked_payload(
+    removed_pick_id: Option<&str>,
+    active_pick_ids: Option<&[String]>,
+    clear_all: bool,
+    after_insert: bool,
+) -> Option<serde_json::Value> {
+    if clear_all {
+        return Some(serde_json::json!({
+            "clearAll": true,
+            "activeIds": [],
+        }));
+    }
+    if after_insert {
+        return None;
+    }
+    if let Some(rid) = removed_pick_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(serde_json::json!({
+            "clearAll": false,
+            "removedId": rid,
+            "activeIds": active_pick_ids.unwrap_or(&[]),
+        }));
+    }
+    active_pick_ids.map(|ids| {
+        serde_json::json!({
+            "clearAll": false,
+            "activeIds": ids,
+        })
+    })
+}
+
+fn emit_overlay_sync_picked(app: &AppHandle, sync_payload: serde_json::Value) {
+    if let Some(ov) = app.get_webview_window("overlay") {
+        let _ = ov.emit("pen:sync_picked", sync_payload);
+    }
 }
 
 fn should_apply_legacy_bar_layout(full_stage_active: bool) -> bool {
@@ -522,6 +580,9 @@ fn bar_report(app: AppHandle, payload: BarReportPayload) {
                 st.reset();
                 log::info!("[CAPSULES] submitted -> pick_counter reset to 0");
             }
+            if let Some(sync_payload) = build_pen_sync_picked_payload(None, None, true, false) {
+                emit_overlay_sync_picked(&app, sync_payload);
+            }
             dispatch_state_event(&app, StateEvent::Submitted);
         }
 
@@ -532,6 +593,9 @@ fn bar_report(app: AppHandle, payload: BarReportPayload) {
             if let Ok(mut st) = shared.pick_counter.lock() {
                 st.reset();
                 log::info!("[CAPSULES] capsules_cleared -> pick_counter reset to 0");
+            }
+            if let Some(sync_payload) = build_pen_sync_picked_payload(None, None, true, false) {
+                emit_overlay_sync_picked(&app, sync_payload);
             }
         }
 
@@ -551,12 +615,21 @@ fn bar_report(app: AppHandle, payload: BarReportPayload) {
             if let Ok(mut st) = shared.pick_counter.lock() {
                 st.sync_from_composer(payload.capsule_count, payload.after_insert);
                 log::info!(
-                    "[CAPSULES] composer_count={} after_insert={} in_flight={} last_issued={}",
+                    "[CAPSULES] composer_count={} after_insert={} removed_id={:?} in_flight={} last_issued={}",
                     st.composer_count,
                     payload.after_insert,
+                    payload.removed_pick_id,
                     st.in_flight,
                     st.last_issued
                 );
+            }
+            if let Some(sync_payload) = build_pen_sync_picked_payload(
+                payload.removed_pick_id.as_deref(),
+                payload.active_pick_ids.as_deref(),
+                payload.clear_all_picks,
+                payload.after_insert,
+            ) {
+                emit_overlay_sync_picked(&app, sync_payload);
             }
         }
 
@@ -1445,6 +1518,28 @@ fn harness_session_state(harness: String, session_id: String) -> harness::Harnes
 }
 
 #[tauri::command]
+async fn harness_session_running(app: AppHandle, harness: String, session_id: String) -> bool {
+    let norm = normalize_harness_route(&harness);
+    let sid = session_id.trim().to_string();
+    if norm == "universal"
+        || acp::is_acp_harness_id(&norm)
+        || sid.is_empty()
+        || sid == "__new__"
+    {
+        return false;
+    }
+    let active_dsh_url = app
+        .try_state::<AppShared>()
+        .and_then(|s| s.dsh_conn.lock().ok().and_then(|c| c.launch_url.clone()));
+    let kind = harness::HarnessKind::parse(&norm);
+    tauri::async_runtime::spawn_blocking(move || {
+        harness::is_session_running(kind, &sid, active_dsh_url.as_deref())
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[tauri::command]
 async fn harness_sync_prefs(
     app: AppHandle,
     harness: String,
@@ -2151,17 +2246,28 @@ fn build_settings_snapshot(app: &AppHandle) -> AppSettingsSnapshot {
     }
 }
 
+#[inline]
+pub(crate) fn resolve_bar_capture_exclusion(
+    hide_from_screen_capture: bool,
+    dev_allow_capture: bool,
+) -> bool {
+    hide_from_screen_capture && !dev_allow_capture
+}
+
+#[inline]
+pub(crate) fn resolve_overlay_capture_exclusion(dev_allow_capture: bool) -> bool {
+    !dev_allow_capture
+}
+
 fn apply_capture_affinity_to_windows(app: &AppHandle, exclude: bool) {
     if let Some(bar_win) = app.get_webview_window("bar") {
         if let Some(h) = hwnd_of(&bar_win) {
             window::apply_capture_affinity(h, exclude);
         }
     }
-    if let Some(ov_win) = app.get_webview_window("overlay") {
-        if let Some(h) = hwnd_of(&ov_win) {
-            window::apply_capture_affinity(h, exclude);
-        }
-    }
+    // Never toggle `"overlay"` to `WDA_NONE` when `hideFromScreenCapture` changes:
+    // overlay keeps `WDA_EXCLUDEFROMCAPTURE` (unless `--dev-allow-capture` at launch)
+    // so hover boxes and numbered badges never pollute BitBlt hit-maps or `-clean.png`.
 }
 
 /// Executes a Win32 COM STA modal dialog closure on a brand-new dedicated OS thread
@@ -3686,6 +3792,9 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
                         .ok()
                         .and_then(|mut d| update_bg_dwell_on_hover(&mut d, &hov, x, y));
                     apply_dwell_to_hover(&mut hov, dwell_snap);
+                    if hov.ok {
+                        let _ = window::ensure_overlay_above_topmost_popups(&uia_app, own_pid);
+                    }
                     if let Some(ov) = uia_app.get_webview_window("overlay") {
                         let _ = ov.emit("pen:hover", hov);
                     }
@@ -3745,6 +3854,37 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
             let mut active_blue_gesture = pick::BlueGestureTracker::new();
             let mut hover_ibeam_active = false;
             let mut last_office_hover_check = std::time::Instant::now() - Duration::from_secs(1);
+            let mut active_overlay_owner: Option<(isize, u32)> = None;
+            let mut last_observed_fg_hwnd: isize = 0;
+            let mut last_owner_check = std::time::Instant::now() - Duration::from_secs(1);
+            let sync_overlay_active_owner =
+                |x: i32,
+                 y: i32,
+                 active_owner: &mut Option<(isize, u32)>,
+                 last_fg: &mut isize| {
+                    let (next_owner_opt, fg_now) = pick::resolve_active_external_owner_at(
+                        x,
+                        y,
+                        own_pid,
+                        *active_owner,
+                        *last_fg,
+                    );
+                    *last_fg = fg_now;
+                    if let Some(next_owner) = next_owner_opt {
+                        if Some(next_owner) != *active_owner {
+                            *active_owner = Some(next_owner);
+                            if let Some(ov) = app.get_webview_window("overlay") {
+                                let _ = ov.emit(
+                                    "pen:active_window",
+                                    serde_json::json!({
+                                        "ownerHwnd": next_owner.0,
+                                        "ownerPid": next_owner.1,
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                };
 
             let push_hover = |req_gen: u64, x: i32, y: i32| {
                 let (lock, cv) = &*hover_slot;
@@ -3858,6 +3998,16 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
                         active_drag_hwnd = 0;
                         active_blue_gesture.reset();
                         hover_ibeam_active = false;
+                        last_owner_check = std::time::Instant::now();
+                        let (initial_owner, initial_fg) = pick::resolve_active_external_owner_at(
+                            cursor_x,
+                            cursor_y,
+                            own_pid,
+                            None,
+                            0,
+                        );
+                        active_overlay_owner = initial_owner;
+                        last_observed_fg_hwnd = initial_fg;
                         if let Ok(mut d) = bg_dwell.lock() {
                             *d = None;
                         }
@@ -3897,12 +4047,64 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
                             }
                         }
                         pick::scout::on_session_start(cursor_x, cursor_y);
+                        let auto_freeze_popups = app
+                            .try_state::<AppShared>()
+                            .and_then(|s| s.config.lock().ok().map(|c| c.auto_freeze_popups))
+                            .unwrap_or(true);
+                        let freeze_mon_space = pick::grounding::MonitorSpace::for_point(
+                            cursor_x,
+                            cursor_y,
+                            windows::Win32::Foundation::HWND::default(),
+                        );
+                        let freeze_mon_rect = crate::captures::ScreenRect {
+                            x: freeze_mon_space.origin_x,
+                            y: freeze_mon_space.origin_y,
+                            w: freeze_mon_space.width_px,
+                            h: freeze_mon_space.height_px,
+                        };
+                        let frozen_frame_data = pick::frozen_session::capture_frozen_session_if_needed(
+                            cursor_x,
+                            cursor_y,
+                            freeze_mon_rect,
+                            auto_freeze_popups,
+                        );
                         if let Some(ov) = app.get_webview_window("overlay") {
                             let (mon, scale) = position_and_show_overlay(&ov);
-                            let _ = ov.emit(
-                                "pen:show",
-                                build_pen_show_payload(&mon, scale, Some((cursor_x, cursor_y))),
-                            );
+                            let mut show_payload =
+                                build_pen_show_payload(&mon, scale, Some((cursor_x, cursor_y)));
+                            if let Some((oh, op)) = active_overlay_owner {
+                                if let Some(map) = show_payload.as_object_mut() {
+                                    map.insert("activeOwnerHwnd".to_string(), serde_json::json!(oh));
+                                    map.insert("activeOwnerPid".to_string(), serde_json::json!(op));
+                                }
+                            }
+                            let _ = ov.emit("pen:show", show_payload);
+                            if let Some((_, Some(data_url))) = frozen_frame_data {
+                                let _ = ov.emit(
+                                    "pen:frozen_frame",
+                                    serde_json::json!({
+                                        "dataUrl": data_url,
+                                        "originX": freeze_mon_rect.x,
+                                        "originY": freeze_mon_rect.y,
+                                        "w": freeze_mon_rect.w,
+                                        "h": freeze_mon_rect.h,
+                                        "reason": "transient_popup",
+                                    }),
+                                );
+                            }
+                            let z_app = app.clone();
+                            let z_pen = pen_active.clone();
+                            let z_gen = pen_gen.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(100));
+                                if z_pen.load(Ordering::Acquire)
+                                    && z_gen.load(Ordering::Acquire) == gen
+                                {
+                                    let _ = window::ensure_overlay_above_topmost_popups(
+                                        &z_app, own_pid,
+                                    );
+                                }
+                            });
                         }
                         push_hover(gen, cursor_x, cursor_y);
                     }
@@ -3924,6 +4126,16 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
                                 hover_ibeam_active = want_ibeam;
                             }
                         }
+                        if last_owner_check.elapsed() >= Duration::from_millis(40) {
+                            last_owner_check = std::time::Instant::now();
+                            let _ = window::ensure_overlay_above_topmost_popups(&app, own_pid);
+                            sync_overlay_active_owner(
+                                x,
+                                y,
+                                &mut active_overlay_owner,
+                                &mut last_observed_fg_hwnd,
+                            );
+                        }
                         let _ = window::relocate_overlay_to_point(&app, x, y);
                         let cursor_dwell = bg_dwell
                             .lock()
@@ -3940,6 +4152,13 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
                     }
                     HookEvent::PenMouseDown { x, y, button } => {
                         active_blue_gesture.reset();
+                        let _ = window::ensure_overlay_above_topmost_popups(&app, own_pid);
+                        sync_overlay_active_owner(
+                            x,
+                            y,
+                            &mut active_overlay_owner,
+                            &mut last_observed_fg_hwnd,
+                        );
                         pending_tap_allow_bg = bg_dwell
                             .lock()
                             .map(|mut d| is_bg_dwell_unlocked(&mut d))
@@ -3976,6 +4195,10 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
                     HookEvent::PenDrag { points, button } => {
                         if points.len() < 2 {
                             continue;
+                        }
+                        if last_owner_check.elapsed() >= Duration::from_millis(40) {
+                            last_owner_check = std::time::Instant::now();
+                            let _ = window::ensure_overlay_above_topmost_popups(&app, own_pid);
                         }
                         let first = points[0];
                         let last = *points.last().unwrap_or(&first);
@@ -4034,6 +4257,7 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
                         }
                     }
                     HookEvent::PenTap { x, y } => {
+                        let _ = window::ensure_overlay_above_topmost_popups(&app, own_pid);
                         let pre_handle = pending_raw_capture.take();
                         let allow_bg = pending_tap_allow_bg;
                         pending_tap_allow_bg = false;
@@ -4042,11 +4266,17 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
                         active_blue_gesture.reset();
                         let tap_app = app.clone();
                         std::thread::spawn(move || {
-                            let pre = pre_handle.and_then(|h| h.join().ok().flatten());
+                            let pre = pre_handle
+                                .and_then(|h| h.join().ok().flatten())
+                                .or_else(|| {
+                                    pick::frozen_session::current_frozen_session()
+                                        .map(|s| s.raw.clone())
+                                });
                             pick::execute_tap_pick(&tap_app, x, y, pre, allow_bg);
                         });
                     }
                     HookEvent::PenStroke { points, button } => {
+                        let _ = window::ensure_overlay_above_topmost_popups(&app, own_pid);
                         let pre_handle = pending_raw_capture.take();
                         pending_tap_allow_bg = false;
                         active_drag_mode = pick::adapters::office::OfficeDragMode::NormalStroke;
@@ -4062,7 +4292,12 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
                         }
                         let stroke_app = app.clone();
                         std::thread::spawn(move || {
-                            let pre = pre_handle.and_then(|h| h.join().ok().flatten());
+                            let pre = pre_handle
+                                .and_then(|h| h.join().ok().flatten())
+                                .or_else(|| {
+                                    pick::frozen_session::current_frozen_session()
+                                        .map(|s| s.raw.clone())
+                                });
                             pick::execute_stroke_pick_with_gesture(
                                 &stroke_app,
                                 points,
@@ -4074,7 +4309,26 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
                     }
                     HookEvent::PenWheelScroll => {
                         pending_raw_capture = None;
+                        pick::frozen_session::clear_frozen_session();
+                        if let Some(ov) = app.get_webview_window("overlay") {
+                            let _ = ov.emit(
+                                "pen:frozen_frame",
+                                serde_json::json!({ "dataUrl": serde_json::Value::Null }),
+                            );
+                        }
                         pick::scout::on_scroll_invalidate(&app);
+                        let z_app = app.clone();
+                        let z_pen = pen_active.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(80));
+                            if z_pen.load(Ordering::Acquire) {
+                                let _ = window::ensure_overlay_above_topmost_popups(&z_app, own_pid);
+                            }
+                            std::thread::sleep(Duration::from_millis(120));
+                            if z_pen.load(Ordering::Acquire) {
+                                let _ = window::ensure_overlay_above_topmost_popups(&z_app, own_pid);
+                            }
+                        });
                     }
                     HookEvent::ScanAbort => {
                         pick::brush_scan::trigger_abort();
@@ -4084,6 +4338,7 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
                         cancelled_by_other_key,
                     } => {
                         pick::scout::on_session_end();
+                        pick::frozen_session::clear_frozen_session();
                         pick::hover_diff::on_selection_session_end();
                         pen_active.store(false, Ordering::Release);
                         pen_gen.fetch_add(1, Ordering::AcqRel);
@@ -4096,6 +4351,8 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
                         active_drag_hwnd = 0;
                         active_blue_gesture.reset();
                         hover_ibeam_active = false;
+                        active_overlay_owner = None;
+                        last_observed_fg_hwnd = 0;
                         if let Ok(mut d) = bg_dwell.lock() {
                             *d = None;
                         }
@@ -4301,7 +4558,9 @@ pub fn run() {
         config.ctrl_hold_ms,
     );
     let initial_width = config.bar_width;
-    let exclude_capture = config.hide_from_screen_capture && !cli.dev_allow_capture;
+    let exclude_bar_capture =
+        resolve_bar_capture_exclusion(config.hide_from_screen_capture, cli.dev_allow_capture);
+    let exclude_overlay_capture = resolve_overlay_capture_exclusion(cli.dev_allow_capture);
     let initial_allow_self_pick = config.allow_self_pick;
     let startup_breath_pulse = config.startup_breath_pulse;
     let show_tray_icon = config.show_tray_icon;
@@ -4535,6 +4794,7 @@ pub fn run() {
             harness_focus_desktop,
             harness_session_stats,
             harness_session_state,
+            harness_session_running,
             harness_sync_prefs,
             harness_register_workspace,
             harness_create_session,
@@ -4599,7 +4859,7 @@ pub fn run() {
             .data_directory(bar_data_dir.clone())
             .build()?;
 
-            window::init_full_stage_bar_window(&bar_win, exclude_capture);
+            window::init_full_stage_bar_window(&bar_win, exclude_bar_capture);
             window::start_stage_hit_poller(app_handle.clone());
             pick::set_allow_self_pick(initial_allow_self_pick);
             if let Some(h) = hwnd_of(&bar_win) {
@@ -4629,7 +4889,7 @@ pub fn run() {
             .data_directory(bar_data_dir)
             .build()?;
 
-            init_overlay_window(&overlay_win, exclude_capture);
+            init_overlay_window(&overlay_win, exclude_overlay_capture);
             if let Some(h) = hwnd_of(&overlay_win) {
                 pick::set_overlay_hwnd(h);
             }
@@ -4659,8 +4919,10 @@ pub fn run() {
                 flush_pending_codex_settings();
             });
             start_dsh_health_monitor(app_handle.clone());
-            // Keep SearchEngine lazy (~0 MB idle RAM) until `quick_search_query` / `quick_search_refresh`.
-            let _ = search_engine_for_setup;
+            // Defer SearchEngine warm-up by 600ms so WebView2 UI & input hooks finish booting first,
+            // then keep Tier 1 + Tier 2 ready for instant always-on typing search.
+            search_engine_for_setup
+                .spawn_background_indexer_deferred(Duration::from_millis(600));
 
             if let Some(target) = startup_dev_state {
                 dispatch_state_event(&app_handle, StateEvent::DevForceState(target));
@@ -4731,18 +4993,25 @@ mod tests {
     fn pick_counter_follows_live_composer_capsule_count_and_handles_rapid_picks() {
         let mut st = PickCounterState::default();
 
-        // Empty composer -> #1, then #2, #3, #4 monotonically even without composer report (#4)
+        // Empty composer -> #1, rapid second pick -> #2, then ACKs -> #3, #4
         assert_eq!(st.allocate_next(), 1);
         assert_eq!(st.allocate_next(), 2);
+        st.sync_from_composer(1, true);
         st.sync_from_composer(2, true);
+        assert_eq!(st.in_flight, 0);
         assert_eq!(st.allocate_next(), 3);
+        st.sync_from_composer(3, true);
         assert_eq!(st.allocate_next(), 4);
         st.sync_from_composer(4, true);
 
-        // User deletes one capsule (4 -> 3): numbering MUST stay monotonic -> next pick is #5!
+        // User deletes capsules mid-session: next badge strictly follows remaining count in box!
         st.sync_from_composer(3, false);
-        assert_eq!(st.allocate_next(), 5);
+        assert_eq!(st.allocate_next(), 4);
         st.sync_from_composer(4, true);
+
+        st.sync_from_composer(1, false);
+        assert_eq!(st.allocate_next(), 2);
+        st.sync_from_composer(2, true);
 
         // User clears ALL capsules or submits -> resets cleanly to #1!
         st.reset();
@@ -4755,9 +5024,27 @@ mod tests {
         st.sync_from_composer(3, true);
         assert_eq!(st.in_flight, 0);
 
-        // Explicit empty sync when nothing is in flight also resets to #1
+        // Explicit empty sync also resets to #1
         st.sync_from_composer(0, false);
         assert_eq!(st.allocate_next(), 1);
+    }
+
+    #[test]
+    fn bar_report_payload_accepts_both_camelcase_and_snake_case_fields() {
+        let camel: BarReportPayload = serde_json::from_str(
+            r#"{"kind":"capsules","capsuleCount":2,"afterInsert":true}"#,
+        )
+        .expect("camelCase BarReportPayload deserialize");
+        assert_eq!(camel.kind, "capsules");
+        assert_eq!(camel.capsule_count, 2);
+        assert!(camel.after_insert);
+
+        let snake: BarReportPayload = serde_json::from_str(
+            r#"{"kind":"capsules","capsule_count":3,"after_insert":true}"#,
+        )
+        .expect("snake_case BarReportPayload deserialize");
+        assert_eq!(snake.capsule_count, 3);
+        assert!(snake.after_insert);
     }
 
     fn full_stage_handles_submitted_without_legacy_hide(event: &StateEvent) -> bool {
@@ -5275,5 +5562,74 @@ mod tests {
         let p3 = build_blue_stroke_event_payload(&tail_pts, g3);
         assert_eq!(p3["gestureMode"], "lasso");
         assert_eq!(tracker.finish(&tail_pts), pick::BlueGestureKind::Lasso);
+    }
+
+    #[test]
+    fn bar_report_payload_and_sync_picked_handle_camel_and_snake_case() {
+        let camel: BarReportPayload = serde_json::from_value(serde_json::json!({
+            "kind": "capsules",
+            "capsuleCount": 1,
+            "afterInsert": false,
+            "removedPickId": "atp-pick-1-1",
+            "activePickIds": ["atp-pick-2-2"],
+            "clearAllPicks": false,
+        }))
+        .expect("camelCase BarReportPayload deserialize");
+        assert_eq!(camel.removed_pick_id.as_deref(), Some("atp-pick-1-1"));
+        assert_eq!(
+            camel.active_pick_ids.as_deref(),
+            Some(&["atp-pick-2-2".to_string()][..])
+        );
+        assert!(!camel.clear_all_picks);
+
+        let snake: BarReportPayload = serde_json::from_value(serde_json::json!({
+            "kind": "capsules_cleared",
+            "capsule_count": 0,
+            "after_insert": false,
+            "removed_pick_id": "atp-pick-9-1",
+            "active_pick_ids": [],
+            "clear_all_picks": true,
+        }))
+        .expect("snake_case BarReportPayload deserialize");
+        assert_eq!(snake.removed_pick_id.as_deref(), Some("atp-pick-9-1"));
+        assert!(snake.clear_all_picks);
+
+        // after_insert=true suppresses sync so insertion never wipes an in-flight highlight
+        assert!(
+            build_pen_sync_picked_payload(
+                None,
+                Some(&["atp-pick-1-1".to_string()]),
+                false,
+                true
+            )
+            .is_none()
+        );
+        let rem = build_pen_sync_picked_payload(
+            Some("atp-pick-1-1"),
+            Some(&["atp-pick-2-2".to_string()]),
+            false,
+            false,
+        )
+        .expect("removal sync payload");
+        assert_eq!(rem["clearAll"], false);
+        assert_eq!(rem["removedId"], "atp-pick-1-1");
+        assert_eq!(rem["activeIds"], serde_json::json!(["atp-pick-2-2"]));
+
+        let clr = build_pen_sync_picked_payload(None, Some(&[]), true, false)
+            .expect("clearAll sync payload");
+        assert_eq!(clr["clearAll"], true);
+        assert_eq!(clr["activeIds"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn overlay_capture_exclusion_stays_enabled_when_bar_hide_is_false() {
+        assert!(!resolve_bar_capture_exclusion(false, false));
+        assert!(resolve_bar_capture_exclusion(true, false));
+        assert!(!resolve_bar_capture_exclusion(true, true));
+        assert!(
+            resolve_overlay_capture_exclusion(false),
+            "overlay must keep WDA_EXCLUDEFROMCAPTURE even when hide_from_screen_capture is false"
+        );
+        assert!(!resolve_overlay_capture_exclusion(true));
     }
 }

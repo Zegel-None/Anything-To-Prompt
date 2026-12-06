@@ -235,6 +235,8 @@ pub struct PptSlideSnapshot {
     pub slide_pt_w: f64,
     pub slide_pt_h: f64,
     pub slide_rect: ScreenRect,
+    #[serde(default)]
+    pub slide_rect_estimated: bool,
     pub notes_text: String,
     pub thumbnail_slides: Vec<i32>,
     pub active_pane_type: i32,
@@ -467,9 +469,21 @@ struct RawSnapshotJson {
     #[serde(default)]
     active_pane_type: i32,
     #[serde(default)]
+    win_view_type: i32,
+    #[serde(default)]
+    measured_pane_type: i32,
+    #[serde(default = "default_neg_one_f64")]
+    split_horizontal: f64,
+    #[serde(default = "default_neg_one_f64")]
+    split_vertical: f64,
+    #[serde(default)]
     is_slide_show: bool,
     #[serde(default, deserialize_with = "deserialize_vec_or_single")]
     shapes: Vec<RawShapeJson>,
+}
+
+fn default_neg_one_f64() -> f64 {
+    -1.0
 }
 
 // ---------------------------------------------------------------------------
@@ -482,9 +496,19 @@ struct CachedSnapshotEntry {
     fetched_at: Instant,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TrustedSlideRectEntry {
+    win_rect: (i32, i32, i32, i32),
+    dpi_milli: i32,
+    slide_pt_w_tenths: i32,
+    slide_pt_h_tenths: i32,
+    slide_rect: ScreenRect,
+}
+
 #[derive(Default)]
 struct PptCacheStore {
     entries: HashMap<isize, CachedSnapshotEntry>,
+    last_trusted_slide_rect: HashMap<isize, TrustedSlideRectEntry>,
     fail_at: HashMap<isize, Instant>,
     inflight: HashSet<isize>,
     generation: u64,
@@ -501,6 +525,7 @@ fn ppt_cache() -> &'static Mutex<PptCacheStore> {
 pub fn invalidate_ppt_cache_for_hwnd(hwnd: isize) {
     if let Ok(mut st) = ppt_cache().lock() {
         st.entries.remove(&hwnd);
+        st.last_trusted_slide_rect.remove(&hwnd);
         st.fail_at.remove(&hwnd);
         st.generation = st.generation.saturating_add(1);
     }
@@ -510,6 +535,7 @@ pub fn invalidate_ppt_cache_for_hwnd(hwnd: isize) {
 pub fn invalidate_ppt_cache_all() {
     if let Ok(mut st) = ppt_cache().lock() {
         st.entries.clear();
+        st.last_trusted_slide_rect.clear();
         st.fail_at.clear();
         st.generation = st.generation.saturating_add(1);
     }
@@ -533,10 +559,51 @@ pub fn cached_ppt_slide_snapshot(
     Some(entry.snapshot.clone())
 }
 
+fn record_trusted_slide_rect(st: &mut PptCacheStore, hwnd: isize, snapshot: &PptSlideSnapshot) {
+    if !snapshot.slide_rect_estimated
+        && snapshot.slide_rect.w >= 40
+        && snapshot.slide_rect.h >= 30
+    {
+        st.last_trusted_slide_rect.insert(
+            hwnd,
+            TrustedSlideRectEntry {
+                win_rect: snapshot.cache_key.win_rect,
+                dpi_milli: snapshot.cache_key.dpi_milli,
+                slide_pt_w_tenths: (snapshot.slide_pt_w * 10.0).round() as i32,
+                slide_pt_h_tenths: (snapshot.slide_pt_h * 10.0).round() as i32,
+                slide_rect: snapshot.slide_rect,
+            },
+        );
+    }
+}
+
+fn cached_trusted_slide_rect(
+    hwnd: isize,
+    win_rect: ScreenRect,
+    dpi_scale: f64,
+    slide_pt_w: f64,
+    slide_pt_h: f64,
+) -> Option<ScreenRect> {
+    let st = ppt_cache().lock().ok()?;
+    let entry = st.last_trusted_slide_rect.get(&hwnd)?;
+    let pt_w_tenths = (slide_pt_w * 10.0).round() as i32;
+    let pt_h_tenths = (slide_pt_h * 10.0).round() as i32;
+    if entry.win_rect == (win_rect.x, win_rect.y, win_rect.w, win_rect.h)
+        && entry.dpi_milli == dpi_scale_to_milli(dpi_scale)
+        && (entry.slide_pt_w_tenths - pt_w_tenths).abs() <= 2
+        && (entry.slide_pt_h_tenths - pt_h_tenths).abs() <= 2
+    {
+        Some(entry.slide_rect)
+    } else {
+        None
+    }
+}
+
 /// Stores a snapshot into the cache (also used by unit tests to verify cache closure).
 pub fn store_ppt_snapshot_in_cache(snapshot: PptSlideSnapshot) {
     if let Ok(mut st) = ppt_cache().lock() {
         let hwnd = snapshot.cache_key.hwnd;
+        record_trusted_slide_rect(&mut st, hwnd, &snapshot);
         st.entries.insert(
             hwnd,
             CachedSnapshotEntry {
@@ -581,6 +648,9 @@ pub fn is_point_outside_cached_ppt_slide(
     let Some(snap) = cached_ppt_slide_snapshot(root_hwnd.0 as isize, win_rect, dpi_scale) else {
         return false;
     };
+    if snap.slide_rect_estimated {
+        return false;
+    }
     let sr = snap.slide_rect;
     if sr.w < 40 || sr.h < 40 {
         return false;
@@ -805,6 +875,182 @@ pub fn resolve_slide_rect_single_pass(
     best.map(|(_, rect)| rect).or(Some(raw))
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SlideRectGuardContext<'a> {
+    host_app: PptHostApp,
+    raw_slide_rect: Option<ScreenRect>,
+    hwnd_mapped_slide: Option<ScreenRect>,
+    monitor: Option<&'a MonitorSpace>,
+    win_rect: ScreenRect,
+    canvas_rc: Option<ScreenRect>,
+    dpi_scale: f64,
+    zoom_pct: i32,
+    slide_pt_w: f64,
+    slide_pt_h: f64,
+    is_slide_show: bool,
+    win_view_type: i32,
+    active_pane_type: i32,
+    measured_pane_type: i32,
+    split_horizontal: f64,
+    split_vertical: f64,
+    prev_trusted_slide_rect: Option<ScreenRect>,
+}
+
+fn trim_canvas_to_slide_pane(
+    base_rc: ScreenRect,
+    split_horizontal: f64,
+    split_vertical: f64,
+) -> (ScreenRect, bool) {
+    let mut pane = base_rc;
+    let mut has_left_split = false;
+    if (3.0..=55.0).contains(&split_horizontal) {
+        let left_w = ((base_rc.w as f64) * split_horizontal / 100.0).round() as i32;
+        if left_w > 24 && base_rc.w - left_w >= 80 {
+            pane.x += left_w;
+            pane.w -= left_w;
+            has_left_split = true;
+        }
+    }
+    if (35.0..=99.5).contains(&split_vertical) {
+        let top_h = ((base_rc.h as f64) * split_vertical / 100.0).round() as i32;
+        if top_h >= 80 && top_h < base_rc.h {
+            pane.h = top_h;
+        }
+    }
+    (pane, has_left_split)
+}
+
+fn resolve_slide_rect_with_pane_guard(ctx: &SlideRectGuardContext<'_>) -> Option<(ScreenRect, bool)> {
+    let base_rc = ctx.canvas_rc.unwrap_or(ctx.win_rect);
+    let (slide_pane_rc, has_explicit_left_split) = if ctx.is_slide_show {
+        (base_rc, false)
+    } else {
+        trim_canvas_to_slide_pane(base_rc, ctx.split_horizontal, ctx.split_vertical)
+    };
+
+    let candidate = resolve_slide_rect_single_pass(
+        ctx.raw_slide_rect,
+        ctx.hwnd_mapped_slide,
+        ctx.monitor,
+        ctx.win_rect,
+        Some(slide_pane_rc),
+        ctx.dpi_scale,
+        ctx.zoom_pct,
+        ctx.slide_pt_w,
+        ctx.slide_pt_h,
+        ctx.is_slide_show,
+    )?;
+
+    if ctx.is_slide_show {
+        return Some((candidate, false));
+    }
+
+    let sw = if ctx.slide_pt_w > 10.0 {
+        ctx.slide_pt_w
+    } else {
+        960.0
+    };
+    let sh = if ctx.slide_pt_h > 10.0 {
+        ctx.slide_pt_h
+    } else {
+        540.0
+    };
+    let scale = sanitize_dpi_scale(ctx.dpi_scale);
+    let zoom = (ctx.zoom_pct as f64) / 100.0;
+    let has_zoom = (0.05..=5.0).contains(&zoom);
+    let expected_w = sw * (96.0 / 72.0) * scale * zoom;
+    let expected_h = sh * (96.0 / 72.0) * scale * zoom;
+
+    let non_slide_pane_tainted = (ctx.measured_pane_type != 0 && ctx.measured_pane_type != 1)
+        || (ctx.measured_pane_type == 0 && ctx.active_pane_type != 0 && ctx.active_pane_type != 1);
+
+    let cond_a_explicit_split = has_explicit_left_split
+        && candidate.x < slide_pane_rc.x - 24
+        && candidate.w <= slide_pane_rc.w + 24;
+
+    let cond_b_wps_far_left_shrink = ctx.host_app.is_wps()
+        && base_rc.x <= ctx.win_rect.x + 24
+        && candidate.x <= base_rc.x + 24
+        && (candidate.w < ((base_rc.w as f64) * 0.90).round() as i32
+            || ((candidate.x + candidate.w / 2)
+                < base_rc.x + ((base_rc.w as f64) * 0.42).round() as i32));
+
+    let cond_c_pane_deviation = non_slide_pane_tainted
+        && ((has_zoom
+            && expected_w > 100.0
+            && (((candidate.w as f64) - expected_w).abs() / expected_w > 0.22
+                || candidate.x <= base_rc.x + 24))
+            || ctx.prev_trusted_slide_rect.is_some_and(|prev| {
+                (candidate.x - prev.x).abs() > 80
+                    || (candidate.w - prev.w).abs() > (prev.w / 5).max(80)
+            }));
+
+    if !(cond_a_explicit_split || cond_b_wps_far_left_shrink || cond_c_pane_deviation) {
+        return Some((candidate, false));
+    }
+
+    log::warn!(
+        "ppt_com rejected dirty slide_rect={:?} (win_view={} active_pane={} measured_pane={} split_h={:.1} raw={:?} zoom={}%)",
+        candidate,
+        ctx.win_view_type,
+        ctx.active_pane_type,
+        ctx.measured_pane_type,
+        ctx.split_horizontal,
+        ctx.raw_slide_rect,
+        ctx.zoom_pct
+    );
+
+    if let Some(prev) = ctx.prev_trusted_slide_rect {
+        if prev.w >= 40 && prev.h >= 30 {
+            return Some((prev, true));
+        }
+    }
+
+    let mut effective_pane = if has_explicit_left_split {
+        slide_pane_rc
+    } else if ctx.host_app.is_wps() && base_rc.x <= ctx.win_rect.x + 24 && base_rc.w >= 400 {
+        let est_left = ((base_rc.w as f64) * 0.175).round() as i32;
+        ScreenRect {
+            x: base_rc.x + est_left,
+            y: base_rc.y,
+            w: (base_rc.w - est_left).max(120),
+            h: base_rc.h,
+        }
+    } else {
+        slide_pane_rc
+    };
+
+    if !non_slide_pane_tainted && has_zoom {
+        let pw = expected_w.round() as i32;
+        let ph = expected_h.round() as i32;
+        if pw >= 40 && ph >= 30 && pw <= effective_pane.w + 48 && ph <= effective_pane.h + 48 {
+            let rx = effective_pane.x + ((effective_pane.w - pw) / 2).max(0);
+            let ry = effective_pane.y + ((effective_pane.h - ph) / 2).max(0);
+            return Some((
+                ScreenRect {
+                    x: rx,
+                    y: ry,
+                    w: pw,
+                    h: ph,
+                },
+                true,
+            ));
+        }
+    }
+
+    let inset_x = ((effective_pane.w as f64) * 0.02).round() as i32;
+    let inset_y = ((effective_pane.h as f64) * 0.02).round() as i32;
+    effective_pane = ScreenRect {
+        x: effective_pane.x + inset_x,
+        y: effective_pane.y + inset_y,
+        w: (effective_pane.w - inset_x * 2).max(40),
+        h: (effective_pane.h - inset_y * 2).max(30),
+    };
+    letterbox_slide_in_rect(effective_pane, sw, sh)
+        .map(|r| (r, true))
+        .or(Some((candidate, true)))
+}
+
 /// Normalizes an angle in degrees to `(-180.0, 180.0]`.
 #[inline]
 pub fn normalize_angle_deg(angle_deg: f64) -> f32 {
@@ -1012,6 +1258,31 @@ pub fn parse_and_project_snapshot_json(
     hwnd_mapped_slide: Option<ScreenRect>,
     monitor: Option<&MonitorSpace>,
 ) -> Option<PptSlideSnapshot> {
+    parse_and_project_snapshot_json_with_prev(
+        json_text,
+        host_app,
+        hwnd,
+        win_rect,
+        canvas_rc,
+        dpi_scale,
+        hwnd_mapped_slide,
+        monitor,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_and_project_snapshot_json_with_prev(
+    json_text: &str,
+    host_app: PptHostApp,
+    hwnd: isize,
+    win_rect: ScreenRect,
+    canvas_rc: Option<ScreenRect>,
+    dpi_scale: f64,
+    hwnd_mapped_slide: Option<ScreenRect>,
+    monitor: Option<&MonitorSpace>,
+    prev_trusted_slide_rect: Option<ScreenRect>,
+) -> Option<PptSlideSnapshot> {
     let raw: RawSnapshotJson = serde_json::from_str(json_text.trim()).ok()?;
     if raw.unchanged {
         return None;
@@ -1029,18 +1300,26 @@ pub fn parse_and_project_snapshot_json(
     };
     let slide_area_pt = (slide_pt_w * slide_pt_h).max(1.0);
 
-    let slide_rect = resolve_slide_rect_single_pass(
-        raw.raw_slide_rect,
+    let guard_ctx = SlideRectGuardContext {
+        host_app,
+        raw_slide_rect: raw.raw_slide_rect,
         hwnd_mapped_slide,
         monitor,
         win_rect,
         canvas_rc,
         dpi_scale,
-        raw.zoom_pct,
+        zoom_pct: raw.zoom_pct,
         slide_pt_w,
         slide_pt_h,
-        raw.is_slide_show,
-    )?;
+        is_slide_show: raw.is_slide_show,
+        win_view_type: raw.win_view_type,
+        active_pane_type: raw.active_pane_type,
+        measured_pane_type: raw.measured_pane_type,
+        split_horizontal: raw.split_horizontal,
+        split_vertical: raw.split_vertical,
+        prev_trusted_slide_rect,
+    };
+    let (slide_rect, slide_rect_estimated) = resolve_slide_rect_with_pane_guard(&guard_ctx)?;
 
     let mut shapes = Vec::with_capacity(raw.shapes.len().min(PPT_MAX_SHAPES_PER_SLIDE));
     for rs in raw.shapes.into_iter().take(PPT_MAX_SHAPES_PER_SLIDE) {
@@ -1237,6 +1516,7 @@ pub fn parse_and_project_snapshot_json(
         slide_pt_w,
         slide_pt_h,
         slide_rect,
+        slide_rect_estimated,
         notes_text: raw.notes_text.trim().to_string(),
         thumbnail_slides: raw.thumbnail_slides,
         active_pane_type: raw.active_pane_type,
@@ -1713,29 +1993,87 @@ try {{
 if ($sw -lt 10.0) {{ $sw = 960.0 }}
 if ($sh -lt 10.0) {{ $sh = 540.0 }}
 
-$zoomPct = if ($isSlideShow) {{ 100 }} else {{ 0 }}
+$winViewType = 0
+$activePaneType = 0
+$measuredPaneType = 0
+$splitH = -1.0
+$splitV = -1.0
+$origPane = $null
+$slidePane = $null
+$switchedToSlidePane = $false
+$thumbSlides = New-Object System.Collections.Generic.List[int]
+
 if (-not $isSlideShow -and $null -ne $activeWin) {{
-  try {{
-    $zv = [double](Invoke-PptRetry {{ $activeWin.View.Zoom }})
-    if ($zv -ge 10 -and $zv -le 500) {{ $zoomPct = [int][Math]::Round($zv) }}
-  }} catch {{}}
+  try {{ $winViewType = [int]$activeWin.ViewType }} catch {{}}
+  try {{ $origPane = $activeWin.ActivePane; $activePaneType = [int]$origPane.ViewType }} catch {{}}
+  try {{ $splitH = [double]$activeWin.SplitHorizontal }} catch {{}}
+  try {{ $splitV = [double]$activeWin.SplitVertical }} catch {{}}
+  $measuredPaneType = $activePaneType
+
+  $isTextEdit = $false
+  try {{ if ([int]$activeWin.Selection.Type -eq 3) {{ $isTextEdit = $true }} }} catch {{}}
+
+  if ($activePaneType -ne 1 -and -not $isTextEdit -and ($winViewType -eq 9 -or $winViewType -eq 0)) {{
+    try {{
+      $panes = $activeWin.Panes
+      if ($null -ne $panes -and [int]$panes.Count -ge 2) {{
+        $pCnt = [int]$panes.Count
+        for ($pi = 1; $pi -le $pCnt; $pi++) {{
+          try {{
+            $pItem = $panes.Item($pi)
+            if ([int]$pItem.ViewType -eq 1) {{ $slidePane = $pItem; break }}
+          }} catch {{}}
+        }}
+      }}
+    }} catch {{}}
+  }}
+
+  if ($null -ne $slidePane -and $null -ne $win) {{
+    try {{
+      $tsr = $win.Selection.SlideRange
+      if ($null -ne $tsr) {{
+        $tCnt = [Math]::Min([int]$tsr.Count, 20)
+        for ($ti = 1; $ti -le $tCnt; $ti++) {{
+          try {{ $thumbSlides.Add([int]$tsr.Item($ti).SlideIndex) }} catch {{}}
+        }}
+      }}
+    }} catch {{}}
+  }}
 }}
 
+$zoomPct = if ($isSlideShow) {{ 100 }} else {{ 0 }}
 $rawSlideRc = $null
 $scrollX = 0
 $scrollY = 0
 if (-not $isSlideShow -and $null -ne $activeWin) {{
   try {{
-    $rx1 = [int][Math]::Round([double](Invoke-PptRetry {{ $activeWin.PointsToScreenPixelsX(0.0) }}))
-    $ry1 = [int][Math]::Round([double](Invoke-PptRetry {{ $activeWin.PointsToScreenPixelsY(0.0) }}))
-    $rx2 = [int][Math]::Round([double](Invoke-PptRetry {{ $activeWin.PointsToScreenPixelsX($sw) }}))
-    $ry2 = [int][Math]::Round([double](Invoke-PptRetry {{ $activeWin.PointsToScreenPixelsY($sh) }}))
-    $scrollX = $rx1
-    $scrollY = $ry1
-    if (($rx2 - $rx1) -ge 20 -and ($ry2 - $ry1) -ge 20) {{
-      $rawSlideRc = @{{ x = $rx1; y = $ry1; w = ($rx2 - $rx1); h = ($ry2 - $ry1) }}
+    if ($null -ne $slidePane) {{
+      try {{
+        Invoke-PptRetry {{ $slidePane.Activate() }}
+        $switchedToSlidePane = $true
+        try {{ $measuredPaneType = [int]$activeWin.ActivePane.ViewType }} catch {{}}
+      }} catch {{}}
     }}
-  }} catch {{}}
+    try {{
+      $zv = [double](Invoke-PptRetry {{ $activeWin.View.Zoom }})
+      if ($zv -ge 10 -and $zv -le 500) {{ $zoomPct = [int][Math]::Round($zv) }}
+    }} catch {{}}
+    try {{
+      $rx1 = [int][Math]::Round([double](Invoke-PptRetry {{ $activeWin.PointsToScreenPixelsX(0.0) }}))
+      $ry1 = [int][Math]::Round([double](Invoke-PptRetry {{ $activeWin.PointsToScreenPixelsY(0.0) }}))
+      $rx2 = [int][Math]::Round([double](Invoke-PptRetry {{ $activeWin.PointsToScreenPixelsX($sw) }}))
+      $ry2 = [int][Math]::Round([double](Invoke-PptRetry {{ $activeWin.PointsToScreenPixelsY($sh) }}))
+      $scrollX = $rx1
+      $scrollY = $ry1
+      if (($rx2 - $rx1) -ge 20 -and ($ry2 - $ry1) -ge 20) {{
+        $rawSlideRc = @{{ x = $rx1; y = $ry1; w = ($rx2 - $rx1); h = ($ry2 - $ry1) }}
+      }}
+    }} catch {{}}
+  }} finally {{
+    if ($switchedToSlidePane -and $null -ne $origPane) {{
+      try {{ $origPane.Activate() }} catch {{}}
+    }}
+  }}
 }}
 if (-not $isSlideShow -and $null -eq $rawSlideRc) {{ return }}
 
@@ -1759,10 +2097,7 @@ if (-not $isSlideShow -and $null -ne $win) {{
   }} catch {{}}
 }}
 
-$thumbSlides = New-Object System.Collections.Generic.List[int]
-$activePaneType = 0
-if (-not $isSlideShow -and $null -ne $win) {{
-  try {{ $activePaneType = [int]$win.ActivePane.ViewType }} catch {{}}
+if (-not $isSlideShow -and $null -ne $win -and $thumbSlides.Count -eq 0) {{
   try {{
     $tsr = $win.Selection.SlideRange
     if ($null -ne $tsr) {{
@@ -2087,6 +2422,10 @@ $payload = @{{
   notesText = $notesText
   thumbnailSlides = @($thumbSlides.ToArray())
   activePaneType = $activePaneType
+  winViewType = $winViewType
+  measuredPaneType = $measuredPaneType
+  splitHorizontal = $splitH
+  splitVertical = $splitV
   isSlideShow = $isSlideShow
   shapes = @($outShapes.ToArray())
 }}
@@ -2148,12 +2487,18 @@ fn fetch_slide_snapshot_via_broker(
         win_rect.y + win_rect.h / 2,
         root_hwnd,
     );
-    let hwnd_mapped = serde_json::from_str::<RawSnapshotJson>(trimmed)
-        .ok()
+    let raw_parsed = serde_json::from_str::<RawSnapshotJson>(trimmed).ok();
+    let hwnd_mapped = raw_parsed
+        .as_ref()
         .and_then(|r| r.raw_slide_rect)
         .and_then(|raw_rc| logical_rect_to_physical_win32(root_hwnd, raw_rc));
+    let prev_trusted_slide_rect = raw_parsed.as_ref().and_then(|r| {
+        let sw = if r.slide_pt_w > 10.0 { r.slide_pt_w } else { 960.0 };
+        let sh = if r.slide_pt_h > 10.0 { r.slide_pt_h } else { 540.0 };
+        cached_trusted_slide_rect(hwnd_raw, win_rect, dpi_scale, sw, sh)
+    });
 
-    match parse_and_project_snapshot_json(
+    match parse_and_project_snapshot_json_with_prev(
         trimmed,
         host_app,
         hwnd_raw,
@@ -2162,6 +2507,7 @@ fn fetch_slide_snapshot_via_broker(
         dpi_scale,
         hwnd_mapped,
         Some(&mon),
+        prev_trusted_slide_rect,
     ) {
         Some(snap) => StaFetchOutcome::Fresh(Box::new(snap)),
         None => StaFetchOutcome::Unavailable,
@@ -2232,10 +2578,12 @@ fn spawn_ppt_hover_refresh(
                 StaFetchOutcome::Fresh(snap) => {
                     if let Ok(mut st) = ppt_cache().lock() {
                         if st.generation == start_gen {
+                            let snap_val = *snap;
+                            record_trusted_slide_rect(&mut st, hwnd_raw, &snap_val);
                             st.entries.insert(
                                 hwnd_raw,
                                 CachedSnapshotEntry {
-                                    snapshot: *snap,
+                                    snapshot: snap_val,
                                     fetched_at: Instant::now(),
                                 },
                             );
@@ -2276,17 +2624,24 @@ pub fn lookup_or_refresh_ppt_hover_at(
                 return None;
             }
             let age = entry.fetched_at.elapsed();
-            if age <= Duration::from_millis(PPT_HOVER_FRESH_MS) {
+            let fresh_ms = if entry.snapshot.slide_rect_estimated {
+                350
+            } else {
+                PPT_HOVER_FRESH_MS
+            };
+            let refresh_token = (!entry.snapshot.slide_rect_estimated)
+                .then(|| entry.snapshot.cache_key.view_token());
+            if age <= Duration::from_millis(fresh_ms) {
                 Some((
                     hit_test_snapshot_at(&entry.snapshot, x, y, dpi_scale),
                     false,
-                    Some(entry.snapshot.cache_key.view_token()),
+                    refresh_token,
                 ))
             } else if age <= Duration::from_millis(PPT_HOVER_STALE_SERVE_MS) {
                 Some((
                     hit_test_snapshot_at(&entry.snapshot, x, y, dpi_scale),
                     true,
-                    Some(entry.snapshot.cache_key.view_token()),
+                    refresh_token,
                 ))
             } else {
                 None
@@ -2346,6 +2701,7 @@ fn resolve_fresh_or_verified_snapshot(
     let cached_snap = cached_ppt_slide_snapshot(hwnd_raw, win_rect, dpi_scale);
     let expected_tok = cached_snap
         .as_ref()
+        .filter(|s| !s.slide_rect_estimated)
         .map(|s| s.cache_key.view_token());
 
     match fetch_slide_snapshot_via_broker(
@@ -2589,13 +2945,14 @@ pub fn run(ctx: &AdapterContext) -> Option<AdapterOutput> {
         1.0
     };
     let timeout_ms = if ctx.is_red_doodle { 520 } else { 1200 };
+    let (canvas_rc, _) = office::find_office_layout_rects(root_hwnd);
     let snap = resolve_fresh_or_verified_snapshot(
         &ctx.broker,
         root_hwnd,
         ctx.proc_meta.pid,
         &ctx.proc_meta.exe_name,
         win_rect,
-        None,
+        canvas_rc,
         dpi_scale,
         timeout_ms,
     )?;
@@ -3266,6 +3623,7 @@ mod tests {
                 w: 1000,
                 h: 562,
             },
+            slide_rect_estimated: false,
             notes_text: String::new(),
             thumbnail_slides: vec![slide],
             active_pane_type: 1,
@@ -3669,5 +4027,242 @@ ConvertTo-Json -InputObject @{{ full = $json1; unchanged = $json2; rpcTries = $g
             .find(|s| s.shape_id == 507)
             .expect("Chart present");
         assert_eq!(ch.chart_info.as_ref().unwrap().title, "营收对比");
+    }
+
+    #[test]
+    fn thumbnail_pane_left_shrunk_slide_rect_is_detected_corrected_and_never_locks_outside_chrome() {
+        let win = ScreenRect {
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1380,
+        };
+        let mdi_canvas = ScreenRect {
+            x: 0,
+            y: 185,
+            w: 2069,
+            h: 1124,
+        };
+        let dirty_json = r#"{
+            "progId": "KWPP.Application",
+            "slideIndex": 3,
+            "slideCount": 22,
+            "slidePtW": 960.0,
+            "slidePtH": 540.0,
+            "zoomPct": 103,
+            "scrollX": 1,
+            "scrollY": 245,
+            "rawSlideRect": { "x": 1, "y": 245, "w": 1057, "h": 595 },
+            "activePaneType": 11,
+            "measuredPaneType": 11,
+            "splitHorizontal": 17.6,
+            "splitVertical": 92.0,
+            "shapes": [{
+                "shapeId": 12,
+                "shapeName": "Rounded Rectangle 11",
+                "shapeType": "AutoShape",
+                "text": "不开行车，照样可能成为受害者！",
+                "zOrder": 100000,
+                "ptLeft": 504.0,
+                "ptTop": 342.0,
+                "ptWidth": 385.2,
+                "ptHeight": 116.6
+            }]
+        }"#;
+
+        // 1. Without prev_trusted_slide_rect (cold thumbnail switch): rejects (1,245,1057,595),
+        //    reconstructs centered slide rect inside the right-of-split slide pane, and marks estimated!
+        let snap_cold = parse_and_project_snapshot_json_with_prev(
+            dirty_json,
+            PptHostApp::WpsPresentation,
+            71278,
+            win,
+            Some(mdi_canvas),
+            1.25,
+            None,
+            None,
+            None,
+        )
+        .expect("cold thumbnail switch snapshot");
+        assert!(snap_cold.slide_rect_estimated);
+        assert!(
+            snap_cold.slide_rect.x >= 350,
+            "reconstructed slide_rect must clear left thumbnail strip, got {:?}",
+            snap_cold.slide_rect
+        );
+        assert!(
+            snap_cold.slide_rect.w >= 1500,
+            "reconstructed slide_rect must not remain shrunk, got {:?}",
+            snap_cold.slide_rect
+        );
+
+        // Estimated snapshots NEVER lock out clicks as OutsideSlideChrome via cache!
+        invalidate_ppt_cache_for_hwnd(71278);
+        store_ppt_snapshot_in_cache(snap_cold.clone());
+        assert!(!is_point_outside_cached_ppt_slide(
+            HWND(71278 as *mut std::ffi::c_void),
+            win,
+            1.25,
+            1548,
+            940
+        ));
+
+        // 2. Even without splitHorizontal, far-left shrunk WPS rect is caught & recovered cleanly.
+        let dirty_no_split = dirty_json.replace(r#""splitHorizontal": 17.6,"#, "");
+        let snap_no_split = parse_and_project_snapshot_json_with_prev(
+            &dirty_no_split,
+            PptHostApp::WpsPresentation,
+            71279,
+            win,
+            Some(mdi_canvas),
+            1.25,
+            None,
+            None,
+            None,
+        )
+        .expect("cold no-split dirty snapshot");
+        assert!(snap_no_split.slide_rect_estimated);
+        assert!(snap_no_split.slide_rect.x >= 350);
+        assert!(snap_no_split.slide_rect.w >= 1500);
+
+        // 3. With prev_trusted_slide_rect=(387,270,1648,927), dirty rect falls back to exact trusted rect
+        //    so clicking (1548, 940) hits shape 12 ("不开行车，照样可能成为受害者！")!
+        let trusted = ScreenRect {
+            x: 387,
+            y: 270,
+            w: 1648,
+            h: 927,
+        };
+        let snap_prev = parse_and_project_snapshot_json_with_prev(
+            dirty_json,
+            PptHostApp::WpsPresentation,
+            71278,
+            win,
+            Some(mdi_canvas),
+            1.25,
+            None,
+            None,
+            Some(trusted),
+        )
+        .expect("prev-trusted fallback snapshot");
+        assert!(snap_prev.slide_rect_estimated);
+        assert_eq!(snap_prev.slide_rect, trusted);
+        match hit_test_snapshot_at(&snap_prev, 1548, 940, 1.25) {
+            PptHoverLookup::Hit(h) => {
+                assert_eq!(h.shape_id, 12);
+                assert!(h.label.contains("不开行车"));
+            }
+            other => panic!("expected hit on Rounded Rectangle 11 at (1548, 940), got {other:?}"),
+        }
+        invalidate_ppt_cache_for_hwnd(71278);
+    }
+
+    #[test]
+    fn generated_ps51_script_activates_slide_pane_temporarily_and_restores_thumbnail_pane() {
+        let script = build_ppt_snapshot_com_script("wps.exe", 0, None)
+            .expect("script builds for wps.exe");
+        let encoded_main =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, script.as_bytes());
+
+        let harness = format!(
+            r#"
+$mainCode = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{encoded_main}'))
+$tokens = $null; $errs = $null
+[void][System.Management.Automation.Language.Parser]::ParseInput($mainCode, [ref]$tokens, [ref]$errs)
+if ($errs.Count -gt 0) {{ throw ("AST parse error: " + $errs[0].Message) }}
+
+function New-Collection($arr) {{
+  $c = [pscustomobject]@{{ _arr = @($arr); Count = $arr.Count }}
+  $c | Add-Member -MemberType ScriptMethod -Name Item -Value {{ param([int]$idx) $this._arr[$idx - 1] }}
+  return $c
+}}
+
+$shape = [pscustomobject]@{{
+  Id = 12; Name = 'Rounded Rectangle 11'; Type = 1; Visible = -1;
+  Left = 504.0; Top = 342.0; Width = 385.2; Height = 116.6;
+  Rotation = 0.0; Connector = 0; HorizontalFlip = 0; VerticalFlip = 0;
+  HasTextFrame = $true;
+  TextFrame = [pscustomobject]@{{ HasText = $true; TextRange = [pscustomobject]@{{ Text = '不开行车'; Font = [pscustomobject]@{{ Name = '思源黑体'; Size = 20.0 }} }} }}
+  HasTextFrame2 = $false; HasTable = $false; HasSmartArt = $false; HasChart = $false;
+  Fill = [pscustomobject]@{{ Visible = 0; Type = 0 }}
+}}
+$slide = [pscustomobject]@{{
+  SlideIndex = 3; DisplayMasterShapes = 0;
+  Shapes = (New-Collection @($shape));
+  NotesPage = [pscustomobject]@{{ Shapes = (New-Collection @()) }}
+}}
+$pres = [pscustomobject]@{{
+  FullName = 'C:\demo\deck.pptx'; Name = 'deck.pptx';
+  Slides = (New-Collection @($slide, $slide, $slide));
+  PageSetup = [pscustomobject]@{{ SlideWidth = 960.0; SlideHeight = 540.0 }}
+}}
+
+$state = @{{ activePane = 11; activateCalls = @() }}
+$thumbPane = [pscustomobject]@{{ ViewType = 11 }}
+$thumbPane | Add-Member -MemberType ScriptMethod -Name Activate -Value {{
+  $state.activePane = 11
+  $state.activateCalls += 11
+  $win.ActivePane = $thumbPane
+  $view.Zoom = 66.0
+}}
+$slidePane = [pscustomobject]@{{ ViewType = 1 }}
+$slidePane | Add-Member -MemberType ScriptMethod -Name Activate -Value {{
+  $state.activePane = 1
+  $state.activateCalls += 1
+  $win.ActivePane = $slidePane
+  $view.Zoom = 103.0
+}}
+
+$view = [pscustomobject]@{{ Zoom = 66.0; Slide = $slide }}
+$win = [pscustomobject]@{{
+  HWND = 0; ViewType = 9; SplitHorizontal = 17.6; SplitVertical = 92.0;
+  View = $view; Presentation = $pres;
+  ActivePane = $thumbPane;
+  Panes = (New-Collection @($thumbPane, $slidePane));
+  Selection = [pscustomobject]@{{ Type = 0; SlideRange = (New-Collection @($slide)) }}
+}}
+$win | Add-Member -MemberType ScriptMethod -Name PointsToScreenPixelsX -Value {{
+  param([double]$pt)
+  if ($state.activePane -eq 1) {{ return 388.0 + $pt * 1.716666 }}
+  return 1.0 + $pt * 1.101
+}}
+$win | Add-Member -MemberType ScriptMethod -Name PointsToScreenPixelsY -Value {{
+  param([double]$pt)
+  if ($state.activePane -eq 1) {{ return 281.0 + $pt * 1.716666 }}
+  return 245.0 + $pt * 1.101
+}}
+
+$mockApp = [pscustomobject]@{{
+  Presentations = (New-Collection @($pres));
+  ActivePresentation = $pres; ActiveWindow = $win;
+  Windows = (New-Collection @($win))
+}}
+$global:ATP_CACHE_KEY = 'ppt:KWPP.Application:pane-test'
+$global:ATP_COM_CACHE = @{{ 'ppt:KWPP.Application:pane-test' = @{{ app = $mockApp; progId = 'KWPP.Application' }} }}
+
+$json = . ([ScriptBlock]::Create($mainCode))
+ConvertTo-Json -InputObject @{{ json = $json; finalPane = $state.activePane; calls = $state.activateCalls }} -Compress -Depth 3
+"#
+        );
+
+        let raw_out = crate::broker::execute_ps51_local(&harness, 8000)
+            .expect("PS 5.1 pane activation test should succeed");
+        let env: serde_json::Value = serde_json::from_str(raw_out.trim()).expect("valid JSON");
+        assert_eq!(env["finalPane"].as_i64(), Some(11), "must restore origPane=11");
+        assert_eq!(
+            env["calls"],
+            serde_json::json!([1, 11]),
+            "must activate SlidePane(1) then restore ThumbPane(11)"
+        );
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(env["json"].as_str().expect("inner json")).expect("payload json");
+        assert_eq!(parsed["activePaneType"].as_i64(), Some(11));
+        assert_eq!(parsed["measuredPaneType"].as_i64(), Some(1));
+        assert_eq!(parsed["zoomPct"].as_i64(), Some(103));
+        assert_eq!(parsed["rawSlideRect"]["x"].as_i64(), Some(388));
+        assert!(parsed["rawSlideRect"]["w"].as_i64().unwrap_or(0) >= 1640);
+        assert!((parsed["splitHorizontal"].as_f64().unwrap_or(0.0) - 17.6).abs() < 0.01);
+        assert!((parsed["splitVertical"].as_f64().unwrap_or(0.0) - 92.0).abs() < 0.01);
     }
 }

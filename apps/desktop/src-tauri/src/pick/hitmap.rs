@@ -1651,10 +1651,13 @@ pub fn segment_horizontal_ribbon_entries(
                         }
                     }
                     if tx1 > tx0 && ty1 > ty0 {
+                        let pad_y = if n_rows >= 3 { 1 } else { 2 };
+                        let row_min_y = ry0.max(sy0 + 1);
+                        let row_max_y = ry1.min(sy1.saturating_sub(1));
                         let bx0 = tx0.saturating_sub(3);
                         let bx1 = (tx1 + 4).min(w);
-                        let by0 = ty0.saturating_sub(2).max(sy0 + 1);
-                        let by1 = (ty1 + 2).min(sy1.saturating_sub(1).max(by0 + 1));
+                        let by0 = ty0.saturating_sub(pad_y).max(row_min_y);
+                        let by1 = (ty1 + pad_y).min(row_max_y.max(by0 + 1));
                         let bw = (bx1 - bx0) as i32;
                         let bh = (by1 - by0) as i32;
                         if (14..=360).contains(&bw) && (14..=192).contains(&bh) {
@@ -1682,11 +1685,22 @@ pub fn segment_horizontal_ribbon_entries(
                     continue;
                 }
                 let is_bridged_stacked = sh >= 56
-                    && (c1 - c0) >= 48
+                    && ((c1 - c0) >= 48 || ((14..48).contains(&(c1 - c0)) && vb.len() == 3))
                     && matches!(vb.len(), 2 | 3)
                     && vb.iter().all(|&(vs, ve)| (12..=28).contains(&(ve - vs)));
                 if is_bridged_stacked {
-                    for &(vs, ve) in &vb {
+                    let pad_y = if vb.len() >= 3 { 1 } else { 2 };
+                    for (r_idx, &(vs, ve)) in vb.iter().enumerate() {
+                        let part_top = if r_idx == 0 {
+                            sy0 + 1
+                        } else {
+                            (vb[r_idx - 1].1 + vs) / 2
+                        };
+                        let part_bot = if r_idx + 1 >= vb.len() {
+                            sy1.saturating_sub(1)
+                        } else {
+                            (ve + vb[r_idx + 1].0) / 2
+                        };
                         let mut tx0 = c1;
                         let mut tx1 = c0;
                         for y in vs..ve {
@@ -1701,8 +1715,8 @@ pub fn segment_horizontal_ribbon_entries(
                         if tx1 > tx0 {
                             let bx0 = tx0.saturating_sub(3);
                             let bx1 = (tx1 + 4).min(w);
-                            let by0 = vs.saturating_sub(2).max(sy0 + 1);
-                            let by1 = (ve + 2).min(sy1.saturating_sub(1).max(by0 + 1));
+                            let by0 = vs.saturating_sub(pad_y).max(part_top);
+                            let by1 = (ve + pad_y).min(part_bot.max(by0 + 1));
                             let bw = (bx1 - bx0) as i32;
                             let bh = (by1 - by0) as i32;
                             if (14..=360).contains(&bw) && (14..=192).contains(&bh) {
@@ -2229,6 +2243,246 @@ pub fn segment_icon_card_grid_entries(
     out
 }
 
+/// Segments left slide-thumbnail strips (e.g., WPS Presentation / PowerPoint `"wps-slide-thumbs"`)
+/// into individual thumbnail cards using far-left gutter background estimation, vertical band
+/// projection, tight column occupancy, and active border chroma detection.
+pub fn segment_slide_thumbnail_strip_entries(
+    img: &RgbaImage,
+    origin_x: i32,
+    origin_y: i32,
+) -> Vec<HitMapEntry> {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    if w < 80 || h < 80 {
+        return Vec::new();
+    }
+
+    // 1. Sample far-left gutter margin to estimate strip background color robustly in both Light
+    // (#F2F3F5) and Dark themes without being poisoned by wide white slide cards.
+    let gx0 = 3usize.min(w.saturating_sub(1));
+    let gx1 = 12usize.min((w / 10).max(4)).min(w);
+    let gy0 = (h / 10).min(h.saturating_sub(1));
+    let gy1 = ((h * 9) / 10).max(gy0 + 1).min(h);
+    let mut rs = Vec::new();
+    let mut gs = Vec::new();
+    let mut bs = Vec::new();
+    let mut sy = gy0;
+    while sy < gy1 {
+        for sx in gx0..gx1 {
+            let p = img.get_pixel(sx as u32, sy as u32).0;
+            rs.push(p[0]);
+            gs.push(p[1]);
+            bs.push(p[2]);
+        }
+        sy += 4;
+    }
+    let gutter_bg = if rs.is_empty() {
+        (242u8, 243u8, 245u8)
+    } else {
+        rs.sort_unstable();
+        gs.sort_unstable();
+        bs.sort_unstable();
+        let mid = rs.len() / 2;
+        (rs[mid], gs[mid], bs[mid])
+    };
+
+    // 2. Scan rows across x = 15%..85% to detect vertical slide thumbnail card bands.
+    let sx0 = (w * 15) / 100;
+    let sx1 = ((w * 85) / 100).max(sx0 + 1).min(w);
+    let span_x = sx1 - sx0;
+    let mut active_rows = vec![false; h];
+    for (y, flag) in active_rows.iter_mut().enumerate() {
+        let mut diff_cnt = 0usize;
+        for x in sx0..sx1 {
+            let p = img.get_pixel(x as u32, y as u32).0;
+            if channel_diff_rgb(&p, gutter_bg) >= 8 {
+                diff_cnt += 1;
+            }
+        }
+        *flag = diff_cnt * 100 >= span_x * 40;
+    }
+
+    let max_card_h = ((w as i32 * 120) / 100).max(260);
+    let mut raw_bands: Vec<(usize, usize)> = Vec::new();
+    let mut in_band = false;
+    let mut band_start = 0usize;
+    let mut gap = 0usize;
+    for (y, &active) in active_rows.iter().enumerate() {
+        if active {
+            if !in_band {
+                band_start = y;
+                in_band = true;
+            }
+            gap = 0;
+        } else if in_band {
+            gap += 1;
+            if gap >= 5 {
+                let band_end = y + 1 - gap;
+                let bh = band_end.saturating_sub(band_start) as i32;
+                if (40..=max_card_h).contains(&bh) {
+                    raw_bands.push((band_start, band_end));
+                }
+                in_band = false;
+                gap = 0;
+            }
+        }
+    }
+    if in_band {
+        let band_end = h.saturating_sub(gap);
+        let bh = band_end.saturating_sub(band_start) as i32;
+        if (40..=max_card_h).contains(&bh) {
+            raw_bands.push((band_start, band_end));
+        }
+    }
+
+    // 3. Tighten horizontal bounds per vertical band using >=60% column occupancy.
+    let mut cards: Vec<(usize, usize, i32, i32)> = Vec::new();
+    for (by0, by1) in raw_bands {
+        let bh = by1 - by0;
+        let mut best_run: Option<(usize, usize)> = None;
+        let mut cur_start: Option<usize> = None;
+        for x in 0..w {
+            let mut col_cnt = 0usize;
+            for y in by0..by1 {
+                let p = img.get_pixel(x as u32, y as u32).0;
+                if channel_diff_rgb(&p, gutter_bg) >= 8 {
+                    col_cnt += 1;
+                }
+            }
+            let col_active = col_cnt * 100 >= bh * 60;
+            if col_active {
+                if cur_start.is_none() {
+                    cur_start = Some(x);
+                }
+            } else if let Some(cs) = cur_start.take() {
+                if best_run.is_none_or(|(bs, be)| x - cs > be - bs) {
+                    best_run = Some((cs, x));
+                }
+            }
+        }
+        if let Some(cs) = cur_start {
+            if best_run.is_none_or(|(bs, be)| w - cs > be - bs) {
+                best_run = Some((cs, w));
+            }
+        }
+        let Some((bx0, bx1)) = best_run else {
+            continue;
+        };
+        let card_w = (bx1 - bx0) as i32;
+        let card_h = bh as i32;
+        let max_card_w = ((w * 94) / 100) as i32;
+        if card_w < 60 || card_w > max_card_w {
+            continue;
+        }
+        let aspect = card_w as f32 / card_h.max(1) as f32;
+        if !(0.55..=2.6).contains(&aspect) {
+            continue;
+        }
+        cards.push((bx0, by0, card_w, card_h));
+    }
+
+    if cards.is_empty() {
+        return Vec::new();
+    }
+
+    // 4. Compute 2px outer perimeter mean chroma per card to locate the active highlight border.
+    let mut chromas: Vec<f32> = Vec::with_capacity(cards.len());
+    for &(bx0, by0, card_w, card_h) in &cards {
+        let cw = card_w as usize;
+        let ch = card_h as usize;
+        let mut sum = 0f64;
+        let mut cnt = 0usize;
+        for dy in 0..ch {
+            let y = (by0 + dy) as u32;
+            let on_y_ring = dy < 2 || dy >= ch.saturating_sub(2);
+            for dx in 0..cw {
+                if !on_y_ring && dx >= 2 && dx < cw.saturating_sub(2) {
+                    continue;
+                }
+                let x = (bx0 + dx) as u32;
+                let p = img.get_pixel(x, y).0;
+                let max_c = p[0].max(p[1]).max(p[2]) as i32;
+                let min_c = p[0].min(p[1]).min(p[2]) as i32;
+                sum += (max_c - min_c) as f64;
+                cnt += 1;
+            }
+        }
+        let mean_chroma = if cnt > 0 { (sum / cnt as f64) as f32 } else { 0.0 };
+        chromas.push(mean_chroma);
+    }
+
+    let mut sorted_chromas = chromas.clone();
+    sorted_chromas.sort_by(|a, b| a.total_cmp(b));
+    let median_chroma = sorted_chromas[sorted_chromas.len() / 2];
+    let active_idx = chromas
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .and_then(|(idx, &max_c)| {
+            if max_c >= 45.0 && (cards.len() == 1 || max_c >= median_chroma + 25.0) {
+                Some(idx)
+            } else {
+                None
+            }
+        });
+
+    cards
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (bx0, by0, card_w, card_h))| {
+            let description = match active_idx {
+                Some(a) => format!("slide_thumbnail:pos={idx};active={a}"),
+                None => format!("slide_thumbnail:pos={idx}"),
+            };
+            HitMapEntry {
+                rect: ScreenRect {
+                    x: origin_x + bx0 as i32,
+                    y: origin_y + by0 as i32,
+                    w: card_w,
+                    h: card_h,
+                },
+                label: format!("幻灯片缩略图 #{}", idx + 1),
+                description,
+                role: "SlideThumbnail".to_string(),
+                source: HitMapSource::StaticVisual,
+                is_expandable: false,
+                trigger_pt: None,
+                default_action: String::new(),
+            }
+        })
+        .collect()
+}
+
+/// Resolves a semantic page label (`"第6页缩略图"`) from `slide_thumbnail:pos=<p>;active=<a>`
+/// metadata using the cached active slide `(slide_index, slide_count)`.
+pub fn resolve_slide_thumbnail_label(
+    description: &str,
+    active_slide: Option<(i32, i32)>,
+) -> Option<String> {
+    let rest = description.strip_prefix("slide_thumbnail:")?;
+    let mut pos: Option<i32> = None;
+    let mut active: Option<i32> = None;
+    for part in rest.split(';') {
+        if let Some(v) = part.strip_prefix("pos=") {
+            pos = v.parse::<i32>().ok();
+        } else if let Some(v) = part.strip_prefix("active=") {
+            active = v.parse::<i32>().ok();
+        }
+    }
+    let pos = pos?;
+    let active = active?;
+    let (slide_index, slide_count) = active_slide?;
+    if slide_index < 1 {
+        return None;
+    }
+    let page = slide_index + (pos - active);
+    if page >= 1 && (slide_count <= 0 || page <= slide_count) {
+        Some(format!("第{}页缩略图", page))
+    } else {
+        None
+    }
+}
+
 /// Unified 4-layout static visual dispatcher.
 pub fn segment_container_auto_in_rgba(
     img: &RgbaImage,
@@ -2238,6 +2492,12 @@ pub fn segment_container_auto_in_rgba(
     is_popup_menu: bool,
     forced_layout: ContainerLayoutKind,
 ) -> (ContainerLayoutKind, Vec<HitMapEntry>) {
+    if class_hint.eq_ignore_ascii_case("wps-slide-thumbs") {
+        return (
+            ContainerLayoutKind::IconCardGrid,
+            segment_slide_thumbnail_strip_entries(img, origin_x, origin_y),
+        );
+    }
     let rect = ScreenRect {
         x: origin_x,
         y: origin_y,
@@ -3104,5 +3364,145 @@ mod tests {
             }
         }
         assert!(has_visual_card_border_in_rgba(&elevated, 0, 0, card));
+    }
+
+    #[test]
+    fn slide_thumbnail_strip_segments_all_cards_and_resolves_page_numbers() {
+        for dark in [false, true] {
+            let gutter = if dark {
+                Rgba([30, 30, 32, 255])
+            } else {
+                Rgba([242, 243, 245, 255])
+            };
+            let card_bg = if dark {
+                Rgba([45, 45, 48, 255])
+            } else {
+                Rgba([255, 255, 255, 255])
+            };
+            let neutral_border = if dark {
+                Rgba([88, 88, 94, 255])
+            } else {
+                Rgba([206, 210, 218, 255])
+            };
+            let active_border = Rgba([249, 115, 22, 255]); // #F97316 highlight
+            let content_ink = Rgba([59, 130, 246, 255]);
+            let num_ink = if dark {
+                Rgba([160, 160, 165, 255])
+            } else {
+                Rgba([100, 100, 105, 255])
+            };
+
+            let mut img = RgbaImage::from_pixel(388, 1124, gutter);
+            // Simulate top tab strip ("大纲 | 幻灯片") within y=0..50 — narrow pill/text only,
+            // plus a thin separator at y=58 (dropped cleanly by min height 40 / aspect filter).
+            for x in 180..360u32 {
+                img.put_pixel(x, 58, neutral_border);
+            }
+
+            // Draw 6 thumbnail cards: x=54..326 (272px), h=155px, gap=16px starting at y=68
+            for idx in 0..6u32 {
+                let y0 = 68 + idx * (155 + 16);
+                let border = if idx == 0 {
+                    active_border
+                } else {
+                    neutral_border
+                };
+                // Left slide number indicator around x=28..38
+                for ny in (y0 + 12)..(y0 + 24) {
+                    for nx in 28..36u32 {
+                        img.put_pixel(nx, ny, num_ink);
+                    }
+                }
+                for dy in 0..155u32 {
+                    for dx in 0..272u32 {
+                        let px = 54 + dx;
+                        let py = y0 + dy;
+                        let is_ring = dx < 2 || dx >= 270 || dy < 2 || dy >= 153;
+                        let color = if is_ring {
+                            border
+                        } else if (40..120).contains(&dx) && (30..55).contains(&dy) {
+                            content_ink
+                        } else {
+                            card_bg
+                        };
+                        img.put_pixel(px, py, color);
+                    }
+                }
+            }
+
+            let (_layout, entries) = segment_container_auto_in_rgba(
+                &img,
+                0,
+                185,
+                "wps-slide-thumbs",
+                false,
+                ContainerLayoutKind::IconCardGrid,
+            );
+            assert_eq!(entries.len(), 6, "dark={dark} should detect all 6 cards");
+            for (idx, entry) in entries.iter().enumerate() {
+                assert!(
+                    (260..=280).contains(&entry.rect.w) && (150..=160).contains(&entry.rect.h),
+                    "card {idx} rect={:?}",
+                    entry.rect
+                );
+                let resolved = resolve_slide_thumbnail_label(&entry.description, Some((6, 20)))
+                    .expect("active card 0 == slide 6 should resolve page numbers");
+                assert_eq!(resolved, format!("第{}页缩略图", 6 + idx));
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_three_row_icon_column_splits_without_row_overlap() {
+        let bg = Rgba([247, 247, 248, 255]);
+        let icon = Rgba([40, 118, 205, 255]);
+        let fg = Rgba([34, 38, 46, 255]);
+        let mut img = RgbaImage::from_pixel(240, 92, bg);
+
+        // Column 1: 3 stacked icon-only 22x20 icons inside a narrow 24px column (e.g. SolidWorks Sketch bar)
+        for row in 0..3u32 {
+            let y0 = 6 + row * 28;
+            for y in y0..(y0 + 20) {
+                for x in 16..38u32 {
+                    img.put_pixel(x, y, icon);
+                }
+            }
+        }
+
+        // Column 2: 3 stacked icon+text rows (wide 110px bridged with thin separator)
+        for row in 0..3u32 {
+            let y0 = 6 + row * 28;
+            for y in y0..(y0 + 18) {
+                for x in 72..178u32 {
+                    if (x < 90) || (x > 96 && x % 4 != 3) {
+                        img.put_pixel(x, y, fg);
+                    }
+                }
+            }
+        }
+
+        let entries = segment_horizontal_ribbon_entries(&img, 100, 40);
+        let col1_hits: Vec<_> = entries
+            .iter()
+            .filter(|e| e.rect.x <= 125 && e.rect.x + e.rect.w >= 120)
+            .collect();
+        assert_eq!(col1_hits.len(), 3, "narrow 3-icon column must split into 3 separate buttons: {col1_hits:?}");
+        for hit in &col1_hits {
+            assert!(hit.rect.h <= 28, "icon row height must be compact button size, got {:?}", hit.rect);
+        }
+
+        let col2_hits: Vec<_> = entries
+            .iter()
+            .filter(|e| e.rect.x >= 165 && e.rect.x <= 190)
+            .collect();
+        assert_eq!(col2_hits.len(), 3, "3 stacked ribbon buttons must stay 3 distinct rows");
+        for pair in col2_hits.windows(2) {
+            assert!(
+                pair[0].rect.y + pair[0].rect.h <= pair[1].rect.y,
+                "adjacent stacked rows must never vertically overlap: {:?} vs {:?}",
+                pair[0].rect,
+                pair[1].rect
+            );
+        }
     }
 }

@@ -301,7 +301,7 @@ export default function WizardApp({
                   Anything-to-Prompt 安装向导
                 </h1>
                 <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600">
-                  v0.13.0
+                  v0.14.0
                 </span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${

@@ -29,6 +29,7 @@ import type {
 } from "../commandMatrix";
 import {
   computeCollapsedHandleVisuals,
+  getEdgeBreathPalette,
   type BarOrientation,
   type DockEdge,
   type DockMotionParams,
@@ -76,6 +77,8 @@ interface DockMotionShellProps {
   interactionLocked?: boolean;
   /** Number of unread incoming replies (shows subtle unread peek strip on collapsed edges) */
   unreadCount?: number;
+  /** True when the bound conversation is currently running / thinking / generating */
+  working?: boolean;
   /** Current live window width (px), freely resizable by user */
   widthPx: number;
   /** Current live vertical dock height (px), freely resizable via top/bottom edges (#3) */
@@ -118,6 +121,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   lockedOpen = false,
   interactionLocked = false,
   unreadCount = 0,
+  working = false,
   widthPx,
   heightPx,
   anchorOffset,
@@ -998,6 +1002,17 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   const collapsedHandleTransition =
     "width 180ms cubic-bezier(0.2, 0.8, 0.2, 1), height 180ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 180ms ease, box-shadow 180ms ease, opacity 180ms ease";
 
+  const showWorkingBreath = Boolean(working && !expanded);
+  const breathPalette = getEdgeBreathPalette(harness);
+  const bloomInsets: CSSProperties =
+    edge === "top"
+      ? { top: "-2px", right: "-2px", bottom: "-5px", left: "-2px" }
+      : edge === "bottom"
+        ? { top: "-5px", right: "-2px", bottom: "-2px", left: "-2px" }
+        : edge === "left"
+          ? { top: "-2px", right: "-5px", bottom: "-2px", left: "-2px" }
+          : { top: "-2px", right: "-2px", bottom: "-2px", left: "-5px" };
+
   const collapsedVisuals =
     edge !== "floating"
       ? computeCollapsedHandleVisuals({
@@ -1005,6 +1020,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
           isLight,
           hovered: handleHovered,
           unreadCount,
+          working: showWorkingBreath,
           accentColor: tokens.accentColor,
           motion,
         })
@@ -1070,13 +1086,13 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
           tabIndex={expanded ? -1 : 0}
           aria-label={
             isSideEdge
-              ? `${edge === "left" ? "左侧" : "右侧"}细线唤出把手`
-              : `${edge === "top" ? "顶部" : "底部"}细线唤出把手`
+              ? `${edge === "left" ? "左侧" : "右侧"}细线唤出把手${showWorkingBreath ? " · 对话思考中" : ""}`
+              : `${edge === "top" ? "顶部" : "底部"}细线唤出把手${showWorkingBreath ? " · 对话思考中" : ""}`
           }
           title={
             isSideEdge
-              ? `贴${edge === "left" ? "左" : "右"}停靠细线（悬停或点击即滑出${unreadCount > 0 ? ` · ${unreadCount} 条未读` : ""}）`
-              : `悬停 ${motion.hoverExpandDelayMs}ms 或点击展开（低存在感贴边细线）`
+              ? `贴${edge === "left" ? "左" : "右"}停靠细线（悬停或点击即滑出${showWorkingBreath ? " · 对话思考中" : unreadCount > 0 ? ` · ${unreadCount} 条未读` : ""}）`
+              : `悬停 ${motion.hoverExpandDelayMs}ms 或点击展开（${showWorkingBreath ? "对话思考中 · " : ""}低存在感贴边细线）`
           }
           onMouseEnter={handleEdgeEnter}
           onMouseLeave={handleEdgeLeave}
@@ -1098,15 +1114,48 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
           }}
           className={`group/edge absolute z-30 flex cursor-pointer ${handleAlignCls}`}
         >
-          {/* Top / Bottom: Ultra-slim 2px low-profile hairline with generous invisible hit zone */}
+          {/* Top / Bottom: Ultra-slim 2px low-profile hairline (expands into directional optical breathing channel when working) */}
           {isHorizontalEdge && (
             <div className="relative flex items-center justify-center">
               <div
                 style={topBottomPillStyle}
-                className={`rounded-full ${
-                  unreadCount > 0 ? "animate-pulse" : ""
+                className={`relative rounded-full ${
+                  !showWorkingBreath && unreadCount > 0 ? "animate-pulse" : ""
                 }`}
-              />
+              >
+                {showWorkingBreath && (
+                  <>
+                    <span
+                      aria-hidden="true"
+                      data-atp-breath-active="1"
+                      data-atp-breath-harness={harness}
+                      data-atp-breath-axis="horizontal"
+                      style={bloomInsets}
+                      className="atp-edge-breath-envelope-h pointer-events-none absolute rounded-full"
+                    >
+                      <span
+                        style={{ background: breathPalette.bloomGradientH }}
+                        className="atp-edge-breath-sweep-h absolute inset-0 rounded-full blur-[4px]"
+                      />
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      className="atp-edge-breath-envelope-h pointer-events-none absolute inset-0 overflow-hidden rounded-full"
+                    >
+                      <span
+                        style={{ background: breathPalette.beamGradientH }}
+                        className="atp-edge-breath-sweep-h absolute inset-0 rounded-full"
+                      />
+                      <span
+                        style={{ opacity: breathPalette.glintOpacity }}
+                        className="pointer-events-none absolute inset-0"
+                      >
+                        <span className="atp-edge-breath-glint-h absolute inset-0 rounded-full" />
+                      </span>
+                    </span>
+                  </>
+                )}
+              </div>
               {unreadCount > 0 && (
                 <span
                   style={{ backgroundColor: tokens.accentColor }}
@@ -1118,15 +1167,59 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
             </div>
           )}
 
-          {/* Left / Right: Ultra-slim 2px low-profile hairline (soft accent pulse on unread) */}
+          {/* Left / Right: Ultra-slim 2px low-profile hairline (90° vertical waterfall breathing channel when working) */}
           {isSideEdge && (
             <div
               style={sideTabStyle}
-              className={`flex items-center justify-center ${
-                unreadCount > 0 ? "animate-pulse" : ""
+              className={`relative flex items-center justify-center ${
+                !showWorkingBreath && unreadCount > 0 ? "animate-pulse" : ""
               } ${edge === "left" ? "rounded-r-full" : "rounded-l-full"}`}
             >
-              {unreadCount > 0 && (
+              {showWorkingBreath && (
+                <>
+                  <span
+                    aria-hidden="true"
+                    data-atp-breath-active="1"
+                    data-atp-breath-harness={harness}
+                    data-atp-breath-axis="vertical"
+                    style={bloomInsets}
+                    className={`atp-edge-breath-envelope-v pointer-events-none absolute ${
+                      edge === "left" ? "rounded-r-full" : "rounded-l-full"
+                    }`}
+                  >
+                    <span
+                      style={{ background: breathPalette.bloomGradientV }}
+                      className={`atp-edge-breath-sweep-v absolute inset-0 blur-[4px] ${
+                        edge === "left" ? "rounded-r-full" : "rounded-l-full"
+                      }`}
+                    />
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className={`atp-edge-breath-envelope-v pointer-events-none absolute inset-0 overflow-hidden ${
+                      edge === "left" ? "rounded-r-full" : "rounded-l-full"
+                    }`}
+                  >
+                    <span
+                      style={{ background: breathPalette.beamGradientV }}
+                      className={`atp-edge-breath-sweep-v absolute inset-0 ${
+                        edge === "left" ? "rounded-r-full" : "rounded-l-full"
+                      }`}
+                    />
+                    <span
+                      style={{ opacity: breathPalette.glintOpacity }}
+                      className="pointer-events-none absolute inset-0"
+                    >
+                      <span
+                        className={`atp-edge-breath-glint-v absolute inset-0 ${
+                          edge === "left" ? "rounded-r-full" : "rounded-l-full"
+                        }`}
+                      />
+                    </span>
+                  </span>
+                </>
+              )}
+              {!showWorkingBreath && unreadCount > 0 && (
                 <span className="size-[2.5px] rounded-full bg-white/85" />
               )}
             </div>

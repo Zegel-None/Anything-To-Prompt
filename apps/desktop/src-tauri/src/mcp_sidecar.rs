@@ -11,6 +11,9 @@ use crate::config::{AppConfig, OutputTarget};
 use crate::harness_sync::{
     apply_external_sync_plugins, query_external_sync_status, send_control_to_pipe,
 };
+use crate::pick::annotation_store::{
+    clear_annotations, list_annotations, update_annotation_status, AnnotationStatus,
+};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Write};
 use windows::core::{PCWSTR, PWSTR};
@@ -252,7 +255,43 @@ pub fn handle_mcp_request(req: &Value) -> Option<Value> {
                             "showTrayIcon": { "type": "boolean" },
                             "syncExternalPlugins": { "type": "boolean" },
                             "preferAdmin": { "type": "boolean" },
+                            "autoFreezePopups": { "type": "boolean" },
                             "action": { "type": "string", "enum": ["open_settings", "preview_breath", "open_captures", "resync_plugins"] }
+                        }
+                    }
+                },
+                {
+                    "name": "anything_to_prompt_list_annotations",
+                    "description": "List recent captured UI pick annotations tracked in the local ledger (default filters open/all, newest first) so connected Agents can review pending feedback items.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "status": { "type": "string", "enum": ["all", "open", "in_progress", "resolved", "dismissed"] },
+                            "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                        }
+                    }
+                },
+                {
+                    "name": "anything_to_prompt_resolve_annotation",
+                    "description": "Update an annotation record status (e.g. open -> in_progress -> resolved or dismissed) with an optional resolution note and actor tag after fixing the target UI.",
+                    "inputSchema": {
+                        "type": "object",
+                        "required": ["id"],
+                        "properties": {
+                            "id": { "type": "string" },
+                            "status": { "type": "string", "enum": ["open", "in_progress", "resolved", "dismissed"] },
+                            "note": { "type": "string" },
+                            "actor": { "type": "string" }
+                        }
+                    }
+                },
+                {
+                    "name": "anything_to_prompt_clear_annotations",
+                    "description": "Clear resolved/dismissed annotations (or all annotations when onlyResolved is false) from the local ledger.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "onlyResolved": { "type": "boolean" }
                         }
                     }
                 }
@@ -338,6 +377,10 @@ fn execute_mcp_tool(name: &str, args: Option<&Value>) -> Value {
                     cfg.prefer_admin = b;
                     changed = true;
                 }
+                if let Some(b) = a.get("autoFreezePopups").and_then(|v| v.as_bool()) {
+                    cfg.auto_freeze_popups = b;
+                    changed = true;
+                }
                 if changed {
                     let _ = cfg.save();
                     let _ = send_control_to_pipe("reload_config", None);
@@ -354,6 +397,88 @@ fn execute_mcp_tool(name: &str, args: Option<&Value>) -> Value {
                 "changed": changed,
                 "config": cfg
             });
+            json!({
+                "content": [
+                    {
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                    }
+                ]
+            })
+        }
+        "anything_to_prompt_list_annotations" => {
+            let status_filter = args
+                .and_then(|a| a.get("status"))
+                .and_then(|v| v.as_str())
+                .and_then(|raw| {
+                    if raw.eq_ignore_ascii_case("all") {
+                        None
+                    } else {
+                        AnnotationStatus::parse(raw)
+                    }
+                });
+            let limit = args
+                .and_then(|a| a.get("limit"))
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1, 100))
+                .unwrap_or(30);
+            let items = list_annotations(status_filter, limit);
+            let payload = json!({
+                "count": items.len(),
+                "items": items
+            });
+            json!({
+                "content": [
+                    {
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                    }
+                ]
+            })
+        }
+        "anything_to_prompt_resolve_annotation" => {
+            let id = args
+                .and_then(|a| a.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let status = args
+                .and_then(|a| a.get("status"))
+                .and_then(|v| v.as_str())
+                .and_then(AnnotationStatus::parse)
+                .unwrap_or(AnnotationStatus::Resolved);
+            let note = args.and_then(|a| a.get("note")).and_then(|v| v.as_str());
+            let actor = args.and_then(|a| a.get("actor")).and_then(|v| v.as_str());
+            match update_annotation_status(id, status, note, actor) {
+                Some(updated) => {
+                    let payload = json!({ "ok": true, "annotation": updated });
+                    json!({
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                            }
+                        ]
+                    })
+                }
+                None => json!({
+                    "isError": true,
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": format!("Annotation id not found: {id}")
+                        }
+                    ]
+                }),
+            }
+        }
+        "anything_to_prompt_clear_annotations" => {
+            let only_resolved = args
+                .and_then(|a| a.get("onlyResolved"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let removed = clear_annotations(only_resolved);
+            let payload = json!({ "ok": true, "removed": removed, "onlyResolved": only_resolved });
             json!({
                 "content": [
                     {
@@ -411,9 +536,12 @@ mod tests {
         let list_req = json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" });
         let list_resp = handle_mcp_request(&list_req).expect("tools list");
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 2);
+        assert_eq!(tools.len(), 5);
         assert_eq!(tools[0]["name"], "anything_to_prompt_get_settings");
         assert_eq!(tools[1]["name"], "anything_to_prompt_update_settings");
+        assert_eq!(tools[2]["name"], "anything_to_prompt_list_annotations");
+        assert_eq!(tools[3]["name"], "anything_to_prompt_resolve_annotation");
+        assert_eq!(tools[4]["name"], "anything_to_prompt_clear_annotations");
 
         // Notifications without id must not produce responses
         let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });

@@ -1,10 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import * as React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { DockMotionShell } from "./components/DockMotionShell";
 import {
   DEFAULT_MOTION_PARAMS,
   DOCK_EDGE_META,
   MOTION_PRESETS,
   computeCollapsedHandleVisuals,
+  getEdgeBreathPalette,
   type DockMotionParams,
   type MotionPresetId,
 } from "./motionConfig";
@@ -209,4 +213,130 @@ test("computeCollapsedHandleVisuals respects custom DockMotionParams dimensions 
   });
   assert.equal(rightHover.widthPx, 5);
   assert.equal(rightHover.heightPx, 74);
+});
+
+test("computeCollapsedHandleVisuals & getEdgeBreathPalette configure working optical breathing channels across 4 harnesses and 4 edges", () => {
+  for (const edge of DOCKED_EDGES) {
+    const isHorizontal = edge === "top" || edge === "bottom";
+    const workingIdle = computeCollapsedHandleVisuals({
+      edge,
+      isLight: false,
+      hovered: false,
+      unreadCount: 2,
+      working: true,
+      accentColor: "#4D6BFE",
+      motion: DEFAULT_MOTION_PARAMS,
+    });
+    assert.equal(workingIdle.opacity, 1);
+    assert.equal(workingIdle.boxShadow, "none");
+    assert.equal(isHorizontal ? workingIdle.heightPx : workingIdle.widthPx, 3.5);
+    assert.equal(
+      isHorizontal ? workingIdle.widthPx : workingIdle.heightPx,
+      isHorizontal
+        ? DEFAULT_MOTION_PARAMS.handleLengthPx + 12
+        : DEFAULT_MOTION_PARAMS.sideHandleLengthPx + 14,
+    );
+
+    const workingHover = computeCollapsedHandleVisuals({
+      edge,
+      isLight: true,
+      hovered: true,
+      unreadCount: 0,
+      working: true,
+      accentColor: "#4D6BFE",
+      motion: DEFAULT_MOTION_PARAMS,
+    });
+    assert.equal(isHorizontal ? workingHover.heightPx : workingHover.widthPx, 4);
+  }
+
+  const ag = getEdgeBreathPalette("antigravity");
+  assert.equal(ag.isRainbow, true);
+  assert.match(ag.beamGradientH, /90deg.*#2563EB.*#EA4335/);
+  assert.match(ag.beamGradientV, /180deg.*#2563EB.*#EA4335/);
+
+  for (const hid of ["deepseek", "codex", "claude"] as const) {
+    const p = getEdgeBreathPalette(hid);
+    assert.equal(p.isRainbow, false);
+    assert.match(p.beamGradientH, /^linear-gradient\(90deg,/);
+    assert.match(p.beamGradientV, /^linear-gradient\(180deg,/);
+  }
+});
+
+test("DockMotionShell renders optical breathing light strictly when collapsed and working", () => {
+  const g = globalThis as Record<string, unknown>;
+  const hadReact = "React" in g;
+  const prevReact = g.React;
+  g.React = React;
+
+  try {
+    const baseProps = {
+      orientation: "horizontal" as const,
+      pinned: false,
+      widthPx: 620,
+      anchorOffset: { x: 0, y: 0 },
+      scheme: "liquid" as const,
+      polarity: "dark" as const,
+      motion: DEFAULT_MOTION_PARAMS,
+      onExpand: () => {},
+      onRetract: () => {},
+      onWidthChange: () => {},
+      onAnchorOffsetChange: () => {},
+      onResetCenter: () => {},
+      children: React.createElement("div", null, "bar"),
+    };
+
+    const bottomBreath = renderToStaticMarkup(
+      React.createElement(DockMotionShell, {
+        ...baseProps,
+        edge: "bottom",
+        expanded: false,
+        working: true,
+        harness: "antigravity",
+      }),
+    );
+    assert.match(bottomBreath, /data-atp-breath-active="1"/);
+    assert.match(bottomBreath, /data-atp-breath-harness="antigravity"/);
+    assert.match(bottomBreath, /data-atp-breath-axis="horizontal"/);
+
+    const rightBreath = renderToStaticMarkup(
+      React.createElement(DockMotionShell, {
+        ...baseProps,
+        edge: "right",
+        expanded: false,
+        working: true,
+        harness: "deepseek",
+      }),
+    );
+    assert.match(rightBreath, /data-atp-breath-active="1"/);
+    assert.match(rightBreath, /data-atp-breath-harness="deepseek"/);
+    assert.match(rightBreath, /data-atp-breath-axis="vertical"/);
+
+    const expandedHtml = renderToStaticMarkup(
+      React.createElement(DockMotionShell, {
+        ...baseProps,
+        edge: "bottom",
+        expanded: true,
+        working: true,
+        harness: "codex",
+      }),
+    );
+    assert.doesNotMatch(expandedHtml, /data-atp-breath-active="1"/);
+
+    const idleHtml = renderToStaticMarkup(
+      React.createElement(DockMotionShell, {
+        ...baseProps,
+        edge: "top",
+        expanded: false,
+        working: false,
+        harness: "claude",
+      }),
+    );
+    assert.doesNotMatch(idleHtml, /data-atp-breath-active="1"/);
+  } finally {
+    if (hadReact) {
+      g.React = prevReact;
+    } else {
+      delete g.React;
+    }
+  }
 });

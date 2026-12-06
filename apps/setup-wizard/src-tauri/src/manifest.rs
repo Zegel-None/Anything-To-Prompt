@@ -25,7 +25,7 @@ pub const ALL_COMPONENTS: [ComponentId; 7] = [
 ];
 
 /// Current Setup Wizard / ATP Core release tag.
-pub const ATP_RELEASE_VERSION: &str = "v0.13.0";
+pub const ATP_RELEASE_VERSION: &str = "v0.14.0";
 
 /// Returns the stable kebab-case slug used for step IDs and offline bundle subdirectories.
 pub fn component_slug(id: ComponentId) -> &'static str {

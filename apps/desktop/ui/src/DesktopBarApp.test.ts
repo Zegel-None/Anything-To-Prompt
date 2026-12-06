@@ -104,7 +104,11 @@ test("DesktopBarApp exports a React component and renders preview mode defaults 
     const html = renderToStaticMarkup(React.createElement(DesktopBarApp));
     assert.ok(html.length > 500, "rendered markup should be non-trivial");
     assert.match(html, /data-atp-hit=/, "should render desktop hit-test markers");
-    assert.match(html, /<textarea\b/, "should render prompt composer textarea");
+    assert.match(
+      html,
+      /data-testid="inline-capsule-composer"/,
+      "should render inline capsule composer textbox",
+    );
     // Preview mode boots with PICK_POOL_12.slice(0, 2) refined true-name capsules visible
     assert.match(html, /data-testid="pick-capsule-1"/, "preview mode renders initial capsule 1");
     assert.match(html, /data-testid="pick-capsule-2"/, "preview mode renders initial capsule 2");
@@ -113,6 +117,8 @@ test("DesktopBarApp exports a React component and renders preview mode defaults 
     assert.match(html, /②/, "preview mode renders circled badge ②");
     assert.match(html, /502堆栈/, "preview mode renders capsule 2 true name");
     assert.doesNotMatch(html, /(?:按钮|日志|表格|文字|区域)\s*#\d+/, "preview pills omit legacy category #N format");
+    assert.doesNotMatch(html, /data-testid="quick-search-toggle"/, "always-on inline search removes quick-search toggle button");
+    assert.doesNotMatch(html, /打开全盘秒搜/, "bar omits legacy quick-search open button aria label");
   } finally {
     env.restore();
   }
@@ -150,7 +156,11 @@ test("DesktopBarApp falls back to DEFAULT_PREFS safely when localStorage JSON is
     const { DesktopBarApp } = await import("./DesktopBarApp");
     const html = renderToStaticMarkup(React.createElement(DesktopBarApp));
     assert.ok(html.length > 500, "fallback render should succeed");
-    assert.match(html, /<textarea\b/, "composer should still render after corrupt prefs");
+    assert.match(
+      html,
+      /data-testid="inline-capsule-composer"/,
+      "composer should still render after corrupt prefs",
+    );
   } finally {
     env.restore();
   }
@@ -370,5 +380,280 @@ test("M2: buildPickAttachmentFromCapturedPayload forwards displayName, subtitle,
   assert.equal(
     buildPickAttachmentFromCapturedPayload({ title: "", promptText: "" }, 3),
     null,
+  );
+});
+
+test("resolveCapturedPickSeq and buildPickAttachmentFromCapturedPayload honor Rust #N after sequence resets", async () => {
+  const { resolveCapturedPickSeq, buildPickAttachmentFromCapturedPayload } = await import("./DesktopBarApp");
+  assert.equal(
+    resolveCapturedPickSeq(
+      {
+        title: "① 理线梳.SLDPRT",
+        promptText: "[DSB-PICK #1 badge=① kind=red_screenshot]\n[/DSB-PICK]",
+      },
+      12,
+    ),
+    1,
+  );
+  assert.equal(
+    resolveCapturedPickSeq({ title: "③ 草图4·直线", promptText: "" }, 12),
+    3,
+  );
+  assert.equal(resolveCapturedPickSeq({ title: "按钮", promptText: "raw" }, 12), 12);
+
+  const built = buildPickAttachmentFromCapturedPayload(
+    {
+      title: "① 理线梳.SLDPRT",
+      displayName: "理线梳.SLDPRT",
+      promptText: "[DSB-PICK #1 badge=① kind=red_screenshot]\n[/DSB-PICK]",
+    },
+    12,
+    1700000000000,
+  );
+  assert.ok(built);
+  assert.equal(built.seq, 1);
+  assert.equal(built.id, "pick-1700000000000-1");
+});
+
+test("deduplicateExcelCapsuleDisplayName suffixes cross-file E5 with (1)/(2), reuses same-file label, and fills gaps", async () => {
+  const { deduplicateExcelCapsuleDisplayName } = await import("./DesktopBarApp");
+  const makeExcelPick = (id: string, displayName: string, docPath: string, subtitle: string) => ({
+    id,
+    title: displayName,
+    displayName,
+    subtitle,
+    appName: "WPS 表格",
+    kind: "table" as const,
+    resolution: "已截取",
+    accentColor: "#2563EB",
+    promptText: `[DSB-PICK #1]\noffice_document_path: ${docPath}\noffice_workbook: book.xlsx\nexcel_address: ${displayName}\n[/DSB-PICK]`,
+  });
+
+  const p1 = makeExcelPick("p1", "E5", String.raw`D:\work\A.xlsx`, "WPS表格 · A.xlsx");
+  const p2In = makeExcelPick("p2", "E5", String.raw`D:\work\B.xlsx`, "WPS表格 · B.xlsx");
+  const p2Name = deduplicateExcelCapsuleDisplayName([p1], p2In);
+  assert.equal(p2Name, "E5(1)");
+  const p2 = { ...p2In, displayName: p2Name };
+
+  const p3In = makeExcelPick("p3", "E5", String.raw`D:\work\C.xlsx`, "WPS表格 · C.xlsx");
+  const p3Name = deduplicateExcelCapsuleDisplayName([p1, p2], p3In);
+  assert.equal(p3Name, "E5(2)");
+  const p3 = { ...p3In, displayName: p3Name };
+
+  // Re-picking E5 from File 2 reuses E5(1)
+  const p2Repeat = makeExcelPick("p2b", "E5", String.raw`D:\work\B.xlsx`, "WPS表格 · B.xlsx");
+  assert.equal(deduplicateExcelCapsuleDisplayName([p1, p2, p3], p2Repeat), "E5(1)");
+
+  // Deleting E5(1) and picking File 4 reuses the lowest available suffix E5(1)
+  const p4In = makeExcelPick("p4", "E5", String.raw`D:\work\D.xlsx`, "WPS表格 · D.xlsx");
+  assert.equal(deduplicateExcelCapsuleDisplayName([p1, p3], p4In), "E5(1)");
+
+  // Non-Excel capsules pass through untouched
+  const nonExcel = {
+    id: "ppt1",
+    title: "第6页缩略图",
+    displayName: "第6页缩略图",
+    subtitle: "WPS 演示",
+    appName: "WPS 演示",
+    kind: "region" as const,
+    resolution: "已截取",
+    accentColor: "#D97706",
+    promptText: "[DSB-PICK #2]\nwindow_title: 汇报.pptx\n[/DSB-PICK]",
+  };
+  assert.equal(deduplicateExcelCapsuleDisplayName([p1, nonExcel], nonExcel), "第6页缩略图");
+});
+
+test("per-harness conversation memory persists and restores last workspace/session across restarts and harness switches", async () => {
+  const {
+    upsertHarnessSelectionMemory,
+    buildRestoredSelection,
+    resolveCatalogRefreshSelection,
+  } = await import("./DesktopBarApp");
+  const { HARNESS_MATRIX } = await import("./commandMatrix");
+
+  // Save Antigravity session without overwriting when transient boot/empty state arrives
+  let mem = upsertHarnessSelectionMemory({}, "antigravity", "ws-a", "sess-a2");
+  assert.deepEqual(mem.antigravity, { workspace: "ws-a", session: "sess-a2" });
+  mem = upsertHarnessSelectionMemory(mem, "antigravity", "", "__new__", false);
+  assert.deepEqual(mem.antigravity, { workspace: "ws-a", session: "sess-a2" });
+
+  // Explicit new session with allowNew=true overwrites saved choice
+  mem = upsertHarnessSelectionMemory(mem, "codex", "ws-c", "__new__", true);
+  assert.deepEqual(mem.codex, { workspace: "ws-c", session: "__new__" });
+
+  // Before catalog arrives (empty tauri catalog), restored selection still holds saved workspace/session
+  const emptyCat = {
+    antigravity: { ...HARNESS_MATRIX.antigravity, workspaces: [] },
+    codex: { ...HARNESS_MATRIX.codex, workspaces: [] },
+  };
+  const restoredBoot = buildRestoredSelection("antigravity", emptyCat, mem);
+  assert.equal(restoredBoot.workspace, "ws-a");
+  assert.equal(restoredBoot.session, "sess-a2");
+
+  // When catalog refreshes, saved session is preserved instead of falling back to ws.sessions[0]
+  const liveDef = {
+    ...HARNESS_MATRIX.antigravity,
+    workspaces: [
+      {
+        id: "ws-other",
+        label: "Other",
+        sessions: [{ id: "sess-other-1", label: "Other 1", time: "now" }],
+      },
+      {
+        id: "ws-a",
+        label: "Work A",
+        sessions: [
+          { id: "sess-a1", label: "A1", time: "now" },
+          { id: "sess-a2", label: "A2", time: "1h" },
+        ],
+      },
+    ],
+  };
+  const refreshBoot = resolveCatalogRefreshSelection({
+    hid: "antigravity",
+    prev: restoredBoot,
+    def: liveDef,
+    workspacePaths: {},
+    saved: mem.antigravity,
+    sessionChosen: false,
+  });
+  assert.equal(refreshBoot.selection.workspace, "ws-a");
+  assert.equal(refreshBoot.selection.session, "sess-a2");
+  assert.equal(refreshBoot.nextSessionChosen, true);
+
+  // Even if workspace id was empty in memory, session id locates matching workspace on refresh
+  const bySession = resolveCatalogRefreshSelection({
+    hid: "antigravity",
+    prev: { ...restoredBoot, workspace: "", session: "__new__" },
+    def: liveDef,
+    workspacePaths: {},
+    saved: { session: "sess-a2" },
+    sessionChosen: false,
+  });
+  assert.equal(bySession.selection.workspace, "ws-a");
+  assert.equal(bySession.selection.session, "sess-a2");
+
+  // Deleted/stale saved session cleanly falls back to newest session in that workspace
+  const missingFallback = resolveCatalogRefreshSelection({
+    hid: "antigravity",
+    prev: { ...restoredBoot, workspace: "ws-a", session: "deleted-sess" },
+    def: liveDef,
+    workspacePaths: {},
+    saved: { workspace: "ws-a", session: "deleted-sess" },
+    sessionChosen: true,
+  });
+  assert.equal(missingFallback.selection.workspace, "ws-a");
+  assert.equal(missingFallback.selection.session, "sess-a1");
+});
+
+test("shouldScheduleHitSyncFromMutations ignores TEXTAREA and INPUT inline attribute churn during typing", async () => {
+  const { shouldScheduleHitSyncFromMutations } = await import("./DesktopBarApp");
+  const textareaNode = {
+    nodeType: 1,
+    tagName: "TEXTAREA",
+    classList: { contains: () => false },
+    hasAttribute: () => false,
+    closest: () => null,
+    querySelector: () => ({}),
+  };
+  assert.equal(
+    shouldScheduleHitSyncFromMutations([
+      { type: "attributes", attributeName: "style", target: textareaNode },
+      { type: "attributes", attributeName: "class", target: textareaNode },
+    ]),
+    false,
+  );
+});
+
+test("applyPickPatchToList updates matching capsule in-place on pick-updated", async () => {
+  const { applyPickPatchToList } = await import("./DesktopBarApp");
+  const prev = [
+    {
+      id: "cap-sw-ui-1-100",
+      title: "① 按钮 · 识别中…",
+      displayName: "识别中…",
+      subtitle: "SolidWorks",
+      summary: "① 按钮 · 识别中…",
+      appName: "①",
+      kind: "button" as const,
+      resolution: "已截取",
+      accentColor: "#2563EB",
+      imagePaths: ["C:\\tmp\\1.png"],
+      promptText: "[DSB-PICK #1] label=\"按钮 · 识别中…\"",
+    },
+    {
+      id: "cap-other-2",
+      title: "② 草图1·直线 4mm",
+      displayName: "草图1·直线 4mm",
+      appName: "②",
+      kind: "region" as const,
+      resolution: "SolidWorks · 零件1",
+      accentColor: "#059669",
+      imagePaths: [],
+      promptText: "[DSB-PICK #2]",
+    },
+  ];
+  const next = applyPickPatchToList(prev, {
+    id: "cap-sw-ui-1-100",
+    title: "① 线性草图阵列",
+    displayName: "线性草图阵列",
+    summary: "① 线性草图阵列",
+    promptText: "[DSB-PICK #1] label=\"线性草图阵列\"",
+  });
+  assert.equal(next.length, 2);
+  assert.equal(next[0].displayName, "线性草图阵列");
+  assert.equal(next[0].title, "① 线性草图阵列");
+  assert.equal(next[0].promptText, "[DSB-PICK #1] label=\"线性草图阵列\"");
+  assert.deepEqual(next[1], prev[1]);
+});
+
+test("renumberPickAttachments strictly compacts surviving capsules 1..N across title, seq, appName, summary, and DSB-PICK promptText", async () => {
+  const { renumberPickAttachments } = await import("./DesktopBarApp");
+  const fifthSurviving = {
+    id: "atp-pick-5-5",
+    title: "⑤ 倒角1 C10mm",
+    displayName: "倒角1 C10mm",
+    subtitle: "SolidWorks · 零件1",
+    summary: "⑤ 倒角1 C10mm",
+    seq: 5,
+    appName: "⑤",
+    kind: "region" as const,
+    resolution: "SolidWorks · 零件1",
+    accentColor: "#D97706",
+    promptText:
+      "[DSB-PICK #5 badge=⑤ | kind=solidworks_target]\nSolidWorks 目标: 零件1\n[/DSB-PICK]",
+  };
+  const compacted = renumberPickAttachments([fifthSurviving]);
+  assert.equal(compacted.length, 1);
+  assert.equal(compacted[0].seq, 1);
+  assert.equal(compacted[0].title, "① 倒角1 C10mm");
+  assert.equal(compacted[0].summary, "① 倒角1 C10mm");
+  assert.equal(compacted[0].appName, "①");
+  assert.match(
+    compacted[0].promptText ?? "",
+    /^\[DSB-PICK #1 badge=① \| kind=solidworks_target\]/,
+  );
+
+  // Adding a second item yields strict left-to-right 1, 2 ordering
+  const secondIncoming = {
+    id: "atp-pick-6-2",
+    title: "② 拉伸1·边",
+    displayName: "拉伸1·边",
+    subtitle: "SolidWorks · 零件1",
+    summary: "② 拉伸1·边",
+    seq: 2,
+    appName: "②",
+    kind: "region" as const,
+    resolution: "SolidWorks · 零件1",
+    accentColor: "#059669",
+    promptText: "[DSB-PICK #2 | kind=solidworks_target]\n[/DSB-PICK]",
+  };
+  const both = renumberPickAttachments([...compacted, secondIncoming]);
+  assert.deepEqual(
+    both.map((p) => [p.seq, p.title]),
+    [
+      [1, "① 倒角1 C10mm"],
+      [2, "② 拉伸1·边"],
+    ],
   );
 });

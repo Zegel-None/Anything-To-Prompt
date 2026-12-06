@@ -52,6 +52,7 @@
     "allow-harness-focus-desktop",
     "allow-harness-session-stats",
     "allow-harness-session-state",
+    "allow-harness-session-running",
     "allow-harness-sync-prefs",
     "allow-harness-register-workspace",
     "allow-harness-create-session",

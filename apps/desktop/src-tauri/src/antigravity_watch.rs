@@ -92,7 +92,7 @@ pub fn start_antigravity_state_watcher(app: tauri::AppHandle) {
 
     std::thread::spawn(move || {
         const QUIET: Duration = Duration::from_millis(220);
-        const CATALOG_COOLDOWN: Duration = Duration::from_millis(2000);
+        const CATALOG_COOLDOWN: Duration = Duration::from_millis(8000);
         let mut last_catalog_emit: Option<Instant> = None;
         let mut pending_catalog: Option<Instant> = None;
         let mut pending_state: Option<(AgChange, Instant)> = None;

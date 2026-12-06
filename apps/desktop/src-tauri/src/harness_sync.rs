@@ -56,6 +56,8 @@ pub struct AntigravitySidecarRequest {
 pub struct AntigravitySidecarResponse {
     pub ok: bool,
     pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub running: Option<bool>,
     pub error: Option<String>,
 }
 
@@ -1043,6 +1045,64 @@ fn find_newest_antigravity_transcript(home: &Path) -> Option<(PathBuf, String, i
     best
 }
 
+fn compute_mtime_age_secs(mtime_ms: i64) -> u64 {
+    if mtime_ms <= 0 {
+        return u64::MAX;
+    }
+    let now = now_ms();
+    if now <= mtime_ms {
+        0
+    } else {
+        ((now - mtime_ms) / 1000) as u64
+    }
+}
+
+pub(crate) fn parse_antigravity_run_state_value(val: &serde_json::Value) -> Option<bool> {
+    let rs = val
+        .pointer("/conversation/state/runState")
+        .or_else(|| val.pointer("/state/runState"))
+        .or_else(|| val.get("runState"))
+        .and_then(|v| v.as_str())?
+        .trim();
+    match rs {
+        "RUN_STATE_RUNNING" => Some(true),
+        "RUN_STATE_IDLE" | "RUN_STATE_CANCELLING" => Some(false),
+        _ => None,
+    }
+}
+
+/// Fast single-shot probe over the already-running Antigravity Plugin Sidecar pipe.
+/// Never sleeps/retries on `SIDE_OFFLINE` and never spawns Antigravity.
+pub fn query_antigravity_conversation_running(conversation_id: &str) -> Option<bool> {
+    let sid = conversation_id.trim();
+    if sid.is_empty() || sid == "__new__" {
+        return None;
+    }
+    let req = AntigravitySidecarRequest {
+        action: "get_conversation_run_state".to_string(),
+        conversation_id: Some(sid.to_string()),
+        project_id: None,
+        prompt: None,
+        title: None,
+        model: None,
+    };
+    let pipe_path = antigravity_sidecar_pipe_full_path();
+    let payload = serde_json::to_string(&req).ok()?;
+    let mut file = OpenOptions::new().read(true).write(true).open(&pipe_path).ok()?;
+    file.write_all(payload.as_bytes()).ok()?;
+    file.write_all(b"\n").ok()?;
+    file.flush().ok()?;
+    let mut reader = BufReader::new(file);
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).ok()?;
+    let resp = serde_json::from_str::<AntigravitySidecarResponse>(resp_line.trim()).ok()?;
+    if resp.ok {
+        resp.running
+    } else {
+        None
+    }
+}
+
 /// Starts two lightweight daemon threads inside Anything-to-Prompt:
 /// 1. Named Pipe receiver (`\\.\pipe\atp-harness-sync-v1`) for instant (<10ms) hook push from Antigravity / Claude Code plugins.
 /// 2. Zero-invasion read-only JSONL tail watcher (650ms cadence) across Codex / Claude Code / Antigravity so live desktop & terminal conversations stream into the bar automatically.
@@ -1129,6 +1189,62 @@ pub fn start_live_sync_services(app: AppHandle, enabled_flag: Arc<AtomicBool>) {
                 seen.insert("antigravity".to_string(), (p, mt, ln));
             }
             let mut last_codex_state_sig = codex_live_state_signature(&home);
+            let mut ag_last_running: Option<(PathBuf, String, bool)> = None;
+
+            let push_antigravity_transcript_sync =
+                |app_handle: &AppHandle, p: &Path, cid: &str, mt: i64, running_override: Option<bool>| -> Option<bool> {
+                    let raw = fs::read_to_string(p).ok()?;
+                    let msgs = parse_antigravity_transcript_lines(&raw);
+                    if cid.is_empty() || msgs.is_empty() {
+                        return None;
+                    }
+                    let (ws_id, ws_path, ws_label, title, title_authoritative) =
+                        if let Some((db_ws_id, db_ws_path, db_ws_label, db_title)) =
+                            crate::harness::lookup_antigravity_conversation_meta(cid)
+                        {
+                            let has_title = !db_title.is_empty();
+                            (
+                                db_ws_id,
+                                db_ws_path,
+                                db_ws_label,
+                                if has_title {
+                                    db_title
+                                } else {
+                                    title_from_messages(&msgs, "Antigravity 实时对话")
+                                },
+                                has_title,
+                            )
+                        } else {
+                            (
+                                "default-cli-project".to_string(),
+                                String::new(),
+                                "Antigravity".to_string(),
+                                title_from_messages(&msgs, "Antigravity 实时对话"),
+                                false,
+                            )
+                        };
+                    let age_secs = compute_mtime_age_secs(mt);
+                    let ag_running = running_override
+                        .or_else(|| query_antigravity_conversation_running(cid))
+                        .unwrap_or_else(|| {
+                            crate::harness::infer_antigravity_transcript_running(&raw, age_secs)
+                        });
+                    let payload = HarnessSyncPayload {
+                        harness: "antigravity".to_string(),
+                        workspace_id: ws_id,
+                        workspace_path: ws_path,
+                        workspace_label: ws_label,
+                        session_id: cid.to_string(),
+                        title,
+                        title_authoritative,
+                        messages: msgs,
+                        running: ag_running,
+                        source: "watch".to_string(),
+                        updated_at_ms: mt,
+                    };
+                    push_harness_sync_to_bar(app_handle, &payload);
+                    Some(ag_running)
+                };
 
             loop {
                 std::thread::sleep(Duration::from_millis(650));
@@ -1168,6 +1284,7 @@ pub fn start_live_sync_services(app: AppHandle, enabled_flag: Arc<AtomicBool>) {
                                 let title_authoritative = db_name.is_some();
                                 let title = db_name
                                     .unwrap_or_else(|| title_from_messages(&msgs, &label));
+                                let age_secs = compute_mtime_age_secs(mt);
                                 let payload = HarnessSyncPayload {
                                     harness: "codex".to_string(),
                                     workspace_id: cwd.clone(),
@@ -1176,8 +1293,8 @@ pub fn start_live_sync_services(app: AppHandle, enabled_flag: Arc<AtomicBool>) {
                                     session_id: sid,
                                     title,
                                     title_authoritative,
+                                    running: crate::harness::infer_codex_rollout_running(&raw, age_secs),
                                     messages: msgs,
-                                    running: false,
                                     source: "watch".to_string(),
                                     updated_at_ms: mt,
                                 };
@@ -1205,6 +1322,7 @@ pub fn start_live_sync_services(app: AppHandle, enabled_flag: Arc<AtomicBool>) {
                                 } else {
                                     basename_of_path(&cwd)
                                 };
+                                let age_secs = compute_mtime_age_secs(mt);
                                 let payload = HarnessSyncPayload {
                                     harness: "claude_code".to_string(),
                                     workspace_id: cwd.clone(),
@@ -1213,8 +1331,8 @@ pub fn start_live_sync_services(app: AppHandle, enabled_flag: Arc<AtomicBool>) {
                                     session_id: sid,
                                     title: title_from_messages(&msgs, &label),
                                     title_authoritative: false,
+                                    running: crate::harness::infer_claude_jsonl_running(&raw, age_secs),
                                     messages: msgs,
-                                    running: false,
                                     source: "watch".to_string(),
                                     updated_at_ms: mt,
                                 };
@@ -1232,49 +1350,23 @@ pub fn start_live_sync_services(app: AppHandle, enabled_flag: Arc<AtomicBool>) {
                         .unwrap_or(true);
                     if changed {
                         seen.insert("antigravity".to_string(), (p.clone(), mt, ln));
-                        if let Ok(raw) = fs::read_to_string(&p) {
-                            let msgs = parse_antigravity_transcript_lines(&raw);
-                            if !cid.is_empty() && !msgs.is_empty() {
-                                let (ws_id, ws_path, ws_label, title, title_authoritative) =
-                                    if let Some((db_ws_id, db_ws_path, db_ws_label, db_title)) =
-                                        crate::harness::lookup_antigravity_conversation_meta(&cid)
-                                    {
-                                        let has_title = !db_title.is_empty();
-                                        (
-                                            db_ws_id,
-                                            db_ws_path,
-                                            db_ws_label,
-                                            if has_title {
-                                                db_title
-                                            } else {
-                                                title_from_messages(&msgs, "Antigravity 实时对话")
-                                            },
-                                            has_title,
-                                        )
-                                    } else {
-                                        (
-                                            "default-cli-project".to_string(),
-                                            String::new(),
-                                            "Antigravity".to_string(),
-                                            title_from_messages(&msgs, "Antigravity 实时对话"),
-                                            false,
-                                        )
-                                    };
-                                let payload = HarnessSyncPayload {
-                                    harness: "antigravity".to_string(),
-                                    workspace_id: ws_id,
-                                    workspace_path: ws_path,
-                                    workspace_label: ws_label,
-                                    session_id: cid,
-                                    title,
-                                    title_authoritative,
-                                    messages: msgs,
-                                    running: false,
-                                    source: "watch".to_string(),
-                                    updated_at_ms: mt,
-                                };
-                                push_harness_sync_to_bar(&app_watch, &payload);
-                            }
+                        if let Some(ag_running) =
+                            push_antigravity_transcript_sync(&app_watch, &p, &cid, mt, None)
+                        {
+                            ag_last_running = Some((p, cid, ag_running));
+                        }
+                    } else if let Some((ref rp, ref rcid, true)) = ag_last_running {
+                        if let Some(false) = query_antigravity_conversation_running(rcid) {
+                            let rp_owned = rp.clone();
+                            let rcid_owned = rcid.clone();
+                            let _ = push_antigravity_transcript_sync(
+                                &app_watch,
+                                &rp_owned,
+                                &rcid_owned,
+                                mt,
+                                Some(false),
+                            );
+                            ag_last_running = Some((rp_owned, rcid_owned, false));
                         }
                     }
                 }
@@ -1537,6 +1629,14 @@ fn call_conversation_service_json(
     method: &str,
     body: serde_json::Value,
 ) -> Option<Result<serde_json::Value, String>> {
+    call_conversation_service_json_with_timeout(method, body, Duration::from_secs(15))
+}
+
+fn call_conversation_service_json_with_timeout(
+    method: &str,
+    body: serde_json::Value,
+    timeout: Duration,
+) -> Option<Result<serde_json::Value, String>> {
     let addr = std::env::var("ANTIGRAVITY_LS_ADDRESS")
         .ok()
         .map(|s| s.trim().to_string())
@@ -1549,9 +1649,7 @@ fn call_conversation_service_json(
     let base = normalize_antigravity_ls_base(&addr);
     let url = format!("{base}/product.v1.ConversationService/{method}");
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
-        .build();
+    let agent = ureq::AgentBuilder::new().timeout(timeout).build();
     let resp = match agent
         .post(&url)
         .set("Content-Type", "application/json")
@@ -1611,6 +1709,7 @@ fn call_conversation_service_dispose(conversation_id: &str, archive: bool) -> An
         return AntigravitySidecarResponse {
             ok: false,
             conversation_id: None,
+            running: None,
             error: Some("缺少 conversationId".to_string()),
         };
     }
@@ -1623,16 +1722,55 @@ fn call_conversation_service_dispose(conversation_id: &str, archive: bool) -> An
         Some(Ok(_)) => AntigravitySidecarResponse {
             ok: true,
             conversation_id: Some(cid.to_string()),
+            running: None,
             error: None,
         },
         Some(Err(e)) => AntigravitySidecarResponse {
             ok: false,
             conversation_id: None,
+            running: None,
             error: Some(e),
         },
         None => AntigravitySidecarResponse {
             ok: false,
             conversation_id: None,
+            running: None,
+            error: Some("Sidecar 环境变量未注入 ANTIGRAVITY_LS_ADDRESS / CSRF_TOKEN".to_string()),
+        },
+    }
+}
+
+fn call_conversation_service_run_state(conversation_id: &str) -> AntigravitySidecarResponse {
+    let cid = conversation_id.trim();
+    if cid.is_empty() {
+        return AntigravitySidecarResponse {
+            ok: false,
+            conversation_id: None,
+            running: None,
+            error: Some("缺少 conversationId".to_string()),
+        };
+    }
+    match call_conversation_service_json_with_timeout(
+        "GetConversation",
+        build_conversation_service_delete_body(cid),
+        Duration::from_secs(2),
+    ) {
+        Some(Ok(val)) => AntigravitySidecarResponse {
+            ok: true,
+            conversation_id: Some(cid.to_string()),
+            running: parse_antigravity_run_state_value(&val),
+            error: None,
+        },
+        Some(Err(e)) => AntigravitySidecarResponse {
+            ok: false,
+            conversation_id: Some(cid.to_string()),
+            running: None,
+            error: Some(e),
+        },
+        None => AntigravitySidecarResponse {
+            ok: false,
+            conversation_id: None,
+            running: None,
             error: Some("Sidecar 环境变量未注入 ANTIGRAVITY_LS_ADDRESS / CSRF_TOKEN".to_string()),
         },
     }
@@ -1643,8 +1781,14 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
         return AntigravitySidecarResponse {
             ok: true,
             conversation_id: None,
+            running: None,
             error: None,
         };
+    }
+    if req.action == "get_conversation_run_state" {
+        return call_conversation_service_run_state(
+            req.conversation_id.as_deref().unwrap_or(""),
+        );
     }
     if req.action == "delete_conversation" {
         return call_conversation_service_dispose(
@@ -1668,16 +1812,19 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
             Some(Ok(cid)) => AntigravitySidecarResponse {
                 ok: true,
                 conversation_id: Some(cid),
+                running: None,
                 error: None,
             },
             Some(Err(e)) => AntigravitySidecarResponse {
                 ok: false,
                 conversation_id: None,
+                running: None,
                 error: Some(e),
             },
             None => AntigravitySidecarResponse {
                 ok: false,
                 conversation_id: None,
+                running: None,
                 error: Some("Sidecar 环境变量未注入 ANTIGRAVITY_LS_ADDRESS / CSRF_TOKEN".to_string()),
             },
         };
@@ -1688,6 +1835,7 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
             return AntigravitySidecarResponse {
                 ok: false,
                 conversation_id: None,
+                running: None,
                 error: Some("消息内容为空".to_string()),
             };
         }
@@ -1700,6 +1848,7 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
             return AntigravitySidecarResponse {
                 ok: true,
                 conversation_id: Some(cid),
+                running: None,
                 error: None,
             };
         }
@@ -1709,6 +1858,7 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
         return AntigravitySidecarResponse {
             ok: false,
             conversation_id: None,
+            running: None,
             error: Some("未找到官方 agentapi 可执行文件".to_string()),
         };
     };
@@ -1725,6 +1875,7 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
                 return AntigravitySidecarResponse {
                     ok: false,
                     conversation_id: None,
+                    running: None,
                     error: Some("缺少 conversationId 或消息内容".to_string()),
                 };
             }
@@ -1746,6 +1897,7 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
                 return AntigravitySidecarResponse {
                     ok: false,
                     conversation_id: None,
+                    running: None,
                     error: Some("消息内容为空".to_string()),
                 };
             }
@@ -1772,6 +1924,7 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
             return AntigravitySidecarResponse {
                 ok: false,
                 conversation_id: None,
+                running: None,
                 error: Some(format!("不支持的 sidecar action: {other}")),
             };
         }
@@ -1802,6 +1955,7 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
                 AntigravitySidecarResponse {
                     ok: true,
                     conversation_id: cid,
+                    running: None,
                     error: None,
                 }
             } else {
@@ -1812,6 +1966,7 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
                 AntigravitySidecarResponse {
                     ok: false,
                     conversation_id: req.conversation_id.clone(),
+                    running: None,
                     error: Some(err_msg),
                 }
             }
@@ -1819,6 +1974,7 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
         Err(e) => AntigravitySidecarResponse {
             ok: false,
             conversation_id: req.conversation_id.clone(),
+            running: None,
             error: Some(format!("调用 agentapi 失败: {e}")),
         },
     }
@@ -1924,6 +2080,7 @@ pub fn run_antigravity_sidecar_cli() {
                     Err(e) => AntigravitySidecarResponse {
                         ok: false,
                         conversation_id: None,
+                        running: None,
                         error: Some(format!("无效请求: {e}")),
                     },
                 };
@@ -2242,5 +2399,28 @@ mod tests {
         );
 
         assert!(close_pipe_handle_on_spawn_error(INVALID_HANDLE_VALUE, Ok(())));
+    }
+
+    #[test]
+    fn parses_antigravity_conversation_service_run_state() {
+        assert_eq!(
+            parse_antigravity_run_state_value(&serde_json::json!({
+                "conversation": { "state": { "runState": "RUN_STATE_RUNNING" } }
+            })),
+            Some(true)
+        );
+        assert_eq!(
+            parse_antigravity_run_state_value(&serde_json::json!({
+                "conversation": { "state": { "runState": "RUN_STATE_IDLE" } }
+            })),
+            Some(false)
+        );
+        assert_eq!(
+            parse_antigravity_run_state_value(&serde_json::json!({
+                "state": { "runState": "RUN_STATE_CANCELLING" }
+            })),
+            Some(false)
+        );
+        assert_eq!(parse_antigravity_run_state_value(&serde_json::json!({})), None);
     }
 }

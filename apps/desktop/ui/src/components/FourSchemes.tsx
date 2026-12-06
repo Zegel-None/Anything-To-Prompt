@@ -5,6 +5,7 @@ import {
   ComposerPrimitive,
   MessagePrimitive,
   ThreadPrimitive,
+  useAui,
   useAuiState,
 } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
@@ -23,7 +24,6 @@ import {
   MessageSquareText,
   Pin,
   RotateCcw,
-  Search,
   Square,
   X,
 } from "lucide-react";
@@ -43,8 +43,14 @@ import type { HarnessAvailabilityDto, SearchHitDto } from "../tauriBridge";
 import { getBrandTokens } from "../brandThemes";
 import { CompanyLogo } from "./CompanyLogos";
 import { PickPillStrip } from "./PickPillStrip";
+import {
+  InlineCapsuleComposer,
+  type InlineCapsuleComposerHandle,
+} from "./InlineCapsuleComposer";
+import type { InlineSubmissionPayload } from "../inlineComposerModel";
 import { QuickSearchPanel } from "./QuickSearchPanel";
 import { SixColumnPanel } from "./SixColumnPanel";
+import { useInlineQuickSearch } from "../useInlineQuickSearch";
 
 export interface SchemeComponentProps {
   scheme: SchemeId;
@@ -106,6 +112,8 @@ export interface SchemeComponentProps {
   onAddPick?: () => void;
   onRemovePick: (id: string) => void;
   onClearPicks: () => void;
+  onReorderPicks?: (orderedPickIds: string[]) => void;
+  onSendInline?: (payload: InlineSubmissionPayload) => void;
   onTogglePin: () => void;
   onSwitchOrientation?: () => void;
   onClearThread?: () => void;
@@ -158,7 +166,6 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
   defaultPanelOpen = false,
   panelOpen: controlledPanelOpen,
   onPanelOpenChange,
-  searchOpen: controlledSearchOpen,
   onSearchOpenChange,
   onQuickSearchCite,
   onQuickSearchNotify,
@@ -181,6 +188,8 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
   onAddPick,
   onRemovePick,
   onClearPicks,
+  onReorderPicks,
+  onSendInline,
   onTogglePin,
   onClearThread,
   onInteractChange,
@@ -206,31 +215,39 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
     [isControlledPanel, onPanelOpenChange],
   );
 
-  const [internalSearchOpen, setInternalSearchOpen] = useState(false);
-  const isControlledSearch = controlledSearchOpen !== undefined;
-  const searchOpen = isControlledSearch
-    ? controlledSearchOpen
-    : internalSearchOpen;
-  const searchOpenRef = useRef(searchOpen);
-  searchOpenRef.current = searchOpen;
-
-  const setSearchOpen = useCallback(
-    (next: boolean | ((prev: boolean) => boolean)) => {
-      const resolved =
-        typeof next === "function" ? next(searchOpenRef.current) : next;
-      if (!isControlledSearch) {
-        setInternalSearchOpen(resolved);
-      }
-      onSearchOpenChange?.(resolved);
-    },
-    [isControlledSearch, onSearchOpenChange],
-  );
-
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [peekDismissed, setPeekDismissed] = useState(false);
   const [focused, setFocused] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const inlineComposerRef = useRef<InlineCapsuleComposerHandle>(null);
+  const aui = useAui();
+  const composerText = useAuiState((s) => s.composer.text ?? "");
+  const canSend = composerText.trim().length > 0 || picks.length > 0;
+  const handleInlineSubmit = useCallback(
+    (payload: InlineSubmissionPayload) => {
+      if (onSendInline) {
+        onSendInline(payload);
+        return;
+      }
+      const fallbackText = payload.agentText || payload.displayText;
+      if (!fallbackText) return;
+      try {
+        aui.composer.setText(fallbackText);
+        aui.composer.send();
+      } catch {
+        // ignore when standalone preview runtime is unmounted
+      }
+    },
+    [aui, onSendInline],
+  );
   const prevUnreadRef = useRef(unreadCount);
+
+  const inlineSearch = useInlineQuickSearch({
+    suppressed: panelOpen || drawerOpen,
+    onVisibleChange: onSearchOpenChange,
+    onCite: onQuickSearchCite,
+    onNotify: onQuickSearchNotify,
+  });
 
   useEffect(() => {
     if (!isControlledPanel) {
@@ -238,15 +255,14 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
     }
     if (defaultPanelOpen) {
       setDrawerOpen(false);
-      setSearchOpen(false);
     }
-  }, [defaultPanelOpen, isControlledPanel, setSearchOpen]);
+  }, [defaultPanelOpen, isControlledPanel]);
 
   useEffect(() => {
-    if (searchOpen) {
+    if (inlineSearch.visible) {
       setDrawerOpen(false);
     }
-  }, [searchOpen]);
+  }, [inlineSearch.visible]);
 
   useEffect(() => {
     if (unreadCount > prevUnreadRef.current) {
@@ -256,23 +272,23 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
   }, [unreadCount]);
 
   useEffect(() => {
-    onInteractChange?.(panelOpen || drawerOpen || searchOpen || focused);
-  }, [panelOpen, drawerOpen, searchOpen, focused, onInteractChange]);
+    onInteractChange?.(panelOpen || drawerOpen || inlineSearch.visible || focused);
+  }, [panelOpen, drawerOpen, inlineSearch.visible, focused, onInteractChange]);
 
   useEffect(() => {
-    if (!panelOpen && !drawerOpen && !searchOpen) return;
+    if (!panelOpen && !drawerOpen && !inlineSearch.visible) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setPanelOpen(false);
         setDrawerOpen(false);
-        setSearchOpen(false);
+        inlineSearch.dismiss();
       }
     };
     const onDown = (e: MouseEvent) => {
       if (nativePickerOpen) return;
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setPanelOpen(false);
-        setSearchOpen(false);
+        inlineSearch.dismiss();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -281,24 +297,12 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("mousedown", onDown);
     };
-  }, [panelOpen, drawerOpen, searchOpen, nativePickerOpen, setPanelOpen, setSearchOpen]);
+  }, [panelOpen, drawerOpen, inlineSearch, nativePickerOpen, setPanelOpen]);
 
   const toggleMenuPanel = () => {
     setPanelOpen((prev) => {
       const next = !prev;
       if (next) {
-        setDrawerOpen(false);
-        setSearchOpen(false);
-      }
-      return next;
-    });
-  };
-
-  const toggleSearchPanel = () => {
-    setSearchOpen((prev) => {
-      const next = !prev;
-      if (next) {
-        setPanelOpen(false);
         setDrawerOpen(false);
       }
       return next;
@@ -310,7 +314,6 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
       const next = !prev;
       if (next) {
         setPanelOpen(false);
-        setSearchOpen(false);
         onMarkRead?.();
       }
       return next;
@@ -404,7 +407,7 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
     >
       <div
         style={shellInlineStyle}
-        className={`relative w-full overflow-hidden transition-all ${shellCls}`}
+        className={`relative w-full overflow-hidden transition-[box-shadow,border-color,opacity] ${shellCls}`}
       >
         {/* Scheme C (Linear) / D (Terminal): Crisp 2px top indicator; Scheme E (Neumorphism): zero hairline */}
         {scheme !== "neumorphism" && (
@@ -426,15 +429,6 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
           onBlur={() => setFocused(false)}
           className="flex w-full flex-col gap-2"
         >
-          <PickPillStrip
-            items={picks}
-            scheme={scheme}
-            polarity={polarity}
-            maxVisible={8}
-            onRemove={onRemovePick}
-            onClearAll={onClearPicks}
-          />
-
           <div className="flex min-h-[38px] items-center gap-2.5">
             <button
               type="button"
@@ -471,51 +465,47 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
                   $
                 </span>
               )}
-              <ComposerPrimitive.Input
-                rows={1}
+              <InlineCapsuleComposer
+                ref={inlineComposerRef}
+                picks={picks}
+                scheme={scheme}
+                polarity={polarity}
                 placeholder={
                   scheme === "terminal" ? `atp --${selection.harness} "${h.placeholder}"` : h.placeholder
                 }
                 onFocus={() => {
                   if (panelOpenRef.current) setPanelOpen(false);
-                  if (searchOpenRef.current) setSearchOpen(false);
                 }}
-                className={`max-h-24 h-7 min-h-[28px] flex-1 resize-none overflow-x-hidden bg-transparent py-0.5 text-[14px] leading-6 whitespace-nowrap outline-none ${
+                onKeyDown={inlineSearch.onComposerKeyDown}
+                onCompositionStart={inlineSearch.onComposerCompositionStart}
+                onCompositionEnd={inlineSearch.onComposerCompositionEnd}
+                onRemovePick={onRemovePick}
+                onClearPicks={onClearPicks}
+                onReorderPicks={onReorderPicks}
+                onSubmitPayload={handleInlineSubmit}
+                className={`${
+                  isLight ? "atp-scroll-light" : "atp-scroll-dark"
+                } ${
                   scheme === "liquid"
                     ? isLight
-                      ? "text-[#0F172A] placeholder:text-[#334155]/85"
-                      : "text-white placeholder:text-slate-200/75"
+                      ? "text-[#0F172A]"
+                      : "text-white"
                     : scheme === "terminal"
                       ? isLight
-                        ? "text-[#0F172A] placeholder:text-[#64748B]"
-                        : "text-[#E6EDF3] placeholder:text-[#6272A4]"
+                        ? "text-[#0F172A]"
+                        : "text-[#E6EDF3]"
                       : scheme === "neumorphism"
                         ? isLight
-                          ? "text-[#2D3748] placeholder:text-[#718096]"
-                          : "text-[#E2E8F0] placeholder:text-[#7B879B]"
+                          ? "text-[#2D3748]"
+                          : "text-[#E2E8F0]"
                         : isLight
-                          ? "text-[#111827] placeholder:text-[#7A8291]"
-                          : "text-[#F3F4F6] placeholder:text-[#768094]"
+                          ? "text-[#111827]"
+                          : "text-[#F3F4F6]"
                 }`}
               />
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                data-testid="quick-search-toggle"
-                onClick={toggleSearchPanel}
-                style={searchOpen ? tokens.pinnedStyle : undefined}
-                aria-pressed={searchOpen}
-                aria-label={searchOpen ? "关闭全盘秒搜" : "打开全盘秒搜"}
-                title="全盘秒搜 (Listary 模式 · Ctrl+K)"
-                className={`flex size-8 items-center justify-center transition-colors ${iconBtnRadiusCls} ${
-                  searchOpen ? "" : quietIconBtn
-                }`}
-              >
-                <Search className="size-4" />
-              </button>
-
               {onToggleHideBarDuringPick ? (
                 <button
                   type="button"
@@ -629,13 +619,16 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
                 </ComposerPrimitive.Cancel>
               </AuiIf>
               <AuiIf condition={(s) => !s.thread.isRunning}>
-                <ComposerPrimitive.Send
+                <button
+                  type="button"
+                  disabled={!canSend}
+                  onClick={() => inlineComposerRef.current?.submit()}
                   aria-label="发送"
                   style={tokens.sendBtnStyle}
                   className={`flex size-8 items-center justify-center transition-all hover:brightness-110 disabled:opacity-40 ${sendRadiusCls}`}
                 >
                   <ArrowUp className="size-4 drop-shadow-[0_1px_1px_rgba(0,0,0,0.28)]" />
-                </ComposerPrimitive.Send>
+                </button>
               </AuiIf>
             </div>
           </div>
@@ -643,7 +636,7 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
       </div>
 
       {/* New Message Peek Banner (appears gently when unread reply arrives & drawer is collapsed) */}
-      {unreadCount > 0 && !drawerOpen && !panelOpen && !searchOpen && !peekDismissed && (
+      {unreadCount > 0 && !drawerOpen && !panelOpen && !inlineSearch.visible && !peekDismissed && (
         <div
           data-atp-hit="popup"
           role="status"
@@ -835,8 +828,8 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
         </div>
       )}
 
-      {/* Listary-style Quick Search Popover */}
-      {searchOpen && (
+      {/* Listary-style Always-On Inline Quick Search Popover (auto-shows on hit, auto-hides at 0 hits) */}
+      {inlineSearch.visible && (
         <div
           className={`absolute z-50 w-[min(680px,96vw)] ${
             panelDirection === "up" ? "bottom-full mb-2.5" : "top-full mt-2.5"
@@ -849,16 +842,22 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
           }`}
         >
           <QuickSearchPanel
+            inlineMode
             harness={selection.harness}
             scheme={scheme}
             polarity={polarity}
-            onClose={() => setSearchOpen(false)}
-            onCite={(hit, opts) => {
-              if (onQuickSearchCite) {
-                return onQuickSearchCite(hit, opts);
-              }
-              if (!opts.keepOpen) setSearchOpen(false);
-            }}
+            externalQuery={inlineSearch.normalizedQuery ?? ""}
+            externalKind={inlineSearch.kind}
+            externalPage={inlineSearch.page}
+            externalSelectedIndex={inlineSearch.selectedIndex}
+            externalPageData={inlineSearch.pageData}
+            externalIndexStatus={inlineSearch.indexStatus}
+            onExternalSelectIndex={inlineSearch.setSelectedIndex}
+            onExternalSelectKind={inlineSearch.handleSelectKind}
+            onExternalGoPage={inlineSearch.handleGoPage}
+            onExternalRefresh={inlineSearch.handleRefreshIndex}
+            onClose={inlineSearch.dismiss}
+            onCite={inlineSearch.handleCite}
             onNotify={onQuickSearchNotify}
           />
         </div>
@@ -1110,7 +1109,6 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
   defaultPanelOpen = false,
   panelOpen: controlledPanelOpen,
   onPanelOpenChange,
-  searchOpen: controlledSearchOpen,
   onSearchOpenChange,
   onQuickSearchCite,
   onQuickSearchNotify,
@@ -1132,6 +1130,8 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
   onAddPick,
   onRemovePick,
   onClearPicks,
+  onReorderPicks,
+  onSendInline,
   onTogglePin,
   onClearThread,
   onDismiss,
@@ -1157,44 +1157,29 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
     [isControlledPanel, onPanelOpenChange],
   );
 
-  const [internalSearchOpen, setInternalSearchOpen] = useState(false);
-  const isControlledSearch = controlledSearchOpen !== undefined;
-  const searchOpen = isControlledSearch
-    ? controlledSearchOpen
-    : internalSearchOpen;
-  const searchOpenRef = useRef(searchOpen);
-  searchOpenRef.current = searchOpen;
-
-  const setSearchOpen = useCallback(
-    (next: boolean | ((prev: boolean) => boolean)) => {
-      const resolved =
-        typeof next === "function" ? next(searchOpenRef.current) : next;
-      if (!isControlledSearch) {
-        setInternalSearchOpen(resolved);
-      }
-      onSearchOpenChange?.(resolved);
-    },
-    [isControlledSearch, onSearchOpenChange],
-  );
-
-  const toggleVerticalPanel = () => {
-    setPanelOpen((prev) => {
-      const next = !prev;
-      if (next) setSearchOpen(false);
-      return next;
-    });
-  };
-
-  const toggleVerticalSearch = () => {
-    setSearchOpen((prev) => {
-      const next = !prev;
-      if (next) setPanelOpen(false);
-      return next;
-    });
-  };
-
   const [focused, setFocused] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const inlineComposerRef = useRef<InlineCapsuleComposerHandle>(null);
+  const aui = useAui();
+  const composerText = useAuiState((s) => s.composer.text ?? "");
+  const canSend = composerText.trim().length > 0 || picks.length > 0;
+  const handleInlineSubmit = useCallback(
+    (payload: InlineSubmissionPayload) => {
+      if (onSendInline) {
+        onSendInline(payload);
+        return;
+      }
+      const fallbackText = payload.agentText || payload.displayText;
+      if (!fallbackText) return;
+      try {
+        aui.composer.setText(fallbackText);
+        aui.composer.send();
+      } catch {
+        // ignore when standalone preview runtime is unmounted
+      }
+    },
+    [aui, onSendInline],
+  );
   const isLight = polarity === "light";
   const { h, model, effort, perm } = resolveSelectionLabels(
     selection,
@@ -1202,32 +1187,40 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
   );
   const tokens = getBrandTokens(selection.harness, scheme, polarity);
 
+  const inlineSearch = useInlineQuickSearch({
+    suppressed: panelOpen,
+    onVisibleChange: onSearchOpenChange,
+    onCite: onQuickSearchCite,
+    onNotify: onQuickSearchNotify,
+  });
+
+  const toggleVerticalPanel = () => {
+    setPanelOpen((prev) => !prev);
+  };
+
   useEffect(() => {
     if (!isControlledPanel) {
       setInternalPanelOpen(defaultPanelOpen);
     }
-    if (defaultPanelOpen) {
-      setSearchOpen(false);
-    }
-  }, [defaultPanelOpen, isControlledPanel, setSearchOpen]);
+  }, [defaultPanelOpen, isControlledPanel]);
 
   useEffect(() => {
-    onInteractChange?.(panelOpen || searchOpen || focused);
-  }, [panelOpen, searchOpen, focused, onInteractChange]);
+    onInteractChange?.(panelOpen || inlineSearch.visible || focused);
+  }, [panelOpen, inlineSearch.visible, focused, onInteractChange]);
 
   useEffect(() => {
-    if (!panelOpen && !searchOpen) return;
+    if (!panelOpen && !inlineSearch.visible) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setPanelOpen(false);
-        setSearchOpen(false);
+        inlineSearch.dismiss();
       }
     };
     const onDown = (e: MouseEvent) => {
       if (nativePickerOpen) return;
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
         setPanelOpen(false);
-        setSearchOpen(false);
+        inlineSearch.dismiss();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -1236,7 +1229,7 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("mousedown", onDown);
     };
-  }, [panelOpen, searchOpen, nativePickerOpen, setPanelOpen, setSearchOpen]);
+  }, [panelOpen, inlineSearch, nativePickerOpen, setPanelOpen]);
 
   const shellCls =
     scheme === "liquid"
@@ -1348,24 +1341,30 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
     </div>
   ) : null;
 
-  const searchSidePopout = searchOpen ? (
+  const searchSidePopout = inlineSearch.visible ? (
     <div
       className={`absolute bottom-0 z-50 w-[min(480px,calc(100vw-396px))] min-w-[280px] max-w-[calc(100vw-24px)] ${
         dockSide === "right" ? "right-full mr-2.5" : "left-full ml-2.5"
       }`}
     >
       <QuickSearchPanel
+        inlineMode
         harness={selection.harness}
         scheme={scheme}
         polarity={polarity}
         compact
-        onClose={() => setSearchOpen(false)}
-        onCite={(hit, opts) => {
-          if (onQuickSearchCite) {
-            return onQuickSearchCite(hit, opts);
-          }
-          if (!opts.keepOpen) setSearchOpen(false);
-        }}
+        externalQuery={inlineSearch.normalizedQuery ?? ""}
+        externalKind={inlineSearch.kind}
+        externalPage={inlineSearch.page}
+        externalSelectedIndex={inlineSearch.selectedIndex}
+        externalPageData={inlineSearch.pageData}
+        externalIndexStatus={inlineSearch.indexStatus}
+        onExternalSelectIndex={inlineSearch.setSelectedIndex}
+        onExternalSelectKind={inlineSearch.handleSelectKind}
+        onExternalGoPage={inlineSearch.handleGoPage}
+        onExternalRefresh={inlineSearch.handleRefreshIndex}
+        onClose={inlineSearch.dismiss}
+        onCite={inlineSearch.handleCite}
         onNotify={onQuickSearchNotify}
       />
     </div>
@@ -1520,15 +1519,6 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
               onBlur={() => setFocused(false)}
               className={`flex w-full flex-col gap-2 ${composerCls}`}
             >
-              <PickPillStrip
-                items={picks}
-                scheme={scheme}
-                polarity={polarity}
-                maxVisible={4}
-                onRemove={onRemovePick}
-                onClearAll={onClearPicks}
-              />
-
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -1566,40 +1556,33 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
                   )}
                 </button>
 
-                <ComposerPrimitive.Input
-                  rows={1}
+                <InlineCapsuleComposer
+                  ref={inlineComposerRef}
+                  compact
+                  picks={picks}
+                  scheme={scheme}
+                  polarity={polarity}
                   placeholder="输入指令…"
                   onFocus={() => {
                     if (panelOpenRef.current) setPanelOpen(false);
-                    if (searchOpenRef.current) setSearchOpen(false);
                   }}
-                  className={`max-h-24 h-7 min-h-[26px] flex-1 resize-none bg-transparent py-0.5 text-[13.5px] leading-6 outline-none ${
+                  onKeyDown={inlineSearch.onComposerKeyDown}
+                  onCompositionStart={inlineSearch.onComposerCompositionStart}
+                  onCompositionEnd={inlineSearch.onComposerCompositionEnd}
+                  onRemovePick={onRemovePick}
+                  onClearPicks={onClearPicks}
+                  onReorderPicks={onReorderPicks}
+                  onSubmitPayload={handleInlineSubmit}
+                  className={`${
+                    isLight ? "atp-scroll-light" : "atp-scroll-dark"
+                  } ${
                     isLight
-                      ? "text-[#0F172A] placeholder:text-[#475569]/75"
+                      ? "text-[#0F172A]"
                       : scheme === "liquid"
-                        ? "text-white placeholder:text-[#CBD5E1]/90"
-                        : "text-[#F3F4F6] placeholder:text-[#94A3B8]"
+                        ? "text-white"
+                        : "text-[#F3F4F6]"
                   }`}
                 />
-
-                <button
-                  type="button"
-                  data-testid="quick-search-toggle"
-                  onClick={toggleVerticalSearch}
-                  style={searchOpen ? tokens.pinnedStyle : undefined}
-                  aria-pressed={searchOpen}
-                  aria-label={searchOpen ? "关闭全盘秒搜" : "打开全盘秒搜"}
-                  title="全盘秒搜 (Listary 模式 · Ctrl+K)"
-                  className={`flex size-7 shrink-0 items-center justify-center rounded-full transition-colors ${
-                    searchOpen
-                      ? ""
-                      : isLight
-                        ? "text-[#475569] hover:bg-black/[0.06]"
-                        : "text-[#9CA3B2] hover:bg-white/[0.10] hover:text-white"
-                  }`}
-                >
-                  <Search className="size-3.5" />
-                </button>
 
                 {onToggleHideBarDuringPick ? (
                   <button
@@ -1660,14 +1643,17 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
                   </ComposerPrimitive.Cancel>
                 </AuiIf>
                 <AuiIf condition={(s) => !s.thread.isRunning}>
-                  <ComposerPrimitive.Send
+                  <button
+                    type="button"
+                    disabled={!canSend}
+                    onClick={() => inlineComposerRef.current?.submit()}
                     aria-label="发送"
                     title="发送"
                     style={tokens.sendBtnStyle}
                     className={`flex size-7 shrink-0 items-center justify-center transition-all hover:brightness-110 disabled:opacity-40 ${sendRadiusCls}`}
                   >
                     <ArrowUp className="size-3.5 drop-shadow-[0_1px_1px_rgba(0,0,0,0.28)]" />
-                  </ComposerPrimitive.Send>
+                  </button>
                 </AuiIf>
               </div>
             </ComposerPrimitive.Root>

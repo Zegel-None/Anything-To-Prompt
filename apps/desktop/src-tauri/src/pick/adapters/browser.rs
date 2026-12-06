@@ -1,3 +1,5 @@
+#[path = "browser_cdp.rs"]
+pub mod browser_cdp;
 #[path = "web_source_locate.rs"]
 pub mod web_source_locate;
 
@@ -146,6 +148,74 @@ pub fn run_for_url(
     } else if let Ok(parsed) = Url::parse(&normalized) {
         if out.badge.is_none() {
             out.badge = parsed.host_str().map(|h| h.to_string());
+        }
+    }
+
+    if ctx.hwnd != 0 {
+        if let Some((tap_x, tap_y)) = ctx.tap_point {
+            let hwnd_win = windows::Win32::Foundation::HWND(ctx.hwnd as *mut std::ffi::c_void);
+            let dpi_scale = crate::pick::grounding::dpi_scale_for_point(tap_x, tap_y).max(1.0);
+            let client_dip = crate::pick::grounding::screen_to_client_point_hwnd(
+                hwnd_win,
+                (tap_x, tap_y),
+            )
+            .map(|(cx, cy)| (f64::from(cx) / dpi_scale, f64::from(cy) / dpi_scale));
+            let fallback_label = ctx
+                .primary_element
+                .as_ref()
+                .map(|e| e.name.as_str())
+                .unwrap_or("");
+            if let Some(cdp) = browser_cdp::inspect_browser_element_via_cdp(
+                &ctx.proc_meta.cmdline,
+                &normalized,
+                &ctx.window_title,
+                client_dip,
+                fallback_label,
+            ) {
+                if !cdp.css_selector.is_empty() {
+                    out.lines.push(format!(
+                        "cdp_css_selector: {}",
+                        crate::pick::grounding::sanitize_prompt_inline(&cdp.css_selector)
+                    ));
+                }
+                if !cdp.data_testid.is_empty() {
+                    out.lines.push(format!(
+                        "cdp_data_testid: {}",
+                        crate::pick::grounding::sanitize_prompt_inline(&cdp.data_testid)
+                    ));
+                }
+                if !cdp.react_stack.is_empty() {
+                    let fw = cdp.framework.as_deref().unwrap_or("component");
+                    out.lines.push(format!(
+                        "cdp_{fw}_stack: {}",
+                        cdp.react_stack.join(" -> ")
+                    ));
+                }
+                if let Some(ref sf) = cdp.source_file {
+                    let loc = match (cdp.source_line, cdp.source_col) {
+                        (Some(line), Some(col)) => format!("{sf}:{line}:{col}"),
+                        (Some(line), None) => format!("{sf}:{line}"),
+                        _ => sf.clone(),
+                    };
+                    out.lines.push(format!(
+                        "cdp_source_location: {}",
+                        crate::pick::grounding::sanitize_prompt_inline(&loc)
+                    ));
+                    if Path::new(sf).is_file() {
+                        let abs = sf.clone();
+                        if let Some(pos) = out.paths.iter().position(|p| p.eq_ignore_ascii_case(&abs)) {
+                            out.paths.remove(pos);
+                        }
+                        out.paths.insert(0, abs);
+                    }
+                }
+                if !cdp.outer_html_snippet.is_empty() {
+                    out.lines.push(format!(
+                        "cdp_outer_html: {}",
+                        crate::pick::grounding::sanitize_prompt_inline(&cdp.outer_html_snippet)
+                    ));
+                }
+            }
         }
     }
 

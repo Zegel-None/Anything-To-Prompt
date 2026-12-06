@@ -78,7 +78,7 @@ pub const NCHITTEST_TIMEOUT_MS: u32 = 0;
 pub const CHROMIUM_WAKE_TIMEOUT_MS: u32 = 80;
 /// Hard overall wall-clock budget (ms) for a single Hover UIA lookup so fallbacks/drills never
 /// cascade multiple serial timeouts on `dsb-uia-hover`.
-pub const HOVER_WALL_BUDGET_MS: u64 = 180;
+pub const HOVER_WALL_BUDGET_MS: u64 = 200;
 pub const CHROMIUM_WAKE_COOLDOWN_SECS: u64 = 10;
 pub const CHROMIUM_WAKE_CACHE_MAX_ENTRIES: usize = 64;
 pub const CHROMIUM_MONOLITH_AREA_PCT: i64 = 60;
@@ -266,6 +266,115 @@ pub(crate) fn is_uia_forbidden_for_pid(target_pid: u32) -> bool {
     }
     crate::pick::profile::get_effective_profile(&exe).uia_policy
         == crate::pick::profile::UiaPolicy::Forbidden
+}
+
+/// Pre-UIA Win32-only HWND policy gate: resolves PID via `GetWindowThreadProcessId` without
+/// touching COM or UIA interfaces so forbidden apps (`sldworks.exe` / `blender.exe`) stay zero-UIA.
+pub fn is_uia_forbidden_for_hwnd(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    is_uia_forbidden_for_pid(pid)
+}
+
+const UIA_WATCHDOG_CONSECUTIVE_LIMIT: u32 = 2;
+const UIA_WATCHDOG_SINGLE_STALL_MS: u128 = 2000;
+const UIA_WATCHDOG_SUPPRESS_SECS: u64 = 30;
+
+#[derive(Debug, Clone, Default)]
+pub struct ExeUiaWatchdogState {
+    pub consecutive_timeouts: u32,
+    pub suppressed_until: Option<Instant>,
+    pub total_suppressions: u64,
+}
+
+/// Clean-room per-EXE UIA stall watchdog: suppresses UIA calls for 30s when a process hangs
+/// (`>= 2` consecutive timeout stalls or any single call `>= 2000ms`), and resets on healthy hits.
+#[derive(Debug, Default)]
+pub struct UiaDeadlineWatchdog {
+    per_exe: HashMap<String, ExeUiaWatchdogState>,
+}
+
+impl UiaDeadlineWatchdog {
+    pub fn is_suppressed_at(&mut self, exe: &str, now: Instant) -> bool {
+        let key = exe.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return false;
+        }
+        let Some(state) = self.per_exe.get_mut(&key) else {
+            return false;
+        };
+        if let Some(until) = state.suppressed_until {
+            if now < until {
+                return true;
+            }
+            state.suppressed_until = None;
+            state.consecutive_timeouts = 0;
+        }
+        false
+    }
+
+    pub fn record_outcome_at(
+        &mut self,
+        exe: &str,
+        is_timeout_stall: bool,
+        elapsed_ms: u128,
+        now: Instant,
+    ) {
+        let key = exe.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let state = self.per_exe.entry(key).or_default();
+        if elapsed_ms >= UIA_WATCHDOG_SINGLE_STALL_MS {
+            state.consecutive_timeouts = UIA_WATCHDOG_CONSECUTIVE_LIMIT;
+            state.suppressed_until = Some(now + Duration::from_secs(UIA_WATCHDOG_SUPPRESS_SECS));
+            state.total_suppressions += 1;
+            return;
+        }
+        if is_timeout_stall {
+            state.consecutive_timeouts = state.consecutive_timeouts.saturating_add(1);
+            if state.consecutive_timeouts >= UIA_WATCHDOG_CONSECUTIVE_LIMIT {
+                state.suppressed_until = Some(now + Duration::from_secs(UIA_WATCHDOG_SUPPRESS_SECS));
+                state.total_suppressions += 1;
+            }
+        } else {
+            state.consecutive_timeouts = 0;
+        }
+    }
+
+    pub fn state_for(&self, exe: &str) -> Option<&ExeUiaWatchdogState> {
+        self.per_exe.get(&exe.trim().to_ascii_lowercase())
+    }
+}
+
+static GLOBAL_UIA_WATCHDOG: OnceLock<Mutex<UiaDeadlineWatchdog>> = OnceLock::new();
+
+fn uia_watchdog() -> &'static Mutex<UiaDeadlineWatchdog> {
+    GLOBAL_UIA_WATCHDOG.get_or_init(|| Mutex::new(UiaDeadlineWatchdog::default()))
+}
+
+fn is_exe_uia_suppressed(exe: &str) -> bool {
+    if exe.is_empty() {
+        return false;
+    }
+    uia_watchdog()
+        .lock()
+        .map(|mut w| w.is_suppressed_at(exe, Instant::now()))
+        .unwrap_or(false)
+}
+
+fn record_exe_uia_outcome(exe: &str, is_timeout_stall: bool, elapsed_ms: u128) {
+    if exe.is_empty() {
+        return;
+    }
+    if let Ok(mut w) = uia_watchdog().lock() {
+        w.record_outcome_at(exe, is_timeout_stall, elapsed_ms, Instant::now());
+    }
 }
 
 /// Pre-fetched UIA Pattern availability flags (fetched in the same CacheRequest RPC).
@@ -1335,10 +1444,17 @@ impl FastUiaSession {
                         if let Some(rescued) =
                             self.rescue_out_of_flow_popup_light(&cur_el, x, y, win_rc, deadline)
                         {
-                            return Some(rescued);
+                            if !Self::snapshots_same_element(&rescued.snap, &snap)
+                                || !matches!(rescued.snap.control_type_id, CT_WINDOW | CT_DOCUMENT | CT_PANE)
+                            {
+                                return Some(rescued);
+                            }
                         }
                     }
-                    return Some(drilled);
+                    // Direct hit landed on an undrilled/empty shell (such as Electron's
+                    // `data:text/html` splash Document) — keep it as fallback and fall through to
+                    // root_hwnd top-down drill so sibling `[1] Document` trees can be searched!
+                    direct_window_fallback = Some(drilled);
                 } else {
                     return Some(LightDrillHit::leaf(cur_el, snap, false));
                 }
@@ -1405,6 +1521,11 @@ impl FastUiaSession {
         let mut guard =
             RuntimeIdCycleGuard::new(uia_logic::MAX_PHYSICAL_DEPTH + DRILL_CYCLE_GUARD_SLACK);
         let _ = guard.visit(&root_snap.runtime_id);
+        let mut walk_budget = uia_logic::UiaWalkBudget::new(
+            uia_logic::MAX_PHYSICAL_DEPTH,
+            uia_logic::MAX_BATCH_CHILDREN_SCAN * 2,
+            deadline,
+        );
         self.drill_deepest_light(
             root_el,
             root_snap,
@@ -1413,6 +1534,7 @@ impl FastUiaSession {
             DrillBudget::default(),
             &mut guard,
             deadline,
+            &mut walk_budget,
         )
     }
 
@@ -1630,8 +1752,13 @@ impl FastUiaSession {
         budget: DrillBudget,
         guard: &mut RuntimeIdCycleGuard,
         deadline: Option<Instant>,
+        walk_budget: &mut uia_logic::UiaWalkBudget,
     ) -> LightDrillHit {
-        if !budget.can_descend() {
+        if !budget.can_descend()
+            || walk_budget
+                .try_visit(budget.physical_depth, Instant::now())
+                .is_err()
+        {
             return LightDrillHit::leaf(el, snap, false);
         }
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
@@ -1693,6 +1820,7 @@ impl FastUiaSession {
                 next_budget,
                 guard,
                 deadline,
+                walk_budget,
             );
             let is_dead = uia_logic::is_dead_end_render_shell(
                 &child_hit.snap.control_type,
@@ -1700,11 +1828,14 @@ impl FastUiaSession {
                 &child_hit.snap.name,
                 &child_hit.snap.automation_id,
             );
-            let is_meaningful = !is_dead
-                && (!matches!(child_hit.snap.control_type_id, CT_PANE | CT_GROUP | CT_CUSTOM)
-                    || !child_hit.snap.name.trim().is_empty()
-                    || !child_hit.snap.automation_id.trim().is_empty()
-                    || !Self::snapshots_same_element(&child_hit.snap, chosen_snap));
+            let descended = !Self::snapshots_same_element(&child_hit.snap, chosen_snap);
+            let is_meaningful = uia_logic::is_meaningful_drill_hit(
+                child_hit.snap.control_type_id,
+                &child_hit.snap.name,
+                &child_hit.snap.automation_id,
+                is_dead,
+                descended,
+            );
             if is_meaningful {
                 push_ancestor_if_eligible(&mut child_hit, &snap);
                 return child_hit;
@@ -2104,10 +2235,19 @@ pub fn inspect_point_hover_outcome(
     include_ancestors_and_text: bool,
 ) -> FastUiaOutcome<FastUiaHoverResult> {
     // R1 hard invariant: never initialize or invoke UIA for SolidWorks or UiaPolicy::Forbidden.
-    if is_uia_forbidden_for_pid(target_pid) {
+    if is_uia_forbidden_for_pid(target_pid) || is_uia_forbidden_for_hwnd(root_hwnd) {
         return FastUiaOutcome::EmptyOrFiltered;
     }
-    with_thread_local_session_outcome(budget, |sess| {
+    let exe_lower = if target_pid != 0 {
+        office::fast_exe_basename_for_pid(target_pid).to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    if is_exe_uia_suppressed(&exe_lower) {
+        return FastUiaOutcome::EmptyOrFiltered;
+    }
+    let started = Instant::now();
+    let outcome = with_thread_local_session_outcome(budget, |sess| {
         sess.inspect_point_for_window_with_hover_meta(
             root_hwnd,
             target_pid,
@@ -2115,7 +2255,12 @@ pub fn inspect_point_hover_outcome(
             y,
             include_ancestors_and_text,
         )
-    })
+    });
+    let elapsed_ms = started.elapsed().as_millis();
+    let is_stall = !matches!(outcome, FastUiaOutcome::Hit(_))
+        && elapsed_ms >= u128::from(budget.transaction_timeout_ms());
+    record_exe_uia_outcome(&exe_lower, is_stall, elapsed_ms);
+    outcome
 }
 
 /// Outcome-aware entry point for Hover & Tap UIA lookup via the native `IUIAutomation6` fast path.
@@ -2130,12 +2275,26 @@ pub fn inspect_point_cached_outcome(
     include_ancestors_and_text: bool,
 ) -> FastUiaOutcome<UiaElementInfo> {
     // R1 hard invariant: never initialize or invoke UIA for SolidWorks or UiaPolicy::Forbidden.
-    if is_uia_forbidden_for_pid(target_pid) {
+    if is_uia_forbidden_for_pid(target_pid) || is_uia_forbidden_for_hwnd(root_hwnd) {
         return FastUiaOutcome::EmptyOrFiltered;
     }
-    with_thread_local_session_outcome(budget, |sess| {
+    let exe_lower = if target_pid != 0 {
+        office::fast_exe_basename_for_pid(target_pid).to_ascii_lowercase()
+    } else {
+        String::new()
+    };
+    if is_exe_uia_suppressed(&exe_lower) {
+        return FastUiaOutcome::EmptyOrFiltered;
+    }
+    let started = Instant::now();
+    let outcome = with_thread_local_session_outcome(budget, |sess| {
         sess.inspect_point_for_window(root_hwnd, target_pid, x, y, include_ancestors_and_text)
-    })
+    });
+    let elapsed_ms = started.elapsed().as_millis();
+    let is_stall = !matches!(outcome, FastUiaOutcome::Hit(_))
+        && elapsed_ms >= u128::from(budget.transaction_timeout_ms());
+    record_exe_uia_outcome(&exe_lower, is_stall, elapsed_ms);
+    outcome
 }
 
 /// Backward-compatible entry point returning `Option<UiaElementInfo>`.
@@ -2675,5 +2834,34 @@ mod tests {
         assert!(!point_in_screen_rect_bounds(100, 50, 900, 650, 100, 20)); // titlebar above client
         assert!(point_in_screen_rect_bounds(-1920, 40, -100, 1080, -500, 200));
         assert!(!point_in_screen_rect_bounds(100, 50, 100, 50, 100, 50)); // empty rect
+    }
+
+    #[test]
+    fn uia_deadline_watchdog_suppresses_after_consecutive_timeouts_or_2s_stall_and_expires() {
+        let mut wd = UiaDeadlineWatchdog::default();
+        let t0 = Instant::now();
+
+        // Null HWND pre-gate is safe
+        assert!(!is_uia_forbidden_for_hwnd(HWND(std::ptr::null_mut())));
+
+        // 1 stall does not suppress yet
+        wd.record_outcome_at("BrokenApp.exe", true, 160, t0);
+        assert!(!wd.is_suppressed_at("brokenapp.exe", t0));
+
+        // 2nd consecutive stall triggers 30s suppression
+        wd.record_outcome_at("BrokenApp.exe", true, 160, t0 + Duration::from_secs(1));
+        assert!(wd.is_suppressed_at("brokenapp.exe", t0 + Duration::from_secs(10)));
+        assert!(!wd.is_suppressed_at("brokenapp.exe", t0 + Duration::from_secs(32)));
+
+        // Single >= 2000ms COM wedge immediately triggers 30s suppression
+        wd.record_outcome_at("HungApp.exe", true, 2150, t0);
+        assert!(wd.is_suppressed_at("hungapp.exe", t0 + Duration::from_secs(5)));
+        assert_eq!(wd.state_for("hungapp.exe").unwrap().total_suppressions, 1);
+
+        // Healthy fast hit resets consecutive failure count
+        wd.record_outcome_at("SlowThenOk.exe", true, 160, t0);
+        wd.record_outcome_at("SlowThenOk.exe", false, 18, t0 + Duration::from_millis(50));
+        assert_eq!(wd.state_for("SlowThenOk.exe").unwrap().consecutive_timeouts, 0);
+        assert!(!wd.is_suppressed_at("SlowThenOk.exe", t0 + Duration::from_millis(60)));
     }
 }

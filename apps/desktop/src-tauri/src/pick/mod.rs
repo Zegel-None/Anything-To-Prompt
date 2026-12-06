@@ -9,8 +9,10 @@ pub use red_flow::*;
 pub use solidworks_flow::*;
 
 pub mod adapters;
+pub mod annotation_store;
 pub mod brush_scan;
 pub mod enricher;
+pub mod frozen_session;
 pub mod fs_meta;
 pub mod grounding;
 pub mod hitmap;
@@ -19,8 +21,10 @@ pub mod probe;
 pub mod process;
 pub mod profile;
 pub mod rebrush;
+pub mod redaction;
 pub mod scout;
 pub mod self_heal;
+pub mod tree_snapshot;
 pub mod types;
 pub mod uia_fast;
 pub mod uia_logic;
@@ -208,6 +212,239 @@ unsafe fn is_window_passive_overlay(hwnd: HWND, fg_hwnd: HWND) -> bool {
 static OVERLAY_HWND_RAW: AtomicU64 = AtomicU64::new(0);
 static BAR_HWND_RAW: AtomicU64 = AtomicU64::new(0);
 static ALLOW_SELF_PICK: AtomicBool = AtomicBool::new(false);
+static NEXT_PICK_OVERLAY_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a process-unique capsule/overlay pick identifier shared by `pen:picked` and `pick-captured`.
+pub(super) fn next_pick_capsule_id(n: usize) -> String {
+    let seq = NEXT_PICK_OVERLAY_ID.fetch_add(1, Ordering::Relaxed);
+    format!("atp-pick-{seq}-{n}")
+}
+
+/// Resolves the top-level owning HWND (`GA_ROOTOWNER`) for cross-window overlay scoping.
+pub fn resolve_root_owner_hwnd(hwnd: HWND) -> isize {
+    if hwnd.0.is_null() {
+        return 0;
+    }
+    let owner = unsafe { GetAncestor(hwnd, GA_ROOTOWNER) };
+    if !owner.0.is_null() {
+        owner.0 as isize
+    } else {
+        hwnd.0 as isize
+    }
+}
+
+/// Pure classifier for Windows shell/taskbar surfaces whose hover must not wipe target highlights.
+pub fn is_overlay_neutral_shell_class(class_name: &str) -> bool {
+    let cls = class_name.trim().to_ascii_lowercase();
+    matches!(
+        cls.as_str(),
+        "shell_traywnd"
+            | "shell_secondarytraywnd"
+            | "notifyiconoverflowwindow"
+            | "tasklistthumbnailwnd"
+            | "tasklistoverlaywnd"
+            | "traynotifywnd"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayWindowOwner {
+    OwnApp,
+    Neutral,
+    External { owner_hwnd: isize, owner_pid: u32 },
+}
+
+/// Pure classifier deciding whether a hovered/foreground window switches the active overlay scope.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_overlay_window_owner(
+    owner_hwnd: isize,
+    target_pid: u32,
+    own_pid: u32,
+    class_name: &str,
+    title: &str,
+    win_rect: ScreenRect,
+    has_owner: bool,
+    owner_rect: Option<ScreenRect>,
+    last_external_owner: Option<(isize, u32)>,
+) -> OverlayWindowOwner {
+    if target_pid == 0 || owner_hwnd == 0 {
+        return OverlayWindowOwner::Neutral;
+    }
+    if own_pid != 0 && target_pid == own_pid {
+        return OverlayWindowOwner::OwnApp;
+    }
+    if is_overlay_neutral_shell_class(class_name) {
+        return OverlayWindowOwner::Neutral;
+    }
+    let is_same_pid_popup = last_external_owner.map(|(_, pid)| pid) == Some(target_pid)
+        && (is_popup_window_class(&class_name.to_ascii_lowercase())
+            || is_transient_popup_window(class_name, title, win_rect, has_owner, owner_rect));
+    if is_same_pid_popup {
+        return OverlayWindowOwner::Neutral;
+    }
+    OverlayWindowOwner::External {
+        owner_hwnd,
+        owner_pid: target_pid,
+    }
+}
+
+/// Returns true when physical `(x, y)` lies inside ATP's own visible floating Bar stage rects.
+pub fn is_point_on_own_bar(x: i32, y: i32) -> bool {
+    let bar_raw = BAR_HWND_RAW.load(Ordering::Acquire);
+    if bar_raw == 0 || !crate::window::is_full_stage_bar_active() {
+        return false;
+    }
+    let bar_hwnd = HWND(bar_raw as usize as *mut std::ffi::c_void);
+    unsafe {
+        IsWindowVisible(bar_hwnd).as_bool()
+            && crate::window::is_point_in_stage_hit_rects(bar_hwnd, POINT { x, y })
+    }
+}
+
+fn classify_hwnd_for_overlay_owner(
+    hwnd: HWND,
+    pid: u32,
+    title: &str,
+    class_name: &str,
+    own_pid: u32,
+    last_external_owner: Option<(isize, u32)>,
+) -> OverlayWindowOwner {
+    if hwnd.0.is_null() || pid == 0 {
+        return OverlayWindowOwner::Neutral;
+    }
+    let win_rect = get_window_screen_rect(hwnd);
+    let owner_hwnd_raw = resolve_root_owner_hwnd(hwnd);
+    let has_owner = owner_hwnd_raw != 0 && owner_hwnd_raw != hwnd.0 as isize;
+    let owner_rect = if has_owner {
+        Some(get_window_screen_rect(HWND(
+            owner_hwnd_raw as usize as *mut std::ffi::c_void,
+        )))
+    } else {
+        None
+    };
+    classify_overlay_window_owner(
+        owner_hwnd_raw,
+        pid,
+        own_pid,
+        class_name,
+        title,
+        win_rect,
+        has_owner,
+        owner_rect,
+        last_external_owner,
+    )
+}
+
+/// Resolves the active external app owning screen highlights at `(x, y)`, ignoring ATP's Bar and taskbar chrome.
+pub fn resolve_active_external_owner_at(
+    x: i32,
+    y: i32,
+    own_pid: u32,
+    last_external_owner: Option<(isize, u32)>,
+    last_fg_hwnd: isize,
+) -> (Option<(isize, u32)>, isize) {
+    let current_fg = unsafe { GetForegroundWindow().0 as isize };
+    if is_point_on_own_bar(x, y) {
+        return (None, last_fg_hwnd);
+    }
+    let (root_hwnd, target_pid, win_title, win_class) = resolve_root_window_at(x, y);
+    match classify_hwnd_for_overlay_owner(
+        root_hwnd,
+        target_pid,
+        &win_title,
+        &win_class,
+        own_pid,
+        last_external_owner,
+    ) {
+        OverlayWindowOwner::External {
+            owner_hwnd,
+            owner_pid,
+        } => (Some((owner_hwnd, owner_pid)), current_fg),
+        OverlayWindowOwner::Neutral
+            if is_overlay_neutral_shell_class(&win_class)
+                && current_fg != 0
+                && current_fg != last_fg_hwnd =>
+        {
+            let fg_hwnd = HWND(current_fg as usize as *mut std::ffi::c_void);
+            let mut fg_pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(fg_hwnd, Some(&mut fg_pid));
+            }
+            let fg_title = get_window_title(fg_hwnd);
+            let fg_class = get_hwnd_class_name(fg_hwnd);
+            match classify_hwnd_for_overlay_owner(
+                fg_hwnd,
+                fg_pid,
+                &fg_title,
+                &fg_class,
+                own_pid,
+                last_external_owner,
+            ) {
+                OverlayWindowOwner::External {
+                    owner_hwnd,
+                    owner_pid,
+                } => (Some((owner_hwnd, owner_pid)), current_fg),
+                _ => (None, current_fg),
+            }
+        }
+        _ => (None, current_fg),
+    }
+}
+
+/// Attaches synchronized `id` and owner window metadata to a `pen:picked` event payload.
+pub(crate) fn enrich_picked_event_payload(
+    mut payload: serde_json::Value,
+    capsule_id: &str,
+    owner_hwnd: isize,
+    owner_pid: u32,
+    own_pid: u32,
+) -> serde_json::Value {
+    if let Some(map) = payload.as_object_mut() {
+        map.insert("id".to_string(), serde_json::json!(capsule_id));
+        map.insert("ownerHwnd".to_string(), serde_json::json!(owner_hwnd));
+        map.insert("ownerPid".to_string(), serde_json::json!(owner_pid));
+        map.insert(
+            "ownerIsOwnApp".to_string(),
+            serde_json::json!(own_pid != 0 && owner_pid == own_pid),
+        );
+    }
+    payload
+}
+
+/// Enriches and emits `"pen:picked"` to the overlay webview with a shared capsule ID and root-owner HWND.
+pub(super) fn emit_overlay_picked(
+    app: &AppHandle,
+    payload: serde_json::Value,
+    capsule_id: &str,
+    root_hwnd: HWND,
+    target_pid: u32,
+) {
+    let Some(ov) = app.get_webview_window("overlay") else {
+        return;
+    };
+    let mut owner_hwnd = resolve_root_owner_hwnd(root_hwnd);
+    if !root_hwnd.0.is_null() && owner_hwnd == root_hwnd.0 as isize {
+        let cls_low = get_hwnd_class_name(root_hwnd).to_ascii_lowercase();
+        if is_popup_window_class(&cls_low) {
+            let fg = unsafe { GetForegroundWindow() };
+            if !fg.0.is_null() {
+                let mut fg_pid = 0u32;
+                unsafe {
+                    GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                }
+                if fg_pid == target_pid {
+                    let fg_cls = get_hwnd_class_name(fg).to_ascii_lowercase();
+                    if !is_popup_window_class(&fg_cls) {
+                        owner_hwnd = resolve_root_owner_hwnd(fg);
+                    }
+                }
+            }
+        }
+    }
+    let own_pid = std::process::id();
+    let enriched = enrich_picked_event_payload(payload, capsule_id, owner_hwnd, target_pid, own_pid);
+    let _ = ov.emit("pen:picked", enriched);
+}
 
 pub fn set_overlay_hwnd(hwnd: HWND) {
     OVERLAY_HWND_RAW.store(hwnd.0 as usize as u64, Ordering::Release);
@@ -1037,7 +1274,7 @@ fn inspect_office_subband_visual_at(
 ) -> Option<(hitmap::HitMapEntry, isize)> {
     let cache_key = ((root_hwnd.0 as isize).wrapping_shl(4) | (subband.cache_slot as isize))
         ^ isize::MIN;
-    let entry = hitmap::lookup_or_build_static_visual_subband(
+    let mut entry = hitmap::lookup_or_build_static_visual_subband(
         root_hwnd,
         cache_key,
         subband.rect,
@@ -1046,6 +1283,18 @@ fn inspect_office_subband_visual_at(
         x,
         y,
     )?;
+    if subband.zone == office::OfficeChromeZone::LeftThumbnailStrip {
+        let win_rect = get_window_screen_rect(root_hwnd);
+        let dpi_scale = crate::window::dpi_scale_for_hwnd(root_hwnd);
+        let active_slide =
+            ppt_com::cached_ppt_slide_snapshot(root_hwnd.0 as isize, win_rect, dpi_scale)
+                .map(|s| (s.slide_index, s.slide_count));
+        if let Some(resolved) =
+            hitmap::resolve_slide_thumbnail_label(&entry.description, active_slide)
+        {
+            entry.label = resolved;
+        }
+    }
     Some((entry, cache_key))
 }
 
@@ -1479,15 +1728,18 @@ pub(crate) fn derive_symmetric_office_subband(
     y: i32,
 ) -> Option<office::OfficeChromeSubBand> {
     let oh = office_hit?;
-    let slide_rect = explicit_ppt_slide_rect.or_else(|| {
-        if oh.kind == OfficeAppKind::PowerPoint {
-            ppt_com::cached_ppt_slide_snapshot(oh.root_hwnd.0 as isize, win_rect, oh.dpi_scale)
-                .map(|s| s.slide_rect)
-        } else {
-            None
-        }
-    });
-    office::derive_office_chrome_subband(
+    let cached_snap = if oh.kind == OfficeAppKind::PowerPoint {
+        ppt_com::cached_ppt_slide_snapshot(oh.root_hwnd.0 as isize, win_rect, oh.dpi_scale)
+    } else {
+        None
+    };
+    let slide_rect_estimated = cached_snap
+        .as_ref()
+        .map(|s| s.slide_rect_estimated)
+        .unwrap_or(false);
+    let slide_rect = explicit_ppt_slide_rect
+        .or_else(|| cached_snap.as_ref().map(|s| s.slide_rect));
+    let subband = office::derive_office_chrome_subband(
         win_rect,
         oh.canvas_rect,
         oh.cef_rect,
@@ -1495,7 +1747,11 @@ pub(crate) fn derive_symmetric_office_subband(
         oh.dpi_scale,
         x,
         y,
-    )
+    )?;
+    if subband.zone == office::OfficeChromeZone::BottomNotesBar && slide_rect_estimated {
+        return None;
+    }
+    Some(subband)
 }
 
 pub fn inspect_hover_at(x: i32, y: i32, own_pid: u32) -> HoverInspection {
@@ -1537,6 +1793,40 @@ pub(crate) fn resolve_child_hwnd_at(root_hwnd: HWND, x: i32, y: i32) -> (HWND, S
     (target, class_name, rect)
 }
 
+pub(crate) fn should_block_non_uia_hitmap_on_child(
+    prof: &profile::AppUiProfile,
+    child_class: &str,
+    is_popup: bool,
+) -> bool {
+    if is_popup {
+        return false;
+    }
+    let cls_lower = child_class.to_ascii_lowercase();
+    if prof
+        .ignore_canvas_classes
+        .iter()
+        .any(|c| !c.is_empty() && cls_lower.contains(c))
+    {
+        return true;
+    }
+    if prof.semantic_adapter.as_deref() == Some("office")
+        && office::is_direct_office_canvas_class(child_class)
+    {
+        return true;
+    }
+    // On healthy UIA-first Chromium/Electron IDEs & browsers (Antigravity, VS Code, Cursor,
+    // Chrome, Edge), falling back to blind StaticVisualHitMap (edge/contour connected components)
+    // slices rendered chat bubbles, code blocks, and buttons into random inaccurate boxes.
+    // Keep non-UIA HitMap enabled if self-heal explicitly demoted UIA below layer 0 or for
+    // Office CEF sub-sidebars (`semantic_adapter == "office"`).
+    matches!(prof.semantic_adapter.as_deref(), Some("ide") | Some("browser"))
+        && matches!(
+            prof.preferred_layers.first(),
+            Some(profile::GroundingLayer::Uia)
+        )
+        && uia_fast::is_chromium_render_class(child_class)
+}
+
 /// Universal non-UIA L2 (MSAA container Hit-Map) -> L3 (Static visual Hit-Map) lookup for ANY app.
 fn inspect_non_uia_hitmap_at(
     root_hwnd: HWND,
@@ -1550,12 +1840,7 @@ fn inspect_non_uia_hitmap_at(
     }
     let cls_lower = child_class.to_ascii_lowercase();
     let is_popup = solidworks::is_popup_menu_hwnd(child_hwnd, root_hwnd, &cls_lower);
-    if !is_popup
-        && prof
-            .ignore_canvas_classes
-            .iter()
-            .any(|c| !c.is_empty() && cls_lower.contains(c))
-    {
+    if should_block_non_uia_hitmap_on_child(prof, &child_class, is_popup) {
         return None;
     }
     let forced_layout = prof
@@ -2564,10 +2849,15 @@ pub fn execute_tap_pick(
         let (root_hwnd, target_pid, win_title, _win_class) = resolve_root_window_at(x, y);
         let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
         let n = shared.allocate_pick_number();
+        let capsule_id = next_pick_capsule_id(n);
         let badge = circled_badge(n);
-        if let Some(ov) = app.get_webview_window("overlay") {
-            let _ = ov.emit("pen:picked", serde_json::json!({ "n": n, "rect": rev.rect }));
-        }
+        emit_overlay_picked(
+            app,
+            serde_json::json!({ "n": n, "rect": rev.rect }),
+            &capsule_id,
+            root_hwnd,
+            target_pid,
+        );
         let owned_cap;
         let raw_ref = match pre_capture.as_ref() {
             Some(r) => Some(r),
@@ -2627,7 +2917,7 @@ pub fn execute_tap_pick(
             "exe": target_exe,
         });
         attach_cua_target_to_capsule(&mut cap, base_hint, &[], mon.dpi_scale as f32, &mut meta);
-        inject_capsule_into_bar_with_meta(app, &cap, None, Some(meta));
+        inject_capsule_into_bar_with_meta(app, &cap, Some(&capsule_id), Some(meta));
         return;
     }
 
@@ -2678,19 +2968,21 @@ pub fn execute_tap_pick(
             ) {
                 let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
                 let n = shared.allocate_pick_number();
+                let capsule_id = next_pick_capsule_id(n);
                 let proc_meta = inspect_process(target_pid, &cfg.app_source_map);
                 let mon = MonitorSpace::for_point(x, y, root_hwnd);
-                if let Some(ov) = app.get_webview_window("overlay") {
-                    let _ = ov.emit(
-                        "pen:picked",
-                        serde_json::json!({
-                            "n": n,
-                            "mode": "visio_node",
-                            "rect": visio_sel.bounding_rect,
-                            "geometry": serde_json::to_value(&visio_sel.geometry).unwrap_or(serde_json::Value::Null),
-                        }),
-                    );
-                }
+                emit_overlay_picked(
+                    app,
+                    serde_json::json!({
+                        "n": n,
+                        "mode": "visio_node",
+                        "rect": visio_sel.bounding_rect,
+                        "geometry": serde_json::to_value(&visio_sel.geometry).unwrap_or(serde_json::Value::Null),
+                    }),
+                    &capsule_id,
+                    root_hwnd,
+                    target_pid,
+                );
                 let owned_cap;
                 let raw_ref = match pre_capture.as_ref() {
                     Some(r) => Some(r),
@@ -2754,7 +3046,7 @@ pub fn execute_tap_pick(
                     visio_sel.bounding_rect.h,
                     screenshots.annotated
                 );
-                inject_capsule_into_bar_with_meta(app, &capsule, None, Some(meta));
+                inject_capsule_into_bar_with_meta(app, &capsule, Some(&capsule_id), Some(meta));
                 return;
             }
         }
@@ -2775,6 +3067,7 @@ pub fn execute_tap_pick(
             ) {
                 let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
                 let n = shared.allocate_pick_number();
+                let capsule_id = next_pick_capsule_id(n);
                 let proc_meta = inspect_process(target_pid, &cfg.app_source_map);
                 let owned_cap;
                 let raw_ref = match pre_capture.as_ref() {
@@ -2784,17 +3077,18 @@ pub fn execute_tap_pick(
                         owned_cap.as_ref()
                     }
                 };
-                if let Some(ov) = app.get_webview_window("overlay") {
-                    let _ = ov.emit(
-                        "pen:picked",
-                        serde_json::json!({
-                            "n": n,
-                            "mode": "autocad_entity",
-                            "rect": acad_sel.bounding_rect,
-                            "geometry": serde_json::to_value(&acad_sel.geometry).unwrap_or(serde_json::Value::Null),
-                        }),
-                    );
-                }
+                emit_overlay_picked(
+                    app,
+                    serde_json::json!({
+                        "n": n,
+                        "mode": "autocad_entity",
+                        "rect": acad_sel.bounding_rect,
+                        "geometry": serde_json::to_value(&acad_sel.geometry).unwrap_or(serde_json::Value::Null),
+                    }),
+                    &capsule_id,
+                    root_hwnd,
+                    target_pid,
+                );
                 let screenshots = if is_conformal_geometry(&acad_sel.geometry) {
                     save_geometry_dual_paths(
                         app,
@@ -2851,7 +3145,7 @@ pub fn execute_tap_pick(
                     acad_sel.bounding_rect.h,
                     screenshots.annotated
                 );
-                inject_capsule_into_bar_with_meta(app, &capsule, None, Some(meta));
+                inject_capsule_into_bar_with_meta(app, &capsule, Some(&capsule_id), Some(meta));
                 return;
             }
         }
@@ -2877,7 +3171,7 @@ pub fn execute_tap_pick(
         picked_hitmap = inspect_non_uia_hitmap_at(root_hwnd, x, y, &prof);
     }
 
-    let uia_hover = if picked_hitmap.is_none() && prof.uia_policy != profile::UiaPolicy::Forbidden {
+    let mut uia_hover = if picked_hitmap.is_none() && prof.uia_policy != profile::UiaPolicy::Forbidden {
         match uia_fast::inspect_point_hover_outcome(
             uia_fast::UiaBudget::Tap,
             root_hwnd,
@@ -2901,6 +3195,25 @@ pub fn execute_tap_pick(
     } else {
         None
     };
+
+    if picked_hitmap.is_none() && uia_hover.is_none() {
+        if let Some(sess) = frozen_session::current_frozen_session() {
+            if let Some(ctrl) = frozen_session::hit_test_frozen_control(&sess, x, y) {
+                uia_hover = Some(uia_fast::FastUiaHoverResult {
+                    info: UiaElementInfo {
+                        name: ctrl.name.clone(),
+                        control_type: ctrl.role.clone(),
+                        automation_id: ctrl.automation_id.clone(),
+                        class_name: ctrl.class_name.clone(),
+                        rect: ctrl.rect,
+                        ..Default::default()
+                    },
+                    has_foreground_child_under_cursor: false,
+                    card_ancestors: Vec::new(),
+                });
+            }
+        }
+    }
 
     let cursor_signal = if prof.uia_policy != profile::UiaPolicy::Forbidden {
         uia_fast::query_cursor_interactivity(root_hwnd, target_pid, x, y)
@@ -3046,21 +3359,19 @@ pub fn execute_tap_pick(
         );
         let adapter_geometry = adapter_outputs.iter().find_map(|o| o.geometry.clone());
 
-        if let Some(ov) = app.get_webview_window("overlay") {
-            let mut picked_payload = serde_json::json!({ "n": n });
-            if let Some(ref geom) = adapter_geometry {
-                picked_payload["geometry"] =
-                    serde_json::to_value(geom).unwrap_or(serde_json::Value::Null);
-                if !matches!(geom, CapturedGeometry::EdgeChain3D { .. }) {
-                    picked_payload["rect"] =
-                        serde_json::to_value(entry.rect).unwrap_or(serde_json::Value::Null);
-                }
-            } else {
+        let mut picked_payload = serde_json::json!({ "n": n });
+        if let Some(ref geom) = adapter_geometry {
+            picked_payload["geometry"] =
+                serde_json::to_value(geom).unwrap_or(serde_json::Value::Null);
+            if !matches!(geom, CapturedGeometry::EdgeChain3D { .. }) {
                 picked_payload["rect"] =
                     serde_json::to_value(entry.rect).unwrap_or(serde_json::Value::Null);
             }
-            let _ = ov.emit("pen:picked", picked_payload);
+        } else {
+            picked_payload["rect"] =
+                serde_json::to_value(entry.rect).unwrap_or(serde_json::Value::Null);
         }
+        emit_overlay_picked(app, picked_payload, &cap_id, attr_hwnd, target_pid);
         let screenshots = match adapter_geometry.as_ref().filter(|g| is_conformal_geometry(g)) {
             Some(geom) => save_geometry_dual_paths(
                 app,
@@ -3146,10 +3457,25 @@ pub fn execute_tap_pick(
     }
 
     if kind == HoverTargetKind::Background && !allow_background {
+        let uia_diag = uia_hover.as_ref().map_or_else(
+            || "none".to_string(),
+            |h| {
+                format!(
+                    "{} '{}' ({},{},{}x{})",
+                    h.info.control_type,
+                    truncate_chars(&h.info.name, 24),
+                    h.info.rect.x,
+                    h.info.rect.y,
+                    h.info.rect.w,
+                    h.info.rect.h
+                )
+            },
+        );
         log::info!(
-            "Tap pick on background ignored before 1s dwell at ({x},{y}) in '{}' ({})",
+            "Tap pick on background ignored before 1s dwell at ({x},{y}) in '{}' ({}) [uia={}]",
             win_title,
-            win_class
+            win_class,
+            uia_diag
         );
         emit_pick_toast(app, "在背景停留 1 秒后可点选 · 或拖拽涂鸦");
         return;
@@ -3282,22 +3608,21 @@ pub fn execute_tap_pick(
         1500,
     );
     let adapter_geometry = adapter_outputs.iter().find_map(|o| o.geometry.clone());
+    let capsule_id = next_pick_capsule_id(n);
 
-    if let Some(ov) = app.get_webview_window("overlay") {
-        let mut picked_payload = serde_json::json!({ "n": n });
-        if let Some(ref geom) = adapter_geometry {
-            picked_payload["geometry"] =
-                serde_json::to_value(geom).unwrap_or(serde_json::Value::Null);
-            if !matches!(geom, CapturedGeometry::EdgeChain3D { .. }) {
-                picked_payload["rect"] =
-                    serde_json::to_value(el_info.rect).unwrap_or(serde_json::Value::Null);
-            }
-        } else {
+    let mut picked_payload = serde_json::json!({ "n": n });
+    if let Some(ref geom) = adapter_geometry {
+        picked_payload["geometry"] =
+            serde_json::to_value(geom).unwrap_or(serde_json::Value::Null);
+        if !matches!(geom, CapturedGeometry::EdgeChain3D { .. }) {
             picked_payload["rect"] =
                 serde_json::to_value(el_info.rect).unwrap_or(serde_json::Value::Null);
         }
-        let _ = ov.emit("pen:picked", picked_payload);
+    } else {
+        picked_payload["rect"] =
+            serde_json::to_value(el_info.rect).unwrap_or(serde_json::Value::Null);
     }
+    emit_overlay_picked(app, picked_payload, &capsule_id, attr_hwnd, target_pid);
 
     let screenshots = match adapter_geometry.as_ref().filter(|g| is_conformal_geometry(g)) {
         Some(geom) => save_geometry_dual_paths(
@@ -3392,7 +3717,7 @@ pub fn execute_tap_pick(
         screenshots.annotated,
         screenshots.clean
     );
-    inject_capsule_into_bar_with_meta(app, &capsule, None, Some(meta));
+    inject_capsule_into_bar_with_meta(app, &capsule, Some(&capsule_id), Some(meta));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3777,8 +4102,11 @@ fn build_hitmap_capsule_payload_inner(
         "ui_hitmap",
         input.target_exe,
     )];
-    if !input.attr_title.trim().is_empty() {
-        lines.push(format!("window_title: {}", input.attr_title.trim()));
+    let safe_title = grounding::sanitize_prompt_inline(input.attr_title);
+    let safe_label = grounding::sanitize_prompt_inline(input.final_label);
+    let safe_desc = grounding::sanitize_prompt_inline(input.description);
+    if !safe_title.is_empty() {
+        lines.push(format!("window_title: {safe_title}"));
     }
     if !input.attr_class.trim().is_empty() {
         lines.push(format!("window_class: {}", input.attr_class.trim()));
@@ -3791,18 +4119,18 @@ fn build_hitmap_capsule_payload_inner(
         input.app_label,
         input.target_exe,
         input.role,
-        input.final_label,
+        safe_label,
         input.child_class,
         input.rect.x,
         input.rect.y,
         input.rect.w,
         input.rect.h
     ));
-    if !input.description.is_empty() {
-        lines.push(format!("description: \"{}\"", input.description));
+    if !safe_desc.is_empty() {
+        lines.push(format!("description: \"{safe_desc}\""));
     }
-    if !input.attr_title.trim().is_empty() {
-        lines.push(format!("window: \"{}\"", input.attr_title.trim()));
+    if !safe_title.is_empty() {
+        lines.push(format!("window: \"{safe_title}\""));
     }
 
     let mut discovered_paths: Vec<String> = Vec::new();
@@ -3954,7 +4282,8 @@ fn build_capsule_payload(
         kind,
         &proc_meta.exe_name,
     ));
-    lines.push(format!("window_title: {}", win_title.trim()));
+    let safe_win_title = grounding::sanitize_prompt_inline(win_title);
+    lines.push(format!("window_title: {safe_win_title}"));
     lines.push(format!("window_class: {win_class}"));
     lines.push(format!(
         "process: pid={} exe=\"{}\" framework=\"{}\"",
@@ -3991,8 +4320,9 @@ fn build_capsule_payload(
             "picked_element: type={} sibling_index={} rect=({},{},{}x{})",
             el.control_type, el.sibling_index, el.rect.x, el.rect.y, el.rect.w, el.rect.h
         ));
-        if !el.name.is_empty() {
-            lines.push(format!("  name: {}", el.name));
+        let safe_name = grounding::sanitize_prompt_inline(&el.name);
+        if !safe_name.is_empty() {
+            lines.push(format!("  name: {safe_name}"));
         }
         if !el.automation_id.is_empty() {
             lines.push(format!("  automation_id: {}", el.automation_id));
@@ -4000,11 +4330,13 @@ fn build_capsule_payload(
         if !el.class_name.is_empty() {
             lines.push(format!("  class_name: {}", el.class_name));
         }
-        if !el.value.is_empty() {
-            lines.push(format!("  value: {}", el.value));
+        let safe_value = grounding::sanitize_prompt_inline(&el.value);
+        if !safe_value.is_empty() {
+            lines.push(format!("  value: {safe_value}"));
         }
-        if !el.help_text.is_empty() {
-            lines.push(format!("  help_text: {}", el.help_text));
+        let safe_help = grounding::sanitize_prompt_inline(&el.help_text);
+        if !safe_help.is_empty() {
+            lines.push(format!("  help_text: {safe_help}"));
         }
         if !el.legacy_default_action.is_empty() {
             lines.push(format!("  default_action: {}", el.legacy_default_action));
@@ -4019,9 +4351,10 @@ fn build_capsule_payload(
             ));
         }
         if !el.text_snippet.is_empty() {
+            let safe_excerpt = redaction::redact_sensitive_text(&el.text_snippet);
             lines.push(format!(
                 "  text_pattern_excerpt:\n{}",
-                truncate_chars(&el.text_snippet, 1200)
+                truncate_chars(&safe_excerpt, 1200)
             ));
         }
     }
@@ -4047,6 +4380,11 @@ fn build_capsule_payload(
                 truncate_chars(&s.automation_id, 40),
                 center_hint,
             ));
+        }
+        let tree_lines = tree_snapshot::build_compact_tree_from_elements(sampled_els, 16);
+        if !tree_lines.is_empty() {
+            lines.push("ui_context_tree:".to_string());
+            lines.extend(tree_lines);
         }
     }
 
@@ -4416,10 +4754,12 @@ fn extract_office_display_from_adapters(outputs: &[adapters::AdapterOutput]) -> 
                 }
                 if let Some(after_sheet) = loc.strip_prefix("Sheet:") {
                     if let Some((sh, range_part)) = after_sheet.split_once("Range:") {
-                        let sh = sh.trim();
-                        let rng = range_part.trim();
-                        if !sh.is_empty() && !rng.is_empty() {
-                            return Some(format!("{sh}!{rng}"));
+                        let bare = adapters::excel_com::format_excel_cell_display_name(
+                            sh.trim(),
+                            range_part.trim(),
+                        );
+                        if !bare.is_empty() {
+                            return Some(bare);
                         }
                     }
                 }
@@ -4472,7 +4812,7 @@ impl Default for DisplayNameInput<'_> {
 }
 
 /// Domain-priority refined `displayName` generator for `pick-captured`.
-/// Produces clean, prefix-free domain names such as `Sheet1!E3:E8`, `PPT·第4页`,
+/// Produces clean, prefix-free domain names such as `E3:E8`, `PPT·第4页`,
 /// `Word·第4页(空白页)`, `圆角1 R4mm`, `DeployCard.tsx`, `桌面·4项`, `Terminal·报错堆栈`.
 /// Never prepends circled indices (`①`) or mechanical labels (`表格:`, `文本:`, `区域 #`).
 pub fn generate_refined_display_name(input: &DisplayNameInput<'_>) -> String {
@@ -4490,12 +4830,10 @@ pub fn generate_refined_display_name(input: &DisplayNameInput<'_>) -> String {
     if let Some(addr) = input.excel_address.map(str::trim).filter(|s| !s.is_empty()) {
         let clean_addr = addr.split(" (").next().unwrap_or(addr).trim();
         let sheet = input.excel_sheet.map(str::trim).unwrap_or("");
-        let label = if !sheet.is_empty() {
-            format!("{sheet}!{clean_addr}")
-        } else {
-            clean_addr.to_string()
-        };
-        return truncate_chars(&label, 26);
+        let label = adapters::excel_com::format_excel_cell_display_name(sheet, clean_addr);
+        if !label.is_empty() {
+            return truncate_chars(&label, 26);
+        }
     }
 
     if let Some(slide_idx) = input.ppt_slide_index.filter(|&i| i > 0) {
@@ -4703,10 +5041,10 @@ pub fn derive_display_name_from_capsule(capsule: &CapsulePayload) -> String {
     }
 
     if let Some(addr) = excel_address.filter(|s| !s.is_empty()) {
-        let label = match excel_sheet.filter(|s| !s.is_empty()) {
-            Some(sh) => format!("{sh}!{addr}"),
-            None => addr.to_string(),
-        };
+        let label = adapters::excel_com::format_excel_cell_display_name(
+            excel_sheet.unwrap_or(""),
+            addr,
+        );
         return truncate_chars(&label, 26);
     }
 
@@ -4888,6 +5226,7 @@ pub(super) fn inject_capsule_into_bar_with_meta(
             capsule.summary.label,
             capsule.summary.detail
         );
+        annotation_store::record_captured_annotation(&payload);
         if let Some(bar_win) = app.get_webview_window("bar") {
             if let Ok(payload_json) = serde_json::to_value(&payload) {
                 crate::window::push_bar_lifecycle(&bar_win, "pick-captured", payload_json);
@@ -4944,8 +5283,33 @@ pub(super) fn inject_capsule_into_bar_with_meta(
     }
 }
 
-pub(super) fn patch_capsule_in_bar(app: &AppHandle, _capsule_id: &str, patched: &CapsulePayload) {
-    // If an enriched pick patch arrives before Ctrl release, replace the matching queued item cleanly
+#[allow(dead_code)]
+pub(super) fn patch_capsule_in_bar(app: &AppHandle, capsule_id: &str, patched: &CapsulePayload) {
+    if crate::window::is_full_stage_bar_active() {
+        let trimmed_id = capsule_id.trim();
+        if !trimmed_id.is_empty() {
+            let image_paths =
+                crate::orchestrator::native_inject::extract_existing_screenshot_paths(&patched.text);
+            let image_path_strings: Vec<String> = image_paths
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let effective_meta = enrich_capsule_meta_with_display_name(patched, None);
+            let payload = build_pick_captured_payload(
+                patched,
+                Some(trimmed_id),
+                Some(&effective_meta),
+                image_path_strings,
+            );
+            if let Some(bar_win) = app.get_webview_window("bar") {
+                if let Ok(payload_json) = serde_json::to_value(&payload) {
+                    crate::window::push_bar_lifecycle(&bar_win, "pick-updated", payload_json);
+                }
+            }
+        }
+        return;
+    }
+    // If an enriched pick patch arrives before Ctrl release in legacy native mode, replace the queued item cleanly
     if let Some(shared) = app.try_state::<AppShared>() {
         if let Ok(mut q) = shared.pending_native_picks.lock() {
             let is_single = q.len() == 1;
@@ -5779,7 +6143,7 @@ mod tests {
                 excel_address: Some("E3:E8 (6 rows × 1 cols)"),
                 ..Default::default()
             }),
-            "Sheet1!E3:E8"
+            "E3:E8"
         );
 
         let ppt_proc = process::ProcessMetadata {
@@ -5874,14 +6238,14 @@ mod tests {
         };
         let enriched_meta = enrich_capsule_meta_with_display_name(&excel_cap, None);
         let payload = build_pick_captured_payload(&excel_cap, None, Some(&enriched_meta), Vec::new());
-        assert_eq!(payload.display_name.as_deref(), Some("Sheet1!E3:E8"));
+        assert_eq!(payload.display_name.as_deref(), Some("E3:E8"));
 
         // Sanitize explicit meta that accidentally passed a mechanical placeholder
         let bad_meta = serde_json::json!({ "displayName": "区域 #2" });
         let cleaned_meta = enrich_capsule_meta_with_display_name(&excel_cap, Some(&bad_meta));
         let cleaned_payload =
             build_pick_captured_payload(&excel_cap, None, Some(&cleaned_meta), Vec::new());
-        assert_eq!(cleaned_payload.display_name.as_deref(), Some("Sheet1!E3:E8"));
+        assert_eq!(cleaned_payload.display_name.as_deref(), Some("E3:E8"));
     }
 
     #[test]
@@ -6369,6 +6733,40 @@ mod tests {
     }
 
     #[test]
+    fn non_uia_hitmap_blocks_office_mdiclass_even_with_empty_persisted_ignore_list() {
+        let mut prof = profile::default_unknown_profile("wps.exe");
+        prof.semantic_adapter = Some("office".to_string());
+        prof.ignore_canvas_classes.clear();
+
+        assert!(should_block_non_uia_hitmap_on_child(&prof, "mdiClass", false));
+        assert!(should_block_non_uia_hitmap_on_child(&prof, "paneClassDC", false));
+        assert!(should_block_non_uia_hitmap_on_child(&prof, "_WwG", false));
+        assert!(!should_block_non_uia_hitmap_on_child(&prof, "NetUIHWND", false));
+        assert!(!should_block_non_uia_hitmap_on_child(&prof, "Chrome_RenderWidgetHostHWND", false));
+        assert!(!should_block_non_uia_hitmap_on_child(&prof, "mdiClass", true));
+    }
+
+    #[test]
+    fn non_uia_hitmap_blocks_chromium_render_surfaces_on_healthy_uia_first_ides_and_browsers() {
+        let mut ag_prof = profile::default_unknown_profile("antigravity.exe");
+        ag_prof.semantic_adapter = Some("ide".to_string());
+        ag_prof.preferred_layers = vec![
+            profile::GroundingLayer::Uia,
+            profile::GroundingLayer::StaticVisualHitMap,
+        ];
+        assert!(should_block_non_uia_hitmap_on_child(&ag_prof, "Chrome_WidgetWin_1", false));
+        assert!(should_block_non_uia_hitmap_on_child(&ag_prof, "Chrome_RenderWidgetHostHWND", false));
+        assert!(!should_block_non_uia_hitmap_on_child(&ag_prof, "Chrome_WidgetWin_1", true));
+
+        // If UIA was explicitly demoted away from first layer, visual hitmap remains available
+        ag_prof.preferred_layers = vec![
+            profile::GroundingLayer::StaticVisualHitMap,
+            profile::GroundingLayer::Uia,
+        ];
+        assert!(!should_block_non_uia_hitmap_on_child(&ag_prof, "Chrome_RenderWidgetHostHWND", false));
+    }
+
+    #[test]
     fn visio_hover_maps_nodes_and_empty_canvas_while_allowing_ribbon_fallthrough() {
         let node_rect = ScreenRect {
             x: 320,
@@ -6750,5 +7148,93 @@ mod tests {
         assert!(read_fresh_micro_state(&AUTOCAD_HOVER_MICRO_STATE, 555).is_some());
         invalidate_office_and_visio_hover_caches();
         assert!(read_fresh_micro_state(&AUTOCAD_HOVER_MICRO_STATE, 555).is_none());
+    }
+
+    #[test]
+    fn overlay_pick_id_and_owner_window_helpers_work_across_apps() {
+        let id1 = next_pick_capsule_id(1);
+        let id2 = next_pick_capsule_id(1);
+        assert_ne!(id1, id2, "pick capsule IDs must be strictly unique even when n resets");
+        assert!(id1.starts_with("atp-pick-"));
+
+        let enriched = enrich_picked_event_payload(
+            serde_json::json!({ "n": 2, "mode": "sw_edge_chain" }),
+            &id1,
+            0x1234,
+            777,
+            999,
+        );
+        assert_eq!(enriched["id"], id1);
+        assert_eq!(enriched["ownerHwnd"], 0x1234);
+        assert_eq!(enriched["ownerPid"], 777);
+        assert_eq!(enriched["ownerIsOwnApp"], false);
+
+        let own_enriched =
+            enrich_picked_event_payload(serde_json::json!({ "n": 3 }), &id2, 0x5678, 999, 999);
+        assert_eq!(own_enriched["ownerIsOwnApp"], true);
+
+        let full_rc = ScreenRect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        assert_eq!(
+            classify_overlay_window_owner(100, 999, 999, "Win32", "ATP", full_rc, false, None, Some((1001, 777))),
+            OverlayWindowOwner::OwnApp
+        );
+        assert_eq!(
+            classify_overlay_window_owner(
+                200,
+                444,
+                999,
+                "Shell_TrayWnd",
+                "",
+                full_rc,
+                false,
+                None,
+                Some((1001, 777))
+            ),
+            OverlayWindowOwner::Neutral
+        );
+        // Same-PID popup dropdown/menu stays Neutral (even with has_owner=false for #32768 menus)
+        // so parent app highlights remain visible when dropdown menus open.
+        assert_eq!(
+            classify_overlay_window_owner(
+                300,
+                777,
+                999,
+                "#32768",
+                "",
+                ScreenRect {
+                    x: 100,
+                    y: 100,
+                    w: 180,
+                    h: 240,
+                },
+                false,
+                None,
+                Some((1001, 777)),
+            ),
+            OverlayWindowOwner::Neutral
+        );
+        // Switching to a different external app returns External with its root owner HWND.
+        assert_eq!(
+            classify_overlay_window_owner(
+                2002,
+                888,
+                999,
+                "Chrome_WidgetWin_1",
+                "Antigravity",
+                full_rc,
+                false,
+                None,
+                Some((1001, 777)),
+            ),
+            OverlayWindowOwner::External {
+                owner_hwnd: 2002,
+                owner_pid: 888,
+            }
+        );
     }
 }

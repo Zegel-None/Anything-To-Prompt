@@ -6,6 +6,446 @@
 
 ---
 
+## v0.13.0+overlay-zorder-and-ag-sync — 修复下拉弹窗遮挡蓝/红标线与 Antigravity 长对话回复后发送按钮同步延迟
+
+### 症状
+
+1. 在 BambuStudio 等桌面应用中开启 `wxWindowNR`（`"panel"`）等下拉/菜单弹窗并画蓝线或红线时，活体弹窗窗口会盖住 `overlay` 上的实时蓝框与红笔涂鸦；`PenStart` 命中小尺寸 `wxWindowNR` 弹窗时未自动冻帧。
+2. Antigravity 对话超过 40 条消息后，从 Anything-to-Prompt 发送指令等待 Antigravity 回复完毕时，发送按钮长时间停留在「停止/运行中」状态，需等满 180 秒超时后才恢复可发送；展开悬浮窗时外部 `running` 状态回落亦存在滞后。
+
+### 根因
+
+1. `window.rs::ensure_overlay_above_topmost_popups` 仅向前扫描 `24` 个 `GW_HWNDPREV` 窗口且仅传 `HWND_TOPMOST` 未追加 `HWND_TOP`，同时 `HookEvent::PenDrag` 未调用置顶巡检，穿透到弹窗的 `WM_MOUSEMOVE` 可使弹窗重排到 `overlay` 之上；`frozen_session::should_auto_freeze_window` 未覆盖 `wxWindowNR` 等带通用标题（`"panel"`）的小型弹窗。
+2. `harness/transcript.rs::parse_antigravity_transcript_lines` 将结果截断到最后 `40` 条，而 `harness/executors.rs::try_run_antigravity_via_desktop_sidecar` 用截断后的 `assistant` 数量对比 `baseline_assistant_count`，长对话下增量永远不成立，导致一直卡到 `180s` 超时；`harness_sync.rs` 在 `transcript.jsonl` 停止追加字节后未复查 `RUN_STATE_IDLE`，且前端展开态未轮询外部 `externalRunning`。
+
+### 改动位置
+
+- **弹窗 Z-order 与冻帧**：[`window.rs`](apps/desktop/src-tauri/src/window.rs)（`ensure_overlay_above_topmost_popups` 扩至 `256`、`HWND_TOPMOST` + `HWND_TOP` 双重保序）、[`lib.rs`](apps/desktop/src-tauri/src/lib.rs)（`PenStart` 100ms 复检、`PenDrag` 40ms 节流提升、`PenTap`/`PenStroke` 落点提升、`PenWheelScroll` 清旧冻帧）、[`overlay.js`](apps/desktop/src/overlay.js)（`dataUrl: null` 清 `frozenBackdrop`）、[`frozen_session.rs`](apps/desktop/src-tauri/src/pick/frozen_session.rs)（`should_auto_freeze_window_with_style` 覆盖 `wxWindowNR` / `Qt` 紧凑弹窗与单测）。
+- **Antigravity 回复完成与状态同步**：[`transcript.rs`](apps/desktop/src-tauri/src/harness/transcript.rs)（无 40 条截断的 `inspect_antigravity_reply_snapshot` 与 70+ 行单测）、[`executors.rs`](apps/desktop/src-tauri/src/harness/executors.rs)（基于发送前文件字节偏移增量与 `query_antigravity_conversation_running` `status == "DONE"` 秒级收敛）、[`harness_sync.rs`](apps/desktop/src-tauri/src/harness_sync.rs)（`atp-sync-tail` 跟踪 `ag_last_running` 直到 `Some(false)`）、[`DesktopBarApp.tsx`](apps/desktop/ui/src/DesktopBarApp.tsx)（展开且 `externalRunning` 时 1s 轮询与 `completed` 同步清零）。
+
+### 回滚方法
+
+回退 [`window.rs`](apps/desktop/src-tauri/src/window.rs)、[`lib.rs`](apps/desktop/src-tauri/src/lib.rs)、[`overlay.js`](apps/desktop/src/overlay.js)、[`frozen_session.rs`](apps/desktop/src-tauri/src/pick/frozen_session.rs)、[`transcript.rs`](apps/desktop/src-tauri/src/harness/transcript.rs)、[`executors.rs`](apps/desktop/src-tauri/src/harness/executors.rs)、[`harness_sync.rs`](apps/desktop/src-tauri/src/harness_sync.rs) 与 [`DesktopBarApp.tsx`](apps/desktop/ui/src/DesktopBarApp.tsx) 的上述改动即可。
+
+---
+
+## v0.13.0+phase3-p1-suite — 第三阶段 P1 四大能力合入（冻结弹窗拾取 / Auto-SoM / Browser CDP+Fiber / MCP 批注闭环+脱敏）
+
+### 症状
+
+1. 鼠标悬浮下拉菜单、右键菜单与瞬态 Tooltip 在进入拾取或点击瞬间自动收起，无法精准点选或框选截图（**P1-3**）。
+2. 蓝笔拉框选出元素组时，截图仅绘制边框但缺少对应 `[1]..[N]` 角标，且裁剪包装节点后 `[ref=eK]` 编号容易与元素索引脱节（**P1-2**）。
+3. 本地调试 Chrome / Edge 前端页面时，仅靠 UIA 缺少精确 CSS Selector 与 React/Vue/Svelte 组件源码 `file:line:col`（**P1-1**）。
+4. 拾取文本与日志缺乏统一 API Key / Token / JWT / 私钥自动脱敏，且 MCP 侧边栏缺乏批注状态拉取与 `open -> resolved` 闭环工具（**P1-4**）。
+
+### 根因
+
+1. `PenStart` 直接显示覆盖遮罩且未提前锁定瞬态弹窗帧；`overlay.js` 缺少 `pen:frozen_frame` 底图渲染。
+2. `captures.rs` / `overlay.js` 仅绘制主标号而未给多元素子项标注微缩 SoM 角标，`tree_snapshot.rs` 未保留原始 1-based 索引。
+3. `pick/adapters/browser.rs` 仅做了进程文件静态反查，尚无轻量环回 CDP 探针直读运行时 DOM 与 `__reactFiber$`。
+4. 缺少独立的 `redaction.rs` 敏感凭据扫描与 `annotation_store.rs` + `mcp_sidecar.rs` 批注台账工具。
+
+### 改动位置
+
+- **P1-3 冻结态弹窗拾取**：[`frozen_session.rs`](apps/desktop/src-tauri/src/pick/frozen_session.rs)、[`config.rs`](apps/desktop/src-tauri/src/config.rs)（`auto_freeze_popups`）、[`lib.rs`](apps/desktop/src-tauri/src/lib.rs)（`PenStart` 抢先抓帧推 `pen:frozen_frame`、`PenEnd` 清理）、[`pick/mod.rs`](apps/desktop/src-tauri/src/pick/mod.rs)（`hit_test_frozen_control` 兜底）与 [`overlay.js`](apps/desktop/src/overlay.js)（渲染与清理 `frozenBackdrop`，同步更新 [`overlay.test.ts`](apps/desktop/ui/src/overlay.test.ts)）。
+- **P1-2 一键选区 Auto-SoM**：[`tree_snapshot.rs`](apps/desktop/src-tauri/src/pick/tree_snapshot.rs)（`build_compact_tree_with_som_indices`）、[`captures.rs`](apps/desktop/src-tauri/src/captures.rs)（`draw_micro_som_badge_in_rust`）、[`blue_selection.rs`](apps/desktop/src-tauri/src/pick/blue_selection.rs)（`som_index_legend`）与 [`overlay.js`](apps/desktop/src/overlay.js)（`drawMicroSomBadge`）。
+- **P1-1 Browser CDP + React/Vue/Svelte Fiber 溯源**：[`browser_cdp.rs`](apps/desktop/src-tauri/src/pick/adapters/browser_cdp.rs) 与 [`browser.rs`](apps/desktop/src-tauri/src/pick/adapters/browser.rs)（环回 `127.0.0.1` RFC 6455 客户端、`extract_cdp_port_from_cmdline`、`build_cdp_probe_js`、本地 Mock Server 单测）。
+- **P1-4 敏感信息脱敏与 MCP 批注台账**：[`redaction.rs`](apps/desktop/src-tauri/src/pick/redaction.rs)、[`grounding.rs`](apps/desktop/src-tauri/src/pick/grounding.rs)、[`blue_selection.rs`](apps/desktop/src-tauri/src/pick/blue_selection.rs)、[`annotation_store.rs`](apps/desktop/src-tauri/src/pick/annotation_store.rs)、[`pick/mod.rs`](apps/desktop/src-tauri/src/pick/mod.rs) 与 [`mcp_sidecar.rs`](apps/desktop/src-tauri/src/mcp_sidecar.rs)（新增 `anything_to_prompt_list_annotations` / `anything_to_prompt_resolve_annotation` / `anything_to_prompt_clear_annotations`）。
+
+### 回滚方法
+
+移除 `redaction.rs`、`annotation_store.rs`、`frozen_session.rs`、`browser_cdp.rs`，回退 `config.rs`、`grounding.rs`、`captures.rs`、`blue_selection.rs`、`pick/mod.rs`、`browser.rs`、`mcp_sidecar.rs`、`lib.rs`、`overlay.js` 与 `overlay.test.ts` 的 P1 接线即可。
+
+---
+
+## v0.13.0+inline-composer-and-grounding-p0 — 输入框内嵌拾取胶囊（#N 序列语义绑定）与 Grounding P0-2/P0-3/P0-4 升级
+
+### 症状
+
+1. 拾取胶囊原本独立成行悬在输入框上方，用户无法直接“在胶囊后面接着打字”形成自然语序引用（如 `① 把这个改大 ② 改成圆角`），且蓝色框选/套索提示词仍混用 `[DSB-PICK seq=...]` 头部与缺少双向控制符净化。
+2. 复杂 UIA 树缺乏节点总数硬上限与 COM 卡死按进程熔断保护；多标注 SoM 徽标固定放右上角易互相遮挡、亮色底白字对比度不足；元素组上下文缺乏精简缩进树与 `[ref=eN]`/`[nth=K]` 消歧。
+
+### 根因
+
+1. `FourSchemes.tsx` 将 `PickPillStrip` 与 `ComposerPrimitive.Input` 上下分栏渲染，提交时仅将胶囊整块拼在文本之前；`blue_selection.rs` 与 `grounding.rs` 未统一 `[DSB-PICK #N]` 与 Bidi/伪造标签净化。
+2. `uia_logic.rs` / `uia_fast.rs` 缺少按进程超时熔断状态机与 HWND 前置门禁；`captures.rs` / `overlay.js` 采用固定右上角公式未做 6 角避让与 BT.601 文字反色；`blue_selection.rs` 直接平铺元素信息而缺少紧凑层级树。
+
+### 改动位置
+
+1. **输入框内嵌胶囊（Phase 1）**：
+   - [`apps/desktop/ui/src/inlineComposerModel.ts`](apps/desktop/ui/src/inlineComposerModel.ts)、[`apps/desktop/ui/src/components/InlineCapsuleComposer.tsx`](apps/desktop/ui/src/components/InlineCapsuleComposer.tsx) 与 [`apps/desktop/ui/src/components/PickPillStrip.tsx`](apps/desktop/ui/src/components/PickPillStrip.tsx)：Uncontrolled `contentEditable` + `createPortal` 药丸渲染、IME 保护、`picks.length > 2` 展示 `清空` 按钮、`[DSB-PICK #N]` 原位序列化；清理空 `<br>` 哨兵确保首行顶格、`shouldInsertChipAtCaret` + `focusComposerSoon` 保证 `1 -> 2 -> 3` 自左向右自上而下顺序、`max-w-[136px]` / `12` 视觉宽度单元紧凑胶囊。
+   - [`apps/desktop/ui/src/components/FourSchemes.tsx`](apps/desktop/ui/src/components/FourSchemes.tsx) 与 [`apps/desktop/ui/src/DesktopBarApp.tsx`](apps/desktop/ui/src/DesktopBarApp.tsx)：横/竖双版接入 `onSendInline` 与 `#`/`seq=` 序列号兼容；[`blue_selection.rs`](apps/desktop/src-tauri/src/pick/blue_selection.rs)、[`grounding.rs`](apps/desktop/src-tauri/src/pick/grounding.rs) 与 [`pick/mod.rs`](apps/desktop/src-tauri/src/pick/mod.rs) 统一 `[DSB-PICK #...]` 与 `sanitize_prompt_inline`。
+2. **Grounding P0-2 / P0-3 / P0-4**：
+   - [`uia_logic.rs`](apps/desktop/src-tauri/src/pick/uia_logic.rs) 与 [`uia_fast.rs`](apps/desktop/src-tauri/src/pick/uia_fast.rs)：`WalkStopReason` / `UiaWalkBudget`、纯 Win32 `is_uia_forbidden_for_hwnd` 与按进程 30s 熔断的 `UiaDeadlineWatchdog`。
+   - [`captures.rs`](apps/desktop/src-tauri/src/captures.rs) 与 [`overlay.js`](apps/desktop/src/overlay.js)：6 角防遮挡 `choose_optimal_badge_pos` / `chooseOptimalBadgePos` 与 BT.601 亮度反色 `contrast_text_rgba_for_bg` / `contrastTextColorForHex`。
+   - [`tree_snapshot.rs`](apps/desktop/src-tauri/src/pick/tree_snapshot.rs)、[`blue_selection.rs`](apps/desktop/src-tauri/src/pick/blue_selection.rs) 与 [`pick/mod.rs`](apps/desktop/src-tauri/src/pick/mod.rs)：精简缩进 UIA 上下文树（`ui_tree_snapshot:` / `ui_context_tree:`）、冗余裁剪、`[ref=eN]` 与 `[nth=K]` 消歧。
+
+### 回滚方法
+
+1. 前端内嵌胶囊回退 `PickPillStrip`：恢复 [`FourSchemes.tsx`](apps/desktop/ui/src/components/FourSchemes.tsx)、[`DesktopBarApp.tsx`](apps/desktop/ui/src/DesktopBarApp.tsx) 与 [`PickPillStrip.tsx`](apps/desktop/ui/src/components/PickPillStrip.tsx)，移除 `inlineComposerModel.ts` / `InlineCapsuleComposer.tsx`。
+2. 后端 Grounding P0：回退 `blue_selection.rs`、`grounding.rs`、`uia_logic.rs`、`uia_fast.rs`、`captures.rs`、`overlay.js` 与 `pick/mod.rs` 的新增调用，并删除 `apps/desktop/src-tauri/src/pick/tree_snapshot.rs`。
+
+---
+
+## v0.13.0+dsh-workspace-catalog-fix — 修复 DeepSeek Harness 多工作区与历史对话仅剩单个工作区的问题
+
+### 症状
+
+在 DeepSeek Harness 客户端拥有 10 个以上工作区与大量非归档对话，但在 Anything-to-Prompt 的 6 列设置面板切换至 DeepSeek 时，「工作区」仅剩 `Use my computer` 1 个工作区（日志显示 `[DSH-CATALOG-DIAG] raw_items=2629 skipped_subagent=2447 skipped_archived=0 skipped_unavailable=181 active_ws_list=0 final_groups=1`），同时部分会话状态查询出现 `modelSelection` 解析为空。
+
+### 根因
+
+1. [`dsh_api.rs::parse_dsh_catalog_from_session_list_with_workspaces`](apps/desktop/src-tauri/src/harness/dsh_api.rs) 误将 DSH `session/list` 返回的 `agentAvailable == false` 当成“已归档/已删工作区”，实际上在 DSH 后端（`@deepseek-ai/dsh-api-session-controller`）中 `agentAvailable` 仅代表当前内存里是否已挂载活跃 Agent 实例，磁盘上持久化保存的历史对话默认均为 `agentAvailable: false`（发送时由 `resolveAgent` 自动唤醒），导致 182 条顶层会话中的 181 条被全部丢弃。
+2. [`dsh_api.rs::load_dsh_catalog`](apps/desktop/src-tauri/src/harness/dsh_api.rs) 调用了 DSH 当前并不存在的 `workspace/list` RPC（始终返回 0 条），未能读取 DSH 真正用于持久化工作区顺序、自定义标题、成员列表、全局归档集与置顶列表的权威注册表 `<dsh_home>/storages/workspace.json`。
+3. [`dsh_api.rs::parse_dsh_session_state_from_projections`](apps/desktop/src-tauri/src/harness/dsh_api.rs) 未兼容 DSH `session/projections` 返回的 `modelSelection: { next, lastUsed }` 键名结构。
+
+### 改动位置
+
+- [`apps/desktop/src-tauri/src/harness/dsh_api.rs`](apps/desktop/src-tauri/src/harness/dsh_api.rs)：
+  - 新增 `DshWorkspaceRegistry`、`parse_dsh_workspace_registry_json` 与 `load_dsh_workspace_registry_from_disk`，读取 `<dsh_home>/storages/workspace.json` 的 `global.workspaceIds`、`tables.workspaces`、`global.archivedSessionIds`、`global.pinnedSessionIds`；
+  - 新增 `parse_dsh_catalog_from_session_list_with_registry`，**停止过滤 `agentAvailable == false`**，1:1 复刻 DSH `groupByWorkspace` 归组规则（保留空白已注册工作区、先占用成员再按 `archivedSessionIds` / `blank` / `subagent`/`side` 过滤防泄漏、置顶置前、`未分组` 尾组收纳）；
+  - 更新 `parse_dsh_session_state_from_projections`，优先读取 `modelSelection.next` 并回退 `modelSelection.lastUsed`；
+  - 新增 `keeps_persisted_dsh_sessions_with_agent_available_false_and_groups_by_workspace_registry` 与 `parses_dsh_model_selection_next_and_last_used_shapes` 单元测试。
+
+### 回滚方法
+
+回退 [`apps/desktop/src-tauri/src/harness/dsh_api.rs`](apps/desktop/src-tauri/src/harness/dsh_api.rs) 中上述函数与测试即可。
+
+---
+
+## v0.13.0+liquid-glass-soft-click-flash — 收敛液态玻璃按钮点击白色闪光为玻璃内裁切微光反馈
+
+### 症状
+
+在「液态玻璃」皮肤下点击任意按钮或胶囊（`.liquid-glass-pill-light` / `.liquid-glass-pill-dark`）时，屏幕会出现持续 1.4 秒、面积超出按钮数倍的刺眼白色爆闪，甚至溢流到悬浮条之外的透明桌面区域。
+
+### 根因
+
+1. [`LiquidGlassSvgDefs.tsx::emitVolumetricLight`](apps/desktop/ui/src/components/LiquidGlassSvgDefs.tsx) 将 `900×900`（rays `1100×1100`）且 `2.6×` 放大的 `.liquid-vl-wrap`（`position: fixed; mix-blend-mode: screen`）直接挂载到 `document.body`，并在 [`index.css`](apps/desktop/ui/src/index.css) 中首帧直接跳变至 `opacity: 0.95`、`0.72` 透明度白色核心及 `0.34` 放射光束，持续 `1.4s`。
+2. `PILL_PRESS_SHADOW_LIGHT` / `PILL_PRESS_SHADOW_DARK` 在按压瞬间叠加大范围 `18px`/`46px` 白色外发光，同时 `illuminateNeighbors` 以 `720px` 半径、`0.92` 强度点亮邻近 `.liquid-lit-glow`（峰值白光 `0.9`）。
+
+### 改动位置
+
+- [`apps/desktop/ui/src/index.css`](apps/desktop/ui/src/index.css)（`.liquid-lit-glow`、`.liquid-vl-wrap`、`.liquid-vl-core`、`.liquid-vl-rays`、`liquidVlLife` / `liquidVlCoreExpand` / `liquidVlRaysSpin`）：将点击高光转为挂载在玻璃元素内部裁切边界内的 `position: absolute` 微光涟漪（暗色玻璃 `--vl-peak: 0.22`，亮色 `--vl-peak: 0.28`），首帧从 `0` 平滑起峰并在 `0.42s` 自然消退，大幅柔和射线透明度与邻近互照亮度。
+- [`apps/desktop/ui/src/components/LiquidGlassSvgDefs.tsx`](apps/desktop/ui/src/components/LiquidGlassSvgDefs.tsx)（`PILL_PRESS_SHADOW_*`、`emitVolumetricLight`、`onWindowPointerMove`、`onPointerDown`）：移除过大的白色外泛光阴影，按点击相对坐标在玻璃元素自身内挂载并按 `480ms` 自动清理，收敛邻近玻璃互照半径至 `280px`/`240px`、强度至 `0.30`~`0.34`；保持 [`liquidGlassEngine.ts`](apps/desktop/ui/src/liquidGlassEngine.ts) 纯计算契约与单测不变。
+
+### 回滚方法
+
+回退 [`apps/desktop/ui/src/index.css`](apps/desktop/ui/src/index.css) 与 [`apps/desktop/ui/src/components/LiquidGlassSvgDefs.tsx`](apps/desktop/ui/src/components/LiquidGlassSvgDefs.tsx) 中上述点击高光样式及 `emitVolumetricLight` / `illuminateNeighbors` 参数改动即可。
+
+---
+
+## v0.13.0+edge-handle-breathing-and-wps-shell-fix — 新增收起态贴边把手四家品牌光学呼吸灯，并修复 WPS Office 首页主区域无法点选的问题
+
+### 症状
+
+1. 悬浮条贴边收起后仅呈现静态灰线；当后台绑定对话仍在思考、工具调用或流式生成时（无论从 ATP 发送还是在各宿主客户端内发起），无法一眼判断当前绑定会话是否正在运行。
+2. 在 WPS Office 首页（标题 `WPS Office`、类名 `OpusApp`）发起拾取时，`y < 148 * dpi_scale` 的顶部栏按钮可正常选中，但红圈覆盖的主列表区与左侧导航完全无法选中元素（退回整窗截图）。
+
+### 根因
+
+1. [`DockMotionShell.tsx`](apps/desktop/ui/src/components/DockMotionShell.tsx) 仅处理 `idle` / `hovered` / `unreadCount` 三态；[`HarnessSessionState`](apps/desktop/src-tauri/src/harness/mod.rs) 未输出实时 `running` 状态，且外部实时同步尾读线程 [`harness_sync.rs`](apps/desktop/src-tauri/src/harness_sync.rs) 对 `Codex` / `Claude Code` / `Antigravity` 硬编码 `running: false`。
+2. [`office.rs::is_point_in_office_document_canvas`](apps/desktop/src-tauri/src/pick/adapters/office.rs) 在没有任何文档画布子窗口（`mdiClass`/`_WwG`/`EXCEL7`/`paneClassDC`）时仍按 `y >= wt + 148 * dpi_scale` 盲猜画布区域，且 [`office.rs::detect_office_app`](apps/desktop/src-tauri/src/pick/adapters/office.rs) 对未识别标题的 `wps.exe` 一律兜底猜为 `OfficeAppKind::Word`，从而把 WPS 首页（乃至无画布视图/PDF 标签）锁死并拦截 UIA 拾取。
+
+### 改动位置
+
+- **全链路绑定会话运行状态探测（兼容 4 家客户端自主发起的思考/生成）**：
+  - [`apps/desktop/src-tauri/src/harness/mod.rs`](apps/desktop/src-tauri/src/harness/mod.rs)：`HarnessSessionState` 新增 `running: bool` 字段。
+  - [`apps/desktop/src-tauri/src/harness/dsh_api.rs`](apps/desktop/src-tauri/src/harness/dsh_api.rs)：新增 `is_dsh_session_running`（结合本地活跃 turn 与 DSH `session/state` / `session/list`）并同步填充 `load_dsh_session_state`。
+  - [`apps/desktop/src-tauri/src/harness_sync.rs`](apps/desktop/src-tauri/src/harness_sync.rs)：Antigravity Sidecar 新增无等待超短超时动作 `get_conversation_run_state`（调用 `ConversationService/GetConversation.state.runState`），并在 `atp-sync-tail` 实时推送真实的 `running` 状态。
+  - [`apps/desktop/src-tauri/src/harness/transcript.rs`](apps/desktop/src-tauri/src/harness/transcript.rs)：新增 `infer_codex_rollout_running`、`infer_claude_jsonl_running`、`infer_antigravity_transcript_running` 与 `is_session_running`，同步回填 `load_session_state`。
+  - [`lib.rs`](apps/desktop/src-tauri/src/lib.rs)、[`build.rs`](apps/desktop/src-tauri/build.rs)、[`capabilities/local.json`](apps/desktop/src-tauri/capabilities/local.json)、[`capabilities/remote.json`](apps/desktop/src-tauri/capabilities/remote.json)、[`tauriBridge.ts`](apps/desktop/ui/src/tauriBridge.ts)：新增并授权 `harness_session_running` 命令。
+- **4 停靠边 × 4 家配色的光学呼吸脉冲**：
+  - [`apps/desktop/ui/src/motionConfig.ts`](apps/desktop/ui/src/motionConfig.ts)、[`index.css`](apps/desktop/ui/src/index.css)、[`DockMotionShell.tsx`](apps/desktop/ui/src/components/DockMotionShell.tsx)、[`DesktopBarApp.tsx`](apps/desktop/ui/src/DesktopBarApp.tsx)：新增 `getEdgeBreathPalette`（DeepSeek 鲸鱼蓝、Antigravity 随位流光虹彩 `蓝色→红`、Codex 淡紫、Claude 陶土橙）、水平（`top`/`bottom`）与正交 90° 竖版光瀑（`left`/`right`）双层遮罩呼吸动效（极左/极右与极上/极下端头全灭，中点辉光最亮），收起态按 1.8s 轻量核查当前绑定会话；补充 [`motionConfig.test.ts`](apps/desktop/ui/src/motionConfig.test.ts) 单测。
+- **Office / WPS 画布检测去启发式重构（彻底移除坐标盲猜与关键词补丁）**：
+  - [`apps/desktop/src-tauri/src/pick/adapters/office.rs`](apps/desktop/src-tauri/src/pick/adapters/office.rs) 与 [`red_flow.rs`](apps/desktop/src-tauri/src/pick/red_flow.rs)：彻底移除 `148 * dpi_scale` 盲猜画布回落及 WPS `Word` 默认兜底；新增 `classify_hit_hwnd_chain`（Win32 `GetParent` Z 序祖先链校验）与 `find_office_layout_rects_detailed`，仅凭真实正向文档证据与可见画布 HWND 判定画布与 chrome 分区，并更新完整单测。
+
+### 回滚方法
+
+- 还原上述呼吸灯与 `office.rs` / `red_flow.rs` 改动文件并重跑 `cmd /c npm run build && cmd /c npm run gate`。
+
+---
+
+## v0.13.0+inline-search-tab-kind-fix — 修复内联秒搜按 `Tab` 切到空分类后弹窗塌陷且 `kind` 粘滞导致无法再搜出的问题
+
+### 症状
+
+1. 用户在主输入框键入 `"一"` 命中大量文件后，连按几下 `Tab` 尝试切换筛选分类（如 `全部 -> 应用`）；弹窗在切到无结果分类的瞬间直接消失，随后即使清空输入框再重新输入 `"一"`，也再也无法搜出任何结果列表。
+
+### 根因
+
+1. [`shouldShowInlineQuickSearch`](apps/desktop/ui/src/quickSearchLogic.ts) 原先只要 `itemCount === 0` 就无条件隐藏弹窗：当用户按 `Tab` 将 `kind` 从 `"all"` 切到某子分类（如 `"app"` 无匹配）时，弹窗立刻收起，导致后续 `Tab` 落回主工具栏焦点切换。
+2. [`useInlineQuickSearch`](apps/desktop/ui/src/useInlineQuickSearch.ts) 未在清空输入框（`normalizedQuery === null`）、更换搜索词、前序分类结果为空、按 `Esc` 收起或引用/打开关闭搜索时将 `kind` 与 `isComposingRef` 复位回 `"all"`，导致隐藏状态下 `kind` 永久卡死在 `"app"`，再次键入 `"一"` 时仍沿用 `"app"` 查询而持续返回空列表；切回 `"all"` 的 40ms 防抖窗口也缺少 `isTabSwitching` 保护。
+
+### 改动位置
+
+- [`apps/desktop/ui/src/quickSearchLogic.ts`](apps/desktop/ui/src/quickSearchLogic.ts)：扩展 `shouldShowInlineQuickSearch` 支持 `activeKind` / `kindPinnedQuery` / `isTabSwitching`，允许显式按 `Tab` 停留在非 `"all"` 分类及切回防抖期间保持弹窗可见以便继续按 `Tab` 循环；新增纯函数 `shouldResetInlineKindOnQueryChange`。
+- [`apps/desktop/ui/src/useInlineQuickSearch.ts`](apps/desktop/ui/src/useInlineQuickSearch.ts)：补充 `kindPinnedQuery`、`kindSwitching` 与 `kindRef`，在清空/更换/空前缀编辑/收起/引用/打开/suppressed 全路径将 `kind` 与 `isComposingRef` 复位为 `"all"`，并在 `handleSelectKind` 保持 `selectedIndex = -1` 避免抢占回车发消息。
+- [`apps/desktop/ui/src/components/QuickSearchPanel.tsx`](apps/desktop/ui/src/components/QuickSearchPanel.tsx)：为 `inlineMode && items.length === 0` 补充「正在切换分类…」与 `当前「{分类}」分类无匹配 · 按 Tab 切换其他分类或回「全部」` 紧凑提示，并在底部补充 `Tab切分类` 提示。
+- [`apps/desktop/ui/src/quickSearchLogic.test.ts`](apps/desktop/ui/src/quickSearchLogic.test.ts)：补充 `shouldShowInlineQuickSearch`、`shouldResetInlineKindOnQueryChange` 与 `QuickSearchPanel` 空子分类渲染单测。
+
+### 回滚方法
+
+- 还原上述四个前端文件及本条 `FIX_HISTORY.md` 记录，重跑 `cmd /c npm run build && cmd /c npm run gate`。
+
+---
+
+## v0.13.0+inline-auto-quick-search — 移除秒搜开关按钮、实现主输入框默认常驻全盘秒搜与后台索引/查询链路优化
+
+### 症状
+
+1. 横/竖版悬浮条右侧栏保留独立放大镜开关按钮（`quick-search-toggle` / `打开全盘秒搜`）与二次弹窗输入框，必须先手动点击或按 `Ctrl+K` 才能触发全盘秒搜。
+2. 索引器严格懒加载且含 `350ms` 人工休眠，首字输入响应慢；`apply_ntfs_incremental_updates` 在每次增删改时克隆全量 10 万条 `path_lower` 做去重，`merge_tier2_ntfs_volumes` 重复调 `dirs::home_dir()` 系统调用，`query_paged` 每次击键全表克隆 `frecency` 且全量 `sort_by`；另外中文长句连续输入时偶发 `nucleo` 跨字子序列误匹配导致列表迟迟不收敛消失。
+
+### 根因
+
+1. [`FourSchemes.tsx`](apps/desktop/ui/src/components/FourSchemes.tsx) 将全盘秒搜设计为按钮切换式双输入框弹窗，未直连主栏 [`ComposerPrimitive.Input`](apps/desktop/ui/src/components/FourSchemes.tsx) 的实时输入流。
+2. [`search.rs`](apps/desktop/src-tauri/src/search.rs) 缺少基于活跃度的动态 USN 轮询退避、全量查询 `Top-K` 局部排序、前缀无命中剪枝及长句禁用子序列 `Fuzzy` 收敛门控。
+
+### 改动位置
+
+- [`apps/desktop/src-tauri/src/search.rs`](apps/desktop/src-tauri/src/search.rs) 与 [`lib.rs`](apps/desktop/src-tauri/src/lib.rs)：
+  - `lib.rs` 启动后调用 `spawn_background_indexer_deferred(600ms)` 错峰静默预热 Tier 1（~60–170ms）与 Tier 2，且主动查询触发时零延迟启动；
+  - 新增 `compute_usn_poll_interval_secs`（活跃期 2s、空闲 >= 30s 自动降频至 10s）、`apply_ntfs_incremental_updates` 改为仅追踪增量键的零全表克隆去重；
+  - `compact_parent_display` 单次缓存 `home_dir`，`merge_tier2_ntfs_volumes` 并行构建多盘 `SearchEntry`，`frecency` 改用 `RwLock` 零克隆读取，`score_entries_against_query_paged` 改为 `select_nth_unstable_by` Top-K 局部排序，并新增 `is_natural_sentence_query` / `should_allow_fuzzy_fallback` 限制中文长句子序列散落误命中，补充对应单测。
+- [`apps/desktop/ui/src/quickSearchLogic.ts`](apps/desktop/ui/src/quickSearchLogic.ts)（含 [`quickSearchLogic.test.ts`](apps/desktop/ui/src/quickSearchLogic.test.ts)）：新增 `normalizeInlineSearchQuery`、`isPrunedByDeadPrefix`（单调无命中前缀 0ms 前端短路）、`shouldShowInlineQuickSearch` 与 `resolveInlineQuickSearchKeyCommand`（未按 `↓` 选行时 `Enter` 保持原发送对话语义）。
+- [`apps/desktop/ui/src/useInlineQuickSearch.ts`](apps/desktop/ui/src/useInlineQuickSearch.ts)、[`QuickSearchPanel.tsx`](apps/desktop/ui/src/components/QuickSearchPanel.tsx)、[`FourSchemes.tsx`](apps/desktop/ui/src/components/FourSchemes.tsx)、[`DesktopBarApp.tsx`](apps/desktop/ui/src/DesktopBarApp.tsx)（含 [`DesktopBarApp.test.ts`](apps/desktop/ui/src/DesktopBarApp.test.ts)）：移除横/竖版 `quick-search-toggle` 按钮，主输入框打字默认实时秒搜（40ms 防抖 + IME 组合期防抢跑），命中即现、继续打字至无匹配结果时自动收起无空框保留，`Ctrl+K` 聚焦主输入框，`QuickSearchPanel` 新增紧凑 `inlineMode`。
+- [`docs/CODEBASE_INDEX.md`](docs/CODEBASE_INDEX.md)：补充 `useInlineQuickSearch.ts` 并同步主索引描述。
+
+### 回滚方法
+
+- 还原上述改动文件（并移除 `apps/desktop/ui/src/useInlineQuickSearch.ts`），恢复 `FourSchemes.tsx` 的 `quick-search-toggle` 按钮并重跑 `cmd /c npm run build && cmd /c npm run gate` 即可恢复原按钮触发模式。
+
+---
+
+## v0.13.0+overlay-capture-exclusion-fix — 修复默认不隐藏截屏时 `overlay` 蓝框/角标反污染 `BitBlt` 视觉切分导致工具栏先粗粘连后变准的问题
+
+### 症状
+
+1. 用户在 SolidWorks CommandManager 同一次测试会话中，前 3 次点击（`Pick #1..#3`）拾取到 `341×83`、`190×83`、`98×83` 等横跨多个按钮的大块区域，标签出现 `SolidWorks 按钮` 或串联多个相邻按钮的乱码 OCR（如 `扫搐切除圆角线性阵@放样切除列边界切除`）；几秒后在同一工具栏再次点击（`Pick #4..#6`）却突然恢复为精准的 `89×18 边界切除`、`121×28 放样凸台/体` 与 `36×83 曲线 SplitButton`。
+2. 对应的 `-clean.png` 抓图中依然可见蓝框边框、蓝色渐变填充、暗色悬浮提示条以及 `①/②/③` 角标。
+
+### 根因
+
+1. **主因 — `overlay` 窗口的 `WDA_EXCLUDEFROMCAPTURE` 被错误绑定到了 `config.hide_from_screen_capture`**：
+   - `config.hide_from_screen_capture` 默认为 `false`（让 OBS / 远程桌面能看到主悬浮条 **Bar**），但 [`lib.rs`](apps/desktop/src-tauri/src/lib.rs) 初始化时用同一个 `exclude_capture = false` 传入 `init_overlay_window`，且 `apply_capture_affinity_to_windows` 在设置变更/重载时也会把 `"overlay"` 一并切成 `WDA_NONE`。
+   - 这导致整个拾取引擎依赖的不变量（`overlay` 始终带 `WDA_EXCLUDEFROMCAPTURE`，`BitBlt` 原生无遮挡）失效：`PenStart gen=1` 跨越 4 秒 `HITMAP_TTL` 重建 `StaticVisualHitMap` 时，悬浮条自身的蓝色高亮边框和提示气泡直接进入 `BitBlt` 截屏，把工具栏按钮之间 5px 的空白间隙连成一体，引发 `segment_horizontal_ribbon_entries` 大块粘连、`detect_sw_toolbar_hovered_button_rect` 失准以及 OCR 串词；而 `PenEnd` 隐藏叠加层后，`PenStart gen=3` 在空白视口重启并恰逢 4 秒缓存过期重切干净画面，因此后 3 次全部精准。
+2. **次因 — 状态栏长句按逗号分句缺失**：[`solidworks.rs::derive_sw_label_from_description`](apps/desktop/src-tauri/src/pick/adapters/solidworks.rs) 未在首句超过 18 字时按全/半角逗号截断首分句（如 `"插入各种类型的自定义孔，例如..."`），导致兜底退回 `"SolidWorks 按钮"`。
+
+### 改动位置
+
+- [`apps/desktop/src-tauri/src/lib.rs`](apps/desktop/src-tauri/src/lib.rs)：新增 `resolve_bar_capture_exclusion` 与 `resolve_overlay_capture_exclusion` 将 Bar 与 Overlay 的截屏排除策略解耦，`overlay` 除非显式传入 `--dev-allow-capture` 否则始终启用 `WDA_EXCLUDEFROMCAPTURE`；`apply_capture_affinity_to_windows` 仅更新 `"bar"`，禁止触碰 `"overlay"`。新增单测 `overlay_capture_exclusion_stays_enabled_when_bar_hide_is_false`。
+- [`apps/desktop/src-tauri/src/window.rs`](apps/desktop/src-tauri/src/window.rs)：`init_overlay_window` 记录 `[OVERLAY] WDA_EXCLUDEFROMCAPTURE enabled/failed` 启动日志便于核验。
+- [`apps/desktop/src-tauri/src/config.rs`](apps/desktop/src-tauri/src/config.rs)：更新 `hide_from_screen_capture` 注释明确仅控制悬浮条 **Bar**。
+- [`apps/desktop/src-tauri/src/pick/adapters/solidworks.rs`](apps/desktop/src-tauri/src/pick/adapters/solidworks.rs)：`derive_sw_label_from_description` 在首句 > 18 字时按逗号回退提取主语分句并补充单测断言。
+
+### 回滚方法
+
+- 还原 `lib.rs`、`window.rs`、`config.rs`、`solidworks.rs` 及本条 `FIX_HISTORY.md` 记录并重跑 `cmd /c npm run gate` 即可恢复原共享亲和度逻辑。
+
+---
+
+## v0.13.0+capsule-compact-renumber — 删除胶囊后严格按输入框现存位置从左到右 `1, 2, 3…` 顺次重排并同步屏幕角标
+
+### 症状
+
+- 用户连续拾取 `①..⑤` 共 5 枚胶囊后删除前 4 枚，输入框仅剩原 `⑤` 时，胶囊仍显示旧编号 `⑤`，随后再拾取新元素得到 `②`，导致输入框出现 `⑤, ②` 的乱序编号。
+
+### 根因
+
+- 后端 `PickCounterState` 仅按剩余胶囊数决定「下一枚新拾取」的编号，但删除已有胶囊时前端 `DesktopBarApp.tsx` 未对保留在输入框内的剩余胶囊同步执行位置重排（`1, 2, 3…`），`overlay.js` 剔除高亮后也未重排屏幕剩余角标。
+
+### 改动位置
+
+- [`DesktopBarApp.tsx`](apps/desktop/ui/src/DesktopBarApp.tsx) 与 [`DesktopBarApp.test.ts`](apps/desktop/ui/src/DesktopBarApp.test.ts)：新增纯函数 `renumberPickAttachments`，在 `handleRemovePick`、`pick-captured`、`pick-updated`、`handleQuickSearchCite`、`handleSendMessage` 全路径严格按输入框内现存胶囊下标顺次重排 `seq`、`title`/`summary`/`appName` 圆圈序号及 `[DSB-PICK #N ...]` 头部标记并补充单测。
+- [`overlay.js`](apps/desktop/src/overlay.js) 与 [`overlay.test.ts`](apps/desktop/ui/src/overlay.test.ts)：新增 `renumberSyncedPickedItems`，在 `pen:sync_picked` 删除被删高亮的同时将屏幕剩余高亮角标与输入框排序严格重排为 `1, 2, 3…` 并更新单测。
+
+### 回滚方法
+
+- 回滚 `DesktopBarApp.tsx` 的 `renumberPickAttachments` 与 `overlay.js` 的 `renumberSyncedPickedItems` 即可恢复保留旧编号行为。
+
+---
+
+## v0.13.0+sw-ui-ocr-zorder-fix — 修复 SolidWorks 按钮长期卡在「识别中…」、提升工具栏/菜单切分与 OCR 精度、修复下拉菜单遮挡蓝框
+
+### 症状
+
+1. **SolidWorks 工具栏/下拉菜单拾取后胶囊与提示词长期卡在 `按钮 · 识别中…`**：如 `Pick #1`、`#2`、`#4`、`#5` 在发送时仍显示 `识别中…`。
+2. **CommandManager 竖列小图标与 `#32768` 菜单命中精度/OCR 准确度欠佳**：如草图栏竖排 3 枚小图标被合并成 `26×83` 长条、`线性草图阵列` 等三行堆叠按钮底部越界、以及 `#32768` 菜单左侧图标与蓝色选中边框干扰 `WinRT OCR`。
+3. **中键点下拉箭头 ▼ 打开 `#32768` 下拉/多级子菜单后，绿色/蓝色高亮框被新弹窗 Z 序遮挡**。
+
+### 根因
+
+1. **`solidworks_flow.rs` 先占位后异步 + Full-Stage `patch_capsule_in_bar` 空转**：`try_execute_solidworks_tap_pick` 先以 `allow_ocr=false` 注入 `"按钮 · 识别中…"` 占位胶囊再后台 OCR 调用 `patch_capsule_in_bar`；但 `patch_capsule_in_bar` 在 `is_full_stage_bar_active()` 下从不向 `bar` 推送 `pick-updated`，前端 `DesktopBarApp.tsx` 也无更新处理。
+2. **窄图标列阈值 & `#32768` 菜单图标间距偏移**：
+   - `hitmap.rs::segment_horizontal_ribbon_entries` 中 `is_bridged_stacked` 要求 `(c1 - c0) >= 48`，导致宽度 `< 48` 的 3 行纯图标竖列合并成高条；三行堆叠按钮垂直 `pad=2` 也容易压到下一行上沿，且未用原生悬停高亮框（`detect_sw_toolbar_hovered_button_rect`）精修粗糙视觉框。
+   - `solidworks.rs::ocr_crop_from_raw_capture` 在 `#32768` 高 DPI 菜单项上按固定 `(h-2).clamp(18, 26)` 裁切左图标且用角落 `(0,0)`（蓝框边框色）作白边填充，导致图标笔画和边框染色混入 OCR；`enricher.rs::is_tooltip_window_class` 漏了 `cmfctooltip`。
+3. **弹窗创建重排 `HWND_TOPMOST` Z 序且 `#32768` 无 `GW_OWNER`**：新弹出 `#32768` 菜单排在既有 `overlay` 窗口之上，同屏移动时 `relocate_overlay_to_point` 早退不再重新置顶；且 `#32768` 无 `GW_OWNER`，未将同进程弹窗判为 `OverlayWindowOwner::Neutral`。
+
+### 改动位置
+
+- **消除占位 `识别中…` 与补全 `pick-updated` 链路**：
+  - [`solidworks_flow.rs`](apps/desktop/src-tauri/src/pick/solidworks_flow.rs)：Win32 UI 拾取改为先抓取位图并同步完成 `enrich_box_semantics(..., raw_ref, true)` + `ocr_crop_from_raw_capture` + `derive_sw_label_from_description`，再一次性提交真实名称。
+  - [`pick/mod.rs`](apps/desktop/src-tauri/src/pick/mod.rs) 与 [`DesktopBarApp.tsx`](apps/desktop/ui/src/DesktopBarApp.tsx)：修复 `patch_capsule_in_bar` 在 Full-Stage 下推送 `pick-updated`，前端新增 `applyPickPatchToList` 与 `pick-updated` 处理及单测。
+  - [`enricher.rs`](apps/desktop/src-tauri/src/pick/enricher.rs)：`is_tooltip_window_class` 增加 `cmfctooltip`。
+- **切分精度、原生悬停贴合与 OCR 精修**：
+  - [`hitmap.rs`](apps/desktop/src-tauri/src/pick/hitmap.rs)：允许窄 3 行竖排图标列按行拆分为独立图标块，并对 3 行堆叠行收紧行边界防串行。
+  - [`solidworks.rs`](apps/desktop/src-tauri/src/pick/adapters/solidworks.rs)：新增 `derive_sw_label_from_description`、`should_prefer_native_sw_hover_rect` 与 `find_horizontal_icon_text_split_x`，为 `#32768` 冷命中即刻读取 `read_win32_popup_menu_entries`，并用内部背景中位数填充替代 `(0,0)`。
+- **弹窗 Z 序压盖与父窗作用域保持**：
+  - [`window.rs`](apps/desktop/src-tauri/src/window.rs) 与 [`lib.rs`](apps/desktop/src-tauri/src/lib.rs)：新增 `ensure_overlay_above_topmost_popups`（仅当上方存在外部可见顶层窗时无焦点重新置顶 `overlay`），并在 `PenHover`/`PenMouseDown`/`PenWheelScroll` 及 `dsb-uia-hover` 调用；[`pick/mod.rs`](apps/desktop/src-tauri/src/pick/mod.rs) 对同 PID 无 Owner 弹窗保持 `Neutral` 并在 `emit_overlay_picked` 归属回主窗。
+
+### 回滚方法
+
+- 回滚上述文件本次改动即可恢复原有异步 OCR 占位与 `overlay` 静态 Z 序逻辑。
+
+---
+
+## v0.13.0+overlay-sync-fix — 删除胶囊同步清除屏幕高亮 & 跨应用切换自动隔离前序软件高亮
+
+### 症状
+
+1. **Bar 内点 `×` 删除或清空胶囊后，屏幕上对应的高亮/徽章依然残留**：如在 SolidWorks 中连续拾取多个要素并删除部分胶囊后，涂鸦/高亮层（`overlay`）仍保留全部旧序号与几何高亮直至松开 `Ctrl`（`PenEnd`）。
+2. **从一个软件切到另一个软件继续拾取时，前一个软件的元素高亮仍悬浮在前台**：例如在 SolidWorks 拾取元素后再切换到其他软件点击或悬停时，SolidWorks 的旧高亮持续留在顶部透明层上干扰视线。
+
+### 根因
+
+1. **Bar 胶囊与 Overlay 高亮缺乏共享唯一 ID 及删除回传通道**：各拾取流发送 `pen:picked` 至 `overlay` 时只带 `n`/`geometry`/`rect`（未携带与 `PickCapsulePayload.id` 对齐的共享唯一 `id`），且前端删除/清空胶囊调用 `reportCapsulesCount` 后，后端 `bar_report` 仅更新 `PickCounterState`，从未向 `overlay` 下发 `pen:sync_picked` 清理对应高亮。
+2. **`overlay` 绘图循环缺少窗口归属作用域（`ownerHwnd`）隔离**：`state.pickedItems` 无所属窗口元数据且无条件全部绘制；且需要在悬停/中键点击 ATP 自身悬浮条（如拾取模式中点击 Bar 胶囊 `×`）及同进程下拉菜单时不误隐藏当前外部应用的高亮。
+
+### 改动位置
+
+- **共享拾取 ID 与跨窗高亮归属作用域**：
+  - [`pick/mod.rs`](apps/desktop/src-tauri/src/pick/mod.rs)：新增 `next_pick_capsule_id`、`resolve_root_owner_hwnd`、`is_overlay_neutral_shell_class`、`OverlayWindowOwner` / `classify_overlay_window_owner`、`is_point_on_own_bar`、`resolve_active_external_owner_at`、`enrich_picked_event_payload`、`emit_overlay_picked` 及单测；更新 Dose 2 / Visio / AutoCAD / HitMap / UIA 单点拾取流传递共享 `capsule_id` 与 `root_hwnd`/`target_pid`。
+  - [`solidworks_flow.rs`](apps/desktop/src-tauri/src/pick/solidworks_flow.rs)、[`blue_selection.rs`](apps/desktop/src-tauri/src/pick/blue_selection.rs)、[`office_flow.rs`](apps/desktop/src-tauri/src/pick/office_flow.rs)、[`red_flow.rs`](apps/desktop/src-tauri/src/pick/red_flow.rs)：统一通过 `emit_overlay_picked` 派发 `pen:picked` 并同步传入相同 `capsule_id` 至 `inject_capsule_into_bar_with_meta`。
+- **前后端删除同步与钩子路由活跃窗口追踪**：
+  - [`lib.rs`](apps/desktop/src-tauri/src/lib.rs)：扩展 `BarReportPayload`（`activePickIds`、`removedPickId`、`clearAllPicks`），新增 `build_pen_sync_picked_payload` / `emit_overlay_sync_picked` 并在 `submitted`、`capsules_cleared`、`capsules`（`!after_insert`）派发 `pen:sync_picked`；在 `dsb-hook-router` 的 `PenStart`、`PenHover`（40ms 节流）、`PenMouseDown` 追踪外部 `ownerHwnd` 并派发 `pen:active_window`。
+  - [`tauriBridge.ts`](apps/desktop/ui/src/tauriBridge.ts)、[`tauriBridge.test.ts`](apps/desktop/ui/src/tauriBridge.test.ts)、[`DesktopBarApp.tsx`](apps/desktop/ui/src/DesktopBarApp.tsx)：`handleRemovePick` 与 `handleClearPicks` 上报 `removedPickId` / `activePickIds` / `clearAll`；补充 camelCase 单测。
+- **Overlay 同步剔除与按窗显隐过滤**：
+  - [`overlay.js`](apps/desktop/src/overlay.js) 与 [`overlay.test.ts`](apps/desktop/ui/src/overlay.test.ts)：新增 `normalizeOwnerHwnd`、`isPickedItemVisibleForOwner`、`syncPickedItems` 与 `pen:sync_picked` / `pen:active_window` 监听、`removedPickIds` 乱序防复活及单测。
+
+### 回滚方法
+
+- 回滚上述文件的 `pen:sync_picked`、`pen:active_window`、`emit_overlay_picked` 与 `ownerHwnd` 过滤改动即可恢复会话期全量绘制 `state.pickedItems`。
+
+---
+
+## v0.13.0+electron-uia-fix — 修复 Antigravity/Electron 多 Document 拾取退化、阻断健康 IDE 盲切视觉框并修复胶囊计数契约
+
+### 症状
+
+1. **Antigravity 内句子/按钮拾取明显变差（偶发提示「在背景停留 1 秒后可点选」或直接错位落入整条宽视觉框）**：实测 `bar.log` 在 `(464,1319)`、`(662,365)` 等点位出现 `Tap pick on background ignored before 1s dwell ... (Chrome_WidgetWin_1)`，而另两次点击落入 `category=button` 的整条 `Debug V0.13.0 Issue` 巨宽误切视觉框，未能命中真实 `Text` 句子与 `Button`（如 `Orchestrator` 模型选择器）。
+2. **连续拾取两枚胶囊时均显示 `①`（`in_flight=1 composer_count=0`）**：`reportCapsulesCount` 上报后后端 `composer_count` 始终停留在 `0`。
+
+### 根因
+
+1. **Electron/Antigravity 双 `Document` UIA 树陷阱 + 盲切视觉兜底**：
+   - Antigravity 存在空启动页 `[0] Document (data:text/html, aid="RootWebArea", name="")` 与真正承载工作区 DOM 的 `[1] Document (aid="RootWebArea", name="... - Antigravity")`。
+   - `uia_fast.rs::find_target_light` 在直接 `ElementFromPoint` 命中未钻透的 `[0] Document` 后提前 `return Some(drilled)`，跳过了自顶向下从 `root_hwnd` 重钻；且 `uia_logic.rs::is_semantic_leaf_or_control` 将通用 `aid="RootWebArea"` 误计为有效语义标识，`drill_deepest_light` 也将未下钻的空 `Document` 当作有效叶子，过早终止对 `[1] Document` 的回溯。
+   - 一旦 UIA 被判为 `Background`，`tap`/`hover` 会跌入未排除健康 `ide`/`browser` Chromium 渲染窗口的 `inspect_non_uia_hitmap_at -> StaticVisualHitMap`，将消息列表和底部栏切成整条错位按钮。
+2. **前后端序列化键名不一致**：`tauriBridge.ts` 中 `reportCapsulesCount`/`reportBarDiagnostic` 传了 `snake_case` 字段（`capsule_count`、`after_insert` 等），而 Rust `BarReportPayload` 配了 `#[serde(rename_all = "camelCase", default)]`，导致字段反序列化全部取默认值 `0/false`。
+
+### 改动位置
+
+- **Electron 多 `Document` 排序与回溯**：
+  - [`uia_logic.rs`](apps/desktop/src-tauri/src/pick/uia_logic.rs)：新增 `is_generic_document_automation_id`（屏蔽 `RootWebArea`）与 `is_meaningful_drill_hit`（未下钻的 `Window`/`Document` 绝不提前截断回溯），更新 `is_semantic_leaf_or_control` 及单测；
+  - [`uia_fast.rs`](apps/desktop/src-tauri/src/pick/uia_fast.rs)：`find_target_light` 对卡在壳层（同节点或未下钻 `Window`/`Document`/`Pane`）的 direct hit 保存 `direct_window_fallback` 后继续落入 `root_hwnd` 树钻取，`drill_deepest_light` 改调 `is_meaningful_drill_hit`，`HOVER_WALL_BUDGET_MS` 微调至 `200ms`。
+- **阻断健康 UIA-first IDE/浏览器盲切视觉框与诊断补充**：
+  - [`pick/mod.rs`](apps/desktop/src-tauri/src/pick/mod.rs)：在 `should_block_non_uia_hitmap_on_child` 中阻断健康 UIA 优先（`preferred_layers[0] == Uia`）且 `semantic_adapter ∈ {"ide", "browser"}` 下的 `is_chromium_render_class` 非弹窗子窗触发 `StaticVisualHitMap`/`MsaaHitMap`，补充单测与 `[uia=...]` 背景日志。
+- **前后端 `BarReportPayload` 契约对齐**：
+  - [`tauriBridge.ts`](apps/desktop/ui/src/tauriBridge.ts) 与 [`tauriBridge.test.ts`](apps/desktop/ui/src/tauriBridge.test.ts)：`reportBarDiagnostic` / `reportCapsulesCount` 统一发送 camelCase 字段并补单测；
+  - [`lib.rs`](apps/desktop/src-tauri/src/lib.rs)：为 `BarReportPayload` 各多词字段增加 `#[serde(alias = "...")]` 双格式兼容及单测。
+
+### 回滚方法
+
+- 回滚上述五个源文件改动即可恢复原有 UIA 钻取提前返回逻辑与 `StaticVisualHitMap` 兜底行为。
+
+---
+
+## v0.13.0+ux-swdim-fix — 按输入框剩余元素计数胶囊序号、修复 SolidWorks 草图尺寸拾取、记忆每 Harness 上次对话并消除打字/输入法卡顿
+
+### 症状
+
+1. **删除部分胶囊后下一枚拾取序号未按输入框剩余数量续排**：如删除第 3 枚胶囊后，下一次拾取仍顺延旧单调上限，而不是紧跟当前输入框中剩余胶囊数量。
+2. **SolidWorks 草图编辑态无法点选驱动尺寸（如 `Σ 12.75`）**：草图线与草图点可稳定选中，但标注尺寸落空。
+3. **重启应用或切换 Harness 后不记忆上次对话**：每次重启或切换 Harness 会重置到工作区首条会话或新建草稿。
+4. **Bar 内连续打字与拼音输入法候选框弹出卡顿**：快速输入或呼出 IME 候选窗时明显顿挫；`bar.log` 显示打字期间高频触发 `bar_set_hit_rects` 与 Liquid Glass 重栅格化。
+
+### 根因
+
+1. `PickCounterState::allocate_next` 使用 `self.last_issued.max(self.composer_count) + 1`，且 `sync_from_composer(..., false)` 在 `live_count > 0` 时保留旧 `last_issued`；前端 `handleRemovePick` 仅在清空到 0 时重置 `pickSeqRef`，且 `pick-captured` 未同步上报 `reportCapsulesCount(next.length, true)`。
+2. `ISketch` 在 SolidWorks COM `IDispatch` 上不暴露 `GetFeature` 属性，导致 `try_pick_sketch_direct_entities` 优先级 2 直接跳过尺寸遍历；同时 `IAnnotation::GetPosition` 返回文本框锚点（常为左上角），原有对称矩形与单一坐标系投影容差偏窄。
+3. `PersistedPrefs` 仅持久化了当前 `harness`，启动与切换路径多处直接调用 `makeDefaultSelection` 且 `refreshActiveHarness` 缺省回落 `sessions[0]`。
+4. `FourSchemes.tsx` 外壳使用 `transition-all` 配合输入区 `h-7`，打字/聚焦期间引发多帧几何过渡，连带 `ResizeObserver` / `MutationObserver` 反复重算位移贴图与 `bar_set_hit_rects`；输入与 IME 组合期间未暂停 DXGI 背景帧拉取与后台目录全量刷新。
+
+### 改动位置
+
+- **Rust 胶囊计数器**：[`lib.rs`](apps/desktop/src-tauri/src/lib.rs)（`PickCounterState::allocate_next`、`PickCounterState::sync_from_composer`、单测 `pick_counter_follows_live_composer_capsule_count_and_handles_rapid_picks`）。
+- **SolidWorks 草图尺寸拾取**：[`solidworks_com.rs`](apps/desktop/src-tauri/src/pick/adapters/solidworks_com.rs)（`resolve_sketch_feature_for_dimensions`、`is_cursor_hitting_dim_anchor`、`try_pick_sketch_direct_entities` 优先级 2 `FeatureByName` + `FirstFeature`/`GetFirstSubFeature` 回退、双空间投影及单测）。
+- **UI 胶囊序号、每 Harness 对话记忆与输入去抖**：
+  - [`DesktopBarApp.tsx`](apps/desktop/ui/src/DesktopBarApp.tsx)（`PersistedHarnessSelectionMap`、`upsertHarnessSelectionMemory`、`buildRestoredSelection`、`resolveCatalogRefreshSelection`、IME/打字静默期内延后 `antigravity` catalog 刷新、`pick-captured`/`handleRemovePick`/`handleQuickSearchCite` 按输入框计数同步、`shouldScheduleHitSyncFromMutations` 忽略 `TEXTAREA`/`INPUT` 属性抖动）；
+  - [`FourSchemes.tsx`](apps/desktop/ui/src/components/FourSchemes.tsx)（将外壳 `transition-all` 收敛为 `transition-[box-shadow,border-color,opacity]`，移除输入区冲突 `h-7`）；
+  - [`LiquidGlassSvgDefs.tsx`](apps/desktop/ui/src/components/LiquidGlassSvgDefs.tsx)（`ResizeObserver` 90ms 防抖与 `< 2px` 抖动跳过、`MutationObserver` 过滤非玻璃节点、`compositionstart`/`compositionend`/`input` 期间暂缓 DXGI 背景帧与 canvas 重绘并在空闲后补帧）；
+  - [`HarnessRuntime.tsx`](apps/desktop/ui/src/components/HarnessRuntime.tsx)（使用 ref + `useMemo` 稳定 `useExternalStoreRuntime` 配置）；
+  - [`antigravity_watch.rs`](apps/desktop/src-tauri/src/antigravity_watch.rs)（将 `CATALOG_COOLDOWN` 由 2s 提升至 8s）；
+  - [`DesktopBarApp.test.ts`](apps/desktop/ui/src/DesktopBarApp.test.ts)（新增每 Harness 记忆恢复与输入区 `MutationObserver` 过滤单测）。
+
+### 回滚方法
+
+- 回滚本节对应符号改动即可；若需恢复旧单调递增编号，将 `PickCounterState::allocate_next` 改回 `self.last_issued.max(self.composer_count) + 1`。
+
+---
+
+## v0.13.0+ppt-fix — 修复 WPS/PPT 缩略图切页与单卡识别、WPS 表格框选与去表名胶囊、输入区滚动条、胶囊序号同步及 SolidWorks 草图拾取
+
+### 症状
+
+1. **WPS 演示（及 PPT）在左侧缩略图切页后未点击画布时图形拾取错位或退化**：`ActivePane.ViewType` 停留在缩略图窗格（非 `ppViewSlide`）导致 `PointsToScreenPixelsX/Y` 返回左偏缩水的 `slide_rect`（实测 `(1, 245, 1057×595)`），进一步被 `PptCacheStore` 锁死，使画布右/下半点击被 `is_point_outside_cached_ppt_slide` 拦截并退化为整块 `KxWppView` `tap`，左侧点击则按错位坐标误命中另一侧图形。
+2. **WPS 演示左侧缩略图栏整栏被判成背景（`Group · KxWppView`）**：悬停/点击左侧缩略图页卡时 `segment_icon_card_grid_entries` 未检出 `272×155` 缩略图卡片，导致无法按单页缩略图精确锁定（如 `第6页缩略图`）。
+3. **`self_heal` 对 `wps.exe`/`wpp.exe` 等 Office 进程误触发 `GiantBoxMonolith`**：落入 UIA 的 `KxWppView` 面积占比 `> 45%`，连续 3 帧将进程会话内层序降级为 `[MsaaHitMap, StaticVisualHitMap, Uia]`（`WatchdogOnly`），连带导致右侧 CEF 边栏丢失语义标签。
+4. **`StaticVisualHitMap` 误扫 WPS `mdiClass` 画布产出乱码 OCR**：被降级且读到缩水 `slide_rect` 后，`inspect_non_uia_hitmap_at` 直接扫描 `mdiClass` 并由 `derive_office_chrome_subband` 把幻灯片主体误判为 `BottomNotesBar`，将文本识别为乱码按钮（`class="mdiClass"`）。
+5. **WPS 表格 `Address` 2 参数重载报错与蓝笔框选/套索返回空、`Sheet!` 胶囊过长**：
+   - `excel_com.rs` 多处直接调用 `$rng.Address($false, $false)`，在 WPS `KET.Application` 晚绑定 COM 下抛出 `"找不到“Address”的重载，参数计数为:“2”。"`；多格 `$sh.Range($c1, $c2)` 框选时 `Get-ExcelAddress` 返回空且 `Lasso` 有 `+2/-2` 内缩，导致退化为 `CanvasNodes`（`画布·1个节点`）。
+   - 胶囊标题带长工作表名前缀（如 `全量工作 原子化总表!E5`），多文件同格拾取缺少 `(1)`/`(2)` 区分。
+6. **主输入区多行溢出时弹出 Windows 白色原生滚动条 / 横栏单行裁切**：`<ComposerPrimitive.Input>` 缺少 `.atp-scroll-dark`/`.atp-scroll-light` 与 `overflow-y-auto`，横向栏含 `whitespace-nowrap`。
+7. **清空/发送胶囊后前端胶囊序号继续累加（出现从 `12` 开始）**：后端 Rust 已在 `submitted`/`capsules_cleared` 将 `pick_counter` 归零（截图红框及 `[DSB-PICK #1]` 为 ①），但前端 `pickSeqRef` 未归零导致 UI 胶囊角标顺延为 `⑫`。
+8. **SolidWorks 草图编辑态完全无法点选草图图元**：官方 `IModelDocExtension::SelectByRay` 仅支持 Face/Edge/Vertex，不支持草图线段、草图点、驱动尺寸及封闭草图轮廓，导致 `[草图编辑态]` 下 `SelectByRay` 全部落空并被静默跳过。
+
+### 根因
+
+1. `ppt_com.rs` 未先临时激活 `ViewType == 1` 主幻灯片窗格测准缩放与投影坐标，Rust 侧 `resolve_slide_rect_single_pass` 缺脏框拒收与回退；`derive_symmetric_office_subband` 未区分 `LeftThumbnailStrip` 与 `BottomNotesBar` 对 `estimated` 框的容忍度。
+2. `hitmap.rs::segment_icon_card_grid_entries` 使用全行中位数背景估测（被 79% 宽白色缩略图卡污染）且宽高上限过小（`<= 240×160`、`diff >= 20`），无法检出 WPS `wps-slide-thumbs` 缩略图卡。
+3. `self_heal.rs::record_hover_box_core` 未豁免 `office`。
+4. `pick/mod.rs::inspect_non_uia_hitmap_at` 未按 `semantic_adapter == "office"` 拦截 `mdiClass` 等直接文档画布类；`office.rs` 未拒绝左缩水异常 `slide_rc`。
+5. `excel_com.rs` 缺少多签名 + `Row/Column` 算式 `Get-ExcelAddress` 兜底与 `$sh.Range` 字符串/`Cells.Item` 回退；`office_flow.rs` 套索角落带 `+2/-2` 内缩且边线格点缺少 `±3px` 触碰微探测；Excel 显示名格式化拼接了 `sheet!` 且前端未对跨文件同坐标去重。
+6. `FourSchemes.tsx` 两处 `<ComposerPrimitive.Input>` 未挂 `.atp-scroll-*` 类，且 `index.css` 中缺少 `::-webkit-scrollbar-track/corner/button` 隐藏规则。
+7. `DesktopBarApp.tsx` 的 `handleClearPicks`、`handleSendMessage` 与最后一枚胶囊的 `handleRemovePick` 未重置 `pickSeqRef.current = 0`，且 `buildPickAttachmentFromCapturedPayload` 未优先同步后端 `[DSB-PICK #N]` 序号。
+8. `solidworks_com.rs` 在 `ViewportRayOnly`/`Auto` 路径缺少活动草图（`SketchManager.ActiveSketch`）的只读 COM 坐标投影命中判定。
+
+### 改动位置
+
+- `apps/desktop/src-tauri/src/pick/adapters/ppt_com.rs`：
+  - `build_ppt_snapshot_com_script`：在 Normal 视图下检测 `ActivePane.ViewType != 1` 时先读缩略图选区，再在 `try ... finally` 中临时 `$slidePane.Activate()` 测准 `Zoom`/`PointsToScreenPixelsX/Y` 后恢复原 `ActivePane`（零 `.Select()`、零 `exit`），上报 `winViewType`/`measuredPaneType`/`splitHorizontal`/`splitVertical`。
+  - `PptSlideSnapshot`、`PptCacheStore`、`trim_canvas_to_slide_pane`、`resolve_slide_rect_with_pane_guard`、`parse_and_project_snapshot_json_with_prev`、`is_point_outside_cached_ppt_slide`、`ppt_com::run`：新增 `slide_rect_estimated` 与 `last_trusted_slide_rect` 及脏框回退、`office::find_office_layout_rects` 注入。
+- `apps/desktop/src-tauri/src/pick/hitmap.rs` & `apps/desktop/src-tauri/src/pick/mod.rs`：
+  - `segment_slide_thumbnail_strip_entries` / `resolve_slide_thumbnail_label` / `segment_container_auto_in_rgba`：对 `wps-slide-thumbs` 按最左窄槽背景均值 + 垂直投影 + 紧密列占用 + 2px 外框高亮色度检测逐卡分割，并在 `inspect_office_subband_visual_at` 结合缓存 `ppt_com` `(slide_index, slide_count)` 映射为 `第N页缩略图`。
+  - `derive_symmetric_office_subband`：允许 `estimated` 快照推导 `LeftThumbnailStrip` 但屏蔽 `BottomNotesBar`。
+  - 新增 `should_block_non_uia_hitmap_on_child` 拦截 `mdiClass` 等直接画布，更新 `extract_office_display_from_adapters`、`generate_refined_display_name`、`enrich_capsule_meta_with_display_name` 统一输出无工作表名裸坐标（如 `E3:E8`）。
+- `apps/desktop/src-tauri/src/pick/self_heal.rs`、`office.rs`、`profile.rs`：`record_hover_box_core` 豁免 `Some("office")`；`derive_office_chrome_subband` 拒绝左缩水 `slide_rc` 与异常大 `BottomNotesBar`；补齐 WPS 进程 `ignore_canvas_classes`。
+- `apps/desktop/src-tauri/src/pick/adapters/excel_com.rs` & `apps/desktop/src-tauri/src/pick/office_flow.rs`：
+  - `ConvertTo-ExcelColName` + 四级 `Get-ExcelAddress`（`Address($false,$false)` → `Address()` → 属性 `Address` → `Row/Column/Rows.Count/Columns.Count` 算式）；`EXCEL_RANGE_BODY_PS` 边线 `±3px` 触碰微探测 + 贴边内进（`0.06/0.14/0.28`）+ `$sh.Range` 字符串/`Cells.Item` 三重兜底；`resolve_excel_drag_endpoints` 取消 `Lasso` `+2/-2` 内缩并对 `Box` 坐标规范化；`format_excel_cell_display_name` 与 `office_flow.rs` 胶囊标题去工作表名（同时在 `target_locator`/`excel_sheet:` 保留完整表名供实操写回）。
+- `apps/desktop/src-tauri/src/pick/adapters/solidworks_com.rs`：
+  - 新增 `invert_rigid_math_transform`、`sample_sketch_arc_points`、`point_in_screen_polygon`、`is_point_inside_sketch_chains`、`try_pick_sketch_direct_entities`、`try_build_sketch_region_item` 及 `SwTargetFamily::SketchEntity` 中文精炼命名；在草图编辑态按 **草图点（10dip）→ 草图尺寸（42×18dip）→ 草图线段/圆/圆弧（10dip，含 3D 线段投影高光）→ 底层 3D 模型射线 → 闭合草图轮廓内部** 顺序只读拾取，零 UIA、零选区副作用。
+- `apps/desktop/ui/src/DesktopBarApp.tsx` & `apps/desktop/ui/src/DesktopBarApp.test.ts`：
+  - 新增 `deduplicateExcelCapsuleDisplayName`（跨文件同单元格坐标 `(1)/(2)` 去重，同文件复用）；新增 `resolveCapturedPickSeq` 优先对齐 `[DSB-PICK #N]` / 圈号序号，并在清空/发送/删空最后一枚胶囊时重置 `pickSeqRef.current = 0`。
+- `apps/desktop/ui/src/components/FourSchemes.tsx`、`apps/desktop/ui/src/index.css`、`apps/desktop/src/bar-ui.html`：为横竖栏 `<ComposerPrimitive.Input>` 添加 `overflow-y-auto`、`.atp-scroll-dark`/`.atp-scroll-light` 与 `whitespace-pre-wrap break-words`，隐藏 WebView2 原生滚动条上下箭头与白底轨道并重编 UI Bundle。
+- **新增/更新单测**：`ppt_com::tests`（+2）、`self_heal::tests`（+1）、`pick::tests`（+1 + 断言更新）、`hitmap::tests`（+1）、`office::tests`（+1）、`excel_com::tests`（+1 + 断言更新）、`office_flow::tests`（断言更新）、`solidworks_com::tests`（+1）、`DesktopBarApp.test.ts`（+2）。
+
+### 回滚方法
+
+在工作区执行 `git checkout -- apps/desktop/src-tauri/src/pick/ apps/desktop/ui/src/DesktopBarApp.tsx apps/desktop/ui/src/DesktopBarApp.test.ts apps/desktop/ui/src/components/FourSchemes.tsx apps/desktop/ui/src/index.css apps/desktop/src/bar-ui.html`，还原 `docs/FIX_HISTORY.md` 本条记录，并运行 `cmd /c npm run gate` 验证。
+
+---
+
 ## v0.13.0 — Phase 3（Wave M1–M6）：拾取内核自愈解毒与 1:1 指针、随形几何与精炼胶囊、CUA/画布节点底座、全领域 COM/源码专线及独立双模式引导安装器
 
 ### 症状

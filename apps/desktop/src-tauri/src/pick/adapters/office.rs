@@ -20,7 +20,7 @@ use windows::Win32::UI::HiDpi::{
     LogicalToPhysicalPointForPerMonitorDPI, PhysicalToLogicalPointForPerMonitorDPI,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetWindowRect, IsWindowVisible, WindowFromPoint,
+    EnumChildWindows, GetParent, GetWindowRect, IsWindowVisible, WindowFromPoint,
 };
 
 /// Concise, suite-aware MCP routing guidance for the AI agent when an Office/WPS document is open.
@@ -267,7 +267,25 @@ pub fn matches(ctx: &AdapterContext) -> bool {
         || WPS_UNIFIED_EXES.contains(&exe)
 }
 
+fn has_explicit_untitled_doc_signal(win_title: &str) -> bool {
+    let low = win_title.to_ascii_lowercase();
+    if low.contains("document") || win_title.contains("新建文字") {
+        return true;
+    }
+    // Match numbered unsaved docs like "文档1 - WPS Office" or "文档 2"
+    // without hijacking portal/tab titles such as "金山文档", "云文档", or "最近文档".
+    let needle_len = "文档".len();
+    win_title.match_indices("文档").any(|(idx, _)| {
+        win_title[idx + needle_len..]
+            .trim_start()
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit())
+    })
+}
+
 /// Fast pure classifier for Microsoft Office & WPS Office (including WPS multi-tab `wps.exe`).
+/// Uses only positive document/canvas evidence; never blacklists titles or guesses Word on bare shell tabs.
 pub fn detect_office_app(
     exe_name: &str,
     win_title: &str,
@@ -289,6 +307,11 @@ pub fn detect_office_app(
         let title_low = win_title.to_ascii_lowercase();
         let cc_low = child_class.to_ascii_lowercase();
         let wc_low = win_class.to_ascii_lowercase();
+
+        // Dedicated WPS PDF tabs belong to PDF adapters/UIA, never Word/Excel/PPT COM.
+        if title_low.contains(".pdf") || win_title.contains("WPS PDF") {
+            return None;
+        }
 
         if title_low.contains(".xlsx")
             || title_low.contains(".xls")
@@ -328,14 +351,19 @@ pub fn detect_office_app(
             || win_title.contains("WPS文字")
             || win_title.contains("文字文稿")
             || title_low.contains("writer")
+            || has_explicit_untitled_doc_signal(win_title)
             || cc_low.contains("_wwg")
             || cc_low.contains("wpsdoc")
         {
             return Some(OfficeAppKind::Word);
         }
 
-        // Default fallback inside wps.exe if title doesn't have an extension yet (e.g. unsaved doc)
-        return Some(OfficeAppKind::Word);
+        // Only classify an extensionless `wps.exe` window as Word when a real document canvas HWND is present.
+        if is_direct_office_canvas_class(child_class) {
+            return Some(OfficeAppKind::Word);
+        }
+
+        return None;
     }
 
     None
@@ -386,11 +414,13 @@ fn is_office_chrome_child_class(child_class: &str) -> bool {
     is_office_cef_child_class(child_class) || child_class == "NetUIHWND"
 }
 
-fn is_direct_office_canvas_class(child_class: &str) -> bool {
+pub(crate) fn is_direct_office_canvas_class(child_class: &str) -> bool {
+    let low = child_class.trim().to_ascii_lowercase();
     matches!(
-        child_class,
-        "_WwG" | "EXCEL7" | "XLDESK" | "paneClassDC" | "mdiClass" | "MDIClient"
-    )
+        low.as_str(),
+        "_wwg" | "excel7" | "xldesk" | "paneclassdc" | "mdiclass" | "mdiclient"
+    ) || low.contains("etview")
+        || low.contains("wpsdoc")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,20 +475,20 @@ pub fn is_point_in_office_document_canvas(
     child_class: &str,
     x: i32,
     y: i32,
-    win_rc: Option<(i32, i32, i32, i32)>,
+    _win_rc: Option<(i32, i32, i32, i32)>,
     canvas_child_rc: Option<ScreenRect>,
-    dpi_scale: f64,
+    _dpi_scale: f64,
 ) -> bool {
-    if is_office_chrome_child_class(child_class) { return false; }
-    if is_direct_office_canvas_class(child_class) { return true; }
-    if let Some(rc) = canvas_child_rc {
-        return x >= rc.x && x < rc.x + rc.w && y >= rc.y && y < rc.y + rc.h;
+    if is_office_chrome_child_class(child_class) {
+        return false;
     }
-    if let Some((_wl, wt, _wr, wb)) = win_rc {
-        let scale = dpi_scale.max(0.5);
-        let top_chrome_px = (148.0 * scale).round() as i32;
-        let bottom_chrome_px = (24.0 * scale).round() as i32;
-        return y >= wt + top_chrome_px && y <= wb - bottom_chrome_px;
+    if is_direct_office_canvas_class(child_class) {
+        return true;
+    }
+    if child_class.trim().is_empty() {
+        if let Some(rc) = canvas_child_rc {
+            return x >= rc.x && x < rc.x + rc.w && y >= rc.y && y < rc.y + rc.h;
+        }
     }
     false
 }
@@ -477,6 +507,7 @@ pub fn derive_office_chrome_subband(
     let win_right = win_rect.x + win_rect.w;
     let win_bottom = win_rect.y + win_rect.h;
     if x < win_rect.x || x >= win_right || y < win_rect.y || y >= win_bottom { return None; }
+    if canvas_rc.is_none() && cef_rc.is_none() { return None; }
 
     let scale = dpi_scale.max(0.5);
     let canvas_top = canvas_rc.map(|r| r.y).unwrap_or_else(|| win_rect.y + (148.0 * scale).round() as i32).clamp(win_rect.y, win_bottom);
@@ -547,7 +578,16 @@ pub fn derive_office_chrome_subband(
     if let (Some(cv), Some(sr)) = (canvas_rc, slide_rc) {
         let cv_right = cv.x + cv.w;
         let cv_bottom = cv.y + cv.h;
-        if x >= cv.x && x < cv_right && y >= cv.y && y < cv_bottom && sr.w >= 40 && sr.h >= 40 {
+        let anomalous_left_shrink =
+            sr.x <= cv.x + 12 && sr.w < ((cv.w as f64) * 0.65).round() as i32;
+        if !anomalous_left_shrink
+            && x >= cv.x
+            && x < cv_right
+            && y >= cv.y
+            && y < cv_bottom
+            && sr.w >= 40
+            && sr.h >= 40
+        {
             if x < sr.x - 4 {
                 let thumb_w = sr.x - cv.x;
                 if thumb_w >= 40 && cv.h >= 60 {
@@ -557,7 +597,13 @@ pub fn derive_office_chrome_subband(
                 let notes_y = sr.y + sr.h;
                 let notes_h = cv_bottom - notes_y;
                 let notes_w = cv_right - sr.x;
-                if notes_w >= 80 && notes_h >= 20 {
+                let max_notes_h = ((cv.h as f64) * 0.35).round() as i32;
+                let min_slide_bottom = cv.y + ((cv.h as f64) * 0.55).round() as i32;
+                if notes_w >= 80
+                    && notes_h >= 20
+                    && notes_h <= max_notes_h
+                    && notes_y >= min_slide_bottom
+                {
                     return Some(OfficeChromeSubBand { zone: OfficeChromeZone::BottomNotesBar, rect: ScreenRect { x: sr.x, y: notes_y, w: notes_w, h: notes_h }, layout: ContainerLayoutKind::TreeOrMenuRows, cache_slot: 7 });
                 }
             }
@@ -566,24 +612,70 @@ pub fn derive_office_chrome_subband(
     None
 }
 
-fn find_office_layout_rects(root_hwnd: HWND) -> (Option<ScreenRect>, Option<ScreenRect>) {
-    if root_hwnd.0.is_null() { return (None, None); }
-    struct Ctx { best_canvas: Option<(i64, ScreenRect)>, best_cef: Option<(i64, ScreenRect)> }
+fn classify_hit_hwnd_chain(hit_hwnd: HWND, root_hwnd: HWND) -> (bool, Option<String>) {
+    if hit_hwnd.0.is_null() {
+        return (false, None);
+    }
+    let mut cur = hit_hwnd;
+    for _ in 0..12 {
+        let cls = get_hwnd_class_name(cur);
+        if is_office_chrome_child_class(&cls) {
+            return (true, None);
+        }
+        if is_direct_office_canvas_class(&cls) {
+            return (false, Some(cls));
+        }
+        if cur == root_hwnd {
+            break;
+        }
+        let Ok(parent) = (unsafe { GetParent(cur) }) else {
+            break;
+        };
+        if parent.0.is_null() || parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    (false, None)
+}
+
+pub(crate) fn find_office_layout_rects_detailed(
+    root_hwnd: HWND,
+) -> (Option<(ScreenRect, String)>, Option<ScreenRect>) {
+    if root_hwnd.0.is_null() {
+        return (None, None);
+    }
+    struct Ctx {
+        best_canvas: Option<(i64, ScreenRect, String)>,
+        best_cef: Option<(i64, ScreenRect)>,
+    }
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut Ctx);
-        if !IsWindowVisible(hwnd).as_bool() { return BOOL(1); }
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
         let cls = get_hwnd_class_name(hwnd);
         let is_canvas = is_direct_office_canvas_class(&cls);
         let is_cef = !is_canvas && is_office_cef_child_class(&cls);
-        if !is_canvas && !is_cef { return BOOL(1); }
+        if !is_canvas && !is_cef {
+            return BOOL(1);
+        }
         let mut rc = RECT::default();
         if GetWindowRect(hwnd, &mut rc).is_ok() {
-            let w = rc.right - rc.left; let h = rc.bottom - rc.top;
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
             if w >= 120 && h >= 120 {
                 let area = (w as i64) * (h as i64);
-                let sr = ScreenRect { x: rc.left, y: rc.top, w, h };
+                let sr = ScreenRect {
+                    x: rc.left,
+                    y: rc.top,
+                    w,
+                    h,
+                };
                 if is_canvas {
-                    if ctx.best_canvas.map(|(a, _)| area > a).unwrap_or(true) { ctx.best_canvas = Some((area, sr)); }
+                    if ctx.best_canvas.as_ref().map(|(a, _, _)| area > *a).unwrap_or(true) {
+                        ctx.best_canvas = Some((area, sr, cls));
+                    }
                 } else if ctx.best_cef.map(|(a, _)| area > a).unwrap_or(true) {
                     ctx.best_cef = Some((area, sr));
                 }
@@ -591,28 +683,70 @@ fn find_office_layout_rects(root_hwnd: HWND) -> (Option<ScreenRect>, Option<Scre
         }
         BOOL(1)
     }
-    let mut ctx = Ctx { best_canvas: None, best_cef: None };
-    unsafe { let _ = EnumChildWindows(Some(root_hwnd), Some(enum_cb), LPARAM(&mut ctx as *mut Ctx as isize)); }
-    (ctx.best_canvas.map(|(_, rect)| rect), ctx.best_cef.map(|(_, rect)| rect))
+    let mut ctx = Ctx {
+        best_canvas: None,
+        best_cef: None,
+    };
+    unsafe {
+        let _ = EnumChildWindows(Some(root_hwnd), Some(enum_cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    (
+        ctx.best_canvas.map(|(_, rect, cls)| (rect, cls)),
+        ctx.best_cef.map(|(_, rect)| rect),
+    )
+}
+
+pub(crate) fn find_office_layout_rects(root_hwnd: HWND) -> (Option<ScreenRect>, Option<ScreenRect>) {
+    let (canvas_info, cef_rect) = find_office_layout_rects_detailed(root_hwnd);
+    (canvas_info.map(|(rect, _)| rect), cef_rect)
 }
 
 pub fn detect_office_canvas_at(x: i32, y: i32) -> Option<OfficeCanvasHit> {
     let (root_hwnd, pid, win_title, win_class) = resolve_root_window_at(x, y);
-    if pid == 0 || root_hwnd.0.is_null() { return None; }
+    if pid == 0 || root_hwnd.0.is_null() {
+        return None;
+    }
     let exe = fast_exe_basename_for_pid(pid);
-    let child_class = unsafe {
-        let hit = WindowFromPoint(POINT { x, y });
-        if hit.0.is_null() { String::new() } else { get_hwnd_class_name(hit) }
+    let hit_hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+    let child_class = if hit_hwnd.0.is_null() {
+        String::new()
+    } else {
+        get_hwnd_class_name(hit_hwnd)
     };
-    let kind = detect_office_app(&exe, &win_title, &win_class, &child_class)?;
+    let (hit_chrome, hit_canvas_class) = classify_hit_hwnd_chain(hit_hwnd, root_hwnd);
+    let (canvas_info, cef_rect) = find_office_layout_rects_detailed(root_hwnd);
+    let canvas_rect = canvas_info.as_ref().map(|(r, _)| *r);
+    let effective_kind_class = hit_canvas_class
+        .as_deref()
+        .or_else(|| canvas_info.as_ref().map(|(_, c)| c.as_str()))
+        .unwrap_or(&child_class);
+    let kind = detect_office_app(&exe, &win_title, &win_class, effective_kind_class)?;
     let dpi_scale = dpi_scale_for_hwnd(root_hwnd);
     let mut win_rc = RECT::default();
     let win_rc_tuple = if unsafe { GetWindowRect(root_hwnd, &mut win_rc).is_ok() } {
         Some((win_rc.left, win_rc.top, win_rc.right, win_rc.bottom))
-    } else { None };
-    let (canvas_rect, cef_rect) = find_office_layout_rects(root_hwnd);
-    let in_canvas = is_point_in_office_document_canvas(&child_class, x, y, win_rc_tuple, canvas_rect, dpi_scale);
-    Some(OfficeCanvasHit { kind, root_hwnd, pid, exe_name: exe, win_title, win_class, dpi_scale, in_canvas, canvas_rect, cef_rect })
+    } else {
+        None
+    };
+    let in_canvas = if hit_chrome {
+        false
+    } else if hit_canvas_class.is_some() {
+        true
+    } else {
+        is_point_in_office_document_canvas(&child_class, x, y, win_rc_tuple, canvas_rect, dpi_scale)
+    };
+    Some(OfficeCanvasHit {
+        kind,
+        root_hwnd,
+        pid,
+        exe_name: exe,
+        win_title,
+        win_class,
+        dpi_scale,
+        in_canvas,
+        canvas_rect,
+        cef_rect,
+    })
 }
 
 /// Fast (~3-8ms) read-only UIA `UITextPattern` character-level extraction between two screen
@@ -2457,33 +2591,40 @@ pub fn lookup_or_refresh_ppt_hover_at(root_hwnd: HWND, exe_name: &str, win_rect:
 
 pub fn run(ctx: &AdapterContext) -> Option<AdapterOutput> {
     let exe = ctx.proc_meta.exe_name.as_str();
-    let kind = detect_office_app(exe, &ctx.window_title, &ctx.window_class, "");
+    let canvas_class = if ctx.hwnd != 0 {
+        find_office_layout_rects_detailed(HWND(ctx.hwnd as *mut std::ffi::c_void))
+            .0
+            .map(|(_, cls)| cls)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let kind = detect_office_app(exe, &ctx.window_title, &ctx.window_class, &canvas_class)?;
 
     // Wave M4 Stage-2: route Office / WPS deep adapter reads through dedicated persistent STA
     // COM adapters first (`ppt_com` / `word_com` / `excel_com`), keeping read-only fallback below.
     match kind {
-        Some(OfficeAppKind::PowerPoint) => {
+        OfficeAppKind::PowerPoint => {
             if let Some(out) = crate::pick::adapters::ppt_com::run(ctx) {
                 return Some(out);
             }
         }
-        Some(OfficeAppKind::Word) => {
+        OfficeAppKind::Word => {
             if let Some(out) = crate::pick::adapters::word_com::run_word_adapter(ctx) {
                 return Some(out);
             }
         }
-        Some(OfficeAppKind::Excel) => {
+        OfficeAppKind::Excel => {
             if let Some(out) = crate::pick::adapters::excel_com::run_excel_adapter(ctx) {
                 return Some(out);
             }
         }
-        None => {}
     }
 
     let script = match kind {
-        Some(OfficeAppKind::Excel) => excel_com_script(),
-        Some(OfficeAppKind::PowerPoint) => ppt_com_script(),
-        _ => word_or_wps_com_script(),
+        OfficeAppKind::Excel => excel_com_script(),
+        OfficeAppKind::PowerPoint => ppt_com_script(),
+        OfficeAppKind::Word => word_or_wps_com_script(),
     };
 
     let resp = ctx.broker.call(BrokerRequest::RunPs51 {
@@ -2521,9 +2662,9 @@ pub fn run(ctx: &AdapterContext) -> Option<AdapterOutput> {
                 }
             }
             let app_arg = match kind {
-                Some(OfficeAppKind::Excel) => "excel",
-                Some(OfficeAppKind::PowerPoint) => "ppt",
-                _ => "word",
+                OfficeAppKind::Excel => "excel",
+                OfficeAppKind::PowerPoint => "ppt",
+                OfficeAppKind::Word => "word",
             };
             let loc = val.get("location").and_then(|v| v.as_str()).unwrap_or("");
             let target_locator = if !full_name_str.is_empty() && !loc.is_empty() {
@@ -2886,9 +3027,19 @@ $r3 = Resolve-ExcelRangeRect (New-MockWin 'freeze_shifted') $rng 1775 663 1946 8
         assert!(!is_point_in_office_document_canvas("Chrome_RenderWidgetHostHWND", 1680, 450, win, mdi, 1.0));
         assert!(!is_point_in_office_document_canvas("Qt5QWindowIcon", 1890, 450, win, mdi, 1.0));
         assert!(!is_point_in_office_document_canvas("Qt5QWindowIcon", 400, 1020, win, mdi, 1.0));
+        // Even inside `mdi` bounds, concrete outer shell/Qt controls must NEVER be hijacked as document canvas!
+        assert!(!is_point_in_office_document_canvas("OpusApp", 640, 420, win, mdi, 1.0));
+        assert!(!is_point_in_office_document_canvas("Qt5QWindowIcon", 640, 420, win, mdi, 1.0));
+        assert!(!is_point_in_office_document_canvas("OpusApp", 640, 420, win, None, 1.0));
+        assert!(!is_point_in_office_document_canvas("", 640, 420, win, None, 1.0));
+        assert!(!is_point_in_office_document_canvas("", 1700, 420, win, mdi, 1.0));
+        assert!(is_point_in_office_document_canvas("", 640, 420, win, mdi, 1.0));
         assert!(is_point_in_office_document_canvas("mdiClass", 640, 420, win, mdi, 1.0));
         assert!(is_point_in_office_document_canvas("_WwG", 640, 420, win, None, 1.0));
         assert!(is_point_in_office_document_canvas("EXCEL7", 640, 420, win, None, 1.0));
+        assert!(is_point_in_office_document_canvas("paneClassDC", 640, 420, win, None, 1.0));
+        assert!(is_point_in_office_document_canvas("EtView", 640, 420, win, None, 1.0));
+        assert!(is_point_in_office_document_canvas("WpsDocView", 640, 420, win, None, 1.0));
     }
 
     #[test]
@@ -2930,6 +3081,17 @@ $r3 = Resolve-ExcelRangeRect (New-MockWin 'freeze_shifted') $rng 1775 663 1946 8
     }
 
     #[test]
+    fn derive_office_chrome_subband_rejects_anomalous_left_shrunk_slide_rect() {
+        let win = ScreenRect { x: 0, y: 0, w: 2560, h: 1380 };
+        let mdi = Some(ScreenRect { x: 0, y: 185, w: 2069, h: 1124 });
+        let cef = Some(ScreenRect { x: 2070, y: 260, w: 420, h: 1049 });
+        let shrunk_slide = Some(ScreenRect { x: 1, y: 245, w: 1057, h: 595 });
+
+        assert!(derive_office_chrome_subband(win, mdi, cef, shrunk_slide, 1.25, 1548, 940).is_none());
+        assert!(derive_office_chrome_subband(win, mdi, cef, shrunk_slide, 1.25, 120, 420).is_none());
+    }
+
+    #[test]
     fn resolves_high_dpi_ppt_slide_rect_for_both_logical_and_physical_com() {
         let win_150 = ScreenRect { x: 0, y: 0, w: 2880, h: 1548 };
         let mdi_150 = Some(ScreenRect { x: 0, y: 225, w: 2315, h: 1287 });
@@ -2952,6 +3114,57 @@ $r3 = Resolve-ExcelRangeRect (New-MockWin 'freeze_shifted') $rng 1775 663 1946 8
         assert!(!is_ppt_full_slide_backdrop("Table", "", 0.95));
         assert!(!is_ppt_full_slide_backdrop("Chart", "", 0.95));
         assert!(!is_ppt_full_slide_backdrop("SmartArt", "", 0.95));
+    }
+
+    #[test]
+    fn wps_shell_titles_require_positive_evidence_or_live_canvas_hwnd() {
+        for shell_title in [
+            "WPS Office",
+            "稻壳AI模板 - WPS Office",
+            "会员中心",
+            "金山文档",
+            "我的云文档 - WPS Office",
+            "Home",
+            "Settings",
+            "合同.pdf - WPS Office",
+            "WPS PDF",
+        ] {
+            assert_eq!(
+                detect_office_app("wps.exe", shell_title, "OpusApp", ""),
+                None,
+                "shell/non-document title {shell_title:?} without canvas HWND must return None"
+            );
+        }
+
+        // Extensionless unsaved WPS doc WITH a live `mdiClass` canvas HWND resolves as Word,
+        // while a PDF tab stays excluded even if a child HWND is passed.
+        assert_eq!(
+            detect_office_app("wps.exe", "Untitled", "OpusApp", "mdiClass"),
+            Some(OfficeAppKind::Word)
+        );
+        assert_eq!(
+            detect_office_app("wps.exe", "合同.pdf - WPS Office", "OpusApp", "mdiClass"),
+            None
+        );
+
+        // Positive extension / doc signals continue to match cleanly
+        assert_eq!(
+            detect_office_app("wps.exe", "合同正文.docx - WPS Office", "OpusApp", ""),
+            Some(OfficeAppKind::Word)
+        );
+        assert_eq!(
+            detect_office_app("wps.exe", "文字文稿1 - WPS Office", "OpusApp", ""),
+            Some(OfficeAppKind::Word)
+        );
+        assert_eq!(
+            detect_office_app("wps.exe", "文档1 - WPS Office", "OpusApp", ""),
+            Some(OfficeAppKind::Word)
+        );
+
+        // Without any visible canvas or CEF sidebar HWND, chrome subband synthesis stays disabled.
+        let win = ScreenRect { x: 0, y: 0, w: 2560, h: 1380 };
+        assert!(derive_office_chrome_subband(win, None, None, None, 1.25, 420, 110).is_none());
+        assert!(derive_office_chrome_subband(win, None, None, None, 1.25, 420, 1365).is_none());
     }
 
     #[test]

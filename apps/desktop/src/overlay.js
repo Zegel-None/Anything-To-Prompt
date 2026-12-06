@@ -53,6 +53,9 @@
     },
     liveDrag: null, // { mode: 'word_text' | 'excel_box', start: {x,y}, end: {x,y} }
     pickedItems: [],
+    activeOwnerHwnd: 0,
+    removedPickIds: new Set(),
+    frozenBackdrop: null, // { img, loaded, originX, originY, w, h, reason }
     toastTimer: null,
     rafId: 0,
     scoutPulse: null, // { tier: 1|2, x, y, startTs } — subtle cursor wake ripple (no yellow water!)
@@ -269,6 +272,71 @@
       return backendMode;
     }
     return classifyBlueGesture(pts);
+  }
+
+  function normalizeOwnerHwnd(raw) {
+    const n = Number(raw);
+    return Number.isFinite(n) && n !== 0 ? n : 0;
+  }
+
+  function isPickedItemVisibleForOwner(item, activeOwnerHwnd) {
+    if (!item) return false;
+    if (item.ownerIsOwnApp === true) return true;
+    const itemOwner = normalizeOwnerHwnd(item.ownerHwnd);
+    const activeOwner = normalizeOwnerHwnd(activeOwnerHwnd);
+    if (itemOwner === 0 || activeOwner === 0) return true;
+    return itemOwner === activeOwner;
+  }
+
+  function renumberSyncedPickedItems(items, activeIds) {
+    if (!Array.isArray(items) || items.length === 0 || !Array.isArray(activeIds)) {
+      return items;
+    }
+    const posMap = new Map();
+    for (let i = 0; i < activeIds.length; i += 1) {
+      posMap.set(String(activeIds[i]), i + 1);
+    }
+    let inFlightSeq = activeIds.length;
+    return items.map((it) => {
+      if (!it || typeof it.id !== 'string' || it.id.length === 0) {
+        return it;
+      }
+      if (posMap.has(it.id)) {
+        return { ...it, n: posMap.get(it.id) };
+      }
+      inFlightSeq += 1;
+      return { ...it, n: inFlightSeq };
+    });
+  }
+
+  function syncPickedItems(items, payload, removedIdsSet) {
+    if (!Array.isArray(items)) return [];
+    if (payload && payload.clearAll === true) {
+      return [];
+    }
+    const removedId =
+      payload && typeof payload.removedId === 'string' && payload.removedId.length > 0
+        ? payload.removedId
+        : null;
+    if (removedId !== null) {
+      if (removedIdsSet && typeof removedIdsSet.add === 'function') {
+        removedIdsSet.add(removedId);
+      }
+      const filtered = items.filter(
+        (it) => !(it && typeof it.id === 'string' && it.id === removedId),
+      );
+      return Array.isArray(payload.activeIds)
+        ? renumberSyncedPickedItems(filtered, payload.activeIds)
+        : filtered;
+    }
+    if (payload && Array.isArray(payload.activeIds)) {
+      const activeSet = new Set(payload.activeIds.map(String));
+      const filtered = items.filter(
+        (it) => !(it && typeof it.id === 'string' && it.id.length > 0) || activeSet.has(it.id),
+      );
+      return renumberSyncedPickedItems(filtered, payload.activeIds);
+    }
+    return items;
   }
 
   function readGeomPoint(pt) {
@@ -594,6 +662,79 @@
     ctx.restore();
   }
 
+  function contrastTextColorForHex(hex) {
+    if (typeof hex !== 'string') return '#ffffff';
+    const clean = hex.trim().replace(/^#/, '');
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    if (clean.length === 3) {
+      r = parseInt(clean[0] + clean[0], 16);
+      g = parseInt(clean[1] + clean[1], 16);
+      b = parseInt(clean[2] + clean[2], 16);
+    } else if (clean.length === 6) {
+      r = parseInt(clean.slice(0, 2), 16);
+      g = parseInt(clean.slice(2, 4), 16);
+      b = parseInt(clean.slice(4, 6), 16);
+    } else {
+      return '#ffffff';
+    }
+    if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
+      return '#ffffff';
+    }
+    const luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    return luma > 0.55 ? '#0f172a' : '#ffffff';
+  }
+
+  function chooseOptimalBadgePos(rect, viewW, viewH, radius, placed) {
+    const r = Number.isFinite(radius) ? radius : 11;
+    const minX = r + 3;
+    const minY = r + 3;
+    const maxX = Math.max(minX, (Number(viewW) || 1920) - r - 3);
+    const maxY = Math.max(minY, (Number(viewH) || 1080) - r - 3);
+    const x0 = Number(rect.x) || 0;
+    const y0 = Number(rect.y) || 0;
+    const x1 = x0 + Math.max(2, Number(rect.w) || 2);
+    const y1 = y0 + Math.max(2, Number(rect.h) || 2);
+    const off = Math.max(4, r - 3);
+    const candidates = [
+      [x1 + off, y0 - off + 2],
+      [x0 - off, y0 - off + 2],
+      [x1 + off, y1 + off - 2],
+      [x0 - off, y1 + off - 2],
+      [x1 - off - 2, y0 + off],
+      [x0 + off + 2, y0 + off],
+    ];
+    const minSep = r * 2 + 4;
+    const minSepSq = minSep * minSep;
+    let best = {
+      x: Math.max(minX, Math.min(maxX, x1)),
+      y: Math.max(minY, Math.min(maxY, y0)),
+    };
+    let bestScore = Infinity;
+    for (let idx = 0; idx < candidates.length; idx += 1) {
+      const [rx, ry] = candidates[idx];
+      const cx = Math.max(minX, Math.min(maxX, rx));
+      const cy = Math.max(minY, Math.min(maxY, ry));
+      let score = idx * 5 + (Math.abs(cx - rx) + Math.abs(cy - ry)) * 10;
+      if (Array.isArray(placed)) {
+        for (const p of placed) {
+          const dx = cx - p.x;
+          const dy = cy - p.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < minSepSq) {
+            score += 10000 + (minSepSq - d2);
+          }
+        }
+      }
+      if (score < bestScore) {
+        bestScore = score;
+        best = { x: cx, y: cy };
+      }
+    }
+    return best;
+  }
+
   function drawNumberBadge(cx, cy, n, color) {
     ctx.save();
     ctx.shadowColor = color;
@@ -603,8 +744,22 @@
     ctx.arc(cx, cy, 11, 0, Math.PI * 2);
     ctx.fill();
     ctx.shadowBlur = 0;
-    ctx.fillStyle = '#ffffff';
+    ctx.fillStyle = contrastTextColorForHex(color);
     ctx.font = '700 12px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(n), cx, cy + 0.5);
+    ctx.restore();
+  }
+
+  function drawMicroSomBadge(cx, cy, n, color) {
+    ctx.save();
+    ctx.fillStyle = color || '#0284c7';
+    ctx.beginPath();
+    ctx.arc(cx, cy, 8, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = contrastTextColorForHex(color || '#0284c7');
+    ctx.font = '700 10px system-ui, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(String(n), cx, cy + 0.5);
@@ -1157,11 +1312,29 @@
     ctx.clearRect(0, 0, vp.w, vp.h);
     if (!state.active) return;
 
+    // -1. Frozen transient popup/menu backdrop (P1-3)
+    if (state.frozenBackdrop && state.frozenBackdrop.loaded && state.frozenBackdrop.img) {
+      const fb = state.frozenBackdrop;
+      const topLeft = toCssPt(fb.originX, fb.originY);
+      const cssW = fb.w / getEffectiveScale();
+      const cssH = fb.h / getEffectiveScale();
+      ctx.save();
+      try {
+        ctx.drawImage(fb.img, topLeft.x, topLeft.y, cssW, cssH);
+      } catch (_err) {}
+      ctx.restore();
+      drawCompactSemanticTag(Math.round(vp.w / 2), 20, '已冻结瞬态弹窗', '#0284c7');
+    }
+
     // 0. Green-Brush Deep Scan Inspection View (yellow water + emerged crystal-clear blue buttons)
     drawScanInspectionLayer(now);
 
     // 1. Picked items during current selection session
+    const placedBadges = [];
     for (const item of state.pickedItems) {
+      if (!isPickedItemVisibleForOwner(item, state.activeOwnerHwnd)) {
+        continue;
+      }
       if (hasValidGeometry(item.geometry)) {
         const isRed = item.color === 'red';
         const isExcel = item.mode === 'excel_box' || item.mode === 'excel_cell';
@@ -1191,10 +1364,20 @@
           vp,
         });
         if (res.drawn) {
-          if (item.n && res.badgeAnchor) {
-            const bx = Math.max(14, Math.min(vp.w - 14, res.badgeAnchor.x));
-            const by = Math.max(14, Math.min(vp.h - 14, res.badgeAnchor.y));
-            drawNumberBadge(bx, by, item.n, accentColor);
+          if (item.n) {
+            let pos = null;
+            if (item.geometry.shape === 'rect' && item.geometry.rect) {
+              pos = chooseOptimalBadgePos(toCssRect(item.geometry.rect), vp.w, vp.h, 11, placedBadges);
+            } else if (res.badgeAnchor) {
+              pos = {
+                x: Math.max(14, Math.min(vp.w - 14, res.badgeAnchor.x)),
+                y: Math.max(14, Math.min(vp.h - 14, res.badgeAnchor.y)),
+              };
+            }
+            if (pos) {
+              drawNumberBadge(pos.x, pos.y, item.n, accentColor);
+              placedBadges.push(pos);
+            }
           }
           continue;
         }
@@ -1207,7 +1390,7 @@
         item.mode === 'blue_text';
 
       if (isBlueStroke) {
-        // Highlight every selected foreground element in the group with crisp blue frames
+        // Highlight every selected foreground element in the group with crisp blue frames + Auto-SoM micro badges
         if (Array.isArray(item.itemRects) && item.itemRects.length > 0) {
           ctx.save();
           ctx.fillStyle = 'rgba(56, 189, 248, 0.11)';
@@ -1215,15 +1398,29 @@
           ctx.shadowColor = 'rgba(0, 136, 255, 0.72)';
           ctx.shadowBlur = 8;
           ctx.lineWidth = 1.6;
+          const mappedGroupItems = [];
           for (const rawIr of item.itemRects) {
             const ir = toCssRect(rawIr);
             if (!ir || ir.w <= 2 || ir.h <= 2) continue;
+            mappedGroupItems.push(ir);
             ctx.beginPath();
             ctx.roundRect(ir.x, ir.y, ir.w, ir.h, 5);
             ctx.fill();
             ctx.stroke();
           }
           ctx.restore();
+
+          if (mappedGroupItems.length >= 2) {
+            const somPlaced = placedBadges.slice();
+            const somLimit = Math.min(24, mappedGroupItems.length);
+            for (let idx = 0; idx < somLimit; idx += 1) {
+              const ir = mappedGroupItems[idx];
+              if (ir.w <= 8 || ir.h <= 8) continue;
+              const pos = chooseOptimalBadgePos(ir, vp.w, vp.h, 8, somPlaced);
+              drawMicroSomBadge(pos.x, pos.y, idx + 1, '#0284c7');
+              somPlaced.push(pos);
+            }
+          }
         }
 
         if (item.mode === 'blue_lasso' && item.strokes && item.strokes.length > 1) {
@@ -1243,7 +1440,10 @@
           }
           ctx.stroke();
           ctx.restore();
-          drawNumberBadge(p0.x + 12, Math.max(14, p0.y - 12), item.n, '#0084ff');
+          const bx = Math.max(14, Math.min(vp.w - 14, p0.x + 12));
+          const by = Math.max(14, Math.min(vp.h - 14, p0.y - 12));
+          drawNumberBadge(bx, by, item.n, '#0084ff');
+          placedBadges.push({ x: bx, y: by });
         } else if (item.rect) {
           const r = toCssRect(item.rect);
           ctx.save();
@@ -1257,7 +1457,9 @@
           ctx.fill();
           ctx.stroke();
           ctx.restore();
-          drawNumberBadge(Math.min(vp.w - 14, r.x + r.w + 8), Math.max(14, r.y - 6), item.n, '#0084ff');
+          const bpos = chooseOptimalBadgePos(r, vp.w, vp.h, 11, placedBadges);
+          drawNumberBadge(bpos.x, bpos.y, item.n, '#0084ff');
+          placedBadges.push(bpos);
         }
       } else if (item.strokes && item.strokes.length > 1) {
         ctx.save();
@@ -1276,7 +1478,10 @@
         }
         ctx.stroke();
         ctx.restore();
-        drawNumberBadge(p0.x + 12, Math.max(14, p0.y - 12), item.n, '#ef4444');
+        const bx = Math.max(14, Math.min(vp.w - 14, p0.x + 12));
+        const by = Math.max(14, Math.min(vp.h - 14, p0.y - 12));
+        drawNumberBadge(bx, by, item.n, '#ef4444');
+        placedBadges.push({ x: bx, y: by });
       } else if (item.rect) {
         const r = toCssRect(item.rect);
         const fx = Math.max(3, r.x);
@@ -1308,7 +1513,9 @@
         if (isExcel || isWord) ctx.fill();
         ctx.stroke();
         ctx.restore();
-        drawNumberBadge(Math.min(vp.w - 14, fx + fw + 8), Math.max(14, fy - 6), item.n, badgeColor);
+        const bpos = chooseOptimalBadgePos({ x: fx, y: fy, w: fw, h: fh }, vp.w, vp.h, 11, placedBadges);
+        drawNumberBadge(bpos.x, bpos.y, item.n, badgeColor);
+        placedBadges.push(bpos);
       }
     }
 
@@ -1910,6 +2117,9 @@
     state.blueGesture = { mode: 'box', morphStartTs: 0, lastBox: null };
     state.liveDrag = null;
     state.pickedItems = [];
+    state.activeOwnerHwnd = 0;
+    state.removedPickIds = new Set();
+    state.frozenBackdrop = null;
     state.scoutPulse = null;
   }
 
@@ -1973,6 +2183,7 @@
       state.monW = 0;
       state.monH = 0;
       applyMonitorSpace(p, { resetScale: true });
+      state.activeOwnerHwnd = normalizeOwnerHwnd(p.activeOwnerHwnd);
       state.cursor = p.cursor && typeof p.cursor.x === 'number' ? p.cursor : null;
       if (hasValidGeometry(p.geometry) || isValidScreenRect(p.rect)) {
         state.hover = {
@@ -2067,7 +2278,22 @@
       state.liveStroke = [];
       state.blueGesture = { mode: 'box', morphStartTs: 0, lastBox: null };
       state.liveDrag = null;
-      state.pickedItems.push(p);
+      const itemId = typeof p.id === 'string' && p.id.length > 0 ? p.id : null;
+      if (itemId && state.removedPickIds.has(itemId)) {
+        redraw();
+        return;
+      }
+      const ownerHwnd = normalizeOwnerHwnd(p.ownerHwnd);
+      if (ownerHwnd !== 0 && !p.ownerIsOwnApp) {
+        state.activeOwnerHwnd = ownerHwnd;
+      }
+      const existingIdx =
+        itemId !== null ? state.pickedItems.findIndex((it) => it && it.id === itemId) : -1;
+      if (existingIdx >= 0) {
+        state.pickedItems[existingIdx] = p;
+      } else {
+        state.pickedItems.push(p);
+      }
       redraw();
     });
 
@@ -2077,23 +2303,54 @@
       state.liveStroke = [];
       state.blueGesture = { mode: 'box', morphStartTs: 0, lastBox: null };
       state.liveDrag = null;
+      const itemId = typeof p.id === 'string' && p.id.length > 0 ? p.id : null;
+      if (itemId && state.removedPickIds.has(itemId)) {
+        redraw();
+        return;
+      }
+      const existingIdx =
+        itemId !== null ? state.pickedItems.findIndex((it) => it && it.id === itemId) : -1;
+      const prev = existingIdx >= 0 ? state.pickedItems[existingIdx] : null;
+      const ownerHwnd = normalizeOwnerHwnd(p.ownerHwnd) || normalizeOwnerHwnd(prev && prev.ownerHwnd);
+      const ownerIsOwnApp =
+        typeof p.ownerIsOwnApp === 'boolean'
+          ? p.ownerIsOwnApp
+          : Boolean(prev && prev.ownerIsOwnApp);
+      if (ownerHwnd !== 0 && !ownerIsOwnApp) {
+        state.activeOwnerHwnd = ownerHwnd;
+      }
       const entry = {
-        id: p.id || null,
-        n: p.n || p.seq || state.pickedItems.length + 1,
+        id: itemId,
+        n: p.n || p.seq || (prev ? prev.n : state.pickedItems.length + 1),
         geometry: hasValidGeometry(p.geometry) ? p.geometry : null,
         rect: p.rect || null,
-        color: p.color || 'blue',
-        mode: p.mode || null,
+        color: p.color || (prev && prev.color) || 'blue',
+        mode: p.mode || (prev && prev.mode) || null,
         label: p.displayName || p.title || '',
+        ownerHwnd,
+        ownerIsOwnApp,
       };
-      const existingIdx =
-        entry.id !== null ? state.pickedItems.findIndex((it) => it && it.id === entry.id) : -1;
       if (existingIdx >= 0) {
         state.pickedItems[existingIdx] = entry;
       } else {
         state.pickedItems.push(entry);
       }
       redraw();
+    });
+
+    registerListener(evApi, 'pen:sync_picked', (ev) => {
+      const next = syncPickedItems(state.pickedItems, ev.payload || {}, state.removedPickIds);
+      state.pickedItems = next;
+      redraw();
+    });
+
+    registerListener(evApi, 'pen:active_window', (ev) => {
+      const p = ev.payload || {};
+      const nextOwner = normalizeOwnerHwnd(p.ownerHwnd);
+      if (nextOwner !== 0 && nextOwner !== state.activeOwnerHwnd) {
+        state.activeOwnerHwnd = nextOwner;
+        redraw();
+      }
     });
 
     registerListener(evApi, 'pen:clear_stroke', () => {
@@ -2203,6 +2460,39 @@
       state.active = false;
       resetSessionState({ preserveScanSnapshot: true });
       redraw();
+    });
+
+    registerListener(evApi, 'pen:frozen_frame', (ev) => {
+      const p = ev.payload || {};
+      if (!p.dataUrl) {
+        state.frozenBackdrop = null;
+        redraw();
+        return;
+      }
+      if (typeof Image !== 'function') return;
+      const img = new Image();
+      const entry = {
+        img,
+        loaded: false,
+        originX: Number(p.originX) || state.monX || 0,
+        originY: Number(p.originY) || state.monY || 0,
+        w: Number(p.w) || state.monW || 0,
+        h: Number(p.h) || state.monH || 0,
+        reason: String(p.reason || 'transient_popup'),
+      };
+      state.frozenBackdrop = entry;
+      img.onload = () => {
+        if (state.frozenBackdrop === entry) {
+          entry.loaded = true;
+          redraw();
+        }
+      };
+      img.onerror = () => {
+        if (state.frozenBackdrop === entry) {
+          state.frozenBackdrop = null;
+        }
+      };
+      img.src = p.dataUrl;
     });
   }
 

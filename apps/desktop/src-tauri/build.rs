@@ -181,6 +181,7 @@ fn main() {
             "harness_focus_desktop",
             "harness_session_stats",
             "harness_session_state",
+            "harness_session_running",
             "harness_sync_prefs",
             "harness_register_workspace",
             "harness_create_session",

@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { SchemeId, ThemePolarity } from "./commandMatrix";
 import { QuickSearchPanel } from "./components/QuickSearchPanel";
 import {
+  INLINE_QUICK_SEARCH_DEBOUNCE_MS,
   QUICK_SEARCH_PAGE_SIZE,
   QUICK_SEARCH_TABS,
   buildFallbackQuickSearchCapsule,
@@ -13,9 +14,14 @@ import {
   cycleQuickSearchTab,
   formatEngineStatusLabel,
   inferQuickSearchCapsuleCategory,
+  isPrunedByDeadPrefix,
+  normalizeInlineSearchQuery,
   queryPreviewQuickSearch,
+  resolveInlineQuickSearchKeyCommand,
   resolveQuickSearchKeyCommand,
   shouldFlipWheelPage,
+  shouldResetInlineKindOnQueryChange,
+  shouldShowInlineQuickSearch,
 } from "./quickSearchLogic";
 
 test("constants expose 8-item page size and all four Listary tabs in order", () => {
@@ -444,6 +450,278 @@ test("QuickSearchPanel renders popup hit-rect, pagination bar, and all 5 themes 
         assert.match(html, /第 1 \/ 3 页 · 共 22 项/);
       }
     }
+  } finally {
+    if (hadReact) {
+      g.React = prevReact;
+    } else {
+      delete g.React;
+    }
+  }
+});
+
+test("inline auto-search normalization, monotonic dead-prefix pruning, and visibility rules", () => {
+  assert.equal(INLINE_QUICK_SEARCH_DEBOUNCE_MS, 40);
+  assert.equal(normalizeInlineSearchQuery(""), null);
+  assert.equal(normalizeInlineSearchQuery("   "), null);
+  assert.equal(normalizeInlineSearchQuery("wx"), "wx");
+  assert.equal(normalizeInlineSearchQuery("  Cargo.toml "), "Cargo.toml");
+  assert.equal(normalizeInlineSearchQuery("line1\nline2"), null);
+  assert.equal(normalizeInlineSearchQuery("帮我看看这个文件，有问题"), null);
+  assert.equal(normalizeInlineSearchQuery("a".repeat(65)), null);
+
+  assert.equal(isPrunedByDeadPrefix("abcdef", "abc"), true);
+  assert.equal(isPrunedByDeadPrefix("ABCDEF", "abc"), true);
+  assert.equal(isPrunedByDeadPrefix("ab", "abc"), false);
+  assert.equal(isPrunedByDeadPrefix("abc\\foo", "abc"), false);
+  assert.equal(isPrunedByDeadPrefix("xyz", null), false);
+
+  assert.equal(
+    shouldShowInlineQuickSearch({
+      normalizedQuery: "wx",
+      dismissedQuery: null,
+      itemCount: 3,
+      suppressed: false,
+    }),
+    true,
+  );
+  // Zero hits -> automatically hidden (never leaves empty list open)
+  assert.equal(
+    shouldShowInlineQuickSearch({
+      normalizedQuery: "wxasdfgh",
+      dismissedQuery: null,
+      itemCount: 0,
+      suppressed: false,
+    }),
+    false,
+  );
+  // Dismissed via Esc or suppressed when menu drawer is open -> hidden
+  assert.equal(
+    shouldShowInlineQuickSearch({
+      normalizedQuery: "wx",
+      dismissedQuery: "wx",
+      itemCount: 3,
+      suppressed: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowInlineQuickSearch({
+      normalizedQuery: "wx",
+      dismissedQuery: null,
+      itemCount: 3,
+      suppressed: true,
+    }),
+    false,
+  );
+  // Explicit non-"all" Tab switch with 0 hits keeps the popup open while query stays pinned
+  assert.equal(
+    shouldShowInlineQuickSearch({
+      normalizedQuery: "一",
+      dismissedQuery: null,
+      itemCount: 0,
+      suppressed: false,
+      activeKind: "app",
+      kindPinnedQuery: "一",
+      isTabSwitching: false,
+    }),
+    true,
+  );
+  // Editing away to non-matching text collapses an empty non-"all" tab
+  assert.equal(
+    shouldShowInlineQuickSearch({
+      normalizedQuery: "一直",
+      dismissedQuery: null,
+      itemCount: 0,
+      suppressed: false,
+      activeKind: "app",
+      kindPinnedQuery: "一",
+      isTabSwitching: false,
+    }),
+    false,
+  );
+  // Cycling back to "all" does not flicker closed during debounce
+  assert.equal(
+    shouldShowInlineQuickSearch({
+      normalizedQuery: "一",
+      dismissedQuery: null,
+      itemCount: 0,
+      suppressed: false,
+      activeKind: "all",
+      kindPinnedQuery: null,
+      isTabSwitching: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldShowInlineQuickSearch({
+      normalizedQuery: "一",
+      dismissedQuery: null,
+      itemCount: 0,
+      suppressed: false,
+      activeKind: "all",
+      kindPinnedQuery: null,
+      isTabSwitching: false,
+    }),
+    false,
+  );
+});
+
+test("shouldResetInlineKindOnQueryChange prevents sticky empty category filter across edits", () => {
+  // Clearing input or switching to unrelated query resets stuck "app"/"dir"/"file" back to "all"
+  assert.equal(
+    shouldResetInlineKindOnQueryChange({
+      prevQuery: "一",
+      nextQuery: null,
+      activeKind: "app",
+      prevItemCount: 0,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldResetInlineKindOnQueryChange({
+      prevQuery: "一",
+      nextQuery: "二",
+      activeKind: "app",
+      prevItemCount: 2,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldResetInlineKindOnQueryChange({
+      prevQuery: "一",
+      nextQuery: "一a",
+      activeKind: "app",
+      prevItemCount: 0,
+    }),
+    true,
+  );
+  // Narrowing a matching prefix inside a chosen tab keeps the active category
+  assert.equal(
+    shouldResetInlineKindOnQueryChange({
+      prevQuery: "微",
+      nextQuery: "微信",
+      activeKind: "app",
+      prevItemCount: 2,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldResetInlineKindOnQueryChange({
+      prevQuery: "一",
+      nextQuery: null,
+      activeKind: "all",
+      prevItemCount: 0,
+    }),
+    false,
+  );
+});
+
+test("resolveInlineQuickSearchKeyCommand preserves plain Enter unless explicitly navigated", () => {
+  const base = {
+    itemCount: 4,
+    selectedIndex: -1,
+    page: 0,
+    total: 12,
+    pageSize: 8,
+    hasMore: true,
+    activeKind: "all" as const,
+  };
+
+  // Unselected Enter MUST remain noop so normal message send in the main Bar still works!
+  assert.deepEqual(
+    resolveInlineQuickSearchKeyCommand({ ...base, key: "Enter" }),
+    { type: "noop" },
+  );
+  // ArrowDown activates row 0, after which Enter cites and ArrowUp returns to unselected
+  assert.deepEqual(
+    resolveInlineQuickSearchKeyCommand({ ...base, key: "ArrowDown" }),
+    { type: "select", index: 0 },
+  );
+  assert.deepEqual(
+    resolveInlineQuickSearchKeyCommand({ ...base, selectedIndex: 0, key: "Enter" }),
+    { type: "cite", index: 0, keepOpen: false },
+  );
+  assert.deepEqual(
+    resolveInlineQuickSearchKeyCommand({ ...base, selectedIndex: 0, key: "ArrowUp" }),
+    { type: "unselect" },
+  );
+  assert.deepEqual(
+    resolveInlineQuickSearchKeyCommand({ ...base, key: "Enter", ctrlKey: true }),
+    { type: "open", index: 0, reveal: false },
+  );
+  assert.deepEqual(
+    resolveInlineQuickSearchKeyCommand({ ...base, key: "Enter", altKey: true }),
+    { type: "open", index: 0, reveal: true },
+  );
+  assert.deepEqual(
+    resolveInlineQuickSearchKeyCommand({ ...base, key: "Escape" }),
+    { type: "close" },
+  );
+});
+
+test("QuickSearchPanel inlineMode renders compact popup without duplicate search input", () => {
+  const g = globalThis as Record<string, unknown>;
+  const hadReact = "React" in g;
+  const prevReact = g.React;
+  g.React = React;
+
+  try {
+    const previewPage = queryPreviewQuickSearch("wx", {
+      offset: 0,
+      limit: QUICK_SEARCH_PAGE_SIZE,
+      kind: "all",
+    });
+    const html = renderToStaticMarkup(
+      React.createElement(QuickSearchPanel, {
+        harness: "antigravity",
+        scheme: "liquid",
+        polarity: "dark",
+        inlineMode: true,
+        externalQuery: "wx",
+        externalKind: "all",
+        externalPage: 0,
+        externalSelectedIndex: -1,
+        externalPageData: previewPage,
+        externalIndexStatus: null,
+        onClose: () => {},
+        onCite: () => {},
+      }),
+    );
+    assert.match(html, /data-atp-hit="popup"/);
+    assert.match(html, /data-testid="qs-tab-all"/);
+    assert.match(html, /data-testid="qs-hit-row-0"/);
+    assert.doesNotMatch(
+      html,
+      /data-testid="qs-search-input"/,
+      "inlineMode must reuse main Bar composer input instead of rendering a second search box",
+    );
+
+    const emptyAppHtml = renderToStaticMarkup(
+      React.createElement(QuickSearchPanel, {
+        harness: "antigravity",
+        scheme: "liquid",
+        polarity: "dark",
+        inlineMode: true,
+        externalQuery: "一",
+        externalKind: "app",
+        externalPage: 0,
+        externalSelectedIndex: -1,
+        externalPageData: {
+          items: [],
+          total: 0,
+          offset: 0,
+          limit: QUICK_SEARCH_PAGE_SIZE,
+          hasMore: false,
+          engineMode: "high_value",
+          indexing: false,
+        },
+        externalIndexStatus: null,
+        onClose: () => {},
+        onCite: () => {},
+      }),
+    );
+    assert.match(emptyAppHtml, /data-testid="qs-inline-empty-kind"/);
+    assert.match(emptyAppHtml, /当前「应用」分类无匹配/);
   } finally {
     if (hadReact) {
       g.React = prevReact;

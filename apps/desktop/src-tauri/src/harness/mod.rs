@@ -241,6 +241,8 @@ pub struct HarnessSessionState {
     pub mode: Option<String>,
     pub fast_speed: Option<bool>,
     pub plan_mode: Option<bool>,
+    #[serde(default)]
+    pub running: bool,
     pub read_only_in_desktop: bool,
     pub source_note: String,
 }

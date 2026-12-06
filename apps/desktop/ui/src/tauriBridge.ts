@@ -192,6 +192,7 @@ export interface HarnessSessionStateDto {
   mode?: string | null;
   fastSpeed?: boolean | null;
   planMode?: boolean | null;
+  running?: boolean;
   readOnlyInDesktop?: boolean;
   sourceNote?: string;
 }
@@ -483,6 +484,19 @@ export async function loadHarnessSessionState(
   });
 }
 
+export async function queryHarnessSessionRunning(
+  id: CompanyHarnessId,
+  sessionId: string,
+): Promise<boolean | null> {
+  if (!isTauriRuntime()) return null;
+  const sid = sessionId.trim();
+  if (!sid || sid === "__new__") return false;
+  return invokeTauri<boolean>("harness_session_running", {
+    harness: toBackendHarness(id),
+    sessionId: sid,
+  });
+}
+
 export async function syncHarnessPrefs(
   id: CompanyHarnessId,
   params: {
@@ -673,37 +687,53 @@ export async function reportBarDiagnostic(
     payload: {
       kind,
       width: 0,
-      target_height: 0,
+      targetHeight: 0,
       shapes: [],
       expanded: false,
-      popup_open: false,
+      popupOpen: false,
       modal: false,
-      composer_focused: false,
-      capsule_count: 0,
-      after_insert: false,
-      sw_entity_keys: null,
+      composerFocused: false,
+      capsuleCount: 0,
+      afterInsert: false,
+      swEntityKeys: null,
       detail,
     },
   });
 }
 
+export interface PickOverlaySyncPayload {
+  removedPickId?: string | null;
+  activePickIds?: string[];
+  clearAll?: boolean;
+}
+
 export async function reportCapsulesCount(
   capsuleCount: number,
   afterInsert = false,
+  sync?: PickOverlaySyncPayload,
 ): Promise<void> {
+  const hasRemovedId =
+    typeof sync?.removedPickId === "string" && sync.removedPickId.trim().length > 0;
+  const kind =
+    sync?.clearAll || (capsuleCount === 0 && !afterInsert && !hasRemovedId)
+      ? "capsules_cleared"
+      : "capsules";
   await invokeTauri("bar_report", {
     payload: {
-      kind: capsuleCount === 0 && !afterInsert ? "capsules_cleared" : "capsules",
+      kind,
       width: 0,
-      target_height: 0,
+      targetHeight: 0,
       shapes: [],
       expanded: true,
-      popup_open: false,
+      popupOpen: false,
       modal: false,
-      composer_focused: false,
-      capsule_count: capsuleCount,
-      after_insert: afterInsert,
-      sw_entity_keys: null,
+      composerFocused: false,
+      capsuleCount,
+      afterInsert,
+      swEntityKeys: null,
+      activePickIds: sync?.activePickIds ?? null,
+      removedPickId: sync?.removedPickId ?? null,
+      clearAllPicks: Boolean(sync?.clearAll),
       detail: `capsules=${capsuleCount}`,
     },
   });

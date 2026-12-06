@@ -309,6 +309,193 @@ pub fn choose_edge_sample_count(curve_kind: &str, estimated_screen_len_px: Optio
     est.clamp(32, SW_EDGE_SAMPLE_MAX)
 }
 
+/// Rigid+scale transform inverse for SolidWorks `IMathTransform.ArrayData`:
+///   v_out = s * (v_in * R) + t
+/// => v_in = (1/s) * (v_out * R^T) - (1/s) * (t * R^T)
+pub fn invert_rigid_math_transform(arr: &[f64; 16]) -> Option<[f64; 16]> {
+    let s = if arr[12].is_finite() && arr[12].abs() >= 1e-9 {
+        arr[12]
+    } else {
+        return None;
+    };
+    let inv_s = 1.0 / s;
+    let r00 = arr[0];
+    let r01 = arr[1];
+    let r02 = arr[2];
+    let r10 = arr[3];
+    let r11 = arr[4];
+    let r12 = arr[5];
+    let r20 = arr[6];
+    let r21 = arr[7];
+    let r22 = arr[8];
+    if ![r00, r01, r02, r10, r11, r12, r20, r21, r22, arr[9], arr[10], arr[11]]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let mut out = [0.0f64; 16];
+    out[0] = r00;
+    out[1] = r10;
+    out[2] = r20;
+    out[3] = r01;
+    out[4] = r11;
+    out[5] = r21;
+    out[6] = r02;
+    out[7] = r12;
+    out[8] = r22;
+    out[9] = -(arr[9] * r00 + arr[10] * r01 + arr[11] * r02) * inv_s;
+    out[10] = -(arr[9] * r10 + arr[10] * r11 + arr[11] * r12) * inv_s;
+    out[11] = -(arr[9] * r20 + arr[10] * r21 + arr[11] * r22) * inv_s;
+    out[12] = inv_s;
+    Some(out)
+}
+
+pub fn sample_sketch_arc_points(
+    center: [f64; 3],
+    start: [f64; 3],
+    end: [f64; 3],
+    radius: f64,
+    is_circle: bool,
+    rot_dir: i32,
+) -> Vec<[f64; 3]> {
+    let r = if radius.is_finite() && radius > 1e-9 {
+        radius
+    } else {
+        (start[0] - center[0]).hypot(start[1] - center[1])
+    };
+    if !r.is_finite() || r <= 1e-9 {
+        return Vec::new();
+    }
+    let z = center[2];
+    if is_circle {
+        let count = 36usize;
+        return (0..=count)
+            .map(|i| {
+                let th = std::f64::consts::TAU * (i as f64) / (count as f64);
+                [center[0] + r * th.cos(), center[1] + r * th.sin(), z]
+            })
+            .collect();
+    }
+    let a0 = (start[1] - center[1]).atan2(start[0] - center[0]);
+    let a1 = (end[1] - center[1]).atan2(end[0] - center[0]);
+    let mut sweep = a1 - a0;
+    if rot_dir >= 0 {
+        if sweep <= 1e-6 {
+            sweep += std::f64::consts::TAU;
+        }
+    } else if sweep >= -1e-6 {
+        sweep -= std::f64::consts::TAU;
+    }
+    let count = 24usize;
+    (0..count)
+        .map(|i| {
+            let t = (i as f64) / ((count - 1) as f64);
+            let th = a0 + sweep * t;
+            [center[0] + r * th.cos(), center[1] + r * th.sin(), z]
+        })
+        .collect()
+}
+
+pub fn point_in_screen_polygon(pt: (f32, f32), poly: &[(f32, f32)]) -> bool {
+    if poly.len() < 3 || !pt.0.is_finite() || !pt.1.is_finite() {
+        return false;
+    }
+    let (px, py) = (f64::from(pt.0), f64::from(pt.1));
+    let mut inside = false;
+    let n = poly.len();
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = (f64::from(poly[i].0), f64::from(poly[i].1));
+        let (xj, yj) = (f64::from(poly[j].0), f64::from(poly[j].1));
+        if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-12) + xi)
+        {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+pub fn is_point_inside_sketch_chains(pt: (f32, f32), chains: &[Vec<(f32, f32)>]) -> bool {
+    if chains.is_empty() || !pt.0.is_finite() || !pt.1.is_finite() {
+        return false;
+    }
+    let dist_sq = |a: (f32, f32), b: (f32, f32)| -> f32 {
+        let dx = a.0 - b.0;
+        let dy = a.1 - b.1;
+        dx * dx + dy * dy
+    };
+    const SNAP_SQ: f32 = 36.0; // 6px endpoint stitch tolerance
+    let mut inside_parity = false;
+    let mut open_chains: Vec<Vec<(f32, f32)>> = Vec::new();
+    for c in chains {
+        if c.len() < 2 {
+            continue;
+        }
+        let first = c[0];
+        let last = *c.last().unwrap_or(&first);
+        if c.len() >= 3 && dist_sq(first, last) <= SNAP_SQ {
+            if point_in_screen_polygon(pt, c) {
+                inside_parity = !inside_parity;
+            }
+        } else {
+            open_chains.push(c.clone());
+        }
+    }
+
+    // Stitch connected open segments (e.g., 4 lines of a rectangle) into closed loops.
+    let mut used = vec![false; open_chains.len()];
+    for start_idx in 0..open_chains.len() {
+        if used[start_idx] {
+            continue;
+        }
+        used[start_idx] = true;
+        let mut poly = open_chains[start_idx].clone();
+        let mut closed = false;
+        for _ in 0..open_chains.len() {
+            let start_pt = poly[0];
+            let end_pt = *poly.last().unwrap_or(&start_pt);
+            if poly.len() >= 3 && dist_sq(start_pt, end_pt) <= SNAP_SQ {
+                closed = true;
+                break;
+            }
+            let mut best: Option<(usize, bool, f32)> = None;
+            for (cand_idx, cand) in open_chains.iter().enumerate() {
+                if used[cand_idx] || cand.len() < 2 {
+                    continue;
+                }
+                let c_start = cand[0];
+                let c_end = *cand.last().unwrap_or(&c_start);
+                let d_fwd = dist_sq(end_pt, c_start);
+                if d_fwd <= SNAP_SQ && best.is_none_or(|(_, _, bd)| d_fwd < bd) {
+                    best = Some((cand_idx, false, d_fwd));
+                }
+                let d_rev = dist_sq(end_pt, c_end);
+                if d_rev <= SNAP_SQ && best.is_none_or(|(_, _, bd)| d_rev < bd) {
+                    best = Some((cand_idx, true, d_rev));
+                }
+            }
+            let Some((next_idx, reverse, _)) = best else {
+                break;
+            };
+            used[next_idx] = true;
+            if reverse {
+                poly.extend(open_chains[next_idx].iter().rev().skip(1).copied());
+            } else {
+                poly.extend(open_chains[next_idx].iter().skip(1).copied());
+            }
+        }
+        if !closed && poly.len() >= 3 && dist_sq(poly[0], *poly.last().unwrap_or(&poly[0])) <= SNAP_SQ {
+            closed = true;
+        }
+        if closed && point_in_screen_polygon(pt, &poly) {
+            inside_parity = !inside_parity;
+        }
+    }
+    inside_parity
+}
+
 /// Applies a SolidWorks `IMathTransform.ArrayData` (row-vector convention `v_out = s * (v_in * R) + t`)
 /// to a 3D model-space point in meters (used for assembly `IComponent2::Transform2`).
 pub fn apply_math_transform_point(pt_m: [f64; 3], arr: &[f64; 16]) -> [f64; 3] {
@@ -735,6 +922,61 @@ pub fn refine_solidworks_target_display_name(item: &SwTargetV2Item) -> String {
                 return clean;
             }
             item.select_type_name.clone()
+        }
+        SwTargetFamily::SketchEntity => {
+            let sketch = d.get("sketch_name").and_then(Value::as_str).unwrap_or("");
+            let seg_type = d.get("segment_type").and_then(Value::as_str).unwrap_or("");
+            let is_constr = d
+                .get("is_construction")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let kind_zh = match seg_type {
+                "Line" if is_constr => "构造线",
+                "Line" => "直线",
+                "Circle" => "圆",
+                "Arc" => "圆弧",
+                "Ellipse" => "椭圆",
+                "Spline" => "样条曲线",
+                "Point" => "草图点",
+                "Text" => "草图文字",
+                "Region" | "Contour" => "草图轮廓",
+                _ => "",
+            };
+            let radius_mm = d
+                .get("radius_mm")
+                .and_then(Value::as_f64)
+                .filter(|r| r.is_finite() && *r > 0.0);
+            let length_mm = d
+                .get("length_mm")
+                .and_then(Value::as_f64)
+                .filter(|l| l.is_finite() && *l > 0.0);
+            let suffix = if matches!(seg_type, "Circle" | "Arc") {
+                if let Some(r) = radius_mm {
+                    format!(" R{}", format_compact_mm(r))
+                } else {
+                    String::new()
+                }
+            } else if seg_type == "Line" {
+                if let Some(l) = length_mm {
+                    format!(" {}", format_compact_mm(l))
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            if !sketch.trim().is_empty() && !kind_zh.is_empty() {
+                return format!("{}·{kind_zh}{suffix}", sketch.trim());
+            }
+            if !kind_zh.is_empty() {
+                return format!("{kind_zh}{suffix}");
+            }
+            let cleaned = clean_solidworks_feature_name(&item.display_name);
+            if !cleaned.is_empty() {
+                cleaned
+            } else {
+                item.select_type_name.clone()
+            }
         }
         _ => {
             let cleaned = clean_solidworks_feature_name(&item.display_name);
@@ -1591,6 +1833,38 @@ fn run_single_probe_attempt(
     let mut sel_start = 1i32;
     let mut sel_end = 0i32;
     let mut pick_mode = String::new();
+    let mut direct_targets: Vec<SwTargetV2Item> = Vec::new();
+
+    // Keep a 450ms safety cushion before `hard_deadline` for optional metadata stages so a slow
+    // `GetBox(0)` / `CustomPropertyManager` / `GetWhatsWrong` call can NEVER cause an already-picked
+    // face or feature to blow the outer `recv_timeout` and degrade to `TimedOut`!
+    let metadata_deadline = hard_deadline
+        .checked_sub(Duration::from_millis(450))
+        .unwrap_or(started);
+
+    // -------------------------------------------------------------------------
+    // Equation Manager (lazy: count is O(1); map scanned only if targets need it)
+    // -------------------------------------------------------------------------
+    let eq_mgr = if Instant::now() < metadata_deadline {
+        doc.get_disp("GetEquationMgr")
+    } else {
+        None
+    };
+    let eq_count = eq_mgr
+        .as_ref()
+        .and_then(|em| em.get_i32("GetCount"))
+        .unwrap_or(0)
+        .max(0) as usize;
+
+    let mut eq_map_cache: Option<HashMap<String, String>> = None;
+    let mut eq_elapsed_ms = 0u64;
+
+    let active_sketch_disp = if doc_type_num != 3 {
+        doc.get_disp("SketchManager")
+            .and_then(|sm_disp| sm_disp.get_disp("ActiveSketch"))
+    } else {
+        None
+    };
 
     match requested_mode {
         SwPickMode::CurrentSelectionOnly => {
@@ -1604,75 +1878,109 @@ fn run_single_probe_attempt(
         }
         SwPickMode::ViewportRayOnly => {
             // Explicitly ray-pick the entity under cursor (px, py) without returning stale pre-selection.
-            // Because Ctrl is physically held during Pen mode, SolidWorks `SelectByRay` may append to
-            // an existing multi-selection, replace it, OR toggle off an already-selected entity.
-            // Snapshot existing selection entity keys BEFORE `SelectByRay` and diff AFTER so we
-            // deterministically extract ONLY the newly hit entity and NEVER mis-pick a leftover item!
+            // When editing a sketch (`ActiveSketch != null`), `SelectByRay` ignores sketch entities by
+            // SolidWorks API design — run read-only COM projection hit-testing on sketch Points /
+            // Dimensions / Segments first, then underlying 3D `SelectByRay`, then closed SketchRegion!
             if doc_type_num != 3 {
                 if let (Some((px, py)), Some(ref ext_disp), Some((ref view_disp, ref vp))) =
                     (screen_pos, &ext, &active_viewport)
                 {
-                    let prev_count = sm
-                        .call("GetSelectedObjectCount2", vec![VariantGuard::from_i32(-1)])?
-                        .as_i32()
-                        .unwrap_or(0)
-                        .max(0);
-                    let mut prev_keys = std::collections::HashSet::new();
-                    let mut prev_order = Vec::new();
-                    for idx in 1..=prev_count.min(SPEC_MAX_TARGETS as i32) {
-                        if let Some(k) = snapshot_selection_item_key(&sm, ext_disp, idx) {
-                            prev_keys.insert(k.clone());
-                            prev_order.push(k);
+                    let mut sketch_chains: Vec<Vec<(f32, f32)>> = Vec::new();
+                    if let Some(ref sk_disp) = active_sketch_disp {
+                        let (sk_hit, chains) = try_pick_sketch_direct_entities(
+                            &doc,
+                            sk_disp,
+                            vp,
+                            ext_disp,
+                            eq_mgr.as_ref(),
+                            eq_count,
+                            &mut eq_map_cache,
+                            &mut eq_elapsed_ms,
+                            px,
+                            py,
+                            metadata_deadline,
+                        );
+                        sketch_chains = chains;
+                        if let Some(item) = sk_hit {
+                            direct_targets.push(item);
+                            pick_mode = "sketch_pick".to_string();
                         }
                     }
 
-                    if try_viewport_ray_pick(
-                        view_disp,
-                        vp,
-                        ext_disp,
-                        &sm,
-                        px,
-                        py,
-                        hard_deadline,
-                    )? {
-                        let new_count = sm
+                    if direct_targets.is_empty() {
+                        let prev_count = sm
                             .call("GetSelectedObjectCount2", vec![VariantGuard::from_i32(-1)])?
                             .as_i32()
                             .unwrap_or(0)
                             .max(0);
-                        let mut added_idx = None;
-                        let mut after_keys = Vec::new();
-                        for idx in 1..=new_count.min(SPEC_MAX_TARGETS as i32) {
+                        let mut prev_keys = std::collections::HashSet::new();
+                        let mut prev_order = Vec::new();
+                        for idx in 1..=prev_count.min(SPEC_MAX_TARGETS as i32) {
                             if let Some(k) = snapshot_selection_item_key(&sm, ext_disp, idx) {
-                                if !prev_keys.contains(&k) && added_idx.is_none() {
-                                    added_idx = Some(idx);
-                                }
-                                after_keys.push((idx, k));
+                                prev_keys.insert(k.clone());
+                                prev_order.push(k);
                             }
                         }
 
-                        if let Some(idx) = added_idx {
-                            sel_start = idx;
-                            sel_end = idx;
-                            pick_mode = "viewport_ray".to_string();
-                        } else if new_count > prev_count && new_count > 0 {
-                            sel_start = new_count;
-                            sel_end = new_count;
-                            pick_mode = "viewport_ray".to_string();
-                        } else if new_count == 1 && prev_count <= 1 {
-                            sel_start = 1;
-                            sel_end = 1;
-                            pick_mode = "viewport_ray".to_string();
-                        } else if new_count < prev_count {
-                            // Physical Ctrl toggled off an already-selected entity in SolidWorks.
-                            // Re-select nothing wrong; leave targets empty so we never mis-pick a leftover item.
-                            log::info!(
-                                "SolidWorks ViewportRayOnly: clicked already-selected entity (toggled {prev_count} -> {new_count}); skipping leftover items"
-                            );
-                        } else if !after_keys.is_empty() && prev_order.is_empty() {
-                            sel_start = 1;
-                            sel_end = 1;
-                            pick_mode = "viewport_ray".to_string();
+                        if try_viewport_ray_pick(
+                            view_disp,
+                            vp,
+                            ext_disp,
+                            &sm,
+                            px,
+                            py,
+                            hard_deadline,
+                        )? {
+                            let new_count = sm
+                                .call("GetSelectedObjectCount2", vec![VariantGuard::from_i32(-1)])?
+                                .as_i32()
+                                .unwrap_or(0)
+                                .max(0);
+                            let mut added_idx = None;
+                            let mut after_keys = Vec::new();
+                            for idx in 1..=new_count.min(SPEC_MAX_TARGETS as i32) {
+                                if let Some(k) = snapshot_selection_item_key(&sm, ext_disp, idx) {
+                                    if !prev_keys.contains(&k) && added_idx.is_none() {
+                                        added_idx = Some(idx);
+                                    }
+                                    after_keys.push((idx, k));
+                                }
+                            }
+
+                            if let Some(idx) = added_idx {
+                                sel_start = idx;
+                                sel_end = idx;
+                                pick_mode = "viewport_ray".to_string();
+                            } else if new_count > prev_count && new_count > 0 {
+                                sel_start = new_count;
+                                sel_end = new_count;
+                                pick_mode = "viewport_ray".to_string();
+                            } else if new_count == 1 && prev_count <= 1 {
+                                sel_start = 1;
+                                sel_end = 1;
+                                pick_mode = "viewport_ray".to_string();
+                            } else if new_count < prev_count {
+                                // Physical Ctrl toggled off an already-selected entity in SolidWorks.
+                                // Re-select nothing wrong; leave targets empty so we never mis-pick a leftover item.
+                                log::info!(
+                                    "SolidWorks ViewportRayOnly: clicked already-selected entity (toggled {prev_count} -> {new_count}); skipping leftover items"
+                                );
+                            } else if !after_keys.is_empty() && prev_order.is_empty() {
+                                sel_start = 1;
+                                sel_end = 1;
+                                pick_mode = "viewport_ray".to_string();
+                            }
+                        }
+                    }
+
+                    if direct_targets.is_empty() && pick_mode.is_empty() {
+                        if let Some(ref sk_disp) = active_sketch_disp {
+                            if let Some(region_item) =
+                                try_build_sketch_region_item(sk_disp, &sketch_chains, px, py)
+                            {
+                                direct_targets.push(region_item);
+                                pick_mode = "sketch_pick".to_string();
+                            }
                         }
                     }
                 }
@@ -1704,21 +2012,56 @@ fn run_single_probe_attempt(
                 if let (Some((px, py)), Some(ref ext_disp), Some((ref view_disp, ref vp))) =
                     (screen_pos, &ext, &active_viewport)
                 {
-                    if try_viewport_ray_pick(
-                        view_disp,
-                        vp,
-                        ext_disp,
-                        &sm,
-                        px,
-                        py,
-                        hard_deadline,
-                    )? {
+                    let mut sketch_chains: Vec<Vec<(f32, f32)>> = Vec::new();
+                    if let Some(ref sk_disp) = active_sketch_disp {
+                        let (sk_hit, chains) = try_pick_sketch_direct_entities(
+                            &doc,
+                            sk_disp,
+                            vp,
+                            ext_disp,
+                            eq_mgr.as_ref(),
+                            eq_count,
+                            &mut eq_map_cache,
+                            &mut eq_elapsed_ms,
+                            px,
+                            py,
+                            metadata_deadline,
+                        );
+                        sketch_chains = chains;
+                        if let Some(item) = sk_hit {
+                            direct_targets.push(item);
+                            pick_mode = "sketch_pick".to_string();
+                        }
+                    }
+
+                    if direct_targets.is_empty()
+                        && try_viewport_ray_pick(
+                            view_disp,
+                            vp,
+                            ext_disp,
+                            &sm,
+                            px,
+                            py,
+                            hard_deadline,
+                        )?
+                    {
                         sel_end = sm
                             .call("GetSelectedObjectCount2", vec![VariantGuard::from_i32(-1)])?
                             .as_i32()
                             .unwrap_or(0);
                         if sel_end > 0 {
                             pick_mode = "viewport_ray".to_string();
+                        }
+                    }
+
+                    if direct_targets.is_empty() && pick_mode.is_empty() {
+                        if let Some(ref sk_disp) = active_sketch_disp {
+                            if let Some(region_item) =
+                                try_build_sketch_region_item(sk_disp, &sketch_chains, px, py)
+                            {
+                                direct_targets.push(region_item);
+                                pick_mode = "sketch_pick".to_string();
+                            }
                         }
                     }
                 }
@@ -1730,40 +2073,22 @@ fn run_single_probe_attempt(
         pick_mode = "document_only".to_string();
     }
 
-    // Keep a 450ms safety cushion before `hard_deadline` for optional metadata stages so a slow
-    // `GetBox(0)` / `CustomPropertyManager` / `GetWhatsWrong` call can NEVER cause an already-picked
-    // face or feature to blow the outer `recv_timeout` and degrade to `TimedOut`!
-    let metadata_deadline = hard_deadline
-        .checked_sub(Duration::from_millis(450))
-        .unwrap_or(started);
-
-    // -------------------------------------------------------------------------
-    // Equation Manager (lazy: count is O(1); map scanned only if targets need it)
-    // -------------------------------------------------------------------------
-    let eq_mgr = if Instant::now() < metadata_deadline {
-        doc.get_disp("GetEquationMgr")
-    } else {
-        None
-    };
-    let eq_count = eq_mgr
-        .as_ref()
-        .and_then(|em| em.get_i32("GetCount"))
-        .unwrap_or(0)
-        .max(0) as usize;
-
-    let mut eq_map_cache: Option<HashMap<String, String>> = None;
-    let mut eq_elapsed_ms = 0u64;
-
     // -------------------------------------------------------------------------
     // Layer 1 + Layer 2: Universal Envelope + 8 Family Enrichers (max 30 items)
     // -------------------------------------------------------------------------
-    let raw_count = if sel_end >= sel_start && sel_start >= 1 {
+    let raw_count = if !direct_targets.is_empty() {
+        0
+    } else if sel_end >= sel_start && sel_start >= 1 {
         (sel_end - sel_start + 1) as usize
     } else {
         0
     };
     let limit = raw_count.min(SPEC_MAX_TARGETS);
-    let mut targets = Vec::with_capacity(limit);
+    let mut targets = if !direct_targets.is_empty() {
+        direct_targets
+    } else {
+        Vec::with_capacity(limit)
+    };
 
     for offset in 0..limit {
         if Instant::now() >= hard_deadline {
@@ -2257,6 +2582,578 @@ fn try_feature_tree_click_pick(
     }
 
     Ok(false)
+}
+
+fn identity_math_transform() -> [f64; 16] {
+    let mut out = [0.0f64; 16];
+    out[0] = 1.0;
+    out[4] = 1.0;
+    out[8] = 1.0;
+    out[12] = 1.0;
+    out
+}
+
+fn resolve_sketch_to_model_transform(sk: &DispObj) -> [f64; 16] {
+    let Some(m2s) = sk.get_disp("ModelToSketchTransform") else {
+        return identity_math_transform();
+    };
+    if let Ok(arr_v) = m2s.get("ArrayData") {
+        if let Some(vec) = arr_v.as_f64_vec() {
+            if vec.len() >= 13 {
+                let mut arr = [0.0f64; 16];
+                let n = vec.len().min(16);
+                arr[..n].copy_from_slice(&vec[..n]);
+                if let Some(inv) = invert_rigid_math_transform(&arr) {
+                    return inv;
+                }
+            }
+        }
+    }
+    if let Some(inv_disp) = m2s.get_disp("Inverse") {
+        if let Ok(arr_v) = inv_disp.get("ArrayData") {
+            if let Some(vec) = arr_v.as_f64_vec() {
+                if vec.len() >= 13 {
+                    let mut arr = [0.0f64; 16];
+                    let n = vec.len().min(16);
+                    arr[..n].copy_from_slice(&vec[..n]);
+                    return arr;
+                }
+            }
+        }
+    }
+    identity_math_transform()
+}
+
+fn extract_sketch_persist_ref_or_id(ext: &DispObj, obj: &DispObj, prefix: &str) -> Option<String> {
+    if let Some(bytes) = ext
+        .call("GetPersistReference3", vec![VariantGuard::from_dispatch(&obj.0)])
+        .ok()
+        .and_then(|v| v.as_bytes())
+        .filter(|b| !b.is_empty())
+    {
+        return Some(base64::engine::general_purpose::STANDARD.encode(bytes));
+    }
+    if let Some(ids) = obj
+        .call("GetID", Vec::new())
+        .ok()
+        .and_then(|v| v.as_f64_vec())
+        .filter(|v| v.len() >= 2)
+    {
+        return Some(format!(
+            "{prefix}:{}:{}",
+            ids[0].round() as i64,
+            ids[1].round() as i64
+        ));
+    }
+    None
+}
+
+fn sample_sketch_segment_points(
+    seg: &DispObj,
+    sketch_to_model: &[f64; 16],
+    hard_deadline: Instant,
+) -> Vec<[f64; 3]> {
+    let st = seg.get_i32("GetType").unwrap_or(-1);
+    let read_pt = |method: &str| -> Option<[f64; 3]> {
+        let p = seg.get_disp(method)?;
+        Some([p.get_f64("X")?, p.get_f64("Y")?, p.get_f64("Z")?])
+    };
+    let start_sk = read_pt("GetStartPoint2");
+    let end_sk = read_pt("GetEndPoint2");
+
+    if st == 0 {
+        if let (Some(sp), Some(ep)) = (start_sk, end_sk) {
+            return vec![
+                apply_math_transform_point(sp, sketch_to_model),
+                apply_math_transform_point(ep, sketch_to_model),
+            ];
+        }
+    } else if st == 1 {
+        if let Some(cp) = read_pt("GetCenterPoint2") {
+            let is_circle = seg.get_bool("IsCircle").unwrap_or(false);
+            let radius = seg.get_f64("GetRadius").unwrap_or(0.0);
+            let rot_dir = seg.get_i32("GetRotationDir").unwrap_or(1);
+            let sp = start_sk.unwrap_or([cp[0] + radius, cp[1], cp[2]]);
+            let ep = end_sk.unwrap_or(sp);
+            let sk_pts = sample_sketch_arc_points(cp, sp, ep, radius, is_circle, rot_dir);
+            if !sk_pts.is_empty() {
+                return sk_pts
+                    .into_iter()
+                    .map(|p| apply_math_transform_point(p, sketch_to_model))
+                    .collect();
+            }
+        }
+    }
+
+    if let Some(crv) = seg.get_disp("GetCurve") {
+        let cp3 = seg.get_disp("GetCurveParams3");
+        let param_bounds = cp3
+            .as_ref()
+            .and_then(|c| Some((c.get_f64("UMinValue")?, c.get_f64("UMaxValue")?)))
+            .filter(|&(u0, u1)| u0.is_finite() && u1.is_finite() && (u1 - u0).abs() > 1e-12);
+        if let Some((u0, u1)) = param_bounds {
+            let mut use_seg_fallback = false;
+            let count = 24usize;
+            let span = u1 - u0;
+            let mut raw_pts = Vec::with_capacity(count);
+            for i in 0..count {
+                if Instant::now() >= hard_deadline {
+                    break;
+                }
+                let t = (i as f64) / ((count - 1) as f64);
+                if let Some(pt) =
+                    evaluate_curve_point_at_u(&crv, seg, u0 + t * span, &mut use_seg_fallback, hard_deadline)
+                {
+                    raw_pts.push(pt);
+                }
+            }
+            if raw_pts.len() >= 2 {
+                let first_raw = raw_pts[0];
+                let need_sketch_xf = start_sk
+                    .map(|sp| {
+                        let sp_m = apply_math_transform_point(sp, sketch_to_model);
+                        dist3_sq(first_raw, sp) < dist3_sq(first_raw, sp_m)
+                    })
+                    .unwrap_or(true);
+                return if need_sketch_xf {
+                    raw_pts
+                        .into_iter()
+                        .map(|p| apply_math_transform_point(p, sketch_to_model))
+                        .collect()
+                } else {
+                    raw_pts
+                };
+            }
+        }
+    }
+
+    if let (Some(sp), Some(ep)) = (start_sk, end_sk) {
+        return vec![
+            apply_math_transform_point(sp, sketch_to_model),
+            apply_math_transform_point(ep, sketch_to_model),
+        ];
+    }
+    Vec::new()
+}
+
+/// Resolves the `IFeature` owning an `ISketch` so `GetFirstDisplayDimension` can enumerate sketch
+/// driving dimensions (`ISketch` itself does not expose `GetFeature` reliably via COM IDispatch).
+fn resolve_sketch_feature_for_dimensions(
+    doc: &DispObj,
+    sk: &DispObj,
+    deadline: Instant,
+) -> Option<DispObj> {
+    let sketch_name = sk.get_str("Name");
+    if !sketch_name.is_empty() {
+        if let Some(feat) = doc
+            .call("FeatureByName", vec![VariantGuard::from_str(&sketch_name)])
+            .ok()
+            .and_then(|v| v.as_dispatch())
+        {
+            return Some(feat);
+        }
+    }
+    if let Some(feat) = sk
+        .call("GetFeature", Vec::new())
+        .ok()
+        .and_then(|v| v.as_dispatch())
+        .or_else(|| sk.get_disp("GetFeature"))
+    {
+        return Some(feat);
+    }
+    if sk
+        .call("GetFirstDisplayDimension", Vec::new())
+        .ok()
+        .and_then(|v| v.as_dispatch())
+        .is_some()
+    {
+        return Some(sk.clone());
+    }
+    if !sketch_name.is_empty() {
+        let mut feat_cur = doc
+            .call("FirstFeature", Vec::new())
+            .ok()
+            .and_then(|v| v.as_dispatch());
+        let mut feat_iters = 0usize;
+        while let Some(feat) = feat_cur {
+            if Instant::now() >= deadline || feat_iters >= 256 {
+                break;
+            }
+            feat_iters += 1;
+            if feat.get_str("Name").eq_ignore_ascii_case(&sketch_name) {
+                return Some(feat);
+            }
+            let mut sub_cur = feat
+                .call("GetFirstSubFeature", Vec::new())
+                .ok()
+                .and_then(|v| v.as_dispatch());
+            let mut sub_iters = 0usize;
+            while let Some(sub) = sub_cur {
+                if Instant::now() >= deadline || sub_iters >= 32 {
+                    break;
+                }
+                sub_iters += 1;
+                if sub.get_str("Name").eq_ignore_ascii_case(&sketch_name) {
+                    return Some(sub);
+                }
+                sub_cur = sub
+                    .call("GetNextSubFeature", Vec::new())
+                    .ok()
+                    .and_then(|v| v.as_dispatch());
+            }
+            feat_cur = feat
+                .call("GetNextFeature", Vec::new())
+                .ok()
+                .and_then(|v| v.as_dispatch());
+        }
+    }
+    None
+}
+
+/// Checks whether the cursor is over a SolidWorks dimension annotation label.
+/// `IAnnotation::GetPosition` frequently returns the upper-left corner or leader attach point of the
+/// dimension text box (`Σ 12.75`), so the hit box extends further right than left around `anchor`.
+fn is_cursor_hitting_dim_anchor(
+    cursor: (f32, f32),
+    anchor: (f32, f32),
+    dpi: f64,
+) -> Option<f64> {
+    let dpi = dpi.max(0.5);
+    let dx = f64::from(cursor.0) - f64::from(anchor.0);
+    let dy = f64::from(cursor.1) - f64::from(anchor.1);
+    if dx >= -44.0 * dpi && dx <= 92.0 * dpi && dy >= -28.0 * dpi && dy <= 30.0 * dpi {
+        let center_dx = dx - 24.0 * dpi;
+        let center_dy = dy - 1.0 * dpi;
+        Some(center_dx.hypot(center_dy))
+    } else {
+        None
+    }
+}
+
+/// Priorities 1–3 in SolidWorks Sketch Edit Mode (read-only COM projection, zero selection side effects):
+/// 1. SketchPoint (`sk.GetSketchPoints2`) within `10dip`
+/// 2. DisplayDimension (`FeatureByName(sketch).GetFirstDisplayDimension/GetNextDisplayDimension`)
+/// 3. SketchSegment (`sk.GetSketchSegments`) within `10dip` (also retaining chains for Contour fallback)
+#[allow(clippy::too_many_arguments)]
+fn try_pick_sketch_direct_entities(
+    doc: &DispObj,
+    sk: &DispObj,
+    viewport: &SwViewportProjection,
+    ext: &DispObj,
+    eq_mgr: Option<&DispObj>,
+    eq_count: usize,
+    eq_map_cache: &mut Option<HashMap<String, String>>,
+    eq_elapsed_ms: &mut u64,
+    px: i32,
+    py: i32,
+    deadline: Instant,
+) -> (Option<SwTargetV2Item>, Vec<Vec<(f32, f32)>>) {
+    let left = viewport.client_origin_px.0;
+    let top = viewport.client_origin_px.1;
+    let width = viewport.client_size_px.0;
+    let height = viewport.client_size_px.1;
+    if width <= 0.0
+        || height <= 0.0
+        || (px as f64) < left
+        || (px as f64) >= left + width
+        || (py as f64) < top
+        || (py as f64) >= top + height
+    {
+        return (None, Vec::new());
+    }
+
+    let sketch_to_model = resolve_sketch_to_model_transform(sk);
+    let dpi = viewport.dpi_scale.max(0.5);
+    let pt_tol_px = 10.0 * dpi;
+    let seg_tol_px = 10.0 * dpi;
+    let cursor = (px as f32, py as f32);
+
+    // Priority 1: Sketch Points
+    if let Some(pts) = sk
+        .call("GetSketchPoints2", Vec::new())
+        .ok()
+        .and_then(|v| v.as_dispatch_vec())
+    {
+        let mut best_pt: Option<(f64, DispObj, [f64; 3], (f32, f32))> = None;
+        for pt_disp in pts.into_iter().take(512) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let (Some(x), Some(y), Some(z)) = (
+                pt_disp.get_f64("X"),
+                pt_disp.get_f64("Y"),
+                pt_disp.get_f64("Z"),
+            ) else {
+                continue;
+            };
+            let m_pt = apply_math_transform_point([x, y, z], &sketch_to_model);
+            let Some((sx, sy)) = viewport.project_model_point_to_screen(m_pt) else {
+                continue;
+            };
+            let d = (f64::from(cursor.0) - f64::from(sx)).hypot(f64::from(cursor.1) - f64::from(sy));
+            if d <= pt_tol_px && best_pt.as_ref().is_none_or(|(bd, ..)| d < *bd) {
+                best_pt = Some((d, pt_disp, m_pt, (sx, sy)));
+            }
+        }
+        if let Some((_, pt_disp, m_pt, screen_pt)) = best_pt {
+            let (_, mut details) = enrich_sketch_entity(&pt_disp, 11);
+            if let Some(obj) = details.as_object_mut() {
+                if let Ok(gv) = serde_json::to_value(CapturedGeometry::EdgeChain3D {
+                    chains: Vec::new(),
+                    anchor: screen_pt,
+                }) {
+                    obj.insert("geometry".into(), gv);
+                }
+            }
+            let point_mm = Some([
+                round_dec(m_pt[0] * 1000.0, 3),
+                round_dec(m_pt[1] * 1000.0, 3),
+                round_dec(m_pt[2] * 1000.0, 3),
+            ]);
+            let persist_ref_b64 = extract_sketch_persist_ref_or_id(ext, &pt_disp, "skpt");
+            let mut item = SwTargetV2Item {
+                index: 1,
+                select_type_id: 11,
+                select_type_name: "SKETCHPOINT".to_string(),
+                family: SwTargetFamily::SketchEntity,
+                persist_ref_b64,
+                mark: 0,
+                display_name: String::new(),
+                point_mm,
+                component_chain: Vec::new(),
+                details,
+            };
+            item.display_name = refine_solidworks_target_display_name(&item);
+            return (Some(item), Vec::new());
+        }
+    }
+
+    // Priority 2: Sketch DisplayDimensions
+    let sketch_name_log = sk.get_str("Name");
+    if let Some(sk_feat) = resolve_sketch_feature_for_dimensions(doc, sk, deadline) {
+        let mut cur = sk_feat
+            .call("GetFirstDisplayDimension", Vec::new())
+            .ok()
+            .and_then(|v| v.as_dispatch());
+        let mut best_dim: Option<(f64, DispObj, (f32, f32))> = None;
+        let mut iter_count = 0usize;
+        while let Some(dd) = cur {
+            if Instant::now() >= deadline || iter_count >= 128 {
+                break;
+            }
+            iter_count += 1;
+            let ann_opt = dd
+                .call("GetAnnotation", Vec::new())
+                .ok()
+                .and_then(|v| v.as_dispatch())
+                .or_else(|| dd.get_disp("GetAnnotation"));
+            if let Some(ann) = ann_opt {
+                if let Some(pos) = ann
+                    .call("GetPosition", Vec::new())
+                    .ok()
+                    .and_then(|v| v.as_f64_vec())
+                    .or_else(|| ann.get("GetPosition").ok().and_then(|v| v.as_f64_vec()))
+                    .filter(|p| p.len() >= 3)
+                {
+                    let raw_pt = [pos[0], pos[1], pos[2]];
+                    let model_hit = viewport
+                        .project_model_point_to_screen(raw_pt)
+                        .and_then(|pt| is_cursor_hitting_dim_anchor(cursor, pt, dpi).map(|d| (d, pt)));
+                    let candidate = model_hit.or_else(|| {
+                        let xf_pt = apply_math_transform_point(raw_pt, &sketch_to_model);
+                        viewport
+                            .project_model_point_to_screen(xf_pt)
+                            .and_then(|pt| is_cursor_hitting_dim_anchor(cursor, pt, dpi).map(|d| (d, pt)))
+                    });
+                    if let Some((dist, screen_pt)) = candidate {
+                        if best_dim.as_ref().is_none_or(|(bd, ..)| dist < *bd) {
+                            best_dim = Some((dist, dd.clone(), screen_pt));
+                        }
+                    }
+                }
+            }
+            cur = sk_feat
+                .call("GetNextDisplayDimension", vec![VariantGuard::from_dispatch(&dd.0)])
+                .ok()
+                .and_then(|v| v.as_dispatch());
+        }
+        log::info!(
+            "[SW-SKETCH-DIM] sketch={} feat_found=true checked={} hit={}",
+            sketch_name_log,
+            iter_count,
+            best_dim.is_some()
+        );
+        if let Some((_, dd, screen_pt)) = best_dim {
+            if eq_count > 0 && eq_map_cache.is_none() && Instant::now() < deadline {
+                if let Some(em) = eq_mgr {
+                    let t0 = Instant::now();
+                    *eq_map_cache = Some(read_equation_map(em, eq_count, deadline));
+                    *eq_elapsed_ms = t0.elapsed().as_millis() as u64;
+                }
+            }
+            let (display_name, mut details) = enrich_dimension(&dd, eq_map_cache.as_ref());
+            if let Some(obj) = details.as_object_mut() {
+                if let Ok(gv) = serde_json::to_value(CapturedGeometry::EdgeChain3D {
+                    chains: Vec::new(),
+                    anchor: screen_pt,
+                }) {
+                    obj.insert("geometry".into(), gv);
+                }
+            }
+            let full_name = details.get("full_name").and_then(Value::as_str).unwrap_or("");
+            let persist_ref_b64 = extract_sketch_persist_ref_or_id(ext, &dd, "dim").or_else(|| {
+                if full_name.is_empty() {
+                    None
+                } else {
+                    Some(format!("dim:{full_name}"))
+                }
+            });
+            return (
+                Some(SwTargetV2Item {
+                    index: 1,
+                    select_type_id: 14,
+                    select_type_name: "DIMENSION".to_string(),
+                    family: SwTargetFamily::Dimension,
+                    persist_ref_b64,
+                    mark: 0,
+                    display_name,
+                    point_mm: None,
+                    component_chain: Vec::new(),
+                    details,
+                }),
+                Vec::new(),
+            );
+        }
+    } else {
+        log::info!(
+            "[SW-SKETCH-DIM] sketch={} feat_found=false",
+            sketch_name_log
+        );
+    }
+
+    // Priority 3: Sketch Segments (also retains all projected chains for Priority 5 Contour fallback)
+    let mut all_chains: Vec<Vec<(f32, f32)>> = Vec::new();
+    let mut best_seg: Option<(f64, DispObj, Vec<(f32, f32)>, [f64; 3])> = None;
+    if let Some(segs) = sk
+        .call("GetSketchSegments", Vec::new())
+        .ok()
+        .and_then(|v| v.as_dispatch_vec())
+    {
+        for seg_disp in segs.into_iter().take(512) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let model_pts = sample_sketch_segment_points(&seg_disp, &sketch_to_model, deadline);
+            if model_pts.len() < 2 {
+                continue;
+            }
+            let screen_pts: Vec<(f32, f32)> = model_pts
+                .iter()
+                .filter_map(|&p| viewport.project_model_point_to_screen(p))
+                .collect();
+            if screen_pts.len() < 2 {
+                continue;
+            }
+            if let Some(d) = point_to_polyline_distance_px(cursor, &screen_pts) {
+                if d <= seg_tol_px && best_seg.as_ref().is_none_or(|(bd, ..)| d < *bd) {
+                    let mid = model_pts[model_pts.len() / 2];
+                    best_seg = Some((d, seg_disp, screen_pts.clone(), mid));
+                }
+            }
+            all_chains.push(screen_pts);
+        }
+    }
+
+    if let Some((_, seg_disp, chain, mid_m)) = best_seg {
+        let (_, mut details) = enrich_sketch_entity(&seg_disp, 10);
+        if let Some(obj) = details.as_object_mut() {
+            if let Ok(gv) = serde_json::to_value(CapturedGeometry::EdgeChain3D {
+                chains: vec![chain],
+                anchor: cursor,
+            }) {
+                obj.insert("geometry".into(), gv);
+            }
+        }
+        let persist_ref_b64 = extract_sketch_persist_ref_or_id(ext, &seg_disp, "skseg");
+        let point_mm = Some([
+            round_dec(mid_m[0] * 1000.0, 3),
+            round_dec(mid_m[1] * 1000.0, 3),
+            round_dec(mid_m[2] * 1000.0, 3),
+        ]);
+        let mut item = SwTargetV2Item {
+            index: 1,
+            select_type_id: 10,
+            select_type_name: "SKETCHSEGMENT".to_string(),
+            family: SwTargetFamily::SketchEntity,
+            persist_ref_b64,
+            mark: 0,
+            display_name: String::new(),
+            point_mm,
+            component_chain: Vec::new(),
+            details,
+        };
+        item.display_name = refine_solidworks_target_display_name(&item);
+        return (Some(item), all_chains);
+    }
+
+    (None, all_chains)
+}
+
+/// Priority 5: Closed sketch contour/region fallback when cursor clicks inside a closed sketch area.
+fn try_build_sketch_region_item(
+    sk: &DispObj,
+    sketch_chains: &[Vec<(f32, f32)>],
+    px: i32,
+    py: i32,
+) -> Option<SwTargetV2Item> {
+    let cursor = (px as f32, py as f32);
+    if !is_point_inside_sketch_chains(cursor, sketch_chains) {
+        return None;
+    }
+    let sketch_name = sk
+        .get_str("Name")
+        .or_if_empty(|| sk.get_disp("GetFeature").map(|f| f.get_str("Name")).unwrap_or_default());
+    let constrained_status = sk.get_i32("GetConstrainedStatus").map(|cs| match cs {
+        0 => "UnderConstrained",
+        1 => "FullyConstrained",
+        2 => "OverConstrained",
+        3 => "NoSolution",
+        4 => "InvalidSolution",
+        _ => "Unknown",
+    });
+    let geom = CapturedGeometry::EdgeChain3D {
+        chains: sketch_chains.to_vec(),
+        anchor: cursor,
+    };
+    let mut details = json!({
+        "sketch_name": sketch_name,
+        "segment_type": "Region",
+        "segment_count": sketch_chains.len(),
+        "geometry": geom,
+    });
+    if let Some(status) = constrained_status {
+        if let Some(obj) = details.as_object_mut() {
+            obj.insert("constrained_status".into(), json!(status));
+        }
+    }
+    let mut item = SwTargetV2Item {
+        index: 1,
+        select_type_id: 96,
+        select_type_name: "SKETCHREGION".to_string(),
+        family: SwTargetFamily::SketchEntity,
+        persist_ref_b64: Some(format!("skregion:{sketch_name}")),
+        mark: 0,
+        display_name: if sketch_name.trim().is_empty() {
+            "草图轮廓".to_string()
+        } else {
+            format!("{}·草图轮廓", sketch_name.trim())
+        },
+        point_mm: None,
+        component_chain: Vec::new(),
+        details,
+    };
+    item.display_name = refine_solidworks_target_display_name(&item);
+    Some(item)
 }
 
 fn extract_component_transform(sm: &DispObj, sel_index: i32) -> Option<[f64; 16]> {
@@ -4688,5 +5585,108 @@ mod tests {
             !prod_src.contains(concat!("Command::new(", "\"powershell")),
             "solidworks_com.rs must never spawn powershell.exe"
         );
+    }
+
+    #[test]
+    fn sketch_math_transform_arc_sampling_contour_hit_and_display_name_work() {
+        let th = std::f64::consts::FRAC_PI_4;
+        let (s_th, c_th) = th.sin_cos();
+        let m2s: [f64; 16] = [
+            c_th, s_th, 0.0, //
+            -s_th, c_th, 0.0, //
+            0.0, 0.0, 1.0, //
+            0.012, -0.008, 0.005, //
+            2.0, 0.0, 0.0, 0.0,
+        ];
+        let s2m = invert_rigid_math_transform(&m2s).expect("should invert valid transform");
+        let model_pt = [0.025, -0.013, 0.004];
+        let sketch_pt = apply_math_transform_point(model_pt, &m2s);
+        let recovered = apply_math_transform_point(sketch_pt, &s2m);
+        for k in 0..3 {
+            assert!(
+                (recovered[k] - model_pt[k]).abs() < 1e-9,
+                "axis {k}: recovered={} vs orig={}",
+                recovered[k],
+                model_pt[k]
+            );
+        }
+
+        let circle_pts = sample_sketch_arc_points(
+            [0.0, 0.0, 0.0],
+            [0.01, 0.0, 0.0],
+            [0.01, 0.0, 0.0],
+            0.01,
+            true,
+            1,
+        );
+        assert_eq!(circle_pts.len(), 37);
+        for p in &circle_pts {
+            assert!((p[0].hypot(p[1]) - 0.01).abs() < 1e-9);
+        }
+        let arc_ccw = sample_sketch_arc_points(
+            [0.0, 0.0, 0.0],
+            [0.02, 0.0, 0.0],
+            [0.0, 0.02, 0.0],
+            0.02,
+            false,
+            1,
+        );
+        assert_eq!(arc_ccw.len(), 24);
+        assert!(arc_ccw[12][0] > 0.0 && arc_ccw[12][1] > 0.0);
+
+        let rect_chains = vec![
+            vec![(100.0, 100.0), (300.0, 100.0)],
+            vec![(300.0, 100.0), (300.0, 220.0)],
+            vec![(300.0, 220.0), (100.0, 220.0)],
+            vec![(100.0, 220.0), (100.0, 100.0)],
+        ];
+        assert!(is_point_inside_sketch_chains((200.0, 160.0), &rect_chains));
+        assert!(!is_point_inside_sketch_chains((80.0, 160.0), &rect_chains));
+        assert!(!is_point_inside_sketch_chains((200.0, 260.0), &rect_chains));
+        let open_line = vec![vec![(100.0, 100.0), (300.0, 100.0)]];
+        assert!(!is_point_inside_sketch_chains((200.0, 100.0), &open_line));
+
+        let sk_line = SwTargetV2Item {
+            index: 1,
+            select_type_id: 10,
+            select_type_name: "SKETCHSEGMENT".into(),
+            family: SwTargetFamily::SketchEntity,
+            persist_ref_b64: None,
+            mark: 0,
+            display_name: "草图4 · Line".into(),
+            point_mm: None,
+            component_chain: Vec::new(),
+            details: json!({
+                "sketch_name": "草图4",
+                "segment_type": "Line",
+                "is_construction": false,
+                "length_mm": 12.75
+            }),
+        };
+        assert_eq!(refine_solidworks_target_display_name(&sk_line), "草图4·直线 12.75mm");
+
+        let sk_region = SwTargetV2Item {
+            index: 1,
+            select_type_id: 96,
+            select_type_name: "SKETCHREGION".into(),
+            family: SwTargetFamily::SketchEntity,
+            persist_ref_b64: None,
+            mark: 0,
+            display_name: String::new(),
+            point_mm: None,
+            component_chain: Vec::new(),
+            details: json!({
+                "sketch_name": "草图4",
+                "segment_type": "Region"
+            }),
+        };
+        assert_eq!(refine_solidworks_target_display_name(&sk_region), "草图4·草图轮廓");
+
+        // Dimension text box anchor hit testing (anchor is upper-left / leader point)
+        assert!(is_cursor_hitting_dim_anchor((400.0, 300.0), (400.0, 300.0), 1.0).is_some());
+        assert!(is_cursor_hitting_dim_anchor((475.0, 312.0), (400.0, 300.0), 1.0).is_some());
+        assert!(is_cursor_hitting_dim_anchor((370.0, 285.0), (400.0, 300.0), 1.0).is_some());
+        assert!(is_cursor_hitting_dim_anchor((510.0, 300.0), (400.0, 300.0), 1.0).is_none());
+        assert!(is_cursor_hitting_dim_anchor((475.0, 312.0), (400.0, 300.0), 1.5).is_some());
     }
 }

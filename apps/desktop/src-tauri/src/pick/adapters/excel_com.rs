@@ -105,21 +105,19 @@ pub fn excel_chart_type_name(chart_type_id: i32) -> &'static str {
     }
 }
 
-/// Formats a clean, prefix-free cell or range `display_name` (e.g. `Sheet1!E3:E8` or `Sheet1!B2`).
-/// Never emits mechanical prefixes like `表格:` or `Excel:`.
+/// Formats a clean, sheetless, prefix-free cell or range `display_name` (e.g. `E3:E8` or `F7`).
+/// Never emits mechanical prefixes like `表格:` or worksheet names (`Sheet1!`).
 pub fn format_excel_cell_display_name(sheet: &str, address: &str) -> String {
     let clean_addr = address.trim().replace('$', "");
-    let clean_sheet = sheet.trim();
-    if clean_addr.is_empty() {
-        return clean_sheet.to_string();
+    let bare = clean_addr
+        .rsplit_once('!')
+        .map(|(_, rhs)| rhs.trim())
+        .unwrap_or(clean_addr.as_str())
+        .to_string();
+    if !bare.is_empty() {
+        return bare;
     }
-    if clean_sheet.is_empty() {
-        return clean_addr;
-    }
-    if clean_addr.contains('!') {
-        return clean_addr;
-    }
-    format!("{clean_sheet}!{clean_addr}")
+    sheet.trim().to_string()
 }
 
 /// Formats a clean `display_name` for a floating Excel `ChartObject` or `Shape`.
@@ -1067,6 +1065,51 @@ function Find-ExcelPaneForPt($win, [double]$leftPt, [double]$topPt) {
   return $win
 }
 
+function ConvertTo-ExcelColName([int]$colNum) {
+  if ($colNum -lt 1) { return '' }
+  $colName = ''
+  $n = [int]$colNum
+  while ($n -gt 0) {
+    [int]$rem = ($n - 1) % 26
+    $colName = [char]([int](65 + $rem)) + $colName
+    $n = [int][math]::Floor(($n - 1) / 26)
+  }
+  return $colName
+}
+
+function Get-ExcelAddress($rng) {
+  if ($null -eq $rng) { return '' }
+  try {
+    $a = Invoke-ComRetry { $rng.Address($false, $false) }
+    if ($a -is [string] -and -not [string]::IsNullOrWhiteSpace($a)) { return $a.Replace('$', '').Trim() }
+  } catch {}
+  try {
+    $a = Invoke-ComRetry { $rng.Address() }
+    if ($a -is [string] -and -not [string]::IsNullOrWhiteSpace($a)) { return $a.Replace('$', '').Trim() }
+  } catch {}
+  try {
+    $raw = Invoke-ComRetry { $rng.Address }
+    if ($raw -is [string] -and -not [string]::IsNullOrWhiteSpace($raw)) { return $raw.Replace('$', '').Trim() }
+  } catch {}
+  try {
+    $r1 = [int](Invoke-ComRetry { $rng.Row })
+    $c1 = [int](Invoke-ComRetry { $rng.Column })
+    $rc = [int](Invoke-ComRetry { $rng.Rows.Count })
+    $cc = [int](Invoke-ComRetry { $rng.Columns.Count })
+    if ($r1 -ge 1 -and $c1 -ge 1 -and $rc -ge 1 -and $cc -ge 1) {
+      $col1 = ConvertTo-ExcelColName $c1
+      if ($rc -eq 1 -and $cc -eq 1) {
+        return "${col1}${r1}"
+      }
+      $r2 = $r1 + $rc - 1
+      $c2 = $c1 + $cc - 1
+      $col2 = ConvertTo-ExcelColName $c2
+      return "${col1}${r1}:${col2}${r2}"
+    }
+  } catch {}
+  return ''
+}
+
 function Get-ExcelDirectHitFloatingName($win, [int]$hx, [int]$hy, [int]$px, [int]$py, [int]$lx, [int]$ly) {
   $order = @(@($hx, $hy, 'hwnd'), @($px, $py, 'physical'), @($lx, $ly, 'div_dpi'))
   $seen = @{}
@@ -1080,7 +1123,7 @@ function Get-ExcelDirectHitFloatingName($win, [int]$hx, [int]$hy, [int]$px, [int
       if ($null -eq $obj) { continue }
       $isCellRange = $false
       try {
-        $addr = [string]$obj.Address($false, $false)
+        $addr = Get-ExcelAddress $obj
         if (-not [string]::IsNullOrWhiteSpace($addr)) { $isCellRange = $true }
       } catch {}
       if ($isCellRange) { continue }
@@ -1160,8 +1203,8 @@ function Collect-ExcelFloatingObjects($win, $sh, [string]$directHitName) {
         $name = ''; try { $name = [string]$co.Name } catch {}
         $sid = 0; try { $sid = [int]$co.ShapeRange.Item(1).Id } catch {}
         $z = $ci; try { $z = [int]$co.ZOrder } catch { try { $z = [int]$co.ShapeRange.ZOrderPosition } catch {} }
-        $tlCell = ''; try { $tlCell = [string]$co.TopLeftCell.Address($false, $false) } catch {}
-        $brCell = ''; try { $brCell = [string]$co.BottomRightCell.Address($false, $false) } catch {}
+        $tlCell = ''; try { $tlCell = Get-ExcelAddress $co.TopLeftCell } catch {}
+        $brCell = ''; try { $brCell = Get-ExcelAddress $co.BottomRightCell } catch {}
 
         $pane = Find-ExcelPaneForPt $win $l $t
         $ox = $null; $oy = $null; $p2sRc = $null
@@ -1239,8 +1282,8 @@ function Collect-ExcelFloatingObjects($win, $sh, [string]$directHitName) {
         $sid = 0; try { $sid = [int]$sp.Id } catch {}
         $z = $si; try { $z = [int]$sp.ZOrderPosition } catch {}
         $tn = if ($shapeTypeMap.ContainsKey($tc)) { $shapeTypeMap[$tc] } else { "Shape($tc)" }
-        $tlCell = ''; try { $tlCell = [string]$sp.TopLeftCell.Address($false, $false) } catch {}
-        $brCell = ''; try { $brCell = [string]$sp.BottomRightCell.Address($false, $false) } catch {}
+        $tlCell = ''; try { $tlCell = Get-ExcelAddress $sp.TopLeftCell } catch {}
+        $brCell = ''; try { $brCell = Get-ExcelAddress $sp.BottomRightCell } catch {}
 
         $hasChart = $false
         try { if ($tc -eq 3 -or [int]$sp.HasChart -ne 0) { $hasChart = $true } } catch {}
@@ -1327,7 +1370,7 @@ function Try-ExcelCellAt($w, $cx, $cy) {
   try {
     $c = Invoke-ComRetry { $w.RangeFromPoint([int]$cx, [int]$cy) }
     if ($null -ne $c) {
-      $a = [string]$c.Address($false, $false)
+      $a = Get-ExcelAddress $c
       if (-not [string]::IsNullOrWhiteSpace($a)) { return $c }
     }
   } catch {}
@@ -1545,8 +1588,7 @@ if ([string]::IsNullOrWhiteSpace($directName)) {
     $cell = $hit.cell
     $rng = $cell
     try { if ($cell.MergeCells) { $rng = $cell.MergeArea } } catch {}
-    $addr = ''
-    try { $addr = [string](Invoke-ComRetry { $rng.Address($false, $false) }) } catch {}
+    $addr = Get-ExcelAddress $rng
     if (-not [string]::IsNullOrWhiteSpace($addr)) {
       $coordSpace = [string]$hit.space
       $row = [int]$cell.Row
@@ -1629,9 +1671,21 @@ $floating = @(Collect-ExcelFloatingObjects $win $sh $directName)
 # Read-only range resolution via RangeFromPoint + bulk SafeArray preview (zero selection mutation)
 $hit1 = Try-ExcelCellWithSpace $win $__atp_hx1 $__atp_hy1 $__atp_px1 $__atp_py1 $__atp_lx1 $__atp_ly1 ''
 $prefSpace = if ($null -ne $hit1) { [string]$hit1.space } else { '' }
-$hit2 = Try-ExcelCellWithSpace $win $__atp_hx2 $__atp_hy2 $__atp_px2 $__atp_py2 $__atp_lx2 $__atp_ly2 $prefSpace
 if ($null -eq $hit1) {
-  foreach ($t in @(0.18, 0.35, 0.50)) {
+  foreach ($off in @(@(3, 3), @(-3, 3), @(3, -3), @(-3, -3))) {
+    $ox = [int]$off[0]; $oy = [int]$off[1]
+    $jhx = [Math]::Max($__atp_hwl, [Math]::Min($__atp_hwr, $__atp_hx1 + $ox))
+    $jhy = [Math]::Max($__atp_hwt, [Math]::Min($__atp_hwb, $__atp_hy1 + $oy))
+    $jpx = [Math]::Max($__atp_wl, [Math]::Min($__atp_wr, $__atp_px1 + $ox))
+    $jpy = [Math]::Max($__atp_wt, [Math]::Min($__atp_wb, $__atp_py1 + $oy))
+    $jlx = [Math]::Max($__atp_lwl, [Math]::Min($__atp_lwr, $__atp_lx1 + $ox))
+    $jly = [Math]::Max($__atp_lwt, [Math]::Min($__atp_lwb, $__atp_ly1 + $oy))
+    $cand = Try-ExcelCellWithSpace $win $jhx $jhy $jpx $jpy $jlx $jly $prefSpace
+    if ($null -ne $cand) { $hit1 = $cand; $prefSpace = [string]$cand.space; break }
+  }
+}
+if ($null -eq $hit1) {
+  foreach ($t in @(0.06, 0.14, 0.28, 0.50)) {
     $ihx = [int][Math]::Round($__atp_hx1 + ($__atp_hx2 - $__atp_hx1) * $t)
     $ihy = [int][Math]::Round($__atp_hy1 + ($__atp_hy2 - $__atp_hy1) * $t)
     $ipx = [int][Math]::Round($__atp_px1 + ($__atp_px2 - $__atp_px1) * $t)
@@ -1642,8 +1696,23 @@ if ($null -eq $hit1) {
     if ($null -ne $cand) { $hit1 = $cand; if (-not $prefSpace) { $prefSpace = [string]$cand.space }; break }
   }
 }
+
+$hit2 = Try-ExcelCellWithSpace $win $__atp_hx2 $__atp_hy2 $__atp_px2 $__atp_py2 $__atp_lx2 $__atp_ly2 $prefSpace
 if ($null -eq $hit2) {
-  foreach ($t in @(0.82, 0.65, 0.50)) {
+  foreach ($off in @(@(-3, -3), @(3, -3), @(-3, 3), @(3, 3))) {
+    $ox = [int]$off[0]; $oy = [int]$off[1]
+    $jhx = [Math]::Max($__atp_hwl, [Math]::Min($__atp_hwr, $__atp_hx2 + $ox))
+    $jhy = [Math]::Max($__atp_hwt, [Math]::Min($__atp_hwb, $__atp_hy2 + $oy))
+    $jpx = [Math]::Max($__atp_wl, [Math]::Min($__atp_wr, $__atp_px2 + $ox))
+    $jpy = [Math]::Max($__atp_wt, [Math]::Min($__atp_wb, $__atp_py2 + $oy))
+    $jlx = [Math]::Max($__atp_lwl, [Math]::Min($__atp_lwr, $__atp_lx2 + $ox))
+    $jly = [Math]::Max($__atp_lwt, [Math]::Min($__atp_lwb, $__atp_ly2 + $oy))
+    $cand = Try-ExcelCellWithSpace $win $jhx $jhy $jpx $jpy $jlx $jly $prefSpace
+    if ($null -ne $cand) { $hit2 = $cand; break }
+  }
+}
+if ($null -eq $hit2) {
+  foreach ($t in @(0.94, 0.86, 0.72, 0.50)) {
     $ihx = [int][Math]::Round($__atp_hx1 + ($__atp_hx2 - $__atp_hx1) * $t)
     $ihy = [int][Math]::Round($__atp_hy1 + ($__atp_hy2 - $__atp_hy1) * $t)
     $ipx = [int][Math]::Round($__atp_px1 + ($__atp_px2 - $__atp_px1) * $t)
@@ -1663,109 +1732,145 @@ if ($null -ne $hit1 -or $null -ne $hit2) {
   $c1 = $hit1.cell
   $c2 = $hit2.cell
   $usedSpace = [string]$hit1.space
-  $rng = Invoke-ComRetry { $sh.Range($c1, $c2) }
-  $addr = [string](Invoke-ComRetry { $rng.Address($false, $false) })
-  $rowCount = [int]$rng.Rows.Count
-  $colCount = [int]$rng.Columns.Count
-  $firstRow = [int]$rng.Row
-  $firstCol = [int]$rng.Column
-
-  $maxR = [Math]::Min($rowCount, 40)
-  $maxC = [Math]::Min($colCount, 15)
-  $tableLines = New-Object System.Collections.Generic.List[string]
-  $formulaLines = New-Object System.Collections.Generic.List[string]
-  $subEndRow = $firstRow + $maxR - 1
-  $subEndCol = $firstCol + $maxC - 1
-  $subRng = Invoke-ComRetry { $sh.Range($sh.Cells.Item($firstRow, $firstCol), $sh.Cells.Item($subEndRow, $subEndCol)) }
-
-  if ($firstRow -gt 1) {
-    $hdrCells = @()
-    try {
-      $hdrRng = Invoke-ComRetry { $sh.Range($sh.Cells.Item(1, $firstCol), $sh.Cells.Item(1, $subEndCol)) }
-      $hv = $hdrRng.Value2
-      if ($hv -is [System.Array] -and $hv.Rank -eq 2) {
-        $lb2 = $hv.GetLowerBound(1)
-        for ($ci = 0; $ci -lt $maxC; $ci++) {
-          $raw = $hv.GetValue($hv.GetLowerBound(0), $lb2 + $ci)
-          $hdrCells += if ($null -eq $raw) { '' } else { ([string]$raw -replace "[\r\n]+", " ").Trim() }
-        }
-      } else {
-        $hdrCells += if ($null -eq $hv) { '' } else { ([string]$hv -replace "[\r\n]+", " ").Trim() }
-      }
-    } catch {}
-    if (($hdrCells -join '').Length -gt 0) {
-      $tableLines.Add("Headers(Row1): " + ($hdrCells -join " | "))
-    }
+  $rng = $null
+  try { $rng = Invoke-ComRetry { $sh.Range($c1, $c2) } } catch {}
+  $a1 = Get-ExcelAddress $c1
+  $a2 = Get-ExcelAddress $c2
+  if ($null -eq $rng -and -not [string]::IsNullOrWhiteSpace($a1) -and -not [string]::IsNullOrWhiteSpace($a2)) {
+    try { $rng = Invoke-ComRetry { $sh.Range("${a1}:${a2}") } } catch {}
   }
+  $rMin = 0; $cMin = 0; $rMax = 0; $cMax = 0
+  try {
+    $r1 = [int]$c1.Row; $col1 = [int]$c1.Column
+    $r2 = [int]$c2.Row; $col2 = [int]$c2.Column
+    $rc1 = [Math]::Max(1, [int]$c1.Rows.Count); $cc1 = [Math]::Max(1, [int]$c1.Columns.Count)
+    $rc2 = [Math]::Max(1, [int]$c2.Rows.Count); $cc2 = [Math]::Max(1, [int]$c2.Columns.Count)
+    $rMin = [Math]::Min($r1, $r2)
+    $cMin = [Math]::Min($col1, $col2)
+    $rMax = [Math]::Max($r1 + $rc1 - 1, $r2 + $rc2 - 1)
+    $cMax = [Math]::Max($col1 + $cc1 - 1, $col2 + $cc2 - 1)
+  } catch {}
+  if ($null -eq $rng -and $rMin -ge 1 -and $cMin -ge 1 -and $rMax -ge $rMin -and $cMax -ge $cMin) {
+    try { $rng = Invoke-ComRetry { $sh.Range($sh.Cells.Item($rMin, $cMin), $sh.Cells.Item($rMax, $cMax)) } } catch {}
+  }
+  $addr = Get-ExcelAddress $rng
+  if ([string]::IsNullOrWhiteSpace($addr) -and $rMin -ge 1 -and $cMin -ge 1 -and $rMax -ge $rMin -and $cMax -ge $cMin) {
+    $sc1 = ConvertTo-ExcelColName $cMin
+    $sc2 = ConvertTo-ExcelColName $cMax
+    $addr = if ($rMin -eq $rMax -and $cMin -eq $cMax) { "${sc1}${rMin}" } else { "${sc1}${rMin}:${sc2}${rMax}" }
+  }
+  if (-not [string]::IsNullOrWhiteSpace($addr)) {
+    $rowCount = if ($null -ne $rng) { [int]$rng.Rows.Count } else { [Math]::Max(1, $rMax - $rMin + 1) }
+    $colCount = if ($null -ne $rng) { [int]$rng.Columns.Count } else { [Math]::Max(1, $cMax - $cMin + 1) }
+    $firstRow = if ($null -ne $rng) { [int]$rng.Row } else { $rMin }
+    $firstCol = if ($null -ne $rng) { [int]$rng.Column } else { $cMin }
 
-  $bulkVals = $null
-  $bulkForms = $null
-  try { $bulkVals = Invoke-ComRetry { $subRng.Value2 } } catch {}
-  try { $bulkForms = Invoke-ComRetry { $subRng.Formula } } catch {}
+    $maxR = [Math]::Min($rowCount, 40)
+    $maxC = [Math]::Min($colCount, 15)
+    $tableLines = New-Object System.Collections.Generic.List[string]
+    $formulaLines = New-Object System.Collections.Generic.List[string]
+    $subEndRow = $firstRow + $maxR - 1
+    $subEndCol = $firstCol + $maxC - 1
+    $subRng = $null
+    try { $subRng = Invoke-ComRetry { $sh.Range($sh.Cells.Item($firstRow, $firstCol), $sh.Cells.Item($subEndRow, $subEndCol)) } } catch {}
+    if ($null -eq $subRng) { $subRng = $rng }
 
-  $has2dVals = ($bulkVals -is [System.Array] -and $bulkVals.Rank -eq 2)
-  $has2dForms = ($bulkForms -is [System.Array] -and $bulkForms.Rank -eq 2)
-  $vlb0 = if ($has2dVals) { $bulkVals.GetLowerBound(0) } else { 0 }
-  $vlb1 = if ($has2dVals) { $bulkVals.GetLowerBound(1) } else { 0 }
-  $flb0 = if ($has2dForms) { $bulkForms.GetLowerBound(0) } else { 0 }
-  $flb1 = if ($has2dForms) { $bulkForms.GetLowerBound(1) } else { 0 }
+    if ($firstRow -gt 1) {
+      $hdrCells = @()
+      try {
+        $hdrRng = Invoke-ComRetry { $sh.Range($sh.Cells.Item(1, $firstCol), $sh.Cells.Item(1, $subEndCol)) }
+        $hv = $hdrRng.Value2
+        if ($hv -is [System.Array] -and $hv.Rank -eq 2) {
+          $lb2 = $hv.GetLowerBound(1)
+          for ($ci = 0; $ci -lt $maxC; $ci++) {
+            $raw = $hv.GetValue($hv.GetLowerBound(0), $lb2 + $ci)
+            $hdrCells += if ($null -eq $raw) { '' } else { ([string]$raw -replace "[\r\n]+", " ").Trim() }
+          }
+        } else {
+          $hdrCells += if ($null -eq $hv) { '' } else { ([string]$hv -replace "[\r\n]+", " ").Trim() }
+        }
+      } catch {}
+      if (($hdrCells -join '').Length -gt 0) {
+        $tableLines.Add("Headers(Row1): " + ($hdrCells -join " | "))
+      }
+    }
 
-  for ($ri = 0; $ri -lt $maxR; $ri++) {
-    $rowCells = @()
-    for ($ci = 0; $ci -lt $maxC; $ci++) {
-      $rawV = if ($has2dVals) {
-        $bulkVals.GetValue($vlb0 + $ri, $vlb1 + $ci)
-      } elseif ($ri -eq 0 -and $ci -eq 0) {
-        $bulkVals
-      } else { $null }
-      $t = if ($null -eq $rawV) { '' } else { ([string]$rawV -replace "[\r\n]+", " ").Trim() }
-      $rowCells += $t
-      if ($formulaLines.Count -lt 20) {
-        $rawF = if ($has2dForms) {
-          $bulkForms.GetValue($flb0 + $ri, $flb1 + $ci)
+    $bulkVals = $null
+    $bulkForms = $null
+    try { $bulkVals = Invoke-ComRetry { $subRng.Value2 } } catch {}
+    try { $bulkForms = Invoke-ComRetry { $subRng.Formula } } catch {}
+
+    $has2dVals = ($bulkVals -is [System.Array] -and $bulkVals.Rank -eq 2)
+    $has2dForms = ($bulkForms -is [System.Array] -and $bulkForms.Rank -eq 2)
+    $vlb0 = if ($has2dVals) { $bulkVals.GetLowerBound(0) } else { 0 }
+    $vlb1 = if ($has2dVals) { $bulkVals.GetLowerBound(1) } else { 0 }
+    $flb0 = if ($has2dForms) { $bulkForms.GetLowerBound(0) } else { 0 }
+    $flb1 = if ($has2dForms) { $bulkForms.GetLowerBound(1) } else { 0 }
+
+    for ($ri = 0; $ri -lt $maxR; $ri++) {
+      $rowCells = @()
+      for ($ci = 0; $ci -lt $maxC; $ci++) {
+        $rawV = if ($has2dVals) {
+          $bulkVals.GetValue($vlb0 + $ri, $vlb1 + $ci)
         } elseif ($ri -eq 0 -and $ci -eq 0) {
-          $bulkForms
+          $bulkVals
         } else { $null }
-        if ($null -ne $rawF) {
-          $fs = [string]$rawF
-          if ($fs.StartsWith('=')) {
-            $colNum = $firstCol + $ci
-            $colName = ''
-            while ($colNum -gt 0) {
-              $rem = ($colNum - 1) % 26
-              $colName = [char](65 + $rem) + $colName
-              $colNum = [math]::Floor(($colNum - 1) / 26)
+        $t = if ($null -eq $rawV) { '' } else { ([string]$rawV -replace "[\r\n]+", " ").Trim() }
+        $rowCells += $t
+        if ($formulaLines.Count -lt 20) {
+          $rawF = if ($has2dForms) {
+            $bulkForms.GetValue($flb0 + $ri, $flb1 + $ci)
+          } elseif ($ri -eq 0 -and $ci -eq 0) {
+            $bulkForms
+          } else { $null }
+          if ($null -ne $rawF) {
+            $fs = [string]$rawF
+            if ($fs.StartsWith('=')) {
+              $colNum = $firstCol + $ci
+              $colName = ''
+              while ($colNum -gt 0) {
+                $rem = ($colNum - 1) % 26
+                $colName = [char](65 + $rem) + $colName
+                $colNum = [math]::Floor(($colNum - 1) / 26)
+              }
+              $formulaLines.Add("$colName$($firstRow + $ri) = $fs")
             }
-            $formulaLines.Add("$colName$($firstRow + $ri) = $fs")
           }
         }
       }
+      $tableLines.Add(($rowCells -join " | "))
     }
-    $tableLines.Add(($rowCells -join " | "))
-  }
-  if ($rowCount -gt $maxR -or $colCount -gt $maxC) {
-    $tableLines.Add("... (truncated: showing ${maxR}x${maxC} of ${rowCount}x${colCount})")
-  }
+    if ($rowCount -gt $maxR -or $colCount -gt $maxC) {
+      $tableLines.Add("... (truncated: showing ${maxR}x${maxC} of ${rowCount}x${colCount})")
+    }
 
-  $minX = if ($usedSpace -eq 'hwnd') { $__atp_hwl } elseif ($usedSpace -eq 'div_dpi') { $__atp_lwl } else { $__atp_wl }
-  $minY = if ($usedSpace -eq 'hwnd') { $__atp_hwt } elseif ($usedSpace -eq 'div_dpi') { $__atp_lwt } else { $__atp_wt }
-  $maxX = if ($usedSpace -eq 'hwnd') { $__atp_hwr } elseif ($usedSpace -eq 'div_dpi') { $__atp_lwr } else { $__atp_wr }
-  $maxY = if ($usedSpace -eq 'hwnd') { $__atp_hwb } elseif ($usedSpace -eq 'div_dpi') { $__atp_lwb } else { $__atp_wb }
+    $minX = if ($usedSpace -eq 'hwnd') { $__atp_hwl } elseif ($usedSpace -eq 'div_dpi') { $__atp_lwl } else { $__atp_wl }
+    $minY = if ($usedSpace -eq 'hwnd') { $__atp_hwt } elseif ($usedSpace -eq 'div_dpi') { $__atp_lwt } else { $__atp_wt }
+    $maxX = if ($usedSpace -eq 'hwnd') { $__atp_hwr } elseif ($usedSpace -eq 'div_dpi') { $__atp_lwr } else { $__atp_wr }
+    $maxY = if ($usedSpace -eq 'hwnd') { $__atp_hwb } elseif ($usedSpace -eq 'div_dpi') { $__atp_lwb } else { $__atp_wb }
 
-  $solved = Resolve-ExcelRangeRect $win $rng $hit1.x $hit1.y $hit2.x $hit2.y $__atp_scale ($minX - 4) ($minY - 4) ($maxX + 4) ($maxY + 4)
-  $rectObj = if ($null -ne $solved) { $solved.rect } else { $null }
-  $rectMethod = if ($null -ne $solved) { [string]$solved.method } else { '' }
-  $cellObj = @{
-    address = $addr
-    isRange = ($rowCount -gt 1 -or $colCount -gt 1)
-    rows = $rowCount
-    cols = $colCount
-    displayText = if ($rowCount -eq 1 -and $colCount -eq 1) { [string]$c1.Text } else { "" }
-    tablePreview = ($tableLines -join "`n")
-    formulasPreview = ($formulaLines -join "; ")
-    screenRect = $rectObj
-    coordSpace = $usedSpace
-    rectMethod = $rectMethod
+    $rectObj = $null
+    $rectMethod = ''
+    $rectTarget = if ($null -ne $rng) { $rng } else { $subRng }
+    if ($null -ne $rectTarget) {
+      $solved = Resolve-ExcelRangeRect $win $rectTarget $hit1.x $hit1.y $hit2.x $hit2.y $__atp_scale ($minX - 4) ($minY - 4) ($maxX + 4) ($maxY + 4)
+      if ($null -ne $solved) {
+        $rectObj = $solved.rect
+        $rectMethod = [string]$solved.method
+      }
+    }
+    $cellObj = @{
+      address = $addr
+      isRange = ($rowCount -gt 1 -or $colCount -gt 1)
+      rows = $rowCount
+      cols = $colCount
+      displayText = if ($rowCount -eq 1 -and $colCount -eq 1) { [string]$c1.Text } else { "" }
+      tablePreview = ($tableLines -join "`n")
+      formulasPreview = ($formulaLines -join "; ")
+      screenRect = $rectObj
+      coordSpace = $usedSpace
+      rectMethod = $rectMethod
+    }
   }
 }
 
@@ -2338,7 +2443,7 @@ mod tests {
                 .expect("cell fallback should succeed outside floating shape");
         match cell_hit {
             ExcelPickOutcome::CellOrRange(c) => {
-                assert_eq!(c.display_name, "Sheet1!E3");
+                assert_eq!(c.display_name, "E3");
                 assert!(!c.display_name.contains("表格"));
                 assert_eq!(c.formula, "=SUM(E1:E2)");
                 assert_eq!(
@@ -2361,9 +2466,9 @@ mod tests {
     fn excel_range_display_name_is_prefix_free_and_parses_series_formulas() {
         assert_eq!(
             format_excel_cell_display_name("Sheet1", "$E$3:$E$8"),
-            "Sheet1!E3:E8"
+            "E3:E8"
         );
-        assert_eq!(format_excel_cell_display_name("营收汇总", "B2:D10"), "营收汇总!B2:D10");
+        assert_eq!(format_excel_cell_display_name("营收汇总", "营收汇总!B2:D10"), "B2:D10");
         assert_eq!(format_excel_cell_display_name("", "E3:E8"), "E3:E8");
 
         let range_json = serde_json::json!({
@@ -2397,7 +2502,7 @@ mod tests {
             1.0,
         )
         .expect("should parse Excel range");
-        assert_eq!(range_out.display_name(), "Sheet1!E3:E8");
+        assert_eq!(range_out.display_name(), "E3:E8");
         assert!(!range_out.display_name().starts_with("表格"));
         assert!(matches!(
             range_out.geometry(),
@@ -2592,5 +2697,70 @@ $floating = @(Collect-ExcelFloatingObjects $mockWin $mockSh 'Chart 1')
         assert_eq!(v["first"]["chartTitle"].as_str(), Some("年度趋势"));
         assert_eq!(v["first"]["directHit"].as_bool(), Some(true));
         assert_eq!(v["first"]["p2sRect"]["w"].as_i64(), Some(400));
+    }
+
+    #[test]
+    fn ps51_get_excel_address_supports_two_arg_zero_arg_property_and_non_range() {
+        let tap_script = build_excel_tap_script(
+            "et.exe", 400, 300, 600, 450, 400, 300,
+            (0, 0, 1920, 1080), (0, 0, 1280, 720), (0, 0, 1280, 720), 1.5, "excel:KET.Application:1",
+        );
+        let range_script = build_excel_range_script(
+            "et.exe", (400, 300), (600, 450), (400, 300), (600, 500), (900, 750), (600, 500),
+            (0, 0, 1920, 1080), (0, 0, 1280, 720), (0, 0, 1280, 720), 1.5, "excel:KET.Application:1",
+        );
+        for s in [&tap_script, &range_script] {
+            assert!(s.contains("Get-ExcelAddress"));
+            assert_eq!(s.matches(".Address($false, $false)").count(), 1);
+        }
+
+        let mock_ps = format!(
+            r#"
+{EXCEL_COM_SHARED_HELPERS_PS}
+$r2 = [pscustomobject]@{{}}
+$r2 | Add-Member -MemberType ScriptMethod -Name Address -Value {{ param($a, $b) 'B3:D8' }}
+
+$r0 = [pscustomobject]@{{}}
+$r0 | Add-Member -MemberType ScriptMethod -Name Address -Value {{
+  if ($args.Count -gt 0) {{ throw '找不到“Address”的重载，参数计数为:“2”。' }}
+  '$C$5:$E$9'
+}}
+
+$rp = [pscustomobject]@{{ Address = '$A$1' }}
+$rFallback = [pscustomobject]@{{
+  Row = 3
+  Column = 5
+  Rows = [pscustomobject]@{{ Count = 6 }}
+  Columns = [pscustomobject]@{{ Count = 2 }}
+}}
+$rFallbackSingle = [pscustomobject]@{{
+  Row = 7
+  Column = 28
+  Rows = [pscustomobject]@{{ Count = 1 }}
+  Columns = [pscustomobject]@{{ Count = 1 }}
+}}
+$nonRange = [pscustomobject]@{{ Name = 'Chart 1' }}
+
+@{{
+  twoArg = (Get-ExcelAddress $r2)
+  zeroArg = (Get-ExcelAddress $r0)
+  prop = (Get-ExcelAddress $rp)
+  rowColRange = (Get-ExcelAddress $rFallback)
+  rowColSingle = (Get-ExcelAddress $rFallbackSingle)
+  colAA = (ConvertTo-ExcelColName 27)
+  nonRange = (Get-ExcelAddress $nonRange)
+}} | ConvertTo-Json -Compress
+"#
+        );
+        let out = crate::broker::execute_ps51_local(&mock_ps, 5000)
+            .expect("PS 5.1 Get-ExcelAddress test should succeed");
+        let v: serde_json::Value = serde_json::from_str(out.trim()).expect("valid JSON");
+        assert_eq!(v["twoArg"].as_str(), Some("B3:D8"));
+        assert_eq!(v["zeroArg"].as_str(), Some("C5:E9"));
+        assert_eq!(v["prop"].as_str(), Some("A1"));
+        assert_eq!(v["rowColRange"].as_str(), Some("E3:F8"));
+        assert_eq!(v["rowColSingle"].as_str(), Some("AB7"));
+        assert_eq!(v["colAA"].as_str(), Some("AA"));
+        assert_eq!(v["nonRange"].as_str(), Some(""));
     }
 }

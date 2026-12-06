@@ -23,6 +23,11 @@ import {
   type ThemePreference,
 } from "./commandMatrix";
 import type { CapturedGeometry, ChatTurn, PickAttachment } from "./harnesses";
+import { formatCircledSeq } from "./capsuleFormat";
+import {
+  orderPicksByIds,
+  type InlineSubmissionPayload,
+} from "./inlineComposerModel";
 import {
   DEFAULT_MOTION_PARAMS,
   type BarOrientation,
@@ -57,6 +62,7 @@ import {
   loadHarnessMessages,
   loadHarnessSessionState,
   pickWorkspaceFolder,
+  queryHarnessSessionRunning,
   quickSearchBuildCapsule,
   registerHarnessWorkspace,
   reportBarDiagnostic,
@@ -98,6 +104,15 @@ import {
 
 const PREFS_STORAGE_KEY = "atp.desktop.bar.prefs.v1";
 
+export interface PersistedHarnessSelection {
+  workspace?: string;
+  session?: string;
+}
+
+export type PersistedHarnessSelectionMap = Partial<
+  Record<CompanyHarnessId, PersistedHarnessSelection>
+>;
+
 interface PersistedPrefs {
   scheme: SchemeId;
   themePreference: ThemePreference;
@@ -111,6 +126,7 @@ interface PersistedPrefs {
   hideBarDuringPick: boolean;
   liquidGlassLowSpec: boolean;
   harness: CompanyHarnessId;
+  harnessSelections: PersistedHarnessSelectionMap;
 }
 
 const DEFAULT_PREFS: PersistedPrefs = {
@@ -126,6 +142,7 @@ const DEFAULT_PREFS: PersistedPrefs = {
   hideBarDuringPick: false,
   liquidGlassLowSpec: false,
   harness: "antigravity",
+  harnessSelections: {},
 };
 
 const DEFAULT_TASKBAR_INSETS: TaskbarInsetsDip = {
@@ -155,6 +172,31 @@ export type PickCapturedEventPayload = Omit<PickCapturedPayload, "title"> & {
   cuaReady?: boolean;
 };
 
+const PICK_PROMPT_SEQ_RE = /\[DSB-PICK\s+(?:#|seq=)(\d+)/i;
+
+export function resolveCapturedPickSeq(
+  payload: PickCapturedEventPayload | undefined,
+  fallbackSeq: number,
+): number {
+  const prompt = payload?.promptText ?? "";
+  const m = prompt.match(PICK_PROMPT_SEQ_RE);
+  if (m && m[1]) {
+    const parsed = Number.parseInt(m[1], 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  for (const raw of [payload?.appName, payload?.title]) {
+    const first = Array.from((raw ?? "").trim())[0];
+    if (!first) continue;
+    const cp = first.codePointAt(0);
+    if (cp !== undefined && cp >= 0x2460 && cp <= 0x2473) {
+      return cp - 0x2460 + 1;
+    }
+  }
+  return fallbackSeq;
+}
+
 export function buildPickAttachmentFromCapturedPayload(
   payload: PickCapturedEventPayload | undefined,
   seq: number,
@@ -166,10 +208,11 @@ export function buildPickAttachmentFromCapturedPayload(
   const rawSummary = (payload.summary ?? "").trim();
   if (!rawTitle && !rawDisplayName && !rawSummary) return null;
 
+  const resolvedSeq = resolveCapturedPickSeq(payload, seq);
   const rawSubtitle = (payload.subtitle ?? "").trim();
   const resolvedTitle = rawTitle || rawDisplayName || rawSummary;
   return {
-    id: payload.id || `pick-${nowMs}-${seq}`,
+    id: payload.id || `pick-${nowMs}-${resolvedSeq}`,
     title: resolvedTitle,
     displayName: rawDisplayName || undefined,
     subtitle: rawSubtitle || undefined,
@@ -178,14 +221,149 @@ export function buildPickAttachmentFromCapturedPayload(
     summary: rawSummary || resolvedTitle,
     category: payload.category,
     categoryLabel: payload.categoryLabel,
-    seq,
+    seq: resolvedSeq,
     appName: payload.appName || "屏幕拾取",
     kind: payload.kind || "region",
     resolution: payload.resolution || "已截取",
-    accentColor: PICK_ACCENT_PALETTE[seq % PICK_ACCENT_PALETTE.length],
+    accentColor: PICK_ACCENT_PALETTE[resolvedSeq % PICK_ACCENT_PALETTE.length],
     imagePaths: payload.imagePaths ?? [],
     promptText: payload.promptText,
   };
+}
+
+export function applyPickPatchToList(
+  prev: PickAttachment[],
+  patch: PickCapturedEventPayload | undefined,
+): PickAttachment[] {
+  const patchId = patch?.id?.trim();
+  if (!patch || !patchId) return prev;
+  const idx = prev.findIndex((p) => p.id === patchId);
+  if (idx < 0) return prev;
+  const cur = prev[idx];
+  const rawTitle = (patch.title ?? "").trim();
+  const rawDisplayName = (patch.displayName ?? "").trim();
+  const rawSummary = (patch.summary ?? "").trim();
+  const rawSubtitle = (patch.subtitle ?? "").trim();
+  const updated: PickAttachment = {
+    ...cur,
+    title: rawTitle || cur.title,
+    displayName: rawDisplayName || cur.displayName,
+    subtitle: rawSubtitle || cur.subtitle,
+    summary: rawSummary || cur.summary,
+    category: patch.category || cur.category,
+    categoryLabel: patch.categoryLabel || cur.categoryLabel,
+    resolution: patch.resolution || cur.resolution,
+    imagePaths: patch.imagePaths && patch.imagePaths.length > 0 ? patch.imagePaths : cur.imagePaths,
+    promptText: patch.promptText || cur.promptText,
+  };
+  const next = [...prev];
+  next[idx] = updated;
+  return next;
+}
+
+const LEADING_PICK_BADGE_RE =
+  /^(?:[\u2460-\u2473\u3251-\u325F\u32B1-\u32BF]|#\d+|\(\d+\))\s+/;
+const PURE_PICK_BADGE_RE =
+  /^(?:[\u2460-\u2473\u3251-\u325F\u32B1-\u32BF]|#\d+|\(\d+\))$/;
+const DSB_PICK_HEADER_RE = /\[DSB-PICK\s+(?:#|seq=)\d+[^\]]*\]/i;
+const DSB_PICK_BADGE_ATTR_RE =
+  /(\bbadge=)(?:[\u2460-\u2473\u3251-\u325F\u32B1-\u32BF]|#\d+|\(\d+\))/i;
+
+function rewriteLeadingPickBadge(raw: string, circled: string): string {
+  return LEADING_PICK_BADGE_RE.test(raw)
+    ? raw.replace(LEADING_PICK_BADGE_RE, `${circled} `)
+    : raw;
+}
+
+function rewritePickPromptSeq(
+  promptText: string | undefined,
+  seq: number,
+  circled: string,
+): string | undefined {
+  if (!promptText) return promptText;
+  return promptText.replace(DSB_PICK_HEADER_RE, (header) =>
+    header
+      .replace(/(\[DSB-PICK\s+)(?:#|seq=)\d+/i, `$1#${seq}`)
+      .replace(DSB_PICK_BADGE_ATTR_RE, `$1${circled}`),
+  );
+}
+
+/**
+ * Re-indexes surviving composer capsules strictly left-to-right / top-to-bottom (`1, 2, 3, ...`)
+ * so deleting any middle or leading capsule immediately compacts remaining UI badges, `seq`,
+ * and `[DSB-PICK #N]` prompt headers without leaving stale numbers like `⑤` before `②`.
+ */
+export function renumberPickAttachments(
+  items: PickAttachment[],
+): PickAttachment[] {
+  return items.map((item, idx) => {
+    const seq = idx + 1;
+    const circled = formatCircledSeq(seq);
+    const trimmedApp = (item.appName ?? "").trim();
+    return {
+      ...item,
+      seq,
+      accentColor: PICK_ACCENT_PALETTE[seq % PICK_ACCENT_PALETTE.length],
+      title: rewriteLeadingPickBadge(item.title, circled),
+      summary: item.summary
+        ? rewriteLeadingPickBadge(item.summary, circled)
+        : item.summary,
+      appName: PURE_PICK_BADGE_RE.test(trimmedApp) ? circled : item.appName,
+      promptText: rewritePickPromptSeq(item.promptText, seq, circled),
+    };
+  });
+}
+
+const BARE_EXCEL_A1_RE = /^[A-Za-z]{1,3}\d+(?::[A-Za-z]{1,3}\d+)?$/;
+const DEDUP_EXCEL_A1_RE = /^([A-Za-z]{1,3}\d+(?::[A-Za-z]{1,3}\d+)?)(?:\((\d+)\))?$/i;
+
+function extractExcelSourceFileKey(pick: PickAttachment): string {
+  const prompt = pick.promptText ?? "";
+  if (prompt) {
+    for (const prefix of ["office_document_path:", "office_workbook:"]) {
+      const m = prompt.match(new RegExp(`^${prefix}\\s*(.+)$`, "mi"));
+      if (m && m[1]?.trim()) {
+        return m[1].trim().toLowerCase();
+      }
+    }
+  }
+  return (pick.subtitle ?? "").trim().toLowerCase();
+}
+
+export function deduplicateExcelCapsuleDisplayName(
+  existingPicks: PickAttachment[],
+  incoming: PickAttachment,
+): string {
+  const rawName = (incoming.displayName ?? "").trim();
+  if (!rawName || !BARE_EXCEL_A1_RE.test(rawName)) {
+    return incoming.displayName ?? incoming.title;
+  }
+  const incomingBaseUpper = rawName.toUpperCase();
+  const incomingKey = extractExcelSourceFileKey(incoming);
+  const used = new Set<string>();
+
+  for (const ex of existingPicks) {
+    const exName = (ex.displayName ?? "").trim();
+    if (!exName) continue;
+    const m = exName.match(DEDUP_EXCEL_A1_RE);
+    if (!m) continue;
+    if (m[1].toUpperCase() !== incomingBaseUpper) continue;
+
+    const exKey = extractExcelSourceFileKey(ex);
+    if (incomingKey && exKey && exKey === incomingKey) {
+      return exName;
+    }
+    used.add(exName.toUpperCase());
+  }
+
+  if (!used.has(incomingBaseUpper)) {
+    return rawName;
+  }
+  let suffix = 1;
+  while (used.has(`${rawName}(${suffix})`.toUpperCase())) {
+    suffix += 1;
+  }
+  return `${rawName}(${suffix})`;
 }
 
 export function resolveInitialPickSeq(tauriMode: boolean): number {
@@ -239,6 +417,7 @@ export function planCodexStateChange(
 
 export interface HitMutationNodeLike {
   nodeType?: number;
+  tagName?: string;
   classList?: { contains(cls: string): boolean };
   hasAttribute?: (name: string) => boolean;
   closest?: (selector: string) => unknown;
@@ -273,6 +452,8 @@ export function shouldScheduleHitSyncFromMutations(
   for (const rec of records) {
     if (rec.type === "attributes") {
       if (rec.attributeName === "data-atp-hit") return true;
+      const targetTag = rec.target?.tagName?.toUpperCase();
+      if (targetTag === "TEXTAREA" || targetTag === "INPUT") continue;
       if (nodeAffectsHitRects(rec.target)) return true;
       continue;
     }
@@ -298,6 +479,195 @@ export function shouldScheduleHitSyncFromMutations(
     }
   }
   return false;
+}
+
+export function upsertHarnessSelectionMemory(
+  prev: PersistedHarnessSelectionMap,
+  harness: CompanyHarnessId,
+  workspace: string,
+  session: string,
+  allowNew = false,
+): PersistedHarnessSelectionMap {
+  const cleanWs = workspace.trim();
+  const cleanSess = session.trim();
+  if (!allowNew && (!cleanSess || cleanSess === "__new__")) {
+    if (!cleanWs || prev[harness]?.session) {
+      return prev;
+    }
+  }
+  const existing = prev[harness];
+  const nextEntry: PersistedHarnessSelection = {};
+  if (cleanWs) nextEntry.workspace = cleanWs;
+  if (cleanSess) nextEntry.session = cleanSess;
+  if (!nextEntry.workspace && !nextEntry.session) {
+    return prev;
+  }
+  if (
+    existing?.workspace === nextEntry.workspace &&
+    existing?.session === nextEntry.session
+  ) {
+    return prev;
+  }
+  return {
+    ...prev,
+    [harness]: nextEntry,
+  };
+}
+
+export function buildRestoredSelection(
+  harness: CompanyHarnessId,
+  catalog: Partial<Record<CompanyHarnessId, HarnessMatrixDef>>,
+  memory: PersistedHarnessSelectionMap,
+): CommandSelection {
+  const base = makeDefaultSelection(harness, catalog);
+  const saved = memory[harness];
+  if (!saved) return base;
+  const workspaces = catalog[harness]?.workspaces ?? [];
+  let workspace = base.workspace;
+  let matchedWs = workspaces.find((w) => w.id === saved.workspace);
+  if (!matchedWs && saved.session && saved.session !== "__new__") {
+    matchedWs = workspaces.find((w) =>
+      w.sessions.some((s) => s.id === saved.session),
+    );
+  }
+  if (matchedWs) {
+    workspace = matchedWs.id;
+  } else if (workspaces.length === 0 && saved.workspace) {
+    workspace = saved.workspace;
+  }
+
+  let session = base.session;
+  if (saved.session === "__new__") {
+    session = "__new__";
+  } else if (saved.session) {
+    if (matchedWs?.sessions.some((s) => s.id === saved.session)) {
+      session = saved.session;
+    } else if (workspaces.length === 0) {
+      session = saved.session;
+    }
+  }
+
+  return {
+    ...base,
+    workspace,
+    session,
+  };
+}
+
+function normalizeWsMatchKey(raw: string): string {
+  return raw.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+export function resolveCatalogRefreshSelection(params: {
+  hid: CompanyHarnessId;
+  prev: CommandSelection;
+  def: HarnessMatrixDef;
+  workspacePaths: Record<string, string>;
+  defaultModel?: string;
+  defaultEffort?: string;
+  preferredWorkspace?: string;
+  saved?: PersistedHarnessSelection;
+  sessionChosen: boolean;
+}): { selection: CommandSelection; nextSessionChosen: boolean } {
+  const {
+    hid,
+    prev,
+    def,
+    workspacePaths,
+    defaultModel,
+    defaultEffort,
+    preferredWorkspace,
+    saved,
+    sessionChosen,
+  } = params;
+  const findWs = (target: string | undefined) => {
+    if (!target) return undefined;
+    const direct = def.workspaces.find((w) => w.id === target);
+    if (direct) return direct;
+    const normTarget = normalizeWsMatchKey(target);
+    if (!normTarget) return undefined;
+    return def.workspaces.find(
+      (w) => normalizeWsMatchKey(workspacePaths[w.id] ?? "") === normTarget,
+    );
+  };
+
+  const wsByPreferredOrPrev = findWs(preferredWorkspace || prev.workspace);
+  const wsBySaved = findWs(saved?.workspace);
+  const wsBySavedSession =
+    saved?.session && saved.session !== "__new__"
+      ? def.workspaces.find((w) =>
+          w.sessions.some((s) => s.id === saved.session),
+        )
+      : undefined;
+  const ws =
+    wsByPreferredOrPrev ?? wsBySaved ?? wsBySavedSession ?? def.workspaces[0];
+
+  const prevMatchedSess = ws?.sessions.find((s) => s.id === prev.session);
+  const savedMatchedSess = ws?.sessions.find((s) => s.id === saved?.session);
+
+  let nextSession = "__new__";
+  let nextSessionChosen = sessionChosen;
+  if (sessionChosen) {
+    if (prev.session === "__new__") {
+      nextSession = "__new__";
+    } else if (prevMatchedSess) {
+      nextSession = prevMatchedSess.id;
+    } else if (saved?.session === "__new__") {
+      nextSession = "__new__";
+    } else if (savedMatchedSess) {
+      nextSession = savedMatchedSess.id;
+    } else {
+      nextSession = ws?.sessions[0]?.id ?? "__new__";
+    }
+  } else if (saved?.session === "__new__") {
+    nextSession = "__new__";
+    nextSessionChosen = true;
+  } else if (savedMatchedSess) {
+    nextSession = savedMatchedSess.id;
+    nextSessionChosen = true;
+  } else if (ws?.sessions[0]?.id) {
+    nextSession = ws.sessions[0].id;
+    nextSessionChosen = true;
+  }
+
+  const model =
+    def.models.find((m) => m.id === prev.model) ??
+    (defaultModel
+      ? def.models.find((m) => m.id === defaultModel)
+      : undefined) ??
+    def.models[0];
+  const effort =
+    model?.efforts.find((e) => e.id === prev.effort) ??
+    (defaultEffort
+      ? model?.efforts.find((e) => e.id === defaultEffort)
+      : undefined) ??
+    model?.efforts.find((e) => e.id === model.defaultEffort) ??
+    model?.efforts[0];
+  const perm =
+    def.permissions.find((p) => p.id === prev.permission) ??
+    def.permissions.find((p) => p.id === def.defaultPermission) ??
+    def.permissions[0];
+
+  const resolved: CommandSelection = {
+    harness: hid,
+    workspace: ws?.id ?? "",
+    session: nextSession,
+    model: model?.id ?? "",
+    effort: effort?.id ?? "",
+    permission: perm?.id ?? "",
+  };
+  const unchanged =
+    resolved.harness === prev.harness &&
+    resolved.workspace === prev.workspace &&
+    resolved.session === prev.session &&
+    resolved.model === prev.model &&
+    resolved.effort === prev.effort &&
+    resolved.permission === prev.permission;
+
+  return {
+    selection: unchanged ? prev : resolved,
+    nextSessionChosen,
+  };
 }
 
 export function shouldReportSessionDiagnostic(
@@ -344,6 +714,33 @@ function loadPersistedPrefs(): PersistedPrefs {
       parsed.harness === "claude"
         ? parsed.harness
         : DEFAULT_PREFS.harness;
+    const harnessSelections: PersistedHarnessSelectionMap = {};
+    if (
+      parsed.harnessSelections &&
+      typeof parsed.harnessSelections === "object"
+    ) {
+      for (const hid of HARNESS_LIST) {
+        const entry = (
+          parsed.harnessSelections as Record<string, unknown>
+        )[hid];
+        if (entry && typeof entry === "object") {
+          const ws =
+            typeof (entry as { workspace?: unknown }).workspace === "string"
+              ? (entry as { workspace: string }).workspace.trim()
+              : "";
+          const sess =
+            typeof (entry as { session?: unknown }).session === "string"
+              ? (entry as { session: string }).session.trim()
+              : "";
+          if (ws || sess) {
+            harnessSelections[hid] = {
+              ...(ws ? { workspace: ws } : {}),
+              ...(sess ? { session: sess } : {}),
+            };
+          }
+        }
+      }
+    }
     return {
       scheme,
       themePreference,
@@ -371,6 +768,7 @@ function loadPersistedPrefs(): PersistedPrefs {
       hideBarDuringPick: Boolean(parsed.hideBarDuringPick),
       liquidGlassLowSpec: Boolean(parsed.liquidGlassLowSpec),
       harness,
+      harnessSelections,
     };
   } catch {
     return DEFAULT_PREFS;
@@ -462,8 +860,41 @@ export function DesktopBarApp() {
     claude: {},
   });
 
+  const [harnessSelections, setHarnessSelections] =
+    useState<PersistedHarnessSelectionMap>(initial.harnessSelections);
+  const harnessSelectionsRef =
+    useRef<PersistedHarnessSelectionMap>(harnessSelections);
+  harnessSelectionsRef.current = harnessSelections;
+
+  const rememberHarnessSelection = useCallback(
+    (
+      harness: CompanyHarnessId,
+      workspace: string,
+      session: string,
+      allowNew = false,
+    ): PersistedHarnessSelectionMap => {
+      const nextMap = upsertHarnessSelectionMemory(
+        harnessSelectionsRef.current,
+        harness,
+        workspace,
+        session,
+        allowNew,
+      );
+      if (nextMap !== harnessSelectionsRef.current) {
+        harnessSelectionsRef.current = nextMap;
+        setHarnessSelections(nextMap);
+      }
+      return nextMap;
+    },
+    [],
+  );
+
   const [selection, setSelection] = useState<CommandSelection>(() =>
-    makeDefaultSelection(initial.harness, initialLiveCatalog),
+    buildRestoredSelection(
+      initial.harness,
+      initialLiveCatalog,
+      initial.harnessSelections,
+    ),
   );
   const [messages, setMessages] = useState<ChatTurn[]>(() =>
     tauriMode ? [] : [...INITIAL_MESSAGES],
@@ -472,6 +903,7 @@ export function DesktopBarApp() {
     tauriMode ? [] : PICK_POOL_12.slice(0, 2),
   );
   const [isRunning, setIsRunning] = useState<boolean>(false);
+  const [externalRunning, setExternalRunning] = useState<boolean>(false);
   const [unreadCount, setUnreadCount] = useState<number>(0);
 
   const stageRef = useRef<HTMLDivElement>(null);
@@ -486,7 +918,11 @@ export function DesktopBarApp() {
   const verticalWidthRef = useRef<number>(verticalWidth);
   const verticalHeightRef = useRef<number>(verticalHeight);
   const pinnedRef = useRef<boolean>(pinned);
+  const panelOpenRef = useRef<boolean>(panelOpen);
   const searchOpenRef = useRef<boolean>(searchOpen);
+  const imeComposingRef = useRef<boolean>(false);
+  const typingQuietUntilRef = useRef<number>(0);
+  const catalogDirtyRef = useRef<boolean>(false);
   const nativePickerOpenRef = useRef<boolean>(nativePickerOpen);
   const editingSessionIdRef = useRef<string | null>(editingSessionId);
   const editingSessionDraftRef = useRef<string>(editingSessionDraft);
@@ -515,10 +951,12 @@ export function DesktopBarApp() {
   const pickSeqRef = useRef<number>(resolveInitialPickSeq(tauriMode));
   const leaveFallbackTimerRef = useRef<number | undefined>(undefined);
   const lastVisReasonRef = useRef<string>("init");
-  // The bar boots before any catalog exists, so its session slot starts as `__new__`. Without this
-  // marker it would stay there forever while the panel highlighted the newest conversation, and the
-  // first send would land in a session the user never picked.
-  const sessionChosenRef = useRef<boolean>(false);
+  // The bar boots before any catalog exists, so its session slot starts as `__new__` unless restored
+  // from persisted per-harness memory. Without this marker it would stay there forever while the panel
+  // highlighted the newest conversation, and the first send would land in a session the user never picked.
+  const sessionChosenRef = useRef<boolean>(
+    Boolean(initial.harnessSelections[initial.harness]?.session),
+  );
 
   expandedRef.current = expanded;
   lockedOpenRef.current = lockedOpen;
@@ -529,6 +967,7 @@ export function DesktopBarApp() {
   verticalWidthRef.current = verticalWidth;
   verticalHeightRef.current = verticalHeight;
   pinnedRef.current = pinned;
+  panelOpenRef.current = panelOpen;
   searchOpenRef.current = searchOpen;
   nativePickerOpenRef.current = nativePickerOpen;
   editingSessionIdRef.current = editingSessionId;
@@ -552,6 +991,38 @@ export function DesktopBarApp() {
       ),
     [disposedSessions, liveCatalog, pendingSessions],
   );
+
+  // Defer background catalog/session refreshes while typing or IME composing to prevent candidate lag.
+  useEffect(() => {
+    const markTypingBurst = (delayMs: number) => {
+      typingQuietUntilRef.current = performance.now() + delayMs;
+    };
+    const isEditableTarget = (target: EventTarget | null) =>
+      target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement;
+    const onCompositionStart = (e: CompositionEvent) => {
+      if (!isEditableTarget(e.target)) return;
+      imeComposingRef.current = true;
+    };
+    const onCompositionEnd = (e: CompositionEvent) => {
+      if (!isEditableTarget(e.target)) return;
+      imeComposingRef.current = false;
+      markTypingBurst(160);
+    };
+    const onInputOrKey = (e: Event) => {
+      if (!isEditableTarget(e.target)) return;
+      markTypingBurst(280);
+    };
+    window.addEventListener("compositionstart", onCompositionStart, true);
+    window.addEventListener("compositionend", onCompositionEnd, true);
+    window.addEventListener("keydown", onInputOrKey, true);
+    window.addEventListener("input", onInputOrKey, true);
+    return () => {
+      window.removeEventListener("compositionstart", onCompositionStart, true);
+      window.removeEventListener("compositionend", onCompositionEnd, true);
+      window.removeEventListener("keydown", onInputOrKey, true);
+      window.removeEventListener("input", onInputOrKey, true);
+    };
+  }, []);
 
   // Clear all pending UI timers on unmount (UI-08a)
   useEffect(() => {
@@ -620,6 +1091,7 @@ export function DesktopBarApp() {
         hideBarDuringPick,
         liquidGlassLowSpec,
         harness: selection.harness,
+        harnessSelections,
       };
       window.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(payload));
     } catch {
@@ -638,6 +1110,7 @@ export function DesktopBarApp() {
     hideBarDuringPick,
     liquidGlassLowSpec,
     selection.harness,
+    harnessSelections,
   ]);
 
   // Report live interactive hit rects to Rust 60Hz click-through controller.
@@ -770,11 +1243,12 @@ export function DesktopBarApp() {
         }
       }
       if (hid) {
-        setSelection((prev) =>
-          prev.harness === hid
-            ? prev
-            : makeDefaultSelection(hid, initialLiveCatalog),
-        );
+        setSelection((prev) => {
+          if (prev.harness === hid) return prev;
+          const mem = harnessSelectionsRef.current;
+          sessionChosenRef.current = Boolean(mem[hid]?.session);
+          return buildRestoredSelection(hid, initialLiveCatalog, mem);
+        });
       }
     });
     return () => {
@@ -795,67 +1269,39 @@ export function DesktopBarApp() {
       if (live.def.sourceNote) {
         setSyncStatusText(live.def.sourceNote);
       }
+      const resolvedMemoryBox: { val: { ws: string; session: string } | null } = {
+        val: null,
+      };
       setSelection((prev) => {
         if (prev.harness !== hid) return prev;
-        const targetWsId = preferredWorkspace || prev.workspace;
-        const normTarget = targetWsId
-          .trim()
-          .replace(/\\/g, "/")
-          .replace(/\/+$/, "")
-          .toLowerCase();
-        const ws =
-          live.def.workspaces.find((w) => w.id === targetWsId) ??
-          live.def.workspaces.find((w) => {
-            const wp = live.workspacePaths[w.id] ?? "";
-            const nw = wp
-              .trim()
-              .replace(/\\/g, "/")
-              .replace(/\/+$/, "")
-              .toLowerCase();
-            return Boolean(normTarget) && nw === normTarget;
-          }) ??
-          live.def.workspaces[0];
-        const sess =
-          ws?.sessions.find((s) => s.id === prev.session) ?? ws?.sessions[0];
-        // No explicit choice yet and the catalog now knows real conversations: adopt the newest one,
-        // which is what the sidebar was already showing.
-        const adoptNewest =
-          !sessionChosenRef.current &&
-          (!prev.session || prev.session === "__new__") &&
-          Boolean(sess?.id);
-        if (adoptNewest) sessionChosenRef.current = true;
-        const model =
-          live.def.models.find((m) => m.id === prev.model) ??
-          (live.defaultModel
-            ? live.def.models.find((m) => m.id === live.defaultModel)
-            : undefined) ??
-          live.def.models[0];
-        const effort =
-          model?.efforts.find((e) => e.id === prev.effort) ??
-          (live.defaultEffort
-            ? model?.efforts.find((e) => e.id === live.defaultEffort)
-            : undefined) ??
-          model?.efforts.find((e) => e.id === model.defaultEffort) ??
-          model?.efforts[0];
-        const perm =
-          live.def.permissions.find((p) => p.id === prev.permission) ??
-          live.def.permissions.find((p) => p.id === live.def.defaultPermission) ??
-          live.def.permissions[0];
-        return {
-          harness: hid,
-          workspace: ws?.id ?? "",
-          session: adoptNewest
-            ? sess!.id
-            : prev.session === "__new__"
-              ? "__new__"
-              : (sess?.id ?? "__new__"),
-          model: model?.id ?? "",
-          effort: effort?.id ?? "",
-          permission: perm?.id ?? "",
-        };
+        const { selection: nextSel, nextSessionChosen } =
+          resolveCatalogRefreshSelection({
+            hid,
+            prev,
+            def: live.def,
+            workspacePaths: live.workspacePaths,
+            defaultModel: live.defaultModel,
+            defaultEffort: live.defaultEffort,
+            preferredWorkspace,
+            saved: harnessSelectionsRef.current[hid],
+            sessionChosen: sessionChosenRef.current,
+          });
+        sessionChosenRef.current = nextSessionChosen;
+        if (nextSel.workspace || (nextSel.session && nextSel.session !== "__new__")) {
+          resolvedMemoryBox.val = { ws: nextSel.workspace, session: nextSel.session };
+        }
+        return nextSel;
       });
+      if (resolvedMemoryBox.val) {
+        rememberHarnessSelection(
+          hid,
+          resolvedMemoryBox.val.ws,
+          resolvedMemoryBox.val.session,
+          false,
+        );
+      }
     },
-    [tauriMode],
+    [rememberHarnessSelection, tauriMode],
   );
 
   // Load live catalog (workspaces / conversations / models / efforts / permissions) whenever harness changes
@@ -877,6 +1323,12 @@ export function DesktopBarApp() {
       void loadHarnessSessionState(hid, sid).then((st) => {
         if (alive && !alive()) return;
         if (!st) return;
+        if (
+          selectionRef.current.harness === hid &&
+          selectionRef.current.session === sid
+        ) {
+          setExternalRunning(Boolean(st.running));
+        }
         if (st.sourceNote) setSyncStatusText(st.sourceNote);
         const catalogModels = liveCatalogRef.current[hid]?.models ?? [];
         const diagMsg = `[DSH-SESSION-UI] harness=${hid} session=${sid} incoming_model=${st.model ?? "none"} incoming_effort=${st.effort ?? "none"} incoming_mode=${st.mode ?? "none"} catalog_models=${catalogModels.length}`;
@@ -915,6 +1367,7 @@ export function DesktopBarApp() {
 
   // Load external messages & real per-session model/effort/mode whenever active session changes
   useEffect(() => {
+    setExternalRunning(false);
     if (!tauriMode) return;
     let alive = true;
     const hid = selection.harness;
@@ -957,10 +1410,54 @@ export function DesktopBarApp() {
     const hid = selectionRef.current.harness;
     const sid = selectionRef.current.session;
     refreshSessionState(hid, sid);
-    if (hid === "antigravity") {
+    if (hid === "antigravity" || catalogDirtyRef.current) {
+      catalogDirtyRef.current = false;
       void refreshActiveHarness(hid);
     }
   }, [tauriMode, panelOpen, refreshSessionState, refreshActiveHarness]);
+
+  // Poll authoritative bound-session running state while collapsed on a screen edge OR while an
+  // external turn is currently active so working/breathing status clears promptly on completion.
+  useEffect(() => {
+    const collapsedOnEdge = !expanded && edge !== "floating";
+    if (
+      !tauriMode ||
+      (!collapsedOnEdge && !externalRunning) ||
+      !selection.session ||
+      selection.session === "__new__"
+    ) {
+      return;
+    }
+    let alive = true;
+    let inFlight = false;
+    const hid = selection.harness;
+    const sid = selection.session;
+    const poll = () => {
+      if (!alive || inFlight) return;
+      inFlight = true;
+      void queryHarnessSessionRunning(hid, sid)
+        .then((res) => {
+          if (
+            !alive ||
+            res === null ||
+            selectionRef.current.harness !== hid ||
+            selectionRef.current.session !== sid
+          ) {
+            return;
+          }
+          setExternalRunning(Boolean(res));
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+    poll();
+    const timer = window.setInterval(poll, externalRunning ? 1000 : 1800);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [tauriMode, expanded, edge, externalRunning, selection.harness, selection.session]);
 
   // Listen to live streaming harness replies injected via window.__DSB_HARNESS_EVENT__
   useEffect(() => {
@@ -982,6 +1479,13 @@ export function DesktopBarApp() {
           };
           setPendingSessions(pendingSessionsRef.current);
         }
+        rememberHarnessSelection(
+          curSel.harness,
+          curSel.workspace,
+          evt.sessionId!,
+          false,
+        );
+        sessionChosenRef.current = true;
         setSelection((prev) => ({ ...prev, session: evt.sessionId! }));
         void refreshActiveHarness(curSel.harness);
         return;
@@ -1041,6 +1545,7 @@ export function DesktopBarApp() {
         activeTurnIdRef.current = null;
         activeAssistantMsgIdRef.current = null;
         setIsRunning(false);
+        setExternalRunning(false);
         if (!expandedRef.current || !interactingRef.current) {
           setUnreadCount((c) => c + 1);
         }
@@ -1056,6 +1561,7 @@ export function DesktopBarApp() {
         activeTurnIdRef.current = null;
         activeAssistantMsgIdRef.current = null;
         setIsRunning(false);
+        setExternalRunning(false);
       }
     };
 
@@ -1090,6 +1596,7 @@ export function DesktopBarApp() {
       }
       if (payload.sessionId) {
         if (payload.sessionId === cur.session) {
+          setExternalRunning(Boolean(payload.running));
           refreshSessionState(cur.harness, payload.sessionId);
         }
         const catalogWs = liveCatalogRef.current[cur.harness]?.workspaces ?? [];
@@ -1109,7 +1616,7 @@ export function DesktopBarApp() {
     };
   }, [tauriMode, refreshActiveHarness, refreshSessionState]);
 
-  // Helper to focus composer textarea smoothly after waking bar
+  // Helper to focus composer input cleanly at the end after waking bar or picking
   const focusComposerSoon = useCallback(() => {
     void focusBarWindow();
     if (focusComposerTimerRef.current !== undefined) {
@@ -1117,8 +1624,25 @@ export function DesktopBarApp() {
     }
     focusComposerTimerRef.current = window.setTimeout(() => {
       focusComposerTimerRef.current = undefined;
-      const el = document.querySelector<HTMLTextAreaElement>("textarea");
-      el?.focus();
+      const el = document.querySelector<HTMLElement>(
+        '[data-testid="inline-capsule-composer"], textarea',
+      );
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      if (el.isContentEditable && typeof window !== "undefined") {
+        const sel = window.getSelection();
+        if (sel) {
+          const alreadyInside =
+            sel.rangeCount > 0 && el.contains(sel.getRangeAt(0).commonAncestorContainer);
+          if (!alreadyInside) {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            range.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+        }
+      }
     }, 55);
   }, []);
 
@@ -1232,15 +1756,33 @@ export function DesktopBarApp() {
         }
         case "pick-captured": {
           const payload = rawPayload as PickCapturedEventPayload | undefined;
-          const nextSeq = pickSeqRef.current + 1;
-          const item = buildPickAttachmentFromCapturedPayload(payload, nextSeq);
+          const fallbackSeq = pickSeqRef.current + 1;
+          const item = buildPickAttachmentFromCapturedPayload(payload, fallbackSeq);
           if (!item) return;
-          pickSeqRef.current = nextSeq;
-          setPicks((prev) => [...prev, item]);
+          setPicks((prev) => {
+            const dedupName = deduplicateExcelCapsuleDisplayName(prev, item);
+            const finalItem =
+              dedupName && dedupName !== (item.displayName ?? "")
+                ? { ...item, displayName: dedupName }
+                : item;
+            const next = renumberPickAttachments([...prev, finalItem]);
+            pickSeqRef.current = next.length;
+            if (tauriMode) {
+              void reportCapsulesCount(next.length, true);
+            }
+            return next;
+          });
           lastVisReasonRef.current = "pick-captured";
           setExpanded(true);
           setLockedOpen(true);
           focusComposerSoon();
+          break;
+        }
+        case "pick-updated": {
+          const payload = rawPayload as PickCapturedEventPayload | undefined;
+          setPicks((prev) =>
+            renumberPickAttachments(applyPickPatchToList(prev, payload)),
+          );
           break;
         }
         case "dock-edge": {
@@ -1304,9 +1846,23 @@ export function DesktopBarApp() {
             const reason = p?.reason ?? "settings";
             const targetSid = p?.sessionId ?? undefined;
             const curSid = selectionRef.current.session;
-            refreshSessionState("antigravity", curSid);
+            const inputBusy =
+              imeComposingRef.current ||
+              performance.now() < typingQuietUntilRef.current;
+            if (imeComposingRef.current) {
+              if (reason === "catalog") catalogDirtyRef.current = true;
+              break;
+            }
+            if (reason !== "catalog") {
+              refreshSessionState("antigravity", curSid);
+            }
             if (reason === "catalog" || reason === "annotations") {
-              void refreshActiveHarness("antigravity");
+              if (reason === "catalog" && (!panelOpenRef.current || inputBusy)) {
+                catalogDirtyRef.current = true;
+              } else {
+                catalogDirtyRef.current = false;
+                void refreshActiveHarness("antigravity");
+              }
             }
             if (
               reason === "annotations" &&
@@ -1380,11 +1936,17 @@ export function DesktopBarApp() {
           const p = rawPayload as { harness?: string } | undefined;
           if (!p?.harness) return;
           const hid = fromBackendHarness(p.harness);
-          setSelection((prev) =>
-            prev.harness === hid
-              ? prev
-              : makeDefaultSelection(hid, liveCatalogRef.current),
-          );
+          setSelection((prev) => {
+            if (prev.harness === hid) return prev;
+            const mem = rememberHarnessSelection(
+              prev.harness,
+              prev.workspace,
+              prev.session,
+              prev.session === "__new__" && sessionChosenRef.current,
+            );
+            sessionChosenRef.current = Boolean(mem[hid]?.session);
+            return buildRestoredSelection(hid, liveCatalogRef.current, mem);
+          });
           break;
         }
       }
@@ -1493,7 +2055,7 @@ export function DesktopBarApp() {
     reportHitRectsNow,
   ]);
 
-  // Global Ctrl+K (Cmd+K) shortcut toggles Listary-style quick search popup
+  // Global Ctrl+K (Cmd+K) shortcut expands & focuses the main Bar composer for immediate quick search
   useEffect(() => {
     const onShortcut = (e: KeyboardEvent) => {
       if (
@@ -1503,16 +2065,11 @@ export function DesktopBarApp() {
         e.key.toLowerCase() === "k"
       ) {
         e.preventDefault();
-        if (searchOpenRef.current) {
-          setSearchOpen(false);
-          focusComposerSoon();
-        } else {
-          setPanelOpen(false);
-          lastVisReasonRef.current = "ctrl-k-search";
-          setExpanded(true);
-          setLockedOpen(true);
-          setSearchOpen(true);
-        }
+        setPanelOpen(false);
+        lastVisReasonRef.current = "ctrl-k-search";
+        setExpanded(true);
+        setLockedOpen(true);
+        focusComposerSoon();
       }
     };
     window.addEventListener("keydown", onShortcut);
@@ -1779,10 +2336,12 @@ export function DesktopBarApp() {
     if (!tauriMode) {
       const preset = PICK_POOL_12[pickSeqRef.current % PICK_POOL_12.length];
       pickSeqRef.current += 1;
-      setPicks((prev) => [
-        ...prev,
-        { ...preset, id: `${preset.id}-${Date.now()}-${pickSeqRef.current}` },
-      ]);
+      setPicks((prev) =>
+        renumberPickAttachments([
+          ...prev,
+          { ...preset, id: `${preset.id}-${Date.now()}-${pickSeqRef.current}` },
+        ]),
+      );
       return;
     }
     // In desktop mode, remind user cleanly via a lightweight assistant hint
@@ -1799,9 +2358,13 @@ export function DesktopBarApp() {
   const handleRemovePick = useCallback(
     (id: string) => {
       setPicks((prev) => {
-        const next = prev.filter((p) => p.id !== id);
+        const next = renumberPickAttachments(prev.filter((p) => p.id !== id));
+        pickSeqRef.current = next.length;
         if (tauriMode) {
-          void reportCapsulesCount(next.length, false);
+          void reportCapsulesCount(next.length, false, {
+            removedPickId: id,
+            activePickIds: next.map((p) => p.id),
+          });
         }
         return next;
       });
@@ -1865,7 +2428,14 @@ export function DesktopBarApp() {
       };
 
       setPicks((prev) => {
-        const next = [...prev, item];
+        const nextSeq = prev.length + 1;
+        const nextItem = {
+          ...item,
+          id: `qs-${Date.now()}-${nextSeq}`,
+          seq: nextSeq,
+        };
+        const next = renumberPickAttachments([...prev, nextItem]);
+        pickSeqRef.current = next.length;
         if (tauriMode) {
           void reportCapsulesCount(next.length, true);
         }
@@ -1882,18 +2452,68 @@ export function DesktopBarApp() {
   );
 
   const handleClearPicks = useCallback(() => {
+    pickSeqRef.current = 0;
     setPicks([]);
     if (tauriMode) {
-      void reportCapsulesCount(0, false);
+      void reportCapsulesCount(0, false, {
+        activePickIds: [],
+        clearAll: true,
+      });
     }
   }, [tauriMode]);
+
+  const handleReorderPicks = useCallback(
+    (orderedPickIds: string[]) => {
+      setPicks((prev) => {
+        const reordered = renumberPickAttachments(
+          orderPicksByIds(prev, orderedPickIds),
+        );
+        const unchanged =
+          reordered.length === prev.length &&
+          reordered.every((p, idx) => p.id === prev[idx]?.id && p.seq === prev[idx]?.seq);
+        if (unchanged) return prev;
+        pickSeqRef.current = reordered.length;
+        if (tauriMode) {
+          void reportCapsulesCount(reordered.length, false, {
+            activePickIds: reordered.map((p) => p.id),
+          });
+        }
+        return reordered;
+      });
+    },
+    [tauriMode],
+  );
 
   const handleSelectionChange = useCallback(
     (next: CommandSelection) => {
       const prev = selectionRef.current;
-      // Any session the user picks or creates is an explicit choice; auto-adoption must not
-      // overwrite it on the next catalog refresh.
-      if (next.session !== prev.session) sessionChosenRef.current = true;
+      if (next.harness !== prev.harness) {
+        const updatedMem = rememberHarnessSelection(
+          prev.harness,
+          prev.workspace,
+          prev.session,
+          prev.session === "__new__" && sessionChosenRef.current,
+        );
+        const restored = buildRestoredSelection(
+          next.harness,
+          liveCatalogRef.current,
+          updatedMem,
+        );
+        sessionChosenRef.current = Boolean(updatedMem[next.harness]?.session);
+        setSelection(restored);
+        return;
+      }
+      // Any session or workspace the user picks is an explicit choice; auto-adoption must not
+      // overwrite it on the next catalog refresh, and it must persist across restarts.
+      if (next.session !== prev.session || next.workspace !== prev.workspace) {
+        sessionChosenRef.current = true;
+        rememberHarnessSelection(
+          next.harness,
+          next.workspace,
+          next.session,
+          true,
+        );
+      }
       setSelection(next);
       if (!tauriMode) return;
       if (
@@ -1926,7 +2546,7 @@ export function DesktopBarApp() {
         }, 240);
       }
     },
-    [tauriMode],
+    [rememberHarnessSelection, tauriMode],
   );
 
   const commitWorkspacePath = useCallback(
@@ -1946,6 +2566,7 @@ export function DesktopBarApp() {
             chosenPath,
           ),
         }));
+        rememberHarnessSelection(hid, chosenPath, "__new__", true);
         setSelection((prev) => ({
           ...prev,
           workspace: chosenPath,
@@ -1966,6 +2587,7 @@ export function DesktopBarApp() {
             chosenPath,
           ),
         }));
+        rememberHarnessSelection(hid, chosenPath, "__new__", true);
         setSelection((prev) => ({
           ...prev,
           workspace: chosenPath,
@@ -2033,6 +2655,8 @@ export function DesktopBarApp() {
         [wsKey]: draftEntry,
       };
       setPendingSessions(pendingSessionsRef.current);
+      rememberHarnessSelection(cur.harness, cur.workspace, "__new__", true);
+      sessionChosenRef.current = true;
       setSelection((prev) =>
         prev.harness === cur.harness && prev.workspace === cur.workspace
           ? { ...prev, session: "__new__" }
@@ -2080,6 +2704,7 @@ export function DesktopBarApp() {
         activeTurnIdRef.current = null;
         activeAssistantMsgIdRef.current = null;
         setIsRunning(false);
+        setExternalRunning(false);
       }
 
       if (pendingSessionsRef.current[wsKey]?.id === sessionId) {
@@ -2209,6 +2834,7 @@ export function DesktopBarApp() {
         ...pendingSessionsRef.current,
         [wsKey]: initialEntry,
       };
+      rememberHarnessSelection(cur.harness, cur.workspace, "__new__", true);
       setPendingSessions(pendingSessionsRef.current);
       setSelection((prev) => ({ ...prev, session: "__new__" }));
       editingSessionIdRef.current = "__new__";
@@ -2256,15 +2882,21 @@ export function DesktopBarApp() {
   }, []);
 
   const handleSendMessage = useCallback(
-    async (text: string) => {
-      const capturedPicks = [...picks];
+    async (text: string, inlinePayload?: InlineSubmissionPayload) => {
+      const ordered = inlinePayload
+        ? orderPicksByIds(picks, inlinePayload.orderedPickIds)
+        : [...picks];
+      const capturedPicks = renumberPickAttachments(ordered);
+      const displayText = inlinePayload ? inlinePayload.displayText : text;
+      const agentInlineText = inlinePayload ? inlinePayload.agentText : text;
       const userTurn: ChatTurn = {
         id: `u-${Date.now()}`,
         role: "user",
-        text,
+        text: displayText,
         attachments: capturedPicks.length > 0 ? capturedPicks : undefined,
       };
       setMessages((prev) => [...prev, userTurn]);
+      pickSeqRef.current = 0;
       setPicks([]);
       if (tauriMode) {
         void reportBarDiagnostic("submitted", `picks=${capturedPicks.length}`);
@@ -2282,7 +2914,7 @@ export function DesktopBarApp() {
             {
               id: `a-${Date.now()}`,
               role: "assistant",
-              text: `已路由至 **${h.name}** / \`${ws.label}\` / **${model.label}**（${effort.label}，${perm.label}）：\n\n${text}`,
+              text: `已路由至 **${h.name}** / \`${ws.label}\` / **${model.label}**（${effort.label}，${perm.label}）：\n\n${agentInlineText || displayText}`,
             },
           ]);
           setIsRunning(false);
@@ -2309,8 +2941,10 @@ export function DesktopBarApp() {
       }
       const composedPrompt =
         extraContextBlocks.length > 0
-          ? `${extraContextBlocks.join("\n\n")}\n\n${text}`
-          : text;
+          ? agentInlineText
+            ? `${extraContextBlocks.join("\n\n")}\n\n${agentInlineText}`
+            : extraContextBlocks.join("\n\n")
+          : agentInlineText;
 
       const cwd =
         workspacePathsRef.current[selection.harness]?.[selection.workspace];
@@ -2357,6 +2991,7 @@ export function DesktopBarApp() {
         activeTurnIdRef.current = null;
         activeAssistantMsgIdRef.current = null;
         setIsRunning(false);
+        setExternalRunning(false);
         setMessages((prev) => [
           ...prev,
           {
@@ -2453,6 +3088,7 @@ export function DesktopBarApp() {
           lockedOpen={lockedOpen}
           interactionLocked={interacting || searchOpen}
           unreadCount={unreadCount}
+          working={isRunning || externalRunning}
           widthPx={activeWidthPx}
           heightPx={computeEffectiveVerticalHeight(
             verticalHeight,
@@ -2530,6 +3166,10 @@ export function DesktopBarApp() {
               onAddPick={handleAddPick}
               onRemovePick={handleRemovePick}
               onClearPicks={handleClearPicks}
+              onReorderPicks={handleReorderPicks}
+              onSendInline={(payload) => {
+                void handleSendMessage(payload.displayText, payload);
+              }}
               onTogglePin={handleTogglePin}
               onClearThread={handleClearThread}
               onInteractChange={setInteracting}
@@ -2580,6 +3220,10 @@ export function DesktopBarApp() {
               onAddPick={handleAddPick}
               onRemovePick={handleRemovePick}
               onClearPicks={handleClearPicks}
+              onReorderPicks={handleReorderPicks}
+              onSendInline={(payload) => {
+                void handleSendMessage(payload.displayText, payload);
+              }}
               onTogglePin={handleTogglePin}
               onClearThread={handleClearThread}
               onDismiss={() => {

@@ -584,3 +584,146 @@ test("overlay strictly obeys backend gestureMode without lockedLasso latch and f
   h.flushRaf(1080);
   assert.ok(h.mainCtx.calls.some((c) => c.op === "fillText" && c.args[0] === "蓝线圈选 · 元素组"));
 });
+
+test("overlay removes corresponding highlight on pen:sync_picked and handles race-safe clear", async () => {
+  const h = await mountOverlay();
+  h.emit("pen:show", { monitorRect: { x: 0, y: 0 }, scale: 1 });
+
+  h.emit("pen:picked", {
+    id: "atp-pick-1-1",
+    n: 1,
+    ownerHwnd: 1001,
+    rect: { x: 20, y: 20, w: 80, h: 40 },
+  });
+  h.mainCtx.calls.length = 0;
+  h.emit("pen:picked", {
+    id: "atp-pick-2-2",
+    n: 2,
+    ownerHwnd: 1001,
+    rect: { x: 140, y: 20, w: 80, h: 40 },
+  });
+
+  const drawnBadges = () =>
+    h.mainCtx.calls.filter((c) => c.op === "fillText").map((c) => String(c.args[0]));
+
+  assert.deepEqual(drawnBadges(), ["1", "2"]);
+
+  // Deleting capsule #1 removes highlight #1 AND immediately renumbers surviving #2 -> "1",
+  // while keeping any in-flight pick (#3 not yet in activeIds) alive as "2".
+  h.mainCtx.calls.length = 0;
+  h.emit("pen:picked", {
+    id: "atp-pick-3-3",
+    n: 3,
+    ownerHwnd: 1001,
+    rect: { x: 260, y: 20, w: 80, h: 40 },
+  });
+  h.mainCtx.calls.length = 0;
+  h.emit("pen:sync_picked", {
+    clearAll: false,
+    removedId: "atp-pick-1-1",
+    activeIds: ["atp-pick-2-2"],
+  });
+  assert.deepEqual(drawnBadges(), ["1", "2"]);
+
+  // Late arrival of already-removed id must stay suppressed
+  h.mainCtx.calls.length = 0;
+  h.emit("pen:picked", {
+    id: "atp-pick-1-1",
+    n: 1,
+    ownerHwnd: 1001,
+    rect: { x: 20, y: 20, w: 80, h: 40 },
+  });
+  assert.deepEqual(drawnBadges(), ["1", "2"]);
+
+  // ClearAll wipes every badge
+  h.mainCtx.calls.length = 0;
+  h.emit("pen:sync_picked", { clearAll: true, activeIds: [] });
+  assert.deepEqual(drawnBadges(), []);
+});
+
+test("overlay hides previous app highlights when switching active external window and preserves own-app picks", async () => {
+  const h = await mountOverlay();
+  h.emit("pen:show", { monitorRect: { x: 0, y: 0 }, scale: 1, activeOwnerHwnd: 1001 });
+
+  h.emit("pen:picked", {
+    id: "sw-1",
+    n: 1,
+    ownerHwnd: 1001,
+    ownerIsOwnApp: false,
+    rect: { x: 30, y: 30, w: 90, h: 50 },
+  });
+  h.mainCtx.calls.length = 0;
+  h.emit("pen:picked", {
+    id: "atp-self",
+    n: 9,
+    ownerHwnd: 9999,
+    ownerIsOwnApp: true,
+    rect: { x: 30, y: 110, w: 90, h: 30 },
+  });
+
+  const drawnBadges = () =>
+    h.mainCtx.calls.filter((c) => c.op === "fillText").map((c) => String(c.args[0]));
+  assert.deepEqual(drawnBadges(), ["1", "9"]);
+
+  // Switching active window to another external app (2002) hides SolidWorks #1 immediately
+  h.mainCtx.calls.length = 0;
+  h.emit("pen:active_window", { ownerHwnd: 2002, ownerPid: 888 });
+  assert.deepEqual(drawnBadges(), ["9"]);
+
+  // Picking inside app 2002 renders #2 + own-app #9
+  h.mainCtx.calls.length = 0;
+  h.emit("pen:picked", {
+    id: "ide-2",
+    n: 2,
+    ownerHwnd: 2002,
+    ownerIsOwnApp: false,
+    rect: { x: 220, y: 30, w: 90, h: 50 },
+  });
+  assert.deepEqual(drawnBadges(), ["9", "2"]);
+
+  // Returning to SolidWorks (1001) restores #1 and hides #2
+  h.mainCtx.calls.length = 0;
+  h.emit("pen:active_window", { ownerHwnd: 1001, ownerPid: 777 });
+  assert.deepEqual(drawnBadges(), ["1", "9"]);
+});
+
+test("pen:frozen_frame draws frozen backdrop image and pen:hide clears it", async () => {
+  const h = await mountOverlay({ dpr: 1, innerWidth: 1280, innerHeight: 720 });
+  h.emit("pen:show", {
+    monitorRect: { x: 0, y: 0, w: 1280, h: 720 },
+    scale: 1,
+    cursor: { x: 200, y: 200 },
+  });
+  h.mainCtx.calls.length = 0;
+
+  h.emit("pen:frozen_frame", {
+    dataUrl: "data:image/jpeg;base64,FROZEN",
+    originX: 0,
+    originY: 0,
+    w: 1280,
+    h: 720,
+    reason: "transient_popup",
+  });
+
+  const drawImgCalls = h.mainCtx.calls.filter((c) => c.op === "drawImage");
+  assert.equal(drawImgCalls.length, 1, "frozen frame must draw onto overlay canvas");
+  assert.ok(
+    h.mainCtx.calls.some((c) => c.op === "fillText" && String(c.args[0]).includes("已冻结")),
+    "frozen frame indicator pill must render",
+  );
+
+  // Hiding clears frozenBackdrop
+  h.emit("pen:hide", {});
+  h.emit("pen:show", {
+    monitorRect: { x: 0, y: 0, w: 1280, h: 720 },
+    scale: 1,
+    cursor: { x: 200, y: 200 },
+  });
+  h.mainCtx.calls.length = 0;
+  h.emit("pen:hover", { ok: false, kind: "none" });
+  assert.equal(
+    h.mainCtx.calls.filter((c) => c.op === "drawImage").length,
+    0,
+    "frozen backdrop must be cleared across pen:hide",
+  );
+});

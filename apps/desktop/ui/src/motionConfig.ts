@@ -3,6 +3,8 @@
  * Shared 1:1 between this preview workbench and the final Tauri WebView2 + Rust window orchestrator.
  */
 
+import type { CompanyHarnessId } from "./commandMatrix";
+
 export type DockEdge = "floating" | "top" | "bottom" | "left" | "right";
 export type BarOrientation = "horizontal" | "vertical";
 
@@ -182,6 +184,7 @@ export interface CollapsedHandleVisualParams {
   isLight: boolean;
   hovered: boolean;
   unreadCount: number;
+  working?: boolean;
   accentColor: string;
   motion: DockMotionParams;
 }
@@ -194,8 +197,77 @@ export interface CollapsedHandleVisuals {
   boxShadow: string;
 }
 
+export interface EdgeBreathPalette {
+  harness: CompanyHarnessId;
+  isRainbow: boolean;
+  beamGradientH: string;
+  beamGradientV: string;
+  bloomGradientH: string;
+  bloomGradientV: string;
+  glintOpacity: number;
+}
+
+const ANTIGRAVITY_RAINBOW_STOPS =
+  "#2563EB 0%, #3186FF 22%, #22D3EE 38%, #34A853 52%, #FBBC05 68%, #F97316 82%, #EA4335 100%";
+
+const EDGE_BREATH_PALETTES: Record<CompanyHarnessId, EdgeBreathPalette> = {
+  deepseek: {
+    harness: "deepseek",
+    isRainbow: false,
+    beamGradientH:
+      "linear-gradient(90deg, #3B5BFF 0%, #4D6BFE 30%, #7AA2FF 50%, #4D6BFE 70%, #3B5BFF 100%)",
+    beamGradientV:
+      "linear-gradient(180deg, #3B5BFF 0%, #4D6BFE 30%, #7AA2FF 50%, #4D6BFE 70%, #3B5BFF 100%)",
+    bloomGradientH:
+      "linear-gradient(90deg, rgba(77,107,254,0.85) 0%, rgba(122,162,255,0.96) 50%, rgba(77,107,254,0.85) 100%)",
+    bloomGradientV:
+      "linear-gradient(180deg, rgba(77,107,254,0.85) 0%, rgba(122,162,255,0.96) 50%, rgba(77,107,254,0.85) 100%)",
+    glintOpacity: 0.68,
+  },
+  antigravity: {
+    harness: "antigravity",
+    isRainbow: true,
+    beamGradientH: `linear-gradient(90deg, ${ANTIGRAVITY_RAINBOW_STOPS})`,
+    beamGradientV: `linear-gradient(180deg, ${ANTIGRAVITY_RAINBOW_STOPS})`,
+    bloomGradientH: `linear-gradient(90deg, ${ANTIGRAVITY_RAINBOW_STOPS})`,
+    bloomGradientV: `linear-gradient(180deg, ${ANTIGRAVITY_RAINBOW_STOPS})`,
+    glintOpacity: 0.48,
+  },
+  codex: {
+    harness: "codex",
+    isRainbow: false,
+    beamGradientH:
+      "linear-gradient(90deg, #7C63E6 0%, #9F86FF 30%, #DDD6FE 50%, #9F86FF 70%, #7C63E6 100%)",
+    beamGradientV:
+      "linear-gradient(180deg, #7C63E6 0%, #9F86FF 30%, #DDD6FE 50%, #9F86FF 70%, #7C63E6 100%)",
+    bloomGradientH:
+      "linear-gradient(90deg, rgba(139,116,240,0.85) 0%, rgba(196,181,253,0.96) 50%, rgba(139,116,240,0.85) 100%)",
+    bloomGradientV:
+      "linear-gradient(180deg, rgba(139,116,240,0.85) 0%, rgba(196,181,253,0.96) 50%, rgba(139,116,240,0.85) 100%)",
+    glintOpacity: 0.68,
+  },
+  claude: {
+    harness: "claude",
+    isRainbow: false,
+    beamGradientH:
+      "linear-gradient(90deg, #C8613F 0%, #D97757 30%, #FDBA8C 50%, #D97757 70%, #C8613F 100%)",
+    beamGradientV:
+      "linear-gradient(180deg, #C8613F 0%, #D97757 30%, #FDBA8C 50%, #D97757 70%, #C8613F 100%)",
+    bloomGradientH:
+      "linear-gradient(90deg, rgba(217,119,87,0.85) 0%, rgba(253,186,140,0.96) 50%, rgba(217,119,87,0.85) 100%)",
+    bloomGradientV:
+      "linear-gradient(180deg, rgba(217,119,87,0.85) 0%, rgba(253,186,140,0.96) 50%, rgba(217,119,87,0.85) 100%)",
+    glintOpacity: 0.65,
+  },
+};
+
+export function getEdgeBreathPalette(harness: CompanyHarnessId): EdgeBreathPalette {
+  return EDGE_BREATH_PALETTES[harness] ?? EDGE_BREATH_PALETTES.deepseek;
+}
+
 /**
  * Pure visual calculation for the 4-edge collapsed screen-edge handle.
+ * - Working: dedicated 3.5-4px translucent dark/slate optical channel ready for directional breathing light overlays.
  * - Idle (!hovered && unreadCount === 0): strict 2px hairline, low opacity, NO `0 0 0 1px` expanding ring.
  * - Hovered: gently expands to 4px with a crisp contrast outline signaling imminent slide-out.
  * - Unread: 3.5-4px brand accent highlight with a low-noise soft glow.
@@ -203,8 +275,28 @@ export interface CollapsedHandleVisuals {
 export function computeCollapsedHandleVisuals(
   params: CollapsedHandleVisualParams,
 ): CollapsedHandleVisuals {
-  const { edge, isLight, hovered, unreadCount, accentColor, motion } = params;
+  const { edge, isLight, hovered, unreadCount, working = false, accentColor, motion } = params;
   const isHorizontal = edge === "top" || edge === "bottom";
+
+  if (working) {
+    const hoverThickness = isHorizontal
+      ? motion.handleHoverThicknessPx
+      : motion.sideHandleHoverThicknessPx;
+    const thickness = hovered ? Math.max(4, hoverThickness) : 3.5;
+    const length = isHorizontal
+      ? motion.handleLengthPx + (hovered ? 16 : 12)
+      : motion.sideHandleLengthPx + (hovered ? 18 : 14);
+
+    return {
+      widthPx: isHorizontal ? length : thickness,
+      heightPx: isHorizontal ? thickness : length,
+      opacity: 1,
+      backgroundColor: isLight
+        ? "rgba(51, 65, 85, 0.22)"
+        : "rgba(226, 232, 240, 0.18)",
+      boxShadow: "none",
+    };
+  }
 
   if (unreadCount > 0) {
     const hoverThickness = isHorizontal

@@ -149,7 +149,7 @@ export const DEFAULT_COMPONENT_CATALOG: ComponentDescriptor[] = [
     defaultForFull: true,
     requiresNetwork: false,
     sha256: null,
-    versionOrTag: "v0.13.0",
+    versionOrTag: "v0.14.0",
   },
   {
     id: "dshDesktop",

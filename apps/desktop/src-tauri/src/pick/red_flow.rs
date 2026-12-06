@@ -405,7 +405,11 @@ struct ReadonlyOfficeSnapshotReq<'a> {
 }
 
 fn fetch_readonly_office_snapshot(req: &ReadonlyOfficeSnapshotReq<'_>) -> Option<RedOfficeSnapshot> {
-    let kind = office::detect_office_app(req.exe_name, req.win_title, req.win_class, "")?;
+    let canvas_class = office::find_office_layout_rects_detailed(req.root_hwnd)
+        .0
+        .map(|(_, cls)| cls)
+        .unwrap_or_default();
+    let kind = office::detect_office_app(req.exe_name, req.win_title, req.win_class, &canvas_class)?;
 
     // Zero-cost cached PPT slide fallback in case COM exceeds the 600ms red-doodle budget.
     let cached_ppt_fallback = if kind == OfficeAppKind::PowerPoint {
@@ -885,29 +889,28 @@ pub(super) fn execute_red_screenshot_pick(
         },
     );
 
-    if let Some(ov) = app.get_webview_window("overlay") {
-        let pts_json: Vec<serde_json::Value> = points
-            .iter()
-            .map(|&(px, py)| serde_json::json!({ "x": px, "y": py }))
-            .collect();
-        let mut picked_payload = serde_json::json!({
-            "n": n,
-            "mode": "red_doodle",
-            "color": "red",
-            "strokes": pts_json,
-        });
-        if let Some(ref geom) = output.geometry {
-            picked_payload["geometry"] =
-                serde_json::to_value(geom).unwrap_or(serde_json::Value::Null);
-            if !matches!(geom, CapturedGeometry::EdgeChain3D { .. }) {
-                picked_payload["rect"] =
-                    serde_json::to_value(bbox).unwrap_or(serde_json::Value::Null);
-            }
-        } else {
-            picked_payload["rect"] = serde_json::to_value(bbox).unwrap_or(serde_json::Value::Null);
+    let capsule_id = next_pick_capsule_id(n);
+    let pts_json: Vec<serde_json::Value> = points
+        .iter()
+        .map(|&(px, py)| serde_json::json!({ "x": px, "y": py }))
+        .collect();
+    let mut picked_payload = serde_json::json!({
+        "n": n,
+        "mode": "red_doodle",
+        "color": "red",
+        "strokes": pts_json,
+    });
+    if let Some(ref geom) = output.geometry {
+        picked_payload["geometry"] =
+            serde_json::to_value(geom).unwrap_or(serde_json::Value::Null);
+        if !matches!(geom, CapturedGeometry::EdgeChain3D { .. }) {
+            picked_payload["rect"] =
+                serde_json::to_value(bbox).unwrap_or(serde_json::Value::Null);
         }
-        let _ = ov.emit("pen:picked", picked_payload);
+    } else {
+        picked_payload["rect"] = serde_json::to_value(bbox).unwrap_or(serde_json::Value::Null);
     }
+    emit_overlay_picked(app, picked_payload, &capsule_id, root_hwnd, target_pid);
 
     let mut meta = serde_json::json!({
         "displayName": output.display_name,
@@ -932,7 +935,7 @@ pub(super) fn execute_red_screenshot_pick(
         output.screenshots.annotated,
         output.screenshots.clean
     );
-    inject_capsule_into_bar_with_meta(app, &output.capsule, None, Some(meta));
+    inject_capsule_into_bar_with_meta(app, &output.capsule, Some(&capsule_id), Some(meta));
 }
 
 #[cfg(test)]

@@ -86,6 +86,7 @@ fn is_internal_detector_tag(s: &str) -> bool {
 pub fn is_tooltip_window_class(class_lower: &str) -> bool {
     class_lower == "tooltips_class32"
         || class_lower.contains("tooltip")
+        || class_lower.contains("cmfctooltip")
         || class_lower.contains("bcgptooltip")
         || class_lower.contains("afxtooltip")
         || class_lower.contains("netuitooltip")

@@ -13,6 +13,7 @@ import {
   quickSearchQuery,
   quickSearchRefresh,
   quickSearchStatus,
+  reportCapsulesCount,
   sendHarnessPrompt,
   syncHarnessPrefs,
   toBackendHarness,
@@ -447,4 +448,49 @@ test("quickSearch IPC bridges pass offset, limit, kind, and reveal parameters ac
       assert.ok(openErr.error?.includes("not found"));
     },
   );
+});
+
+test("reportCapsulesCount sends camelCase BarReportPayload keys matching Rust serde rename_all", async () => {
+  const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+  await withMockWindow(
+    makeTauriWindow(async (cmd, args) => {
+      recorded.push({ cmd, args });
+      return null;
+    }),
+    async () => {
+      await reportCapsulesCount(2, true);
+      await reportCapsulesCount(0, false);
+      await reportCapsulesCount(0, false, {
+        removedPickId: "atp-pick-1-1",
+        activePickIds: [],
+      });
+      await reportCapsulesCount(0, false, {
+        activePickIds: [],
+        clearAll: true,
+      });
+    },
+  );
+  assert.equal(recorded.length, 4);
+  const firstPayload = (recorded[0].args as { payload: Record<string, unknown> }).payload;
+  assert.equal(recorded[0].cmd, "bar_report");
+  assert.equal(firstPayload.kind, "capsules");
+  assert.equal(firstPayload.capsuleCount, 2);
+  assert.equal(firstPayload.afterInsert, true);
+  assert.equal("capsule_count" in firstPayload, false);
+
+  const secondPayload = (recorded[1].args as { payload: Record<string, unknown> }).payload;
+  assert.equal(secondPayload.kind, "capsules_cleared");
+  assert.equal(secondPayload.capsuleCount, 0);
+  assert.equal(secondPayload.afterInsert, false);
+
+  const thirdPayload = (recorded[2].args as { payload: Record<string, unknown> }).payload;
+  assert.equal(thirdPayload.kind, "capsules");
+  assert.equal(thirdPayload.capsuleCount, 0);
+  assert.equal(thirdPayload.removedPickId, "atp-pick-1-1");
+  assert.deepEqual(thirdPayload.activePickIds, []);
+  assert.equal(thirdPayload.clearAllPicks, false);
+
+  const fourthPayload = (recorded[3].args as { payload: Record<string, unknown> }).payload;
+  assert.equal(fourthPayload.kind, "capsules_cleared");
+  assert.equal(fourthPayload.clearAllPicks, true);
 });
