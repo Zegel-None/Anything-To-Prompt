@@ -2750,6 +2750,9 @@ pub fn try_autocad_adapter(ctx: &AdapterContext) -> Option<AdapterOutput> {
     if !matches(ctx) {
         return None;
     }
+    if ctx.hwnd == 0 {
+        return build_autocad_cmdline_fallback(ctx);
+    }
     let root_hwnd = HWND(ctx.hwnd as *mut c_void);
     let target_pid = (ctx.proc_meta.pid != 0).then_some(ctx.proc_meta.pid);
     let dpi_scale = if let Some((tx, ty)) = ctx.tap_point {

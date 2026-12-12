@@ -2689,14 +2689,21 @@ fn build_flow_chains(nodes: &[VisioShapeNode], edges: &[VisioFlowEdge]) -> Vec<S
         }
     }
 
+    const MAX_VISIO_CHAIN_QUEUE: usize = 2048;
+    const MAX_VISIO_CHAIN_STEPS: usize = 4096;
+
     let mut chains: Vec<String> = Vec::new();
     let mut queue: VecDeque<Vec<i32>> = roots.into_iter().map(|r| vec![r]).collect();
+    let mut steps = 0usize;
 
     while let Some(path) = queue.pop_front() {
-        if chains.len() >= 8 {
+        if chains.len() >= 8 || steps >= MAX_VISIO_CHAIN_STEPS {
             break;
         }
-        let last = *path.last().unwrap();
+        steps += 1;
+        let Some(&last) = path.last() else {
+            continue;
+        };
         let nexts = adj.get(&last).cloned().unwrap_or_default();
         let unvisited_nexts: Vec<i32> = nexts
             .into_iter()
@@ -2715,7 +2722,7 @@ fn build_flow_chains(nodes: &[VisioShapeNode], edges: &[VisioFlowEdge]) -> Vec<S
             }
         } else {
             for nid in unvisited_nexts {
-                if path.len() < 16 {
+                if path.len() < 16 && queue.len() < MAX_VISIO_CHAIN_QUEUE {
                     let mut next_path = path.clone();
                     next_path.push(nid);
                     queue.push_back(next_path);

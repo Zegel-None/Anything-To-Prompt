@@ -1458,7 +1458,7 @@ pub fn start_realtime_backdrop_stream(app: AppHandle) {
                             emitted = true;
                         }
                     }
-                    if policy.mode == BackdropEngineMode::GdiFallback && !emitted {
+                    if !emitted && (policy.mode == BackdropEngineMode::GdiFallback || force_emit) {
                         std::thread::sleep(std::time::Duration::from_millis(33));
                     }
                     continue;
@@ -1551,6 +1551,8 @@ pub fn start_realtime_backdrop_stream(app: AppHandle) {
                     } else {
                         std::thread::sleep(std::time::Duration::from_millis(33));
                     }
+                } else if force_emit && !emitted {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
                 }
             }
         })

@@ -46,7 +46,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::Com::{
     CLSIDFromProgID, CoInitializeEx, CoUninitialize, IDispatch, COINIT_APARTMENTTHREADED,
-    DISPATCH_FLAGS, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPPARAMS, EXCEPINFO, SAFEARRAY,
+    DISPATCH_FLAGS, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPPARAMS, SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
     GetActiveObject, SafeArrayAccessData, SafeArrayGetDim, SafeArrayGetLBound,
@@ -1554,7 +1554,6 @@ impl DispObj {
             cNamedArgs: 0,
         };
         let mut result = VariantGuard::empty();
-        let mut excep = EXCEPINFO::default();
         let mut arg_err = 0u32;
         let hr = unsafe {
             self.0.Invoke(
@@ -1564,7 +1563,7 @@ impl DispObj {
                 flags,
                 &params,
                 Some(&mut result.0),
-                Some(&mut excep),
+                None,
                 Some(&mut arg_err),
             )
         };

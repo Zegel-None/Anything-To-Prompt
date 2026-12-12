@@ -1,6 +1,6 @@
 [package]
 name = "anything-to-prompt"
-version = "0.15.0"
+version = "0.16.0"
 description = "Anything-to-Prompt — Pick anything on your Windows desktop, straight into your AI prompt"
 authors = ["Anything-to-Prompt Contributors"]
 edition = "2021"
@@ -37,6 +37,8 @@ ignore = "0.4"
 nucleo-matcher = "0.3"
 pinyin = "0.10"
 rusqlite = { version = "0.41", features = ["bundled"] }
+flate2 = "1.1"
+sha2 = "0.10"
 uiautomation = "0.25.3"
 sysinfo = { version = "0.40.4", default-features = false, features = ["system"] }
 wmi = "0.18.4"

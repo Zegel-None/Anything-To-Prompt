@@ -423,7 +423,7 @@
         h: canvas.height / eff,
       };
     }
-    const dpr = resolveScale(window.devicePixelRatio);
+    const dpr = getEffectiveScale();
     const w = window.innerWidth || 1920;
     const h = window.innerHeight || 1080;
     return {
@@ -593,7 +593,7 @@
 
   function syncCanvasSize() {
     if (!canvas || !ctx) return;
-    const dpr = resolveScale(window.devicePixelRatio);
+    const dpr = getEffectiveScale();
     const eff = getEffectiveScale();
     const w = window.innerWidth;
     const h = window.innerHeight;
@@ -1442,8 +1442,10 @@
           ctx.restore();
           const bx = Math.max(14, Math.min(vp.w - 14, p0.x + 12));
           const by = Math.max(14, Math.min(vp.h - 14, p0.y - 12));
-          drawNumberBadge(bx, by, item.n, '#0084ff');
-          placedBadges.push({ x: bx, y: by });
+          if (item.n != null) {
+            drawNumberBadge(bx, by, item.n, '#0084ff');
+            placedBadges.push({ x: bx, y: by });
+          }
         } else if (item.rect) {
           const r = toCssRect(item.rect);
           ctx.save();
@@ -1457,9 +1459,11 @@
           ctx.fill();
           ctx.stroke();
           ctx.restore();
-          const bpos = chooseOptimalBadgePos(r, vp.w, vp.h, 11, placedBadges);
-          drawNumberBadge(bpos.x, bpos.y, item.n, '#0084ff');
-          placedBadges.push(bpos);
+          if (item.n != null) {
+            const bpos = chooseOptimalBadgePos(r, vp.w, vp.h, 11, placedBadges);
+            drawNumberBadge(bpos.x, bpos.y, item.n, '#0084ff');
+            placedBadges.push(bpos);
+          }
         }
       } else if (item.strokes && item.strokes.length > 1) {
         ctx.save();
@@ -1480,8 +1484,10 @@
         ctx.restore();
         const bx = Math.max(14, Math.min(vp.w - 14, p0.x + 12));
         const by = Math.max(14, Math.min(vp.h - 14, p0.y - 12));
-        drawNumberBadge(bx, by, item.n, '#ef4444');
-        placedBadges.push({ x: bx, y: by });
+        if (item.n != null) {
+          drawNumberBadge(bx, by, item.n, '#ef4444');
+          placedBadges.push({ x: bx, y: by });
+        }
       } else if (item.rect) {
         const r = toCssRect(item.rect);
         const fx = Math.max(3, r.x);
@@ -1513,9 +1519,11 @@
         if (isExcel || isWord) ctx.fill();
         ctx.stroke();
         ctx.restore();
-        const bpos = chooseOptimalBadgePos({ x: fx, y: fy, w: fw, h: fh }, vp.w, vp.h, 11, placedBadges);
-        drawNumberBadge(bpos.x, bpos.y, item.n, badgeColor);
-        placedBadges.push(bpos);
+        if (item.n != null) {
+          const bpos = chooseOptimalBadgePos({ x: fx, y: fy, w: fw, h: fh }, vp.w, vp.h, 11, placedBadges);
+          drawNumberBadge(bpos.x, bpos.y, item.n, badgeColor);
+          placedBadges.push(bpos);
+        }
       }
     }
 
@@ -1851,7 +1859,7 @@
     if (!statusPillEl || statusPillEl.style.display === 'none') return;
     const pt = cursorPt || state.cursor;
     if (!pt || typeof pt.x !== 'number' || typeof pt.y !== 'number') return;
-    const dpr = resolveScale(window.devicePixelRatio);
+    const dpr = getEffectiveScale();
     const cssX = (pt.x - state.monX) / dpr;
     const cssY = (pt.y - state.monY) / dpr;
     const vw = window.innerWidth || 1920;
@@ -2073,8 +2081,14 @@
         octx.fillText(String(payload.n), badgeX, badgeY + 0.5);
       }
 
-      const dataUrl = off.toDataURL('image/png');
-      tauriCore.invoke('overlay_compose_done', { id: payload.id, dataUrl }).catch(() => {});
+      let dataUrl = '';
+      try {
+        dataUrl = off.toDataURL('image/png');
+      } catch {
+        dataUrl = '';
+      } finally {
+        tauriCore.invoke('overlay_compose_done', { id: payload.id, dataUrl }).catch(() => {});
+      }
     };
     img.onerror = () => {
       tauriCore.invoke('overlay_compose_done', { id: payload.id, dataUrl: '' }).catch(() => {});
@@ -2293,47 +2307,6 @@
         state.pickedItems[existingIdx] = p;
       } else {
         state.pickedItems.push(p);
-      }
-      redraw();
-    });
-
-    registerListener(evApi, 'pick-captured', (ev) => {
-      const p = ev.payload || {};
-      if (!hasValidGeometry(p.geometry) && !isValidScreenRect(p.rect)) return;
-      state.liveStroke = [];
-      state.blueGesture = { mode: 'box', morphStartTs: 0, lastBox: null };
-      state.liveDrag = null;
-      const itemId = typeof p.id === 'string' && p.id.length > 0 ? p.id : null;
-      if (itemId && state.removedPickIds.has(itemId)) {
-        redraw();
-        return;
-      }
-      const existingIdx =
-        itemId !== null ? state.pickedItems.findIndex((it) => it && it.id === itemId) : -1;
-      const prev = existingIdx >= 0 ? state.pickedItems[existingIdx] : null;
-      const ownerHwnd = normalizeOwnerHwnd(p.ownerHwnd) || normalizeOwnerHwnd(prev && prev.ownerHwnd);
-      const ownerIsOwnApp =
-        typeof p.ownerIsOwnApp === 'boolean'
-          ? p.ownerIsOwnApp
-          : Boolean(prev && prev.ownerIsOwnApp);
-      if (ownerHwnd !== 0 && !ownerIsOwnApp) {
-        state.activeOwnerHwnd = ownerHwnd;
-      }
-      const entry = {
-        id: itemId,
-        n: p.n || p.seq || (prev ? prev.n : state.pickedItems.length + 1),
-        geometry: hasValidGeometry(p.geometry) ? p.geometry : null,
-        rect: p.rect || null,
-        color: p.color || (prev && prev.color) || 'blue',
-        mode: p.mode || (prev && prev.mode) || null,
-        label: p.displayName || p.title || '',
-        ownerHwnd,
-        ownerIsOwnApp,
-      };
-      if (existingIdx >= 0) {
-        state.pickedItems[existingIdx] = entry;
-      } else {
-        state.pickedItems.push(entry);
       }
       redraw();
     });

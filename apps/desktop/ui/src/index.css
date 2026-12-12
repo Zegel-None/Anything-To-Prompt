@@ -704,21 +704,6 @@ html[data-atp-desktop="1"][data-atp-has-backdrop="1"] .liquid-panel-dark {
   font-family: "JetBrains Mono", ui-monospace, monospace;
 }
 
-@keyframes terminalCursorBlink {
-  0%, 49% { opacity: 1; }
-  50%, 100% { opacity: 0; }
-}
-
-.terminal-cursor-blink {
-  animation: terminalCursorBlink 1.05s steps(1, end) infinite;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .terminal-cursor-blink {
-    animation: none;
-  }
-}
-
 /* ===== SCHEME E: NEUMORPHISM (stylekit.top/zh/styles/neumorphism) =====
  * Unified same-color clay/matte surface (#E0E5EC light / #232730 dark), zero hard borders,
  * dual-shadow extruded convex vs concave inset elevation physics, #6D5DFC Blurple primary accent.
@@ -884,7 +869,7 @@ html[data-atp-desktop="1"][data-atp-has-backdrop="1"] .liquid-panel-dark {
   animation: panelDrop 140ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
-/* Collapsed Edge-Handle Optical Breathing Light (uniform-velocity ~70 BPM ECG pulse + bell brightness envelope) */
+/* Collapsed Edge-Handle Optical Breathing Light (calm ~2.6s breathing wave + bell brightness envelope) */
 .atp-edge-breath-envelope-h {
   -webkit-mask-image: linear-gradient(
     90deg,
@@ -936,6 +921,7 @@ html[data-atp-desktop="1"][data-atp-has-backdrop="1"] .liquid-panel-dark {
     -webkit-mask-position: 100% 0%;
     mask-position: 100% 0%;
   }
+  84%,
   100% {
     -webkit-mask-position: 0% 0%;
     mask-position: 0% 0%;
@@ -947,6 +933,7 @@ html[data-atp-desktop="1"][data-atp-has-backdrop="1"] .liquid-panel-dark {
     -webkit-mask-position: 0% 100%;
     mask-position: 0% 100%;
   }
+  84%,
   100% {
     -webkit-mask-position: 0% 0%;
     mask-position: 0% 0%;
@@ -957,124 +944,124 @@ html[data-atp-desktop="1"][data-atp-has-backdrop="1"] .liquid-panel-dark {
   -webkit-mask-image: linear-gradient(
     90deg,
     transparent 0%,
-    transparent 39%,
-    rgba(0, 0, 0, 0.45) 45%,
+    transparent 35%,
+    rgba(0, 0, 0, 0.36) 43%,
     #000 50%,
-    rgba(0, 0, 0, 0.45) 55%,
-    transparent 61%,
+    rgba(0, 0, 0, 0.36) 57%,
+    transparent 65%,
     transparent 100%
   );
   mask-image: linear-gradient(
     90deg,
     transparent 0%,
-    transparent 39%,
-    rgba(0, 0, 0, 0.45) 45%,
+    transparent 35%,
+    rgba(0, 0, 0, 0.36) 43%,
     #000 50%,
-    rgba(0, 0, 0, 0.45) 55%,
-    transparent 61%,
+    rgba(0, 0, 0, 0.36) 57%,
+    transparent 65%,
     transparent 100%
   );
   -webkit-mask-size: 300% 100%;
   mask-size: 300% 100%;
   -webkit-mask-repeat: no-repeat;
   mask-repeat: no-repeat;
-  animation: atpEdgeBreathSweepH 0.85s linear infinite;
+  animation: atpEdgeBreathSweepH 2.6s cubic-bezier(0.37, 0, 0.63, 1) infinite;
 }
 
 .atp-edge-breath-sweep-v {
   -webkit-mask-image: linear-gradient(
     180deg,
     transparent 0%,
-    transparent 39%,
-    rgba(0, 0, 0, 0.45) 45%,
+    transparent 35%,
+    rgba(0, 0, 0, 0.36) 43%,
     #000 50%,
-    rgba(0, 0, 0, 0.45) 55%,
-    transparent 61%,
+    rgba(0, 0, 0, 0.36) 57%,
+    transparent 65%,
     transparent 100%
   );
   mask-image: linear-gradient(
     180deg,
     transparent 0%,
-    transparent 39%,
-    rgba(0, 0, 0, 0.45) 45%,
+    transparent 35%,
+    rgba(0, 0, 0, 0.36) 43%,
     #000 50%,
-    rgba(0, 0, 0, 0.45) 55%,
-    transparent 61%,
+    rgba(0, 0, 0, 0.36) 57%,
+    transparent 65%,
     transparent 100%
   );
   -webkit-mask-size: 100% 300%;
   mask-size: 100% 300%;
   -webkit-mask-repeat: no-repeat;
   mask-repeat: no-repeat;
-  animation: atpEdgeBreathSweepV 0.85s linear infinite;
+  animation: atpEdgeBreathSweepV 2.6s cubic-bezier(0.37, 0, 0.63, 1) infinite;
 }
 
 .atp-edge-breath-glint-h {
   background: linear-gradient(
     90deg,
-    rgba(255, 255, 255, 0.3) 0%,
-    rgba(255, 255, 255, 0.96) 50%,
-    rgba(255, 255, 255, 0.3) 100%
+    rgba(255, 255, 255, 0.24) 0%,
+    rgba(255, 255, 255, 0.84) 50%,
+    rgba(255, 255, 255, 0.24) 100%
   );
   -webkit-mask-image: linear-gradient(
     90deg,
     transparent 0%,
-    transparent 43%,
-    rgba(0, 0, 0, 0.52) 47%,
+    transparent 40%,
+    rgba(0, 0, 0, 0.45) 46%,
     #000 50%,
-    rgba(0, 0, 0, 0.52) 53%,
-    transparent 57%,
+    rgba(0, 0, 0, 0.45) 54%,
+    transparent 60%,
     transparent 100%
   );
   mask-image: linear-gradient(
     90deg,
     transparent 0%,
-    transparent 43%,
-    rgba(0, 0, 0, 0.52) 47%,
+    transparent 40%,
+    rgba(0, 0, 0, 0.45) 46%,
     #000 50%,
-    rgba(0, 0, 0, 0.52) 53%,
-    transparent 57%,
+    rgba(0, 0, 0, 0.45) 54%,
+    transparent 60%,
     transparent 100%
   );
   -webkit-mask-size: 300% 100%;
   mask-size: 300% 100%;
   -webkit-mask-repeat: no-repeat;
   mask-repeat: no-repeat;
-  animation: atpEdgeBreathSweepH 0.85s linear infinite;
+  animation: atpEdgeBreathSweepH 2.6s cubic-bezier(0.37, 0, 0.63, 1) infinite;
 }
 
 .atp-edge-breath-glint-v {
   background: linear-gradient(
     180deg,
-    rgba(255, 255, 255, 0.3) 0%,
-    rgba(255, 255, 255, 0.96) 50%,
-    rgba(255, 255, 255, 0.3) 100%
+    rgba(255, 255, 255, 0.24) 0%,
+    rgba(255, 255, 255, 0.84) 50%,
+    rgba(255, 255, 255, 0.24) 100%
   );
   -webkit-mask-image: linear-gradient(
     180deg,
     transparent 0%,
-    transparent 43%,
-    rgba(0, 0, 0, 0.52) 47%,
+    transparent 40%,
+    rgba(0, 0, 0, 0.45) 46%,
     #000 50%,
-    rgba(0, 0, 0, 0.52) 53%,
-    transparent 57%,
+    rgba(0, 0, 0, 0.45) 54%,
+    transparent 60%,
     transparent 100%
   );
   mask-image: linear-gradient(
     180deg,
     transparent 0%,
-    transparent 43%,
-    rgba(0, 0, 0, 0.52) 47%,
+    transparent 40%,
+    rgba(0, 0, 0, 0.45) 46%,
     #000 50%,
-    rgba(0, 0, 0, 0.52) 53%,
-    transparent 57%,
+    rgba(0, 0, 0, 0.45) 54%,
+    transparent 60%,
     transparent 100%
   );
   -webkit-mask-size: 100% 300%;
   mask-size: 100% 300%;
   -webkit-mask-repeat: no-repeat;
   mask-repeat: no-repeat;
-  animation: atpEdgeBreathSweepV 0.85s linear infinite;
+  animation: atpEdgeBreathSweepV 2.6s cubic-bezier(0.37, 0, 0.63, 1) infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {

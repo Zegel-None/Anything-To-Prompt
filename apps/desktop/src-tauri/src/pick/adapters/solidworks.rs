@@ -1173,6 +1173,10 @@ fn detect_sw_toolbar_hovered_button_rect(
                 None => {
                     // Cursor is still inside `prev_rc` (e.g. transiently over a dense dark icon);
                     // keep `prev_rc` ONLY if SolidWorks is still showing a highlight inside it.
+                    if cap.image.width() == 0 || cap.image.height() == 0 {
+                        *guard = None;
+                        return None;
+                    }
                     let cx0 = (prev_rc.x + 2 - cap.origin_x).clamp(0, cap.image.width() as i32 - 1);
                     let cy0 = (prev_rc.y + 2 - cap.origin_y).clamp(0, cap.image.height() as i32 - 1);
                     let cx1 = (prev_rc.x + prev_rc.w - 3 - cap.origin_x).clamp(cx0, cap.image.width() as i32 - 1);
@@ -1483,7 +1487,7 @@ pub fn ocr_crop_from_raw_capture(
     // Estimate uniform padding luminance from median of interior right-half edge samples
     // so Dark & Light themes pad cleanly and outer selection borders never tint padding blue.
     let mut lum_samples = Vec::with_capacity(6);
-    for sy in [1u32.min(ch.saturating_sub(1)), ch.saturating_sub(2).max(0)] {
+    for sy in [1u32.min(ch.saturating_sub(1)), ch.saturating_sub(2)] {
         for sx in [cw / 3, cw / 2, (cw * 2 / 3).min(cw.saturating_sub(1))] {
             let p = cropped.get_pixel(sx, sy);
             lum_samples.push(
@@ -2840,21 +2844,21 @@ mod tests {
         let cases = [
             // Small horizontal buttons (from pick-13 where red box is on 线性阵列, so 扫描/放样/边界切除 are clean!)
             (
-                r"C:\Users\Zegel\AppData\Local\AnythingToPrompt\captures\pick-1795701936005-13.png",
+                r"C:\Users\tester\AppData\Local\AnythingToPrompt\captures\pick-1795701936005-13.png",
                 ScreenRect { x: 438, y: 37, w: 94, h: 24 },
                 (485, 49),
                 true,
                 "扫描切除",
             ),
             (
-                r"C:\Users\Zegel\AppData\Local\AnythingToPrompt\captures\pick-1795701936005-13.png",
+                r"C:\Users\tester\AppData\Local\AnythingToPrompt\captures\pick-1795701936005-13.png",
                 ScreenRect { x: 438, y: 63, w: 94, h: 24 },
                 (485, 75),
                 true,
                 "放样切除",
             ),
             (
-                r"C:\Users\Zegel\AppData\Local\AnythingToPrompt\captures\pick-1795701936005-13.png",
+                r"C:\Users\tester\AppData\Local\AnythingToPrompt\captures\pick-1795701936005-13.png",
                 ScreenRect { x: 438, y: 89, w: 94, h: 24 },
                 (485, 101),
                 true,
@@ -2862,14 +2866,14 @@ mod tests {
             ),
             // Large vertical buttons (from pick-13 where 异型孔向导 is clean, and pick-18 where 线性阵列 is clean!)
             (
-                r"C:\Users\Zegel\AppData\Local\AnythingToPrompt\captures\pick-1795701936005-13.png",
+                r"C:\Users\tester\AppData\Local\AnythingToPrompt\captures\pick-1795701936005-13.png",
                 ScreenRect { x: 342, y: 37, w: 48, h: 74 },
                 (366, 70),
                 true,
                 "异型孔向导",
             ),
             (
-                r"C:\Users\Zegel\AppData\Local\AnythingToPrompt\captures\pick-1795701946415-18.png",
+                r"C:\Users\tester\AppData\Local\AnythingToPrompt\captures\pick-1795701946415-18.png",
                 ScreenRect { x: 562, y: 37, w: 50, h: 74 },
                 (587, 70),
                 true,

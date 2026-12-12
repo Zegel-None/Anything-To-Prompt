@@ -11,7 +11,7 @@ use crate::dsh;
 
 use super::{
     basename_of_path, build_prompt_with_file_attachments, clean_windows_path,
-    push_harness_event_to_bar, sanitize_title, ExternalChatMessage, ExternalConversation,
+    push_harness_event_to_bar, sanitize_title, short_id, ExternalChatMessage, ExternalConversation,
     ExternalHarnessCatalog, ExternalWorkspaceGroup, HarnessComposerOptions, HarnessModelMeta,
     HarnessOptionItem, HarnessSessionState, HarnessStreamEvent, TurnAttachment,
 };
@@ -28,8 +28,7 @@ static DSH_RPC_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct ActiveDshTurn {
     session_id: Mutex<String>,
-    origin: String,
-    launch_url: String,
+    launch_url: Mutex<String>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -109,7 +108,11 @@ fn write_persisted_dsh_cookies(all: &HashMap<String, PersistedDshCookie>) {
     let Ok(json) = serde_json::to_string_pretty(all) else {
         return;
     };
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_file_name(format!(
+        "dsh_cookies.json.tmp.{}.{}",
+        std::process::id(),
+        DSH_RPC_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     if std::fs::write(&tmp, json).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
@@ -195,7 +198,11 @@ pub fn collect_live_dsh_launch_candidates(preferred_url: Option<&str>) -> Vec<(u
         if let Ok(parsed) = Url::parse(trimmed) {
             let port = parsed.port_or_known_default().unwrap_or(3080);
             let host = parsed.host_str().unwrap_or("127.0.0.1");
-            if (!is_loopback_host(host) || dsh::is_port_listening(port, timeout_ms))
+            let scheme = parsed.scheme();
+            let scheme_allowed = scheme.eq_ignore_ascii_case("https")
+                || (scheme.eq_ignore_ascii_case("http") && is_loopback_host(host));
+            if scheme_allowed
+                && (!is_loopback_host(host) || dsh::is_port_listening(port, timeout_ms))
                 && !out.iter().any(|(_, u)| u == trimmed)
             {
                 out.push((port, trimmed.to_string()));
@@ -814,7 +821,7 @@ fn build_dsh_conversation(
             if is_dsh_session_blank(item) {
                 "新对话".to_string()
             } else {
-                format!("会话 {}", &sid[..sid.len().min(8)])
+                format!("会话 {}", short_id(sid, 8))
             }
         });
     let updated_at = item.get("updatedAt").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -2084,10 +2091,15 @@ pub fn cancel_dsh_turn(turn_id: &str) -> bool {
         .map(|s| s.clone())
         .unwrap_or_default();
     if !sid.is_empty() {
-        let launch_url = active.launch_url.clone();
+        let launch_url = active
+            .launch_url
+            .lock()
+            .ok()
+            .map(|u| u.clone())
+            .unwrap_or_default();
         std::thread::spawn(move || {
             let _ = call_dsh_rpc_smart(
-                Some(&launch_url),
+                (!launch_url.trim().is_empty()).then_some(launch_url.as_str()),
                 "session/cancel",
                 serde_json::json!({ "request": { "sessionId": sid } }),
             );
@@ -2121,19 +2133,10 @@ pub fn start_dsh_turn(
     attachments: Vec<TurnAttachment>,
     prompt: String,
 ) -> Result<(), String> {
-    // Verify/failover across all candidate tokens upfront so streaming uses an authenticated URL!
-    let (_port, launch_url, _) = call_dsh_rpc_smart(
-        preferred_url.as_deref(),
-        "session/list",
-        serde_json::json!({ "_request": {} }),
-    )?;
-    let (origin, _) = parse_origin_and_token(&launch_url)?;
-
     let cancelled = Arc::new(AtomicBool::new(false));
     let active = Arc::new(ActiveDshTurn {
         session_id: Mutex::new(target.session_id.clone().unwrap_or_default()),
-        origin,
-        launch_url: launch_url.clone(),
+        launch_url: Mutex::new(preferred_url.clone().unwrap_or_default()),
         cancelled: cancelled.clone(),
     });
     if let Ok(mut map) = active_dsh_turns().lock() {
@@ -2142,6 +2145,16 @@ pub fn start_dsh_turn(
 
     std::thread::spawn(move || {
         let res = (|| -> Result<(), String> {
+            // Verify/failover across all candidate tokens in worker thread so UI invoke never stalls!
+            let (_port, launch_url, _) = call_dsh_rpc_smart(
+                preferred_url.as_deref(),
+                "session/list",
+                serde_json::json!({ "_request": {} }),
+            )?;
+            if let Ok(mut guard) = active.launch_url.lock() {
+                *guard = launch_url.clone();
+            }
+
             // 1. Resolve or create session
             let sid = match target
                 .session_id
@@ -2216,7 +2229,22 @@ pub fn start_dsh_turn(
             .and_then(|v| v.get("cursor").and_then(|c| c.as_i64()))
             .unwrap_or(0);
 
-            // 4. Submit prompt
+            // 4. Submit prompt (respect early cancel before network RPC)
+            if cancelled.load(Ordering::Acquire) {
+                push_harness_event_to_bar(
+                    &app,
+                    &HarnessStreamEvent {
+                        turn_id: turn_id.clone(),
+                        harness: "dsh".to_string(),
+                        kind: "completed".to_string(),
+                        session_id: Some(sid.clone()),
+                        text: Some("已取消当前轮次".to_string()),
+                        tool_name: None,
+                        error: None,
+                    },
+                );
+                return Ok(());
+            }
             let full_prompt = build_prompt_with_file_attachments(&prompt, &attachments, true);
             let request_id = next_rpc_id();
             call_dsh_rpc(
@@ -2686,17 +2714,17 @@ mod tests {
             "tables": {
                 "workspaces": {
                     "ws-1": {
-                        "path": "D:\\Agent-Studio\\Deepseek-Harness\\DSH-Oss-Research-and-Deployments",
+                        "path": "D:\\Projects\\Deepseek-Harness\\DSH-Oss-Research-and-Deployments",
                         "title": "开源项目调研部署",
                         "sessionIds": ["sess-a-pinned", "sess-a-newer", "sess-arch-1", "sess-blank-1"]
                     },
                     "ws-2": {
-                        "path": "D:\\Agent-Studio\\DSH-Workspace\\Solidworks",
+                        "path": "D:\\Projects\\DSH-Workspace\\Solidworks",
                         "title": "Solidworks",
                         "sessionIds": ["sess-b-live", "sess-sub-1", "sess-side-1"]
                     },
                     "ws-empty": {
-                        "path": "D:\\Agent-Studio\\DSH-Workspace\\EmptyProj",
+                        "path": "D:\\Projects\\DSH-Workspace\\EmptyProj",
                         "title": "EmptyProj",
                         "sessionIds": ["sess-gone-from-disk"]
                     }
@@ -2712,7 +2740,7 @@ mod tests {
                     "updatedAt": 1000i64,
                     "agentAvailable": false,
                     "blank": false,
-                    "cwd": "D:\\Agent-Studio\\Deepseek-Harness\\DSH-Oss-Research-and-Deployments",
+                    "cwd": "D:\\Projects\\Deepseek-Harness\\DSH-Oss-Research-and-Deployments",
                     "projections": { "title": "置顶历史会话" }
                 },
                 {
@@ -2720,7 +2748,7 @@ mod tests {
                     "updatedAt": 9000i64,
                     "agentAvailable": false,
                     "blank": false,
-                    "cwd": "D:\\Agent-Studio\\Deepseek-Harness\\DSH-Oss-Research-and-Deployments",
+                    "cwd": "D:\\Projects\\Deepseek-Harness\\DSH-Oss-Research-and-Deployments",
                     "projections": { "title": "较新历史会话" }
                 },
                 {
@@ -2728,7 +2756,7 @@ mod tests {
                     "updatedAt": 9500i64,
                     "agentAvailable": false,
                     "blank": false,
-                    "cwd": "D:\\Agent-Studio\\Deepseek-Harness\\DSH-Oss-Research-and-Deployments",
+                    "cwd": "D:\\Projects\\Deepseek-Harness\\DSH-Oss-Research-and-Deployments",
                     "projections": { "title": "已归档工作区会话" }
                 },
                 {
@@ -2736,14 +2764,14 @@ mod tests {
                     "updatedAt": 9600i64,
                     "agentAvailable": false,
                     "blank": true,
-                    "cwd": "D:\\Agent-Studio\\Deepseek-Harness\\DSH-Oss-Research-and-Deployments"
+                    "cwd": "D:\\Projects\\Deepseek-Harness\\DSH-Oss-Research-and-Deployments"
                 },
                 {
                     "sessionId": "sess-b-live",
                     "updatedAt": 5000i64,
                     "agentAvailable": true,
                     "blank": false,
-                    "cwd": "D:\\Agent-Studio\\DSH-Workspace\\Solidworks",
+                    "cwd": "D:\\Projects\\DSH-Workspace\\Solidworks",
                     "projections": { "title": "当前活跃会话" }
                 },
                 {

@@ -227,9 +227,20 @@ fn try_notes_adapter(ctx: &AdapterContext) -> Option<AdapterOutput> {
                 out.lines
                     .push(format!("obsidian_vault_root: {}", vault_path.display()));
                 out.paths.push(vault_path.to_string_lossy().to_string());
-                let md_cand = vault_path.join(format!("{note_name}.md"));
-                if md_cand.exists() {
-                    out.paths.push(md_cand.to_string_lossy().to_string());
+                let safe_note_name = !note_name.is_empty()
+                    && !note_name.contains('/')
+                    && !note_name.contains('\\')
+                    && !note_name.contains(':')
+                    && !note_name.contains("..");
+                if safe_note_name {
+                    let md_cand = vault_path.join(format!("{note_name}.md"));
+                    if let (Ok(canon_vault), Ok(canon_note)) =
+                        (std::fs::canonicalize(&vault_path), std::fs::canonicalize(&md_cand))
+                    {
+                        if canon_note.starts_with(&canon_vault) && canon_note.is_file() {
+                            out.paths.push(md_cand.to_string_lossy().to_string());
+                        }
+                    }
                 }
             }
         }

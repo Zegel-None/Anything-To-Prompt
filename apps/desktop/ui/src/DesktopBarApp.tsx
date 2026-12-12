@@ -257,6 +257,9 @@ export function applyPickPatchToList(
     title: rawTitle || cur.title,
     displayName: rawDisplayName || cur.displayName,
     subtitle: rawSubtitle || cur.subtitle,
+    geometry: patch.geometry ?? cur.geometry,
+    cuaReady:
+      typeof patch.cuaReady === "boolean" ? patch.cuaReady : cur.cuaReady,
     summary: rawSummary || cur.summary,
     category: patch.category || cur.category,
     categoryLabel: patch.categoryLabel || cur.categoryLabel,
@@ -461,7 +464,15 @@ export function shouldScheduleHitSyncFromMutations(
     if (rec.type === "attributes") {
       if (rec.attributeName === "data-atp-hit") return true;
       const targetTag = rec.target?.tagName?.toUpperCase();
-      if (targetTag === "TEXTAREA" || targetTag === "INPUT") continue;
+      const targetIsEditable =
+        targetTag === "TEXTAREA" ||
+        targetTag === "INPUT" ||
+        targetTag === "SELECT" ||
+        Boolean(
+          (rec.target as unknown as HTMLElement | undefined)?.isContentEditable ||
+            rec.target?.closest?.('[contenteditable="true"], [contenteditable=""]'),
+        );
+      if (targetIsEditable) continue;
       if (nodeAffectsHitRects(rec.target)) return true;
       continue;
     }
@@ -830,6 +841,9 @@ export function DesktopBarApp() {
   const [taskbarInsets, setTaskbarInsets] = useState<TaskbarInsetsDip>(
     DEFAULT_TASKBAR_INSETS,
   );
+  const [fullscreenOccluded, setFullscreenOccluded] = useState<boolean>(false);
+  const taskbarInsetsRef = useRef<TaskbarInsetsDip>(taskbarInsets);
+  taskbarInsetsRef.current = taskbarInsets;
   const [stageViewport, setStageViewport] = useState<{ w: number; h: number }>(
     () => ({
       w: typeof window !== "undefined" && window.innerWidth > 0 ? window.innerWidth : 1920,
@@ -943,9 +957,14 @@ export function DesktopBarApp() {
     [pendingApproval, approvalBusy],
   );
 
+  const [startupHydrated, setStartupHydrated] = useState<boolean>(!tauriMode);
   const stageRef = useRef<HTMLDivElement>(null);
   const activeTurnIdRef = useRef<string | null>(null);
+  const activeTurnHarnessRef = useRef<string | null>(null);
   const activeAssistantMsgIdRef = useRef<string | null>(null);
+  const harnessRefreshSeqRef = useRef<number>(0);
+  const sessionRefreshSeqRef = useRef<number>(0);
+  const picksRef = useRef<PickAttachment[]>(picks);
   const expandedRef = useRef<boolean>(expanded);
   const lockedOpenRef = useRef<boolean>(lockedOpen);
   const orientationRef = useRef<BarOrientation>(orientation);
@@ -997,6 +1016,7 @@ export function DesktopBarApp() {
 
   expandedRef.current = expanded;
   lockedOpenRef.current = lockedOpen;
+  picksRef.current = picks;
   orientationRef.current = orientation;
   edgeRef.current = edge;
   anchorOffsetRef.current = anchorOffset;
@@ -1034,8 +1054,15 @@ export function DesktopBarApp() {
     const markTypingBurst = (delayMs: number) => {
       typingQuietUntilRef.current = performance.now() + delayMs;
     };
-    const isEditableTarget = (target: EventTarget | null) =>
-      target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement;
+    const isEditableTarget = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      if (tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT") return true;
+      return Boolean(
+        target.isContentEditable ||
+          target.closest('[contenteditable="true"], [contenteditable=""]'),
+      );
+    };
     const onCompositionStart = (e: CompositionEvent) => {
       if (!isEditableTarget(e.target)) return;
       imeComposingRef.current = true;
@@ -1176,6 +1203,7 @@ export function DesktopBarApp() {
       dockEdge: edgeRef.current,
       stageWidth: window.innerWidth,
       stageHeight: window.innerHeight,
+      taskbarInsets: taskbarInsetsRef.current,
     });
     const decision = shouldPushHitRects(rects, lastHitSignatureRef.current);
     if (decision.push) {
@@ -1244,6 +1272,7 @@ export function DesktopBarApp() {
       setTaskbarInsets(
         normalizeTaskbarInsets(m, DEFAULT_MOTION_PARAMS.taskbarHeightPx),
       );
+      setFullscreenOccluded(Boolean(m.fullscreenOccluded));
       if (typeof m.widthDip === "number" && typeof m.heightDip === "number" && m.widthDip > 0 && m.heightDip > 0) {
         setStageViewport({ w: m.widthDip, h: m.heightDip });
       }
@@ -1297,6 +1326,9 @@ export function DesktopBarApp() {
           return buildRestoredSelection(hid, initialLiveCatalog, mem);
         });
       }
+      setStartupHydrated(true);
+    }).catch(() => {
+      if (alive) setStartupHydrated(true);
     });
     return () => {
       alive = false;
@@ -1306,10 +1338,17 @@ export function DesktopBarApp() {
   const refreshActiveHarness = useCallback(
     async (hid: CompanyHarnessId, preferredWorkspace?: string) => {
       if (!tauriMode) return;
+      const reqSeq = ++harnessRefreshSeqRef.current;
       const [live, avail] = await Promise.all([
         loadHarnessLiveMatrix(hid),
         loadHarnessAvailability(),
       ]);
+      if (
+        reqSeq !== harnessRefreshSeqRef.current ||
+        selectionRef.current.harness !== hid
+      ) {
+        return;
+      }
       setAvailability(avail);
       workspacePathsRef.current[hid] = live.workspacePaths;
       setLiveCatalog((prev) => ({ ...prev, [hid]: live.def }));
@@ -1353,11 +1392,11 @@ export function DesktopBarApp() {
 
   // Load live catalog (workspaces / conversations / models / efforts / permissions) whenever harness changes
   useEffect(() => {
-    if (!tauriMode) return;
+    if (!tauriMode || !startupHydrated) return;
     const hid = selection.harness;
     void setActiveHarness(hid);
     void refreshActiveHarness(hid);
-  }, [selection.harness, refreshActiveHarness, tauriMode]);
+  }, [selection.harness, startupHydrated, refreshActiveHarness, tauriMode]);
 
   // Re-read the live per-session model/effort/mode.
   //
@@ -1367,15 +1406,18 @@ export function DesktopBarApp() {
   // to ask again - on expand, on window focus, and on a slow tick while the bar is open.
   const refreshSessionState = useCallback(
     (hid: CompanyHarnessId, sid: string, alive?: () => boolean) => {
+      const reqSeq = ++sessionRefreshSeqRef.current;
       void loadHarnessSessionState(hid, sid).then((st) => {
         if (alive && !alive()) return;
+        if (reqSeq !== sessionRefreshSeqRef.current) return;
         if (!st) return;
         if (
-          selectionRef.current.harness === hid &&
-          selectionRef.current.session === sid
+          selectionRef.current.harness !== hid ||
+          selectionRef.current.session !== sid
         ) {
-          setExternalRunning(Boolean(st.running));
+          return;
         }
+        setExternalRunning(Boolean(st.running));
         if (st.sourceNote) setSyncStatusText(st.sourceNote);
         if (hid === "codex" && typeof st.readOnlyInDesktop === "boolean") {
           setCodexBridgeActive(!st.readOnlyInDesktop);
@@ -1387,7 +1429,7 @@ export function DesktopBarApp() {
           void reportBarDiagnostic("diag", diagMsg);
         }
         setSelection((prev) => {
-          if (prev.harness !== hid) return prev;
+          if (prev.harness !== hid || prev.session !== sid) return prev;
           const matched = matchSessionModelAndEffort(
             catalogModels,
             st.model,
@@ -1523,6 +1565,16 @@ export function DesktopBarApp() {
   useEffect(() => {
     const handler = (evt: HarnessStreamEventPayload) => {
       if (!evt) return;
+      if (activeTurnIdRef.current && evt.turnId && evt.turnId !== activeTurnIdRef.current) {
+        return;
+      }
+      if (
+        activeTurnHarnessRef.current &&
+        evt.harness &&
+        evt.harness !== activeTurnHarnessRef.current
+      ) {
+        return;
+      }
       if (evt.kind === "session" && evt.sessionId) {
         const curSel = selectionRef.current;
         const wsKey = pendingSessionKey(curSel.harness, curSel.workspace);
@@ -1617,6 +1669,7 @@ export function DesktopBarApp() {
           });
         }
         activeTurnIdRef.current = null;
+        activeTurnHarnessRef.current = null;
         activeAssistantMsgIdRef.current = null;
         setPendingApproval(null);
         setIsRunning(false);
@@ -1634,6 +1687,7 @@ export function DesktopBarApp() {
           { id: `${targetId}-err`, role: "assistant", text: `⚠️ ${errText}` },
         ]);
         activeTurnIdRef.current = null;
+        activeTurnHarnessRef.current = null;
         activeAssistantMsgIdRef.current = null;
         setPendingApproval(null);
         setIsRunning(false);
@@ -1832,26 +1886,85 @@ export function DesktopBarApp() {
         }
         case "pick-captured": {
           const payload = rawPayload as PickCapturedEventPayload | undefined;
+          const prev = picksRef.current;
           const fallbackSeq = pickSeqRef.current + 1;
           const item = buildPickAttachmentFromCapturedPayload(payload, fallbackSeq);
           if (!item) return;
-          setPicks((prev) => {
-            const dedupName = deduplicateExcelCapsuleDisplayName(prev, item);
-            const finalItem =
-              dedupName && dedupName !== (item.displayName ?? "")
-                ? { ...item, displayName: dedupName }
-                : item;
-            const next = renumberPickAttachments([...prev, finalItem]);
-            pickSeqRef.current = next.length;
-            if (tauriMode) {
-              void reportCapsulesCount(next.length, true);
-            }
-            return next;
-          });
+          const dedupName = deduplicateExcelCapsuleDisplayName(prev, item);
+          const finalItem =
+            dedupName && dedupName !== (item.displayName ?? "")
+              ? { ...item, displayName: dedupName }
+              : item;
+          const next = renumberPickAttachments([...prev, finalItem]);
+          picksRef.current = next;
+          pickSeqRef.current = next.length;
+          setPicks(next);
+          if (tauriMode) {
+            void reportCapsulesCount(next.length, true);
+          }
           lastVisReasonRef.current = "pick-captured";
           setExpanded(true);
           setLockedOpen(true);
           focusComposerSoon();
+          break;
+        }
+        case "open-settings": {
+          lastVisReasonRef.current = "open-settings";
+          setExpanded(true);
+          setLockedOpen(true);
+          setSearchOpen(false);
+          setPanelOpen(true);
+          break;
+        }
+        case "refresh-settings": {
+          void getAppSettings().then((settings) => {
+            if (!settings?.config) return;
+            if (typeof settings.config.hideBarDuringPick === "boolean") {
+              setHideBarDuringPick(settings.config.hideBarDuringPick);
+            }
+            if (typeof settings.config.allowSelfPick === "boolean") {
+              setAllowSelfPick(settings.config.allowSelfPick);
+            }
+            if (
+              typeof settings.config.verticalHeight === "number" &&
+              settings.config.verticalHeight >= 320 &&
+              settings.config.verticalHeight <= 860
+            ) {
+              setVerticalHeight(settings.config.verticalHeight);
+            }
+          });
+          break;
+        }
+        case "focus-composer": {
+          setExpanded(true);
+          setLockedOpen(true);
+          focusComposerSoon();
+          break;
+        }
+        case "set-draft": {
+          const p = rawPayload as { text?: string } | undefined;
+          const text = typeof p?.text === "string" ? p.text : "";
+          setExpanded(true);
+          setLockedOpen(true);
+          window.setTimeout(() => {
+            window.dispatchEvent(
+              new CustomEvent("atp:set-draft", { detail: { text } }),
+            );
+          }, 40);
+          break;
+        }
+        case "harness-state-sync": {
+          const p = rawPayload as
+            | { harness?: string; reason?: string }
+            | undefined;
+          if (p?.harness && toBackendHarness(selectionRef.current.harness) === p.harness) {
+            const curH = selectionRef.current.harness;
+            if (p.reason === "catalog") {
+              void refreshActiveHarness(curH);
+            } else {
+              refreshSessionState(curH, selectionRef.current.session);
+            }
+          }
           break;
         }
         case "pick-updated": {
@@ -1962,7 +2075,9 @@ export function DesktopBarApp() {
             m,
             DEFAULT_MOTION_PARAMS.taskbarHeightPx,
           );
+          taskbarInsetsRef.current = nextInsets;
           setTaskbarInsets(nextInsets);
+          setFullscreenOccluded(Boolean(m?.fullscreenOccluded));
           setBackdropRefreshTick((n) => n + 1);
           setStageFlushTick((n) => n + 1);
           if (
@@ -2045,29 +2160,15 @@ export function DesktopBarApp() {
       }
     }
 
-    const bind = async () => {
-      unsubs.push(
-        await listenTauriEvent<{ harness: string }>("atp:active-harness", (p) =>
-          handleLifecycleAction("active-harness", p),
-        ),
-      );
-      if (disposed) {
-        unsubs.forEach((u) => u());
-      }
-    };
-
-    void bind();
     return () => {
-      disposed = true;
       if (window.__ATP_LIFECYCLE__ === syncReceiver) {
         delete window.__ATP_LIFECYCLE__;
       }
       if (leaveFallbackTimerRef.current) {
         window.clearTimeout(leaveFallbackTimerRef.current);
       }
-      unsubs.forEach((u) => u());
     };
-  }, [collapseBar, focusComposerSoon, reportHitRectsNow, tauriMode]);
+  }, [collapseBar, focusComposerSoon, refreshActiveHarness, refreshSessionState, reportHitRectsNow, tauriMode]);
 
   useEffect(() => {
     if (!tauriMode) return;
@@ -2126,6 +2227,7 @@ export function DesktopBarApp() {
     searchOpen,
     workspaceModalOpen,
     taskbarInsets,
+    fullscreenOccluded,
     picks.length,
     unreadCount,
     reportHitRectsNow,
@@ -2469,8 +2571,16 @@ export function DesktopBarApp() {
       .catch(() => {});
     return () => {
       cancelled = true;
+      if (tauriMode) {
+        void setBackdropStreamActive(false).catch(() => {});
+      }
     };
   }, [tauriMode, expanded, scheme, backdropRefreshTick]);
+
+  useEffect(() => {
+    if (!tauriMode) return;
+    reportHitRectsNow();
+  }, [pendingApproval, tauriMode, reportHitRectsNow]);
 
   const handleResetCenter = useCallback(() => {
     setAnchorOffset({ x: 0, y: 0 });
@@ -2501,17 +2611,18 @@ export function DesktopBarApp() {
 
   const handleRemovePick = useCallback(
     (id: string) => {
-      setPicks((prev) => {
-        const next = renumberPickAttachments(prev.filter((p) => p.id !== id));
-        pickSeqRef.current = next.length;
-        if (tauriMode) {
-          void reportCapsulesCount(next.length, false, {
-            removedPickId: id,
-            activePickIds: next.map((p) => p.id),
-          });
-        }
-        return next;
-      });
+      const next = renumberPickAttachments(
+        picksRef.current.filter((p) => p.id !== id),
+      );
+      picksRef.current = next;
+      pickSeqRef.current = next.length;
+      setPicks(next);
+      if (tauriMode) {
+        void reportCapsulesCount(next.length, false, {
+          removedPickId: id,
+          activePickIds: next.map((p) => p.id),
+        });
+      }
     },
     [tauriMode],
   );
@@ -2585,20 +2696,20 @@ export function DesktopBarApp() {
         promptText: capsule.text,
       };
 
-      setPicks((prev) => {
-        const nextSeq = prev.length + 1;
-        const nextItem = {
-          ...item,
-          id: `qs-${Date.now()}-${nextSeq}`,
-          seq: nextSeq,
-        };
-        const next = renumberPickAttachments([...prev, nextItem]);
-        pickSeqRef.current = next.length;
-        if (tauriMode) {
-          void reportCapsulesCount(next.length, true);
-        }
-        return next;
-      });
+      const prev = picksRef.current;
+      const nextSeq = prev.length + 1;
+      const nextItem = {
+        ...item,
+        id: `qs-${Date.now()}-${nextSeq}`,
+        seq: nextSeq,
+      };
+      const next = renumberPickAttachments([...prev, nextItem]);
+      picksRef.current = next;
+      pickSeqRef.current = next.length;
+      setPicks(next);
+      if (tauriMode) {
+        void reportCapsulesCount(next.length, true);
+      }
       setSyncStatusText(`已引用：${hit.name}`);
 
       if (!opts.keepOpen) {
@@ -2622,22 +2733,22 @@ export function DesktopBarApp() {
 
   const handleReorderPicks = useCallback(
     (orderedPickIds: string[]) => {
-      setPicks((prev) => {
-        const reordered = renumberPickAttachments(
-          orderPicksByIds(prev, orderedPickIds),
-        );
-        const unchanged =
-          reordered.length === prev.length &&
-          reordered.every((p, idx) => p.id === prev[idx]?.id && p.seq === prev[idx]?.seq);
-        if (unchanged) return prev;
-        pickSeqRef.current = reordered.length;
-        if (tauriMode) {
-          void reportCapsulesCount(reordered.length, false, {
-            activePickIds: reordered.map((p) => p.id),
-          });
-        }
-        return reordered;
-      });
+      const prev = picksRef.current;
+      const reordered = renumberPickAttachments(
+        orderPicksByIds(prev, orderedPickIds),
+      );
+      const unchanged =
+        reordered.length === prev.length &&
+        reordered.every((p, idx) => p.id === prev[idx]?.id && p.seq === prev[idx]?.seq);
+      if (unchanged) return;
+      picksRef.current = reordered;
+      pickSeqRef.current = reordered.length;
+      setPicks(reordered);
+      if (tauriMode) {
+        void reportCapsulesCount(reordered.length, false, {
+          activePickIds: reordered.map((p) => p.id),
+        });
+      }
     },
     [tauriMode],
   );
@@ -2645,6 +2756,16 @@ export function DesktopBarApp() {
   const handleSelectionChange = useCallback(
     (next: CommandSelection) => {
       const prev = selectionRef.current;
+      if (
+        next.harness !== prev.harness ||
+        next.session !== prev.session ||
+        next.workspace !== prev.workspace
+      ) {
+        if (syncTimerRef.current) {
+          window.clearTimeout(syncTimerRef.current);
+          syncTimerRef.current = undefined;
+        }
+      }
       if (next.harness !== prev.harness) {
         const updatedMem = rememberHarnessSelection(
           prev.harness,
@@ -3033,6 +3154,13 @@ export function DesktopBarApp() {
     [],
   );
 
+  const handleCancelRenameSession = useCallback(() => {
+    editingSessionIdRef.current = null;
+    editingSessionDraftRef.current = "";
+    setEditingSessionId(null);
+    setEditingSessionDraft("");
+  }, []);
+
   const handleClearThread = useCallback(() => {
     void handleCreateSession({ inlineRename: false });
   }, [handleCreateSession]);
@@ -3042,6 +3170,7 @@ export function DesktopBarApp() {
       void cancelHarnessTurn(activeTurnIdRef.current);
       activeTurnIdRef.current = null;
     }
+    activeTurnHarnessRef.current = null;
     activeAssistantMsgIdRef.current = null;
     setIsRunning(false);
   }, []);
@@ -3090,6 +3219,7 @@ export function DesktopBarApp() {
 
       const turnId = `turn-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       activeTurnIdRef.current = turnId;
+      activeTurnHarnessRef.current = toBackendHarness(selection.harness);
       activeAssistantMsgIdRef.current = `a-${turnId}`;
 
       const attachments: { kind: string; path: string; name: string }[] = [];
@@ -3183,6 +3313,7 @@ export function DesktopBarApp() {
 
       if (!res.ok) {
         activeTurnIdRef.current = null;
+        activeTurnHarnessRef.current = null;
         activeAssistantMsgIdRef.current = null;
         setPendingApproval(null);
         setIsRunning(false);
@@ -3298,6 +3429,7 @@ export function DesktopBarApp() {
           scheme={scheme}
           polarity={effectivePolarity}
           motion={motionParams}
+          suppressCollapsedEdge={fullscreenOccluded}
           onExpand={handleExpand}
           onRetract={handleRetract}
           onWindowEnter={handleWindowEnter}
@@ -3334,6 +3466,7 @@ export function DesktopBarApp() {
               editingSessionDraft={editingSessionDraft}
               onEditingSessionDraftChange={setEditingSessionDraft}
               onCommitSessionName={handleCommitSessionName}
+              onCancelRenameSession={handleCancelRenameSession}
               onStartRenameSession={handleStartRenameSession}
               onDisposeSession={(sid, act) => void handleDisposeSession(sid, act)}
               picks={picks}
@@ -3398,6 +3531,7 @@ export function DesktopBarApp() {
               editingSessionDraft={editingSessionDraft}
               onEditingSessionDraftChange={setEditingSessionDraft}
               onCommitSessionName={handleCommitSessionName}
+              onCancelRenameSession={handleCancelRenameSession}
               onStartRenameSession={handleStartRenameSession}
               onDisposeSession={(sid, act) => void handleDisposeSession(sid, act)}
               picks={picks}
@@ -3453,8 +3587,12 @@ export function DesktopBarApp() {
           <div
             role="alertdialog"
             aria-label={pendingApproval.title}
-            data-atp-hit="popup"
-            className={`fixed bottom-4 right-4 z-[90] w-[360px] max-w-[calc(100vw-32px)] rounded-xl border p-3 shadow-2xl backdrop-blur-md ${
+            data-atp-hit="approval"
+            style={{
+              bottom: (taskbarInsets.bottom ?? 0) + 16,
+              right: (taskbarInsets.right ?? 0) + 16,
+            }}
+            className={`fixed z-[90] w-[360px] max-w-[calc(100vw-32px)] rounded-xl border p-3 shadow-2xl backdrop-blur-md ${
               effectivePolarity === "light"
                 ? "border-black/15 bg-white/95 text-slate-900"
                 : "border-white/15 bg-slate-900/95 text-slate-100"

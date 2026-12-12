@@ -470,6 +470,35 @@ export const InlineCapsuleComposer = forwardRef<
     onSubmitPayload(payload);
   }, [clearEditorAfterSubmit, onSubmitPayload, picks]);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onSetDraft = (e: Event) => {
+      const text = (e as CustomEvent<{ text?: string }>).detail?.text;
+      if (typeof text !== "string") return;
+      const editor = editorRef.current;
+      if (!editor) return;
+      const nodes = Array.from(editor.childNodes);
+      for (const n of nodes) {
+        if (
+          n.nodeType === Node.ELEMENT_NODE &&
+          (n as HTMLElement).dataset?.pickId
+        ) {
+          continue;
+        }
+        n.parentNode?.removeChild(n);
+      }
+      const clean = safeInlinePromptText(text);
+      if (clean) {
+        editor.appendChild(document.createTextNode(clean));
+      }
+      syncPlainTextToRuntime();
+      focusEditorAtEnd(editor);
+      saveSelectionIfInsideEditor();
+    };
+    window.addEventListener("atp:set-draft", onSetDraft);
+    return () => window.removeEventListener("atp:set-draft", onSetDraft);
+  }, [saveSelectionIfInsideEditor, syncPlainTextToRuntime]);
+
   useImperativeHandle(
     ref,
     () => ({

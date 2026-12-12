@@ -35,19 +35,19 @@ function runNode(scriptPath, args, options = {}) {
 }
 
 function runNpmInstallInUi() {
-  const args = ["--prefix", uiDir, "install", "--no-audit", "--no-fund"];
+  const args = ["install", "--no-audit", "--no-fund"];
   const npmExec = process.env.npm_execpath;
   if (npmExec && /\.(c|m)?js$/i.test(npmExec) && fs.existsSync(npmExec)) {
-    runNode(npmExec, args, { cwd: rootDir });
+    runNode(npmExec, args, { cwd: uiDir });
     return;
   }
   const res =
     process.platform === "win32"
       ? spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", "npm", ...args], {
-          cwd: rootDir,
+          cwd: uiDir,
           stdio: "inherit",
         })
-      : spawnSync("npm", args, { cwd: rootDir, stdio: "inherit" });
+      : spawnSync("npm", args, { cwd: uiDir, stdio: "inherit" });
   if (res.error) {
     console.error(`[build-ui-bundle] failed to run npm install: ${res.error.message}`);
     process.exit(1);
@@ -81,25 +81,28 @@ switch (cmd) {
     break;
   case "dev":
     ensureDeps();
-    runNode(viteBin, ["--host", "0.0.0.0", "--port", "3000", ...extraArgs], {
+    runNode(viteBin, ["--host", "127.0.0.1", "--port", "3000", ...extraArgs], {
       cwd: uiDir,
     });
     break;
   case "build-single":
     runViteSingle(extraArgs);
     break;
-  case "build":
+  case "build": {
     runViteSingle(extraArgs);
     if (!fs.existsSync(distHtml)) {
       console.error(`[build-ui-bundle] FAIL: expected bundle output missing at ${distHtml}`);
       process.exit(1);
     }
     fs.mkdirSync(path.dirname(targetHtml), { recursive: true });
-    fs.copyFileSync(distHtml, targetHtml);
+    const tmpTarget = `${targetHtml}.tmp.${process.pid}`;
+    fs.copyFileSync(distHtml, tmpTarget);
+    fs.renameSync(tmpTarget, targetHtml);
     fs.rmSync(distDir, { recursive: true, force: true });
     console.log(`[build-ui-bundle] Updated ${path.relative(rootDir, targetHtml)}`);
     break;
+  }
   default:
-    console.error(`[build-ui-bundle] Unknown command "${cmd}". Expected: ensure-deps | dev | build-single | build`);
+    console.error(`[build-ui-bundle] unknown command: ${cmd}`);
     process.exit(1);
 }

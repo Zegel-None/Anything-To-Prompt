@@ -177,10 +177,13 @@ pub fn run(ctx: &AdapterContext) -> Option<AdapterOutput> {
         let ws_path = bracket_path
             .as_deref()
             .map(PathBuf::from)
-            .filter(|p| p.is_dir())
+            .filter(|p| crate::win32_util::is_safe_local_non_unc_path(p) && p.is_dir())
             .or_else(|| resolve_fallback_workspace_root(ctx, proj.as_deref()));
 
-        if let Some(bp) = &bracket_path {
+        if let Some(bp) = bracket_path
+            .as_deref()
+            .filter(|s| crate::win32_util::is_safe_local_non_unc_path(Path::new(s)))
+        {
             out.lines.push(format!("project_path: {bp}"));
             push_unique_path(&mut out.paths, bp);
         } else if let Some(ref ws) = ws_path {
@@ -206,7 +209,9 @@ pub fn run(ctx: &AdapterContext) -> Option<AdapterOutput> {
         out.badge = clean_name;
     } else if exe == "notepad++.exe" {
         // Notepad++ title: "*C:\path\to\file.txt - Notepad++" or "C:\path\to\file.txt - Notepad++"
-        if let Some(p) = parse_notepad_plusplus_title(&ctx.window_title) {
+        if let Some(p) = parse_notepad_plusplus_title(&ctx.window_title)
+            .filter(|p| crate::win32_util::is_safe_local_non_unc_path(Path::new(p)))
+        {
             out.lines.push(format!("document_path: {p}"));
             if Path::new(&p).exists() {
                 push_unique_path(&mut out.paths, &p);
@@ -1270,14 +1275,14 @@ mod tests {
         let sample_storage = r#"{
             "profileAssociations": {
                 "workspaces": {
-                    "file:///d%3A/Agent-Studio/Antigravity-Workspace/Deepseek%20Bar": "__default__profile__"
+                    "file:///d%3A/Projects/Antigravity-Workspace/Deepseek%20Bar": "__default__profile__"
                 }
             }
         }"#;
         let resolved = resolve_workspace_from_storage_json(sample_storage, "Deepseek Bar").unwrap();
         assert_eq!(
             resolved,
-            PathBuf::from(r"d:\Agent-Studio\Antigravity-Workspace\Deepseek Bar")
+            PathBuf::from(r"d:\Projects\Antigravity-Workspace\Deepseek Bar")
         );
     }
 

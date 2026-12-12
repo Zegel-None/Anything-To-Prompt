@@ -145,8 +145,9 @@ pub fn parse_git_head_content(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("ref: refs/heads/") {
         rest.to_string()
-    } else if trimmed.len() >= 8 {
-        format!("detached@{}", &trimmed[..8])
+    } else if trimmed.chars().nth(7).is_some() {
+        let short: String = trimmed.chars().take(8).collect();
+        format!("detached@{short}")
     } else {
         trimmed.to_string()
     }

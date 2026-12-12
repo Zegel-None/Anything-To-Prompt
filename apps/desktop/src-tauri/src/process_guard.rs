@@ -682,7 +682,7 @@ mod tests {
             "MSEdgeWebView2.EXE",
             &s(&[
                 "msedgewebview2.exe",
-                r"--user-data-dir=C:\Users\Zegel\AppData\Local\AnythingToPrompt\webview\strip-admin",
+                r"--user-data-dir=C:\Users\tester\AppData\Local\AnythingToPrompt\webview\strip-admin",
             ]),
             Some(9999),
             &empty_killed,
@@ -694,7 +694,7 @@ mod tests {
             &s(&[
                 "msedgewebview2.exe",
                 "--user-data-dir",
-                "C:/Users/Zegel/AppData/Local/AnythingToPrompt/webview/strip-user",
+                "C:/Users/tester/AppData/Local/AnythingToPrompt/webview/strip-user",
             ]),
             None,
             &empty_killed,
@@ -706,7 +706,7 @@ mod tests {
             "msedgewebview2.exe",
             &s(&[
                 "msedgewebview2.exe",
-                r"--user-data-dir=C:\Users\Zegel\AppData\Local\Microsoft\Teams\EBWebView",
+                r"--user-data-dir=C:\Users\tester\AppData\Local\Microsoft\Teams\EBWebView",
             ]),
             Some(8888),
             &killed,
@@ -716,7 +716,7 @@ mod tests {
             "msedge.exe",
             &s(&[
                 "msedge.exe",
-                r"--user-data-dir=C:\Users\Zegel\AppData\Local\AnythingToPrompt\webview\strip-admin",
+                r"--user-data-dir=C:\Users\tester\AppData\Local\AnythingToPrompt\webview\strip-admin",
             ]),
             Some(301),
             &killed,
@@ -728,7 +728,7 @@ mod tests {
             "msedgewebview2.exe",
             &s(&[
                 "msedgewebview2.exe",
-                r"--user-data-dir=C:\Users\Zegel\AppData\Local\AnythingToPrompt\webview\strip-admin",
+                r"--user-data-dir=C:\Users\tester\AppData\Local\AnythingToPrompt\webview\strip-admin",
             ]),
             Some(100),
             &killed,
@@ -738,7 +738,7 @@ mod tests {
             "msedgewebview2.exe",
             &s(&[
                 "msedgewebview2.exe",
-                r"--user-data-dir=C:\Users\Zegel\AppData\Local\AnythingToPrompt\webview\strip-user",
+                r"--user-data-dir=C:\Users\tester\AppData\Local\AnythingToPrompt\webview\strip-user",
             ]),
             Some(90),
             &killed,

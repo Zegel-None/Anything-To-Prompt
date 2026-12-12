@@ -785,8 +785,15 @@ export const LiquidGlassSvgDefs: React.FC = () => {
     let deferredBlitPending = false;
     let typingFlushTimer: number | null = null;
     const isInputBusy = () => imeComposing || performance.now() < typingQuietUntil;
-    const isEditableInputTarget = (target: EventTarget | null) =>
-      target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement;
+    const isEditableInputTarget = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      if (tag === "TEXTAREA" || tag === "INPUT" || tag === "SELECT") return true;
+      return Boolean(
+        target.isContentEditable ||
+          target.closest('[contenteditable="true"], [contenteditable=""]'),
+      );
+    };
 
     const flushDeferredBackdropWork = () => {
       typingFlushTimer = null;
@@ -887,7 +894,7 @@ export const LiquidGlassSvgDefs: React.FC = () => {
     };
 
     const winWithPing = window as unknown as { __ATP_BACKDROP_PING__?: (seq: number) => void };
-    winWithPing.__ATP_BACKDROP_PING__ = (seq: number) => {
+    const backdropPingHandler = (seq: number) => {
       if (disposed) return;
       if (document.documentElement.getAttribute("data-atp-backdrop-wanted") !== "1") return;
       if (isInputBusy()) {
@@ -899,6 +906,7 @@ export const LiquidGlassSvgDefs: React.FC = () => {
         fetchBackdropFrame(target);
       }
     };
+    winWithPing.__ATP_BACKDROP_PING__ = backdropPingHandler;
 
     const syncBackdropPositions = (): boolean => {
       if (document.documentElement.getAttribute("data-atp-has-backdrop") !== "1") {
@@ -1105,7 +1113,9 @@ export const LiquidGlassSvgDefs: React.FC = () => {
 
     return () => {
       disposed = true;
-      delete winWithPing.__ATP_BACKDROP_PING__;
+      if (winWithPing.__ATP_BACKDROP_PING__ === backdropPingHandler) {
+        delete winWithPing.__ATP_BACKDROP_PING__;
+      }
       if (streamBlitRaf !== null) cancelAnimationFrame(streamBlitRaf);
       if (syncRaf !== null) cancelAnimationFrame(syncRaf);
       if (posRaf !== null) cancelAnimationFrame(posRaf);

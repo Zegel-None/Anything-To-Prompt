@@ -1272,6 +1272,7 @@ fn read_antigravity_db_step_count(cid: &str) -> Option<u32> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(500));
     let count: i64 = conn
         .query_row(
             "SELECT COALESCE(step_count, 0) FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1",
@@ -1450,13 +1451,39 @@ impl<R: BufRead> Read for HttpStreamBody<R> {
     }
 }
 
-fn parse_http_host_port_path(url: &str) -> Option<(String, String)> {
-    let rest = url.trim().strip_prefix("http://")?;
-    if let Some((hp, tail)) = rest.split_once('/') {
-        Some((hp.to_string(), format!("/{tail}")))
-    } else {
-        Some((rest.to_string(), "/".to_string()))
+fn is_valid_loopback_http_host(host_port: &str) -> bool {
+    let trimmed = host_port.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b' ' | b'\t' | b'@')) {
+        return false;
     }
+    let host = if trimmed.starts_with('[') {
+        let Some(end) = trimmed.find(']') else {
+            return false;
+        };
+        &trimmed[1..end]
+    } else if let Some((h, _port)) = trimmed.split_once(':') {
+        h
+    } else {
+        trimmed
+    };
+    matches!(host.to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1")
+}
+
+fn parse_http_host_port_path(url: &str) -> Option<(String, String)> {
+    let trimmed = url.trim();
+    if trimmed.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("http://")?;
+    let (hp, path) = if let Some((hp, tail)) = rest.split_once('/') {
+        (hp, format!("/{tail}"))
+    } else {
+        (rest, "/".to_string())
+    };
+    if !is_valid_loopback_http_host(hp) {
+        return None;
+    }
+    Some((hp.to_string(), path))
 }
 
 fn open_connect_stream_reader(
@@ -1466,6 +1493,9 @@ fn open_connect_stream_reader(
     stop: &Arc<AtomicBool>,
     active_sock: &Arc<Mutex<Option<TcpStream>>>,
 ) -> Result<Box<dyn Read + Send>, String> {
+    if csrf.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Err("StreamAgentStateUpdates CSRF token 含非法换行符".to_string());
+    }
     if let Some((host_port, path)) = parse_http_host_port_path(stream_url) {
         let addr = host_port
             .to_socket_addrs()
@@ -1778,14 +1808,15 @@ pub fn sidecar_stream_turn(
     }
     let mut min_turn_step_idx: u32 = initial_baseline_idx;
 
-    let tp_path = dirs::home_dir().map(|h| {
-        h.join(".gemini")
-            .join("antigravity")
-            .join("brain")
-            .join(&cid)
-            .join(".system_generated")
-            .join("logs")
-            .join("transcript.jsonl")
+    let tp_path = super::transcript::sanitize_safe_session_id(&cid).and_then(|safe_cid| {
+        super::resolve_antigravity_gemini_dir().map(|g| {
+            g.join("antigravity")
+                .join("brain")
+                .join(safe_cid)
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl")
+        })
     });
     let baseline_reply_count = tp_path
         .as_ref()

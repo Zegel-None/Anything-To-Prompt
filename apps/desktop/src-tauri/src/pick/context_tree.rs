@@ -320,7 +320,7 @@ pub fn build_turn_context_router_in_dir(
         router_picks.push(entry);
     }
 
-    let doc = RouterDoc {
+    let mut doc = RouterDoc {
         v: ATP_CONTEXT_SCHEMA_VERSION,
         policy: RouterPolicy {
             read: "lazy_by_intent",
@@ -329,6 +329,15 @@ pub fn build_turn_context_router_in_dir(
         },
         picks: router_picks,
     };
+    for pick in &mut doc.picks {
+        if let Some(ref mut win) = pick.head.win {
+            *win = crate::pick::redaction::redact_sensitive_text(win);
+        }
+        pick.head.label = crate::pick::redaction::redact_sensitive_text(&pick.head.label);
+        for v in pick.head.facts.values_mut() {
+            redact_leaf_value(v);
+        }
+    }
 
     let router_path = turn_dir.join("router.json");
     let serialized =
@@ -419,6 +428,25 @@ fn materialize_single_pick(
     })
 }
 
+fn redact_leaf_value(val: &mut Value) {
+    match val {
+        Value::String(s) => {
+            *s = crate::pick::redaction::redact_sensitive_text(s);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                redact_leaf_value(item);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_leaf_value(v);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn write_leaf_json(
     pick_dir: &Path,
     filename: &str,
@@ -428,12 +456,17 @@ fn write_leaf_json(
     if obj.is_empty() {
         return Ok(None);
     }
+    let mut redacted_obj = obj.clone();
+    for v in redacted_obj.values_mut() {
+        redact_leaf_value(v);
+    }
     fs::create_dir_all(pick_dir).map_err(|e| format!("创建节点目录失败: {e}"))?;
     let path = pick_dir.join(filename);
-    let raw = serde_json::to_string(obj).map_err(|e| format!("序列化 {filename} 失败: {e}"))?;
+    let raw = serde_json::to_string(&redacted_obj)
+        .map_err(|e| format!("序列化 {filename} 失败: {e}"))?;
     let bytes = raw.len();
     fs::write(&path, raw.as_bytes()).map_err(|e| format!("写入 {filename} 失败: {e}"))?;
-    let keys = obj.keys().cloned().collect();
+    let keys = redacted_obj.keys().cloned().collect();
     Ok(Some(LeafFileRef {
         p: normalize_agent_path(&path.to_string_lossy()),
         b: bytes,
@@ -1286,8 +1319,8 @@ fn parse_grounding_line(trimmed: &str, out: &mut ParsedCapsule) {
             out.win_hwnd_hex = Some(h.to_string());
         }
         if let Some(r) = kv.get("rect_px").and_then(Value::as_str) {
-            if let Some(ltrb) = parse_quad_i32(r) {
-                out.win_rect_px = Some([ltrb[0], ltrb[1], ltrb[2] - ltrb[0], ltrb[3] - ltrb[1]]);
+            if let Some(xywh) = parse_quad_i32(r) {
+                out.win_rect_px = Some(xywh);
             }
         }
     } else if let Some(rest) = trimmed.strip_prefix("element_center:") {
@@ -1459,7 +1492,7 @@ fn parse_clean_ancestors(raw: &str) -> Vec<String> {
             let role = s.split('(').next().unwrap_or(s).trim();
             let inner = s
                 .find('(')
-                .and_then(|st| s.rfind(')').map(|en| &s[st + 1..en]))
+                .and_then(|st| s.rfind(')').filter(|&en| en > st).map(|en| &s[st + 1..en]))
                 .unwrap_or("");
             let mut kv = Map::new();
             parse_kv_pairs_into(&inner.replace(',', " "), &mut kv);
@@ -1650,9 +1683,9 @@ mod tests {
         let ui_capsule = r#"[DSB-PICK #1 badge=① kind=tap app="anything-to-prompt.exe"]
 window_title: Anything-to-Prompt
 window_class: Tauri Window
-process: pid=28696 exe="C:\Users\Zegel\AppData\Local\AnythingToPrompt\bin\anything-to-prompt.exe" framework="Win32 / Native"
+process: pid=28696 exe="C:\Users\tester\AppData\Local\AnythingToPrompt\bin\anything-to-prompt.exe" framework="Win32 / Native"
 version_info: product="Anything-to-Prompt" ver="0.14.0"
-install_dir: C:\Users\Zegel\AppData\Local\AnythingToPrompt\bin
+install_dir: C:\Users\tester\AppData\Local\AnythingToPrompt\bin
 computer_use_grounding:
   monitor: index=0 primary=true origin=(0,0) physical=2560x1440 logical=2048x1152 dpi_scale=1.25
   window: hwnd=0x20B04 rect_px=(0,0,2560,1440)
@@ -1666,8 +1699,8 @@ picked_element: type=Text sibling_index=63 rect=(1498,1241,260x17)
   uia_ancestors (inner->outer): Group(name="", id="") -> Window(name="横向 7 列级联配置面板", id="") -> Group(name="", id="root") -> Pane(name="", id="")
   text_pattern_excerpt:
 已连接 Antigravity
-screenshot_annotated_path: C:\Users\Zegel\AppData\Local\AnythingToPrompt\captures\pick-1.png
-screenshot_clean_path: C:\Users\Zegel\AppData\Local\AnythingToPrompt\captures\pick-1-clean.png
+screenshot_annotated_path: C:\Users\tester\AppData\Local\AnythingToPrompt\captures\pick-1.png
+screenshot_clean_path: C:\Users\tester\AppData\Local\AnythingToPrompt\captures\pick-1-clean.png
 instruction: 本胶囊包含两张 1:1 对齐截图
 [CUA-TARGET]
   delivery_mode: background
@@ -1686,8 +1719,8 @@ instruction: 本胶囊包含两张 1:1 对齐截图
 SolidWorks 目标: 支架.SLDPRT (Part, 配置="默认", 模式=face, 选中=1项)
 - #1 圆柱面 所属特征="拉伸-切除1"(ICE)
 [SW-TARGET v2] {"doc_context":{"doc":{"title":"支架.SLDPRT","path":"D:\\CAD\\支架.SLDPRT","active_config":"默认"}},"targets":[{"index":1,"select_type_name":"圆柱面","details":{"owner_feature":"拉伸-切除1","radius_mm":3.0}}]}
-screenshot_annotated_path: C:\Users\Zegel\captures\sw-2.png
-screenshot_clean_path: C:\Users\Zegel\captures\sw-2-clean.png
+screenshot_annotated_path: C:\Users\tester\captures\sw-2.png
+screenshot_clean_path: C:\Users\tester\captures\sw-2-clean.png
 [/DSB-PICK]"#;
 
         let video_capsule = r#"[DSB-PICK #3 | kind=quick_search_file]
@@ -1762,7 +1795,12 @@ size_bytes: 44879052
         let cua1: Value = serde_json::from_str(&fs::read_to_string(cua1_path).unwrap()).unwrap();
         assert_eq!(cua1["delivery_mode"], "background");
         assert_eq!(cua1["hwnd_hex"], "0x20B04");
+        assert_eq!(cua1["win_rect_px"], json!([0, 0, 2560, 1440]));
         assert_eq!(cua1["target"]["rel_pt_px"], json!([1692, 1248]));
+
+        let mut parsed_taskbar = ParsedCapsule::default();
+        parse_grounding_line("window: hwnd=0x102D4 rect_px=(0,1380,2560,60)", &mut parsed_taskbar);
+        assert_eq!(parsed_taskbar.win_rect_px, Some([0, 1380, 2560, 60]));
         assert!(
             cua1["target"].get("automation_id").is_none(),
             "empty automation_id omitted"

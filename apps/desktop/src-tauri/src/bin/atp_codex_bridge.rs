@@ -3,63 +3,20 @@
 use anything_to_prompt_lib::harness::codex_bridge::{
     bridge_dir, clear_user_codex_cli_path_env, discover_active_codex_bridge,
     find_codex_exe_from_appmodel_registry, find_codex_exe_from_parent_process,
-    inspect_user_codex_cli_path_conflict, is_atp_bridge_cli_path, random_bytes,
+    inspect_user_codex_cli_path_conflict, is_atp_bridge_cli_path, try_random_bytes,
     read_user_codex_cli_path_env, set_user_codex_cli_path_env, CodexBridgeState, LoopbackWsClient,
     BRIDGE_STATE_FILENAME,
 };
+use anything_to_prompt_lib::win32_util::KillOnDropJob;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::net::TcpListener;
-use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-};
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
-
-struct KillOnDropJob(HANDLE);
-
-impl KillOnDropJob {
-    fn create_kill_on_close() -> Option<Self> {
-        unsafe {
-            let job = CreateJobObjectW(None, None).ok()?;
-            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let ok = SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-            .is_ok();
-            if !ok {
-                let _ = CloseHandle(job);
-                return None;
-            }
-            Some(Self(job))
-        }
-    }
-
-    fn assign(&self, child: &Child) -> bool {
-        let raw = child.as_raw_handle();
-        unsafe { AssignProcessToJobObject(self.0, HANDLE(raw as _)).is_ok() }
-    }
-}
-
-impl Drop for KillOnDropJob {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.0);
-        }
-    }
-}
 
 struct BridgeCleanupGuard {
     state_path: PathBuf,
@@ -279,7 +236,15 @@ fn run_passthrough(real_codex: &Path, args: &[String]) -> ExitCode {
         .stderr(Stdio::inherit())
         .creation_flags(CREATE_NO_WINDOW.0);
     match cmd.status() {
-        Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
+        Ok(status) => {
+            let code = status.code().unwrap_or(1);
+            let byte = if code == 0 {
+                0
+            } else {
+                ((code as u32) & 0xff).max(1) as u8
+            };
+            ExitCode::from(byte)
+        }
         Err(err) => {
             eprintln!("[atp-codex-bridge] passthrough spawn failed: {err}");
             ExitCode::from(1)
@@ -362,7 +327,10 @@ fn run_ws_bridge(real_codex: &Path, incoming_args: &[String]) -> ExitCode {
     drop(listener);
 
     let bridge_pid = std::process::id();
-    let token = hex_encode(&random_bytes(32));
+    let Ok(raw_tok) = try_random_bytes(32) else {
+        return run_passthrough(real_codex, incoming_args);
+    };
+    let token = hex_encode(&raw_tok);
     let token_path = dir.join(format!("codex-bridge-{bridge_pid}.token"));
     if fs::write(&token_path, &token).is_err() {
         return run_passthrough(real_codex, incoming_args);
@@ -497,9 +465,9 @@ fn run_ws_bridge(real_codex: &Path, incoming_args: &[String]) -> ExitCode {
     }
 
     ws_writer.send_close();
-    let _ = out_thread.join();
     let _ = child.kill();
     let _ = child.wait();
+    let _ = out_thread.join();
     ExitCode::SUCCESS
 }
 

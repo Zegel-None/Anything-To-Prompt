@@ -98,6 +98,9 @@ pub fn extract_hover_reactive_rect(
     }
     let iw = baseline.width() as i32;
     let ih = baseline.height() as i32;
+    if iw <= 0 || ih <= 0 {
+        return None;
+    }
     let cx = cursor_x - origin_x;
     let cy = cursor_y - origin_y;
     if cx < 0 || cy < 0 || cx >= iw || cy >= ih {
@@ -306,6 +309,9 @@ pub fn verify_rect_reverted(
     }
     let iw = baseline.width() as i32;
     let ih = baseline.height() as i32;
+    if iw <= 0 || ih <= 0 {
+        return false;
+    }
     let x0 = (rect.x - origin_x).clamp(0, iw - 1);
     let y0 = (rect.y - origin_y).clamp(0, ih - 1);
     let x1 = (rect.x + rect.w - origin_x).clamp(x0 + 1, iw);
@@ -346,6 +352,9 @@ fn patch_baseline_region(
     }
     let iw = baseline.image.width() as i32;
     let ih = baseline.image.height() as i32;
+    if iw <= 0 || ih <= 0 {
+        return;
+    }
     let x0 = (center_x - baseline.origin_x - half_size).clamp(0, iw - 1);
     let y0 = (center_y - baseline.origin_y - half_size).clamp(0, ih - 1);
     let x1 = (center_x - baseline.origin_x + half_size).clamp(x0, iw);

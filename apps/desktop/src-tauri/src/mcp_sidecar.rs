@@ -43,7 +43,10 @@ pub(crate) fn spawn_bar_companion_if_needed(harness: Option<&str>) {
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| AppConfig::runtime_exe_path());
     let exe_str = exe.to_string_lossy().to_string();
-    let args_only = match harness.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    let sanitized_harness = harness
+        .and_then(crate::win32_util::sanitize_cli_identifier)
+        .map(str::to_string);
+    let args_only = match sanitized_harness.as_deref() {
         Some(h) => format!("--ensure-running --launched-by \"{h}\""),
         None => "--ensure-running".to_string(),
     };
@@ -131,11 +134,26 @@ pub(crate) fn spawn_bar_companion_if_needed(harness: Option<&str>) {
 const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MCP_HEADER_LINES: usize = 32;
 
+fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut String, max_bytes: usize) -> Option<usize> {
+    use std::io::Read;
+    out.clear();
+    let mut chunk = String::new();
+    let n = reader
+        .by_ref()
+        .take((max_bytes as u64).saturating_add(1))
+        .read_line(&mut chunk)
+        .ok()?;
+    if n > max_bytes {
+        return None;
+    }
+    *out = chunk;
+    Some(n)
+}
+
 fn read_mcp_message_from<R: BufRead>(reader: &mut R) -> Option<(Value, FramingMode)> {
     let mut line = String::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).ok()?;
+        let n = read_bounded_line(reader, &mut line, MAX_MCP_MESSAGE_BYTES + 1024)?;
         if n == 0 {
             return None;
         }
@@ -153,8 +171,7 @@ fn read_mcp_message_from<R: BufRead>(reader: &mut R) -> Option<(Value, FramingMo
                 // Consume remaining header lines until empty line
                 let mut header_count = 0usize;
                 loop {
-                    line.clear();
-                    let hn = reader.read_line(&mut line).ok()?;
+                    let hn = read_bounded_line(reader, &mut line, 4096)?;
                     if hn == 0 || line.trim().is_empty() {
                         break;
                     }
@@ -382,7 +399,12 @@ fn execute_mcp_tool(name: &str, args: Option<&Value>) -> Value {
                     changed = true;
                 }
                 if changed {
-                    let _ = cfg.save();
+                    if let Err(err) = cfg.save() {
+                        return json!({
+                            "isError": true,
+                            "content": [{ "type": "text", "text": format!("保存配置失败: {err}") }]
+                        });
+                    }
                     let _ = send_control_to_pipe("reload_config", None);
                 }
                 if let Some(action) = a.get("action").and_then(|s| s.as_str()) {

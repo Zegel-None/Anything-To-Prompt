@@ -573,38 +573,47 @@ pub fn load_acp_session_state(harness_id: &str, session_id: &str) -> HarnessSess
 }
 
 fn spawn_acp_command(exe: &str, args: &[String], cwd: Option<&str>) -> std::io::Result<std::process::Child> {
-    let lower = exe.to_ascii_lowercase();
-    let mut cmd = if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-        let mut c = Command::new("cmd.exe");
-        c.arg("/C").arg(exe);
-        for a in args {
-            c.arg(a);
-        }
-        c
-    } else if lower.ends_with(".ps1") {
-        let mut c = Command::new("powershell.exe");
-        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", exe]);
-        for a in args {
-            c.arg(a);
-        }
-        c
-    } else {
-        let mut c = Command::new(exe);
-        for a in args {
-            c.arg(a);
-        }
-        c
-    };
+    let mut cmd = crate::win32_util::build_safe_command(Path::new(exe), args)?;
     if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(local_dir) = resolve_effective_workspace_dir(Some(dir)) {
             cmd.current_dir(local_dir);
         }
     }
-    cmd.creation_flags(CREATE_NO_WINDOW.0)
-        .stdin(Stdio::piped())
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
+}
+
+fn spawn_stderr_drain(stderr: Option<std::process::ChildStderr>) -> std::sync::Arc<std::sync::Mutex<String>> {
+    use std::io::Read;
+    const MAX_STDERR_BYTES: usize = 8192;
+    let tail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(mut se) = stderr {
+        let tail_bg = std::sync::Arc::clone(&tail);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            loop {
+                match se.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let chunk = String::from_utf8_lossy(&buf[..n]);
+                        if let Ok(mut guard) = tail_bg.lock() {
+                            guard.push_str(&chunk);
+                            if guard.len() > MAX_STDERR_BYTES {
+                                let mut cut = guard.len() - MAX_STDERR_BYTES;
+                                while cut < guard.len() && !guard.is_char_boundary(cut) {
+                                    cut += 1;
+                                }
+                                guard.drain(..cut);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+    tail
 }
 
 fn send_jsonrpc_line(stdin: &mut impl Write, val: &serde_json::Value) -> std::io::Result<()> {
@@ -987,6 +996,7 @@ impl AcpHandshakeClient {
             let _ = child.wait();
             return None;
         };
+        let _stderr_tail = spawn_stderr_drain(child.stderr.take());
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
             let reader = BufReader::new(stdout);
@@ -1201,7 +1211,7 @@ pub fn probe_acp_options_via_command(
 
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW.0);
 
@@ -1298,8 +1308,10 @@ pub fn run_acp_turn_in_medium(
 
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.kill();
+        let _ = child.wait();
         return false;
     };
+    let stderr_tail = spawn_stderr_drain(child.stderr.take());
 
     let init_req = AcpHandshakeClient::initialize_request(1);
     if let Err(e) = send_jsonrpc_line(&mut stdin, &init_req) {
@@ -1318,6 +1330,7 @@ pub fn run_acp_turn_in_medium(
             );
         }
         let _ = child.kill();
+        let _ = child.wait();
         return false;
     }
 
@@ -1778,6 +1791,16 @@ pub fn run_acp_turn_in_medium(
     let _ = child.wait();
 
     if !finished && (stage >= 3 || emit_pre_prompt_errors) {
+        let stderr_note = stderr_tail
+            .lock()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let err_msg = if stderr_note.is_empty() {
+            "ACP Agent 提前退出了连接".to_string()
+        } else {
+            let short: String = stderr_note.chars().take(240).collect();
+            format!("ACP Agent 提前退出了连接: {short}")
+        };
         emit_stream_event(
             pipe_writer,
             &HarnessStreamEvent {
@@ -1787,7 +1810,7 @@ pub fn run_acp_turn_in_medium(
                 session_id: resolved_sid,
                 text: None,
                 tool_name: None,
-                error: Some("ACP Agent 提前退出了连接".to_string()),
+                error: Some(err_msg),
             },
         );
     }

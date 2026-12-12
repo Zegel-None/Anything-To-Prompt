@@ -11,14 +11,13 @@ pub mod elevation;
 pub mod everything_ipc;
 pub mod goz_ipc;
 pub mod harness;
-pub mod harness_registry;
 pub mod harness_sync;
 pub mod hooks;
 pub mod mcp_sidecar;
-pub mod orchestrator;
 pub mod pick;
 pub mod plugin_sync;
 pub mod process_guard;
+pub mod runtime_bundle;
 pub mod search;
 pub mod state;
 pub mod tray;
@@ -33,7 +32,7 @@ use crate::dsh::{
 };
 use crate::hooks::{start_input_hooks, HookEvent, HookSharedConfig};
 use crate::state::{
-    BarStateMachine, BridgeMode, DevTargetState, StateEvent, VisibilityState, WindowAction,
+    BarStateMachine, BridgeMode, DevTargetState, StateEvent, VisibilityState,
 };
 use crate::tray::TrayHandles;
 use crate::window::{
@@ -62,6 +61,7 @@ pub struct CliOptions {
     pub launched_by: Option<String>,
     pub install_plugins: bool,
     pub uninstall_plugins: bool,
+    pub uninstall: bool,
     pub elevated_relaunch: bool,
     pub relaunch_from_pid: Option<u32>,
     pub quit_existing: bool,
@@ -157,6 +157,9 @@ impl CliOptions {
                 }
                 "--uninstall-plugins" => {
                     out.uninstall_plugins = true;
+                }
+                "--uninstall" => {
+                    out.uninstall = true;
                 }
                 "--elevated-relaunch" => {
                     out.elevated_relaunch = true;
@@ -262,6 +265,7 @@ impl CliOptions {
             && !self.ensure_running
             && !self.install_plugins
             && !self.uninstall_plugins
+            && !self.uninstall
             && !self.quit_existing
             && self.dev_state.is_none()
             && !self.dev_dump
@@ -348,12 +352,11 @@ pub struct AppShared {
     pub live_sync_enabled: Arc<AtomicBool>,
     pub last_target_window: Mutex<Option<universal::TargetWindowInfo>>,
     pub attached_sw_entities: Mutex<std::collections::HashSet<String>>,
-    pub pending_native_picks: Mutex<Vec<orchestrator::native_inject::NativePickItem>>,
     pub was_visible_before_pick: AtomicBool,
 }
 
 /// Persists `explicit_user_quit = true` so companion `--ensure-running` hooks respect user intent,
-/// restores all orchestrated native windows, restores cursors, shuts down sidecars, and exits.
+/// restores cursors, shuts down sidecars, and exits.
 pub fn perform_explicit_user_quit(app: &AppHandle) {
     if let Some(shared) = app.try_state::<AppShared>() {
         if let Ok(mut cfg) = shared.config.lock() {
@@ -361,7 +364,6 @@ pub fn perform_explicit_user_quit(app: &AppHandle) {
             let _ = cfg.save();
         }
     }
-    orchestrator::restore_all_on_exit(app);
     cursor::restore_system_cursors();
     app.exit(0);
 }
@@ -646,7 +648,14 @@ fn bar_report(app: AppHandle, payload: BarReportPayload) {
                         .map(|c| c.preferred_port)
                         .unwrap_or(3080)
                 });
-            let _ = plugin_sync::ensure_dsh_plugin_synced();
+            let sync_enabled = shared
+                .config
+                .lock()
+                .map(|c| c.sync_external_plugins)
+                .unwrap_or(false);
+            if sync_enabled {
+                let _ = plugin_sync::ensure_dsh_plugin_synced();
+            }
             let width = shared.config.lock().map(|c| c.bar_width).unwrap_or(760);
             let lip_shape = ShapeRectDip {
                 x: 0,
@@ -692,314 +701,6 @@ fn bar_report(app: AppHandle, payload: BarReportPayload) {
 }
 
 #[tauri::command]
-fn pick_list_profiles() -> serde_json::Value {
-    serde_json::json!({
-        "profiles": pick::profile::list_all_profiles(),
-        "visualBoxProvider": pick::hitmap::active_visual_box_provider_name(),
-    })
-}
-
-#[tauri::command]
-fn pick_reset_profile(exe_name: String) -> Result<bool, String> {
-    pick::self_heal::clear_runtime_health(&exe_name);
-    pick::hitmap::invalidate_all_hitmaps();
-    pick::profile::reset_learned_profile(&exe_name).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn pick_export_profile(exe_name: String) -> Result<String, String> {
-    pick::profile::export_profile_json(&exe_name).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn pick_import_profile(raw_json: String) -> Result<pick::profile::AppUiProfile, String> {
-    let saved = pick::profile::import_profile_json(&raw_json).map_err(|e| e.to_string())?;
-    pick::self_heal::clear_runtime_health(&saved.exe_name);
-    pick::hitmap::invalidate_all_hitmaps();
-    Ok(saved)
-}
-
-#[tauri::command]
-fn bar_reconnect(app: AppHandle) {
-    trigger_dsh_reconnect(app);
-}
-
-fn push_dock_state_to_bar(app: &AppHandle, edge: config::DockEdge, collapsed: bool) {
-    let snap = window::get_dock_runtime_snapshot();
-    let vertical = snap.vertical || edge.is_side();
-    if let Some(bar_win) = app.get_webview_window("bar") {
-        let js = format!(
-            "(function(){{ if (typeof window.__DSB_DOCK_STATE__ === 'function') {{ window.__DSB_DOCK_STATE__({{\"edge\":\"{}\",\"collapsed\":{},\"vertical\":{},\"unread\":{}}}); }} }})();",
-            edge.as_str(),
-            if collapsed { "true" } else { "false" },
-            if vertical { "true" } else { "false" },
-            if snap.unread { "true" } else { "false" }
-        );
-        let _ = bar_win.eval(&js);
-    }
-}
-
-pub fn apply_dock_edge(app: &AppHandle, edge: config::DockEdge, start_collapsed: bool) {
-    apply_dock_edge_inner(app, edge, start_collapsed, false);
-}
-
-fn apply_dock_edge_inner(
-    app: &AppHandle,
-    edge: config::DockEdge,
-    start_collapsed: bool,
-    from_drag: bool,
-) {
-    let Some(shared) = app.try_state::<AppShared>() else {
-        return;
-    };
-    let (bar_width, next_vertical) = if let Ok(mut cfg) = shared.config.lock() {
-        let mut changed = false;
-        if cfg.dock_edge != edge {
-            cfg.dock_edge = edge;
-            changed = true;
-        }
-        // Edge-orientation invariant:
-        // - Horizontal bar FORBIDS Left/Right docking (switches to Vertical if docked Left/Right)
-        // - Vertical sidebar ALLOWS ALL 4 edges (Top, Bottom, Left, Right) + Free floating (`None`)!
-        let desired_vertical = match edge {
-            config::DockEdge::Left | config::DockEdge::Right => true,
-            config::DockEdge::Top | config::DockEdge::Bottom | config::DockEdge::None => {
-                cfg.vertical_mode
-            }
-        };
-        if cfg.vertical_mode != desired_vertical {
-            cfg.vertical_mode = desired_vertical;
-            changed = true;
-        }
-        if changed {
-            let _ = cfg.save();
-        }
-        (cfg.bar_width, cfg.vertical_mode)
-    } else {
-        (760, edge.is_side())
-    };
-    window::set_dock_vertical_mode(next_vertical);
-    window::set_active_dock_state(edge, start_collapsed, None);
-    let state_ev = if from_drag && !start_collapsed {
-        StateEvent::SetDockEdgeFromDrag { edge }
-    } else {
-        StateEvent::SetDockEdge {
-            edge,
-            start_collapsed,
-        }
-    };
-    dispatch_state_event(app, state_ev);
-    if window::is_full_stage_bar_active() {
-        if let Some(bar_win) = app.get_webview_window("bar") {
-            window::push_bar_lifecycle(
-                &bar_win,
-                "dock-edge",
-                serde_json::json!({ "edge": edge.as_str() }),
-            );
-        }
-        return;
-    }
-    // Note: when `edge.is_docked()`, `dispatch_state_event` ALREADY called `push_dock_state_to_bar`!
-    // Never push a duplicate `__DSB_DOCK_STATE__` 0.1ms later (which would cancel active morph animations).
-    if !edge.is_docked() {
-        push_dock_state_to_bar(app, edge, start_collapsed);
-        let target_w = if next_vertical {
-            window::get_dock_side_width_dip()
-        } else {
-            bar_width
-        };
-        if let Some(bar_win) = app.get_webview_window("bar") {
-            apply_bar_layout(&bar_win, target_w, window::BAR_STAGE_HEIGHT_DIP, &[]);
-        }
-    }
-}
-
-pub fn apply_vertical_mode(app: &AppHandle, vertical: bool) {
-    let Some(shared) = app.try_state::<AppShared>() else {
-        return;
-    };
-    let current_snap = window::get_dock_runtime_snapshot();
-    // Enforce edge-orientation invariant:
-    // - Switching to Horizontal while docked Left/Right -> fall back to Bottom (Horizontal forbids Left/Right)
-    // - Switching to Vertical preserves ANY edge (Top, Bottom, Left, Right, or None)!
-    let next_edge = if !vertical && current_snap.edge.is_side() {
-        config::DockEdge::Bottom
-    } else {
-        current_snap.edge
-    };
-    let bar_width = if let Ok(mut cfg) = shared.config.lock() {
-        let mut changed = false;
-        if cfg.vertical_mode != vertical {
-            cfg.vertical_mode = vertical;
-            changed = true;
-        }
-        if cfg.dock_edge != next_edge {
-            cfg.dock_edge = next_edge;
-            changed = true;
-        }
-        if changed {
-            let _ = cfg.save();
-        }
-        cfg.bar_width
-    } else {
-        760
-    };
-    window::set_dock_vertical_mode(vertical);
-    if window::is_full_stage_bar_active() {
-        if next_edge != current_snap.edge {
-            window::set_active_dock_state(next_edge, false, None);
-        }
-        if let Some(bar_win) = app.get_webview_window("bar") {
-            window::push_bar_lifecycle(
-                &bar_win,
-                "vertical-mode",
-                serde_json::json!({ "vertical": vertical }),
-            );
-        }
-        return;
-    }
-    let mut pushed_by_state = false;
-    if next_edge != current_snap.edge {
-        window::set_active_dock_state(next_edge, false, None);
-        // When undocking to `None`, `SetDockEdge` returns `none()` if already Summon, so we push once below.
-        let was_collapsed = current_snap.collapsed;
-        dispatch_state_event(
-            app,
-            StateEvent::SetDockEdge {
-                edge: next_edge,
-                start_collapsed: false,
-            },
-        );
-        pushed_by_state = next_edge.is_docked() || was_collapsed;
-    }
-    let collapsed = next_edge.is_docked() && current_snap.collapsed;
-    if let Some(bar_win) = app.get_webview_window("bar") {
-        if next_edge.is_docked() {
-            window::slide_docked_bar(&bar_win, next_edge, collapsed, bar_width, !collapsed);
-        } else {
-            // Keep the constant 960dip stage unmoved (ZERO WM_SIZE / swapchain resize!)
-            // and immediately open the union RGN of horizontal + vertical bands for the 260ms in-place GPU morph!
-            window::open_orientation_morph_rgn(&bar_win, bar_width);
-        }
-    }
-    if !pushed_by_state {
-        push_dock_state_to_bar(app, next_edge, collapsed);
-    }
-}
-
-#[tauri::command]
-fn bar_drag_begin(app: AppHandle) -> bool {
-    window::cancel_slide_anim();
-    if let Some(shared) = app.try_state::<AppShared>() {
-        if let Ok(mut sm) = shared.state_machine.lock() {
-            sm.dock_locked_open = true;
-        }
-    }
-    app.get_webview_window("bar")
-        .map(|w| window::begin_bar_drag(&w))
-        .unwrap_or(false)
-}
-
-#[tauri::command]
-fn bar_drag_step(app: AppHandle) -> window::DragStepResult {
-    app.get_webview_window("bar")
-        .map(|w| window::step_bar_drag(&w))
-        .unwrap_or(window::DragStepResult {
-            moved: false,
-            snap_preview: config::DockEdge::None,
-            undocked: false,
-        })
-}
-
-#[tauri::command]
-fn bar_drag_end(app: AppHandle) -> window::DragEndResult {
-    let res = window::end_bar_drag();
-    if res.snapped_edge.is_docked() {
-        apply_dock_edge_inner(&app, res.snapped_edge, false, true);
-    } else if res.undocked {
-        apply_dock_edge_inner(&app, config::DockEdge::None, false, true);
-    } else if let Some(shared) = app.try_state::<AppShared>() {
-        // Release the drag lock when dropping back on the same docked edge so hover auto-collapse resumes
-        if let Ok(mut sm) = shared.state_machine.lock() {
-            if sm.dock_edge.is_docked() {
-                sm.dock_locked_open = false;
-            }
-        }
-    }
-    res
-}
-
-#[tauri::command]
-fn bar_drag_reset(app: AppHandle) {
-    let Some(shared) = app.try_state::<AppShared>() else {
-        return;
-    };
-    apply_dock_edge(&app, config::DockEdge::None, false);
-    if window::is_full_stage_bar_active() {
-        if let Some(bar_win) = app.get_webview_window("bar") {
-            window::push_bar_lifecycle(&bar_win, "reset-center", serde_json::Value::Null);
-        }
-        return;
-    }
-    let cached = shared
-        .last_layout
-        .lock()
-        .map(|c| c.clone())
-        .unwrap_or_else(|_| CachedLayout {
-            width_dip: 760,
-            height_dip: window::BAR_STAGE_HEIGHT_DIP,
-            shapes: Vec::new(),
-        });
-    if let Some(bar_win) = app.get_webview_window("bar") {
-        window::reset_bar_anchor(&bar_win, cached.width_dip, cached.height_dip, &cached.shapes);
-    }
-}
-
-#[tauri::command]
-fn bar_get_dock_state() -> window::DockStateSnapshot {
-    window::get_dock_runtime_snapshot()
-}
-
-#[tauri::command]
-fn bar_set_dock_edge(app: AppHandle, edge: String, start_collapsed: Option<bool>) -> window::DockStateSnapshot {
-    let parsed = config::DockEdge::parse(&edge);
-    apply_dock_edge(&app, parsed, start_collapsed.unwrap_or(false));
-    window::get_dock_runtime_snapshot()
-}
-
-#[tauri::command]
-fn bar_set_vertical_mode(app: AppHandle, vertical: bool) -> window::DockStateSnapshot {
-    apply_vertical_mode(&app, vertical);
-    window::get_dock_runtime_snapshot()
-}
-
-#[tauri::command]
-fn bar_set_dock_unread(app: AppHandle, unread: bool) {
-    let prev = window::get_dock_runtime_snapshot();
-    if prev.unread == unread {
-        return;
-    }
-    window::set_dock_unread(unread);
-    if window::is_full_stage_bar_active() {
-        return;
-    }
-    if prev.edge.is_docked() && prev.collapsed {
-        let bar_width = app
-            .try_state::<AppShared>()
-            .and_then(|s| s.config.lock().ok().map(|c| c.bar_width))
-            .unwrap_or(760);
-        if let Some(bar_win) = app.get_webview_window("bar") {
-            window::slide_docked_bar(&bar_win, prev.edge, true, bar_width, false);
-        }
-    }
-}
-
-#[tauri::command]
-fn bar_dock_expand(app: AppHandle) {
-    dispatch_state_event(&app, StateEvent::DockEdgeClickExpand);
-}
-
-#[tauri::command]
 fn bar_set_hit_rects(rects: Vec<window::HitRectDip>) {
     window::set_stage_hit_rects(rects);
 }
@@ -1023,6 +724,7 @@ fn bar_get_monitor_metrics(app: AppHandle) -> window::MonitorMetricsDip {
             taskbar_top_dip: 0,
             taskbar_left_dip: 0,
             taskbar_right_dip: 0,
+            fullscreen_occluded: false,
             scale_factor: 1.0,
         }
     }
@@ -1225,7 +927,7 @@ fn harness_list_available(app: AppHandle) -> Vec<harness::HarnessAvailability> {
 fn harness_load_catalog(app: AppHandle, harness: String) -> harness::ExternalHarnessCatalog {
     let norm = normalize_harness_route(&harness);
     if norm == "universal" {
-        let target = universal_get_target(app);
+        let target = universal_get_target(&app);
         let title = if target.valid && !target.display_label.is_empty() {
             target.display_label.clone()
         } else {
@@ -1488,31 +1190,6 @@ fn harness_send_message(app: AppHandle, payload: HarnessSendPayload) -> Result<(
 }
 
 #[tauri::command]
-fn harness_session_stats(harness: String, session_id: String) -> harness::HarnessSessionStats {
-    let norm = normalize_harness_route(&harness);
-    if acp::is_acp_harness_id(&norm) || norm == "universal" {
-        let turns = acp::load_acp_messages(&norm, &session_id)
-            .into_iter()
-            .filter(|m| m.role == "assistant")
-            .count();
-        return harness::HarnessSessionStats {
-            harness: norm.clone(),
-            session_id: session_id.clone(),
-            model: "ACP".to_string(),
-            turns,
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            total_tokens: 0,
-            summary_markdown: format!("### 📊 会话统计\n\n- **目标**：`{norm}`\n- **回复轮次**：`{turns}` 轮"),
-        };
-    }
-    let kind = harness::HarnessKind::parse(&norm);
-    harness::load_session_stats(kind, &session_id)
-}
-
-#[tauri::command]
 fn harness_session_state(harness: String, session_id: String) -> harness::HarnessSessionState {
     let norm = normalize_harness_route(&harness);
     if norm == "universal" {
@@ -1738,81 +1415,6 @@ async fn harness_register_workspace(
 }
 
 #[tauri::command]
-async fn harness_create_session(
-    app: AppHandle,
-    harness: String,
-    cwd: Option<String>,
-    workspace_id: Option<String>,
-    model: Option<String>,
-    effort: Option<String>,
-    title: Option<String>,
-) -> Result<String, String> {
-    let norm = normalize_harness_route(&harness);
-    let clean_title = title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string());
-    let active_dsh_url = app
-        .try_state::<AppShared>()
-        .and_then(|s| s.dsh_conn.lock().ok().and_then(|c| c.launch_url.clone()));
-    tauri::async_runtime::spawn_blocking(move || match norm.as_str() {
-        "dsh" => harness::create_dsh_session(
-            active_dsh_url.as_deref(),
-            cwd.as_deref(),
-            clean_title.as_deref(),
-        ),
-        "antigravity" => {
-            let resolved_model = model
-                .as_deref()
-                .map(|m| harness::resolve_antigravity_model_for_effort(m, effort.as_deref()))
-                .filter(|s| !s.trim().is_empty());
-            let mut pid = workspace_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string());
-            if pid.is_none() {
-                if let Some(ref c) = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    if let Ok(registered) = harness::register_antigravity_workspace(c) {
-                        pid = Some(registered);
-                    }
-                }
-            }
-            let req = harness_sync::AntigravitySidecarRequest {
-                action: "create_conversation".to_string(),
-                conversation_id: None,
-                project_id: pid,
-                prompt: None,
-                title: clean_title,
-                model: resolved_model,
-                ..Default::default()
-            };
-            match harness_sync::call_antigravity_sidecar(&req) {
-                Ok(resp) if resp.ok => Ok(resp
-                    .conversation_id
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "__new__".to_string())),
-                Ok(resp) => {
-                    log::info!(
-                        "[ANTIGRAVITY-CREATE-SESSION] sidecar fallback: {:?}",
-                        resp.error
-                    );
-                    Ok("__new__".to_string())
-                }
-                Err(e) => {
-                    log::info!("[ANTIGRAVITY-CREATE-SESSION] sidecar offline: {e}");
-                    Ok("__new__".to_string())
-                }
-            }
-        }
-        _ => Ok("__new__".to_string()),
-    })
-    .await
-    .map_err(|e| format!("创建会话任务失败: {e}"))?
-}
-
-#[tauri::command]
 async fn harness_dispose_session(
     app: AppHandle,
     harness: String,
@@ -1862,242 +1464,7 @@ async fn harness_dispose_session(
     res
 }
 
-#[tauri::command]
-fn orch_get_state(app: AppHandle) -> orchestrator::OrchestratorSnapshot {
-    orchestrator::get_snapshot(&app)
-}
-
-#[tauri::command]
-async fn orch_summon(
-    app: AppHandle,
-    host_id: Option<String>,
-) -> Result<orchestrator::OrchestratorSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        orchestrator::summon_host(&app, host_id.as_deref(), true)
-    })
-    .await
-    .map_err(|e| format!("唤出原生窗口任务异常: {e}"))?
-}
-
-#[tauri::command]
-fn orch_hide(app: AppHandle) -> orchestrator::OrchestratorSnapshot {
-    orchestrator::hide_active(&app)
-}
-
-#[tauri::command]
-async fn orch_switch_host(
-    app: AppHandle,
-    host_id: String,
-) -> Result<orchestrator::OrchestratorSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(move || orchestrator::switch_host(&app, &host_id))
-        .await
-        .map_err(|e| format!("切换原生窗口任务异常: {e}"))?
-}
-
-#[tauri::command]
-fn orch_toggle_orientation(
-    app: AppHandle,
-    orientation: Option<String>,
-) -> Result<orchestrator::OrchestratorSnapshot, String> {
-    let parsed = orientation.as_deref().map(config::LayoutOrientation::parse);
-    orchestrator::set_orientation(&app, parsed)
-}
-
-#[tauri::command]
-fn orch_set_dock_side(
-    app: AppHandle,
-    side: String,
-) -> Result<orchestrator::OrchestratorSnapshot, String> {
-    orchestrator::set_dock_side(&app, config::OrchestratorDockSide::parse(&side))
-}
-
-#[tauri::command]
-fn orch_toggle_topmost(
-    app: AppHandle,
-    topmost: Option<bool>,
-) -> orchestrator::OrchestratorSnapshot {
-    orchestrator::set_topmost(&app, topmost)
-}
-
-#[tauri::command]
-fn orch_restore_host(
-    app: AppHandle,
-    host_id: Option<String>,
-) -> orchestrator::OrchestratorSnapshot {
-    orchestrator::restore_host(&app, host_id.as_deref())
-}
-
-#[tauri::command]
-async fn orch_rebind_next_window(
-    app: AppHandle,
-    host_id: String,
-) -> Result<orchestrator::OrchestratorSnapshot, String> {
-    tauri::async_runtime::spawn_blocking(move || orchestrator::rebind_next_window(&app, &host_id))
-        .await
-        .map_err(|e| format!("换绑原生窗口任务异常: {e}"))?
-}
-
-#[tauri::command]
-fn orch_drag_begin() -> bool {
-    orchestrator::drag_begin()
-}
-
-#[tauri::command]
-fn orch_drag_step(app: AppHandle) -> bool {
-    orchestrator::drag_step(&app)
-}
-
-#[tauri::command]
-fn orch_drag_end(app: AppHandle) -> bool {
-    orchestrator::drag_end(&app)
-}
-
-#[tauri::command]
-fn orch_upsert_custom_host(
-    app: AppHandle,
-    mut profile: config::CustomNativeHostProfile,
-) -> Result<Vec<config::CustomNativeHostProfile>, String> {
-    let Some(shared) = app.try_state::<AppShared>() else {
-        return Err("应用状态未就绪".to_string());
-    };
-    let exe = profile.exe_name.trim().to_string();
-    if exe.is_empty() {
-        return Err("进程名不能为空（例如 Cursor.exe）".to_string());
-    }
-    let label = if profile.label.trim().is_empty() {
-        exe.trim_end_matches(".exe").to_string()
-    } else {
-        profile.label.trim().to_string()
-    };
-    let id = orchestrator::adapters::normalize_host_id(if profile.id.trim().is_empty() {
-        &label
-    } else {
-        &profile.id
-    });
-    if matches!(id.as_str(), "dsh" | "codex" | "claude_code" | "antigravity") {
-        return Err("不能覆盖内置原生宿主 ID".to_string());
-    }
-    profile.id = id.clone();
-    profile.label = label;
-    profile.exe_name = exe;
-    if !profile.accent.trim().starts_with('#') {
-        profile.accent = "#38bdf8".to_string();
-    }
-    let mut cfg = shared
-        .config
-        .lock()
-        .map_err(|_| "配置锁不可用".to_string())?;
-    if let Some(existing) = cfg
-        .custom_native_hosts
-        .iter_mut()
-        .find(|x| orchestrator::adapters::normalize_host_id(&x.id) == id)
-    {
-        *existing = profile;
-    } else {
-        cfg.custom_native_hosts.push(profile);
-    }
-    let list = cfg.custom_native_hosts.clone();
-    let _ = cfg.save();
-    drop(cfg);
-    orchestrator::push_snapshot_to_strip(&app);
-    Ok(list)
-}
-
-#[tauri::command]
-fn orch_remove_custom_host(
-    app: AppHandle,
-    id: String,
-) -> Result<Vec<config::CustomNativeHostProfile>, String> {
-    let Some(shared) = app.try_state::<AppShared>() else {
-        return Err("应用状态未就绪".to_string());
-    };
-    let norm = orchestrator::adapters::normalize_host_id(&id);
-    let mut cfg = shared
-        .config
-        .lock()
-        .map_err(|_| "配置锁不可用".to_string())?;
-    cfg.custom_native_hosts
-        .retain(|x| orchestrator::adapters::normalize_host_id(&x.id) != norm);
-    let list = cfg.custom_native_hosts.clone();
-    let _ = cfg.save();
-    drop(cfg);
-    orchestrator::push_snapshot_to_strip(&app);
-    Ok(list)
-}
-
-#[tauri::command]
-fn orch_set_strip_expanded(app: AppHandle, expanded: bool, height_dip: Option<i32>) {
-    orchestrator::set_strip_expanded(&app, expanded, height_dip);
-}
-
-#[tauri::command]
-fn harness_upsert_custom_acp(
-    app: AppHandle,
-    mut item: config::CustomAcpHarness,
-) -> Result<Vec<config::CustomAcpHarness>, String> {
-    let Some(shared) = app.try_state::<AppShared>() else {
-        return Err("应用状态未就绪".to_string());
-    };
-    let cmd = item.command.trim().to_string();
-    if cmd.is_empty() {
-        return Err("启动命令不能为空（例如 opencode / gemini / npx）".to_string());
-    }
-    let label = if item.label.trim().is_empty() {
-        cmd.clone()
-    } else {
-        item.label.trim().to_string()
-    };
-    let slug = if item.id.trim().is_empty() {
-        acp::normalize_acp_slug(&label)
-    } else {
-        acp::normalize_acp_slug(&item.id)
-    };
-    item.id = slug.clone();
-    item.label = label;
-    item.command = cmd;
-    if !item.accent.trim().starts_with('#') {
-        item.accent = "#38bdf8".to_string();
-    }
-    let mut cfg = shared
-        .config
-        .lock()
-        .map_err(|_| "配置锁不可用".to_string())?;
-    if let Some(existing) = cfg
-        .custom_acp_harnesses
-        .iter_mut()
-        .find(|x| acp::normalize_acp_slug(&x.id) == slug)
-    {
-        *existing = item;
-    } else {
-        cfg.custom_acp_harnesses.push(item);
-    }
-    let list = cfg.custom_acp_harnesses.clone();
-    let _ = cfg.save();
-    Ok(list)
-}
-
-#[tauri::command]
-fn harness_remove_custom_acp(
-    app: AppHandle,
-    id: String,
-) -> Result<Vec<config::CustomAcpHarness>, String> {
-    let Some(shared) = app.try_state::<AppShared>() else {
-        return Err("应用状态未就绪".to_string());
-    };
-    let slug = acp::normalize_acp_slug(&id);
-    let mut cfg = shared
-        .config
-        .lock()
-        .map_err(|_| "配置锁不可用".to_string())?;
-    cfg.custom_acp_harnesses
-        .retain(|x| acp::normalize_acp_slug(&x.id) != slug);
-    let list = cfg.custom_acp_harnesses.clone();
-    let _ = cfg.save();
-    Ok(list)
-}
-
-#[tauri::command]
-fn universal_get_target(app: AppHandle) -> universal::TargetWindowInfo {
+fn universal_get_target(app: &AppHandle) -> universal::TargetWindowInfo {
     let cached = app.try_state::<AppShared>().and_then(|s| {
         s.last_target_window
             .lock()
@@ -2135,79 +1502,6 @@ fn harness_respond_approval(app: AppHandle, approval_id: String, decision: Strin
             decision,
         });
     resp.ok
-}
-
-/// Strictly one-way draft push (ATP -> Main Host App ONLY; never pulls Host drafts back into ATP).
-/// Focuses the host desktop window and pastes the composed draft + capsules without pressing Enter.
-#[tauri::command]
-async fn harness_push_draft_to_host(
-    app: AppHandle,
-    harness: String,
-    session_id: Option<String>,
-    title: Option<String>,
-    workspace_path: Option<String>,
-    text: String,
-) -> Result<String, String> {
-    if text.trim().is_empty() {
-        return Err("当前草稿为空".to_string());
-    }
-    let kind = harness::HarnessKind::parse(&harness);
-    let Some(shared) = app.try_state::<AppShared>() else {
-        return Err("应用状态未就绪".to_string());
-    };
-    let config = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
-    let broker = shared.broker.clone();
-    let dsh_conn = shared.dsh_conn.clone();
-    dispatch_state_event(&app, StateEvent::OutsideClickHide);
-    tauri::async_runtime::spawn_blocking(move || {
-        let focus_res = harness::focus_harness_desktop(
-            app.clone(),
-            kind,
-            session_id,
-            title,
-            workspace_path,
-            config,
-            broker,
-            dsh_conn,
-        );
-        if let Err(err) = focus_res {
-            let _ = universal::write_clipboard_unicode_text(text.trim());
-            return Err(format!("已复制草稿到剪贴板，但切至主程序失败：{err}"));
-        }
-        std::thread::sleep(Duration::from_millis(240));
-        universal::paste_draft_into_foreground_host(&text)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-fn harness_focus_desktop(
-    app: AppHandle,
-    harness: String,
-    session_id: Option<String>,
-    title: Option<String>,
-    workspace_path: Option<String>,
-) -> Result<String, String> {
-    let kind = harness::HarnessKind::parse(&harness);
-    let Some(shared) = app.try_state::<AppShared>() else {
-        return Err("应用状态未就绪".to_string());
-    };
-    let config = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
-    let broker = shared.broker.clone();
-    let dsh_conn = shared.dsh_conn.clone();
-    // Step Bar out of the way so the target desktop app / browser receives clean foreground focus
-    dispatch_state_event(&app, StateEvent::OutsideClickHide);
-    harness::focus_harness_desktop(
-        app.clone(),
-        kind,
-        session_id,
-        title,
-        workspace_path,
-        config,
-        broker,
-        dsh_conn,
-    )
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -2378,250 +1672,6 @@ fn pick_folder_dialog_on_current_sta(initial_dir: Option<String>) -> Option<Stri
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PickedAttachment {
-    id: String,
-    kind: String, // "image" | "file" | "folder"
-    name: String,
-    path: String,
-    preview_data_url: Option<String>,
-}
-
-fn image_mime_for_ext(ext: &str) -> Option<&'static str> {
-    match ext.to_ascii_lowercase().as_str() {
-        "png" => Some("image/png"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "webp" => Some("image/webp"),
-        "gif" => Some("image/gif"),
-        "bmp" => Some("image/bmp"),
-        _ => None,
-    }
-}
-
-fn build_picked_attachment(path: &std::path::Path) -> PickedAttachment {
-    use base64::Engine;
-    static ATT_SEQ: AtomicU64 = AtomicU64::new(1);
-    let seq = ATT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let path_str = path.to_string_lossy().to_string();
-    let name = path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| path_str.clone());
-    if path.is_dir() {
-        return PickedAttachment {
-            id: format!("att-{ts}-{seq}"),
-            kind: "folder".to_string(),
-            name,
-            path: path_str,
-            preview_data_url: None,
-        };
-    }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-    if let Some(mime) = image_mime_for_ext(ext) {
-        let preview = std::fs::metadata(path)
-            .ok()
-            .filter(|m| m.len() <= 4 * 1024 * 1024)
-            .and_then(|_| std::fs::read(path).ok())
-            .map(|bytes| {
-                format!(
-                    "data:{mime};base64,{}",
-                    base64::engine::general_purpose::STANDARD.encode(bytes)
-                )
-            });
-        return PickedAttachment {
-            id: format!("att-{ts}-{seq}"),
-            kind: "image".to_string(),
-            name,
-            path: path_str,
-            preview_data_url: preview,
-        };
-    }
-    PickedAttachment {
-        id: format!("att-{ts}-{seq}"),
-        kind: "file".to_string(),
-        name,
-        path: path_str,
-        preview_data_url: None,
-    }
-}
-
-fn pick_files_dialog_blocking(
-    initial_dir: Option<String>,
-    images_only: bool,
-) -> Vec<PickedAttachment> {
-    run_on_fresh_sta_thread("atp-sta-files-dialog", move || {
-        pick_files_dialog_on_current_sta(initial_dir, images_only)
-    })
-    .unwrap_or_default()
-}
-
-fn pick_files_dialog_on_current_sta(
-    initial_dir: Option<String>,
-    images_only: bool,
-) -> Vec<PickedAttachment> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::{Path, PathBuf};
-    use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED,
-    };
-    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
-    use windows::Win32::UI::Shell::{
-        FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
-        FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH,
-    };
-
-    let resolved_dir: Option<PathBuf> = initial_dir
-        .as_deref()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .and_then(|p| {
-            if p.is_dir() {
-                Some(p)
-            } else {
-                p.parent().filter(|par| par.is_dir()).map(Path::to_path_buf)
-            }
-        })
-        .or_else(dirs::home_dir);
-
-    unsafe {
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let com_inited = hr.is_ok();
-        let result = (|| -> Vec<PickedAttachment> {
-            let Ok(dialog) =
-                CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
-            else {
-                return Vec::new();
-            };
-            let Ok(opts) = dialog.GetOptions() else {
-                return Vec::new();
-            };
-            let _ = dialog.SetOptions(
-                opts | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST,
-            );
-            let title_text = if images_only {
-                "选择要附加的图片"
-            } else {
-                "选择要附加的文件"
-            };
-            let title_w: Vec<u16> = OsStr::new(title_text)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
-            if images_only {
-                let name_w: Vec<u16> = OsStr::new("图片文件")
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let spec_w: Vec<u16> = OsStr::new("*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp")
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let filters = [COMDLG_FILTERSPEC {
-                    pszName: PCWSTR(name_w.as_ptr()),
-                    pszSpec: PCWSTR(spec_w.as_ptr()),
-                }];
-                let _ = dialog.SetFileTypes(&filters);
-            }
-            if let Some(dir) = resolved_dir {
-                let dir_w: Vec<u16> = OsStr::new(&dir.to_string_lossy().to_string())
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                if let Ok(item) =
-                    SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(dir_w.as_ptr()), None)
-                {
-                    let _ = dialog.SetFolder(&item);
-                }
-            }
-            if dialog.Show(None).is_err() {
-                return Vec::new();
-            }
-            let Ok(arr) = dialog.GetResults() else {
-                return Vec::new();
-            };
-            let count = arr.GetCount().unwrap_or(0);
-            let mut out = Vec::new();
-            for i in 0..count {
-                if let Ok(item) = arr.GetItemAt(i) {
-                    if let Ok(display) = item.GetDisplayName(SIGDN_FILESYSPATH) {
-                        let raw: PWSTR = display;
-                        if let Ok(p) = raw.to_string() {
-                            if !p.trim().is_empty() {
-                                out.push(build_picked_attachment(Path::new(&p)));
-                            }
-                        }
-                        CoTaskMemFree(Some(raw.0 as *const std::ffi::c_void));
-                    }
-                }
-            }
-            out
-        })();
-        if com_inited {
-            CoUninitialize();
-        }
-        result
-    }
-}
-
-fn read_clipboard_files_win32() -> Vec<PickedAttachment> {
-    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
-
-    const CF_HDROP: u32 = 15;
-    let mut paths = Vec::new();
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return Vec::new();
-        }
-        if let Ok(handle) = GetClipboardData(CF_HDROP) {
-            if !handle.0.is_null() {
-                let hdrop = HDROP(handle.0);
-                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
-                for idx in 0..count.min(20) {
-                    let len = DragQueryFileW(hdrop, idx, None);
-                    if len == 0 {
-                        continue;
-                    }
-                    let mut buf = vec![0u16; (len as usize) + 1];
-                    let written = DragQueryFileW(hdrop, idx, Some(&mut buf));
-                    if written > 0 {
-                        let p = String::from_utf16_lossy(&buf[..written as usize]);
-                        if !p.trim().is_empty() {
-                            paths.push(p);
-                        }
-                    }
-                }
-            }
-        }
-        let _ = CloseClipboard();
-    }
-    paths
-        .into_iter()
-        .map(|p| build_picked_attachment(std::path::Path::new(&p)))
-        .collect()
-}
-
-#[tauri::command]
-fn app_ensure_default_workspace() -> String {
-    harness::ensure_default_workspace_dir()
-        .to_string_lossy()
-        .to_string()
-}
-
 static NATIVE_MODAL_TOPMOST_DEPTH: AtomicUsize = AtomicUsize::new(0);
 
 /// Increments a modal refcount and returns `true` on the `0 -> 1` transition.
@@ -2696,74 +1746,6 @@ async fn app_pick_folder(app: AppHandle, initial_dir: Option<String>) -> Option<
         .await
         .ok()
         .flatten()
-}
-
-#[tauri::command]
-async fn app_pick_files(
-    app: AppHandle,
-    initial_dir: Option<String>,
-    images_only: Option<bool>,
-) -> Vec<PickedAttachment> {
-    let _modal_guard = NativeModalGuard::acquire(&app);
-    let img = images_only.unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || pick_files_dialog_blocking(initial_dir, img))
-        .await
-        .unwrap_or_default()
-}
-
-#[tauri::command]
-fn app_read_clipboard_files() -> Vec<PickedAttachment> {
-    read_clipboard_files_win32()
-}
-
-#[tauri::command]
-fn app_describe_paths(paths: Vec<String>) -> Vec<PickedAttachment> {
-    paths
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(|s| build_picked_attachment(std::path::Path::new(&s)))
-        .collect()
-}
-
-#[tauri::command]
-fn app_save_clipboard_image(
-    base64_data: String,
-    mime: Option<String>,
-) -> Result<PickedAttachment, String> {
-    use base64::Engine;
-    static PASTE_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    let raw_b64 = if let Some((_, rest)) = base64_data.split_once(";base64,") {
-        rest.trim()
-    } else {
-        base64_data.trim()
-    };
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(raw_b64)
-        .map_err(|e| format!("图片解码失败: {e}"))?;
-    let mime_str = mime
-        .as_deref()
-        .unwrap_or("image/png")
-        .trim()
-        .to_ascii_lowercase();
-    let ext = match mime_str.as_str() {
-        "image/jpeg" | "image/jpg" => "jpg",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        "image/bmp" => "bmp",
-        _ => "png",
-    };
-    let dir = AppConfig::local_data_dir().join("attachments");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建附件目录失败: {e}"))?;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let seq = PASTE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_path = dir.join(format!("paste-{ts}-{seq}.{ext}"));
-    std::fs::write(&file_path, &bytes).map_err(|e| format!("保存粘贴图片失败: {e}"))?;
-    Ok(build_picked_attachment(&file_path))
 }
 
 #[tauri::command]
@@ -2944,9 +1926,15 @@ fn app_settings_action(app: AppHandle, action: String) -> Result<String, String>
                 ));
             }
             let Some(exe) = harness::codex_bridge::resolve_installed_bridge_exe() else {
-                return Err("未找到 atp-codex-bridge.exe，请先安装或部署桥接组件".to_string());
+                return Err("未找到 atp-codex-bridge.exe，请重新启动主程序以自动释放组件".to_string());
             };
             harness::codex_bridge::set_user_codex_cli_path_env(&exe)?;
+            if let Some(shared) = app.try_state::<AppShared>() {
+                if let Ok(mut cfg) = shared.config.lock() {
+                    cfg.codex_bridge_user_disabled = false;
+                    let _ = cfg.save();
+                }
+            }
             Ok(build_codex_bridge_status_json().to_string())
         }
         "codex_bridge_disable" => {
@@ -2957,6 +1945,12 @@ fn app_settings_action(app: AppHandle, action: String) -> Result<String, String>
                 .unwrap_or(false)
             {
                 harness::codex_bridge::clear_user_codex_cli_path_env()?;
+            }
+            if let Some(shared) = app.try_state::<AppShared>() {
+                if let Ok(mut cfg) = shared.config.lock() {
+                    cfg.codex_bridge_user_disabled = true;
+                    let _ = cfg.save();
+                }
             }
             Ok(build_codex_bridge_status_json().to_string())
         }
@@ -3033,9 +2027,7 @@ pub fn handle_pipe_control_command(app: &AppHandle, action: &str, _arg: Option<&
                 apply_capture_affinity_to_windows(app, hide_cap);
             }
             if let Some(bar_win) = app.get_webview_window("bar") {
-                let _ = bar_win.eval(
-                    "(function(){ if (window.__DSB_BRIDGE__ && window.__DSB_BRIDGE__.refreshSettings) { window.__DSB_BRIDGE__.refreshSettings(); } })();",
-                );
+                window::push_bar_lifecycle(&bar_win, "refresh-settings", serde_json::Value::Null);
             }
         }
         "reload_bar" => {
@@ -3047,9 +2039,7 @@ pub fn handle_pipe_control_command(app: &AppHandle, action: &str, _arg: Option<&
         "open_settings" => {
             dispatch_state_event(app, StateEvent::DoubleCtrlOpen);
             if let Some(bar_win) = app.get_webview_window("bar") {
-                let _ = bar_win.eval(
-                    "(function(){ if (window.__DSB_BRIDGE__ && window.__DSB_BRIDGE__.openSettings) { window.__DSB_BRIDGE__.openSettings(); } })();",
-                );
+                window::push_bar_lifecycle(&bar_win, "open-settings", serde_json::Value::Null);
             }
         }
         "preview_breath" => {
@@ -3220,9 +2210,6 @@ pub fn dispatch_state_event(app: &AppHandle, event: StateEvent) {
                     .was_visible_before_pick
                     .swap(false, Ordering::AcqRel);
                 if *cancelled_by_other_key {
-                    if let Ok(mut q) = shared.pending_native_picks.lock() {
-                        q.clear();
-                    }
                     if hide_during_pick && was_vis {
                         shared.hook_shared.mark_bar_opened();
                         if let Ok(mut sm) = shared.state_machine.lock() {
@@ -3404,100 +2391,7 @@ pub fn dispatch_state_event(app: &AppHandle, event: StateEvent) {
         }
     }
 
-    // Unified Native Window Orchestrator routing for primary lifecycle events
-    match &event {
-        StateEvent::PenStarted => {
-            if let Ok(mut sm) = shared.state_machine.lock() {
-                sm.pen_active = true;
-            }
-            // Do NOT steal foreground focus while user is holding Ctrl to pick on screen!
-            return;
-        }
-        StateEvent::PenEnded {
-            picked_any,
-            cancelled_by_other_key,
-        } => {
-            if let Ok(mut sm) = shared.state_machine.lock() {
-                sm.pen_active = false;
-            }
-            if *cancelled_by_other_key {
-                if let Ok(mut q) = shared.pending_native_picks.lock() {
-                    q.clear();
-                }
-                return;
-            }
-            let has_pending = shared
-                .pending_native_picks
-                .lock()
-                .map(|q| !q.is_empty())
-                .unwrap_or(false);
-            if *picked_any || has_pending {
-                orchestrator::flush_pending_native_picks(app.clone());
-            }
-            return;
-        }
-        StateEvent::OutsideClickHide => {
-            // Native hosted windows (Codex / Claude / Antigravity / DSH) stay open for side-by-side
-            // work; users dismiss cleanly via Single-Ctrl or the Control Strip Hide button.
-            return;
-        }
-        StateEvent::DoubleCtrlOpen | StateEvent::SummonFromLip => {
-            if let Ok(mut sm) = shared.state_machine.lock() {
-                sm.visibility = VisibilityState::Summon;
-            }
-            let app_clone = app.clone();
-            std::thread::spawn(move || {
-                if let Err(err) = orchestrator::summon_host(&app_clone, None, true) {
-                    log::warn!("[ORCH] DoubleCtrlOpen summon failed: {err}");
-                }
-            });
-            return;
-        }
-        StateEvent::SingleCtrlClose | StateEvent::StepDown => {
-            if let Ok(mut sm) = shared.state_machine.lock() {
-                if sm.pen_active {
-                    return;
-                }
-                sm.visibility = VisibilityState::Hidden;
-            }
-            orchestrator::hide_active(app);
-            return;
-        }
-        StateEvent::TrayToggle => {
-            let next_vis = if orchestrator::is_visible() {
-                VisibilityState::Hidden
-            } else {
-                VisibilityState::Summon
-            };
-            if let Ok(mut sm) = shared.state_machine.lock() {
-                sm.visibility = next_vis;
-            }
-            let app_clone = app.clone();
-            std::thread::spawn(move || {
-                if let Err(err) = orchestrator::toggle_summon(&app_clone) {
-                    log::warn!("[ORCH] TrayToggle failed: {err}");
-                }
-            });
-            return;
-        }
-        StateEvent::DevForceState(target) => {
-            let app_clone = app.clone();
-            match target {
-                DevTargetState::Hidden => {
-                    orchestrator::hide_active(&app_clone);
-                }
-                DevTargetState::Lip | DevTargetState::Summon | DevTargetState::Expanded => {
-                    std::thread::spawn(move || {
-                        let _ = orchestrator::summon_host(&app_clone, None, true);
-                    });
-                }
-            }
-            return;
-        }
-        _ => {}
-    }
-
-    let (fx, vis_snapshot, _dock_edge_snapshot) = {
+    let (fx, _vis_snapshot, _dock_edge_snapshot) = {
         let Ok(mut sm) = shared.state_machine.lock() else {
             return;
         };
@@ -3507,7 +2401,7 @@ pub fn dispatch_state_event(app: &AppHandle, event: StateEvent) {
 
     shared
         .hook_shared
-        .set_visibility_tier(vis_snapshot.tier_u8());
+        .set_visibility_tier(0);
 
     if fx.reset_pick_counter {
         if let Ok(mut st) = shared.pick_counter.lock() {
@@ -3520,9 +2414,6 @@ pub fn dispatch_state_event(app: &AppHandle, event: StateEvent) {
             captures::rotate_captures_on_send(&cfg);
         });
     }
-    if let Some(WindowAction::Hide) = fx.window_action {
-        orchestrator::hide_active(app);
-    }
 }
 
 pub fn trigger_dsh_reconnect(app: AppHandle) {
@@ -3532,8 +2423,10 @@ pub fn trigger_dsh_reconnect(app: AppHandle) {
             let Some(shared) = app.try_state::<AppShared>() else {
                 return;
             };
-            let _ = plugin_sync::ensure_dsh_plugin_synced();
             let cfg = shared.config.lock().map(|c| c.clone()).unwrap_or_default();
+            if cfg.sync_external_plugins {
+                let _ = plugin_sync::ensure_dsh_plugin_synced();
+            }
             let outcome = discover_or_start_dsh(&cfg, &shared.broker, true);
             apply_discovery_to_bar(&app, &shared.dsh_conn, outcome);
         })
@@ -4566,16 +3459,34 @@ pub fn run() {
         return;
     }
 
-    // 0c. One-shot plugin registration / removal CLI flags (used by installers)
+    // 0c. One-shot plugin registration / removal / uninstall CLI flags (used by installers)
     if cli.install_plugins {
+        let config = AppConfig::load_or_create();
+        runtime_bundle::ensure_runtime_helpers_extracted();
         let _ = plugin_sync::ensure_dsh_plugin_synced();
-        let st = harness_sync::apply_external_sync_plugins(true);
+        let st =
+            harness_sync::apply_external_sync_plugins_with_ag(true, config.antigravity_bridge_enabled);
+        runtime_bundle::maybe_auto_enable_codex_bridge(true, config.codex_bridge_user_disabled);
         println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
         return;
     }
     if cli.uninstall_plugins {
+        if crate::harness::codex_bridge::read_user_codex_cli_path_env()
+            .as_deref()
+            .is_some_and(crate::harness::codex_bridge::is_atp_bridge_cli_path)
+        {
+            let _ = crate::harness::codex_bridge::clear_user_codex_cli_path_env();
+        }
         let st = harness_sync::apply_external_sync_plugins(false);
+        if let Some(home) = dirs::home_dir() {
+            harness_sync::remove_antigravity_sidecar_entry(&home);
+        }
         println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+        return;
+    }
+    if cli.uninstall {
+        let rep = runtime_bundle::uninstall_all();
+        println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
         return;
     }
 
@@ -4656,8 +3567,10 @@ pub fn run() {
     // Always heal any orphaned blue selection/breath cursor left if a prior instance was hard-killed.
     cursor::force_restore_system_cursors();
 
-    // Ensure our single built-in DSH companion plugin (@local/anything-to-prompt) is synced into ~/.dsh/profiles/web
-    let _ = plugin_sync::ensure_dsh_plugin_synced();
+    // Ensure our single built-in DSH companion plugin bundle is staged only when sync_external_plugins is enabled
+    if config.sync_external_plugins {
+        let _ = plugin_sync::ensure_dsh_plugin_synced();
+    }
 
     let hook_shared = HookSharedConfig::new(
         config.accept_injected_input,
@@ -4673,6 +3586,8 @@ pub fn run() {
     let show_tray_icon = config.show_tray_icon;
     let sync_external_plugins = config.sync_external_plugins;
     let ag_bridge_enabled = config.antigravity_bridge_enabled;
+    let initial_setup_completed = config.initial_setup_completed;
+    let codex_bridge_user_disabled = config.codex_bridge_user_disabled;
     let live_sync_enabled = Arc::new(AtomicBool::new(sync_external_plugins));
     let live_sync_for_setup = live_sync_enabled.clone();
 
@@ -4718,7 +3633,6 @@ pub fn run() {
         live_sync_enabled,
         last_target_window: Mutex::new(None),
         attached_sw_entities: Mutex::new(std::collections::HashSet::new()),
-        pending_native_picks: Mutex::new(Vec::new()),
         was_visible_before_pick: AtomicBool::new(false),
     };
 
@@ -4727,16 +3641,42 @@ pub fn run() {
     let startup_quit_existing = should_exit_immediately_on_primary_setup(&cli);
 
     tauri::Builder::default()
-        .register_uri_scheme_protocol("atpbackdrop", |_ctx, _request| {
+        .register_uri_scheme_protocol("atpbackdrop", |_ctx, request| {
+            let allowed_origin = request
+                .headers()
+                .get("origin")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim());
+            let matched_origin = match allowed_origin {
+                None => None,
+                Some(o)
+                    if o.eq_ignore_ascii_case("http://tauri.localhost")
+                        || o.eq_ignore_ascii_case("https://tauri.localhost")
+                        || o.eq_ignore_ascii_case("tauri://localhost") =>
+                {
+                    Some(o.to_string())
+                }
+                Some(_) => {
+                    return tauri::http::Response::builder()
+                        .status(403)
+                        .header("Cache-Control", "no-store")
+                        .body(Vec::new())
+                        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
+                }
+            };
             let body = backdrop_stream::read_latest_packet()
                 .map(|arc| (*arc).clone())
                 .unwrap_or_default();
             let status = if body.is_empty() { 204 } else { 200 };
-            tauri::http::Response::builder()
+            let mut builder = tauri::http::Response::builder()
                 .status(status)
                 .header("Content-Type", "application/octet-stream")
                 .header("Cache-Control", "no-store")
-                .header("Access-Control-Allow-Origin", "*")
+                .header("Vary", "Origin");
+            if let Some(origin) = matched_origin {
+                builder = builder.header("Access-Control-Allow-Origin", origin);
+            }
+            builder
                 .body(body)
                 .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
         })
@@ -4745,7 +3685,6 @@ pub fn run() {
             let forwarded = CliOptions::parse(argv);
             if forwarded.quit_existing {
                 log::info!("Single-instance forwarded --quit-existing; performing graceful exit.");
-                orchestrator::restore_all_on_exit(app);
                 cursor::restore_system_cursors();
                 app.exit(0);
                 return;
@@ -4758,12 +3697,11 @@ pub fn run() {
                 dispatch_state_event(app, StateEvent::SingleCtrlClose);
             } else if let Some(ref draft_text) = forwarded.dev_draft {
                 if let Some(bar_win) = app.get_webview_window("bar") {
-                    if let Ok(json_txt) = serde_json::to_string(draft_text) {
-                        let js = format!(
-                            "(function(){{ const b = window.__DSB_BRIDGE__; if (b && typeof b.setDraft === 'function') {{ b.setDraft({json_txt}); }} }})();"
-                        );
-                        let _ = bar_win.eval(&js);
-                    }
+                    window::push_bar_lifecycle(
+                        &bar_win,
+                        "set-draft",
+                        serde_json::json!({ "text": draft_text }),
+                    );
                 }
             } else if forwarded.ensure_running {
                 // Silent companion wake-up from a Harness plugin — already running, never steal focus!
@@ -4858,37 +3796,12 @@ pub fn run() {
         }))
         .invoke_handler(tauri::generate_handler![
             bar_report,
-            bar_reconnect,
-            bar_drag_begin,
-            bar_drag_step,
-            bar_drag_end,
-            bar_drag_reset,
-            bar_get_dock_state,
-            bar_set_dock_edge,
-            bar_set_vertical_mode,
-            bar_set_dock_unread,
-            bar_dock_expand,
             bar_set_hit_rects,
             bar_focus_window,
             bar_get_monitor_metrics,
             bar_capture_desktop_backdrop,
             bar_set_visibility_state,
             overlay_compose_done,
-            orch_get_state,
-            orch_summon,
-            orch_hide,
-            orch_switch_host,
-            orch_toggle_orientation,
-            orch_set_dock_side,
-            orch_toggle_topmost,
-            orch_restore_host,
-            orch_rebind_next_window,
-            orch_drag_begin,
-            orch_drag_step,
-            orch_drag_end,
-            orch_upsert_custom_host,
-            orch_remove_custom_host,
-            orch_set_strip_expanded,
             harness_get_active,
             harness_set_active,
             harness_list_available,
@@ -4899,36 +3812,20 @@ pub fn run() {
             harness_send_message,
             harness_cancel_turn,
             harness_respond_approval,
-            harness_push_draft_to_host,
-            harness_focus_desktop,
-            harness_session_stats,
             harness_session_state,
             harness_session_running,
             harness_sync_prefs,
             harness_register_workspace,
-            harness_create_session,
             harness_dispose_session,
-            harness_upsert_custom_acp,
-            harness_remove_custom_acp,
-            universal_get_target,
             app_get_settings,
             app_update_settings,
             app_settings_action,
-            app_ensure_default_workspace,
             app_pick_folder,
-            app_pick_files,
-            app_read_clipboard_files,
-            app_describe_paths,
-            app_save_clipboard_image,
             quick_search_query,
             quick_search_status,
             quick_search_build_capsule,
             quick_search_open_path,
-            quick_search_refresh,
-            pick_list_profiles,
-            pick_reset_profile,
-            pick_export_profile,
-            pick_import_profile
+            quick_search_refresh
         ])
         .setup(move |app| {
             if startup_quit_existing {
@@ -5003,8 +3900,6 @@ pub fn run() {
                 pick::set_overlay_hwnd(h);
             }
 
-            orchestrator::init_from_config(&app_handle);
-
             if show_tray_icon {
                 if let Ok(handles) = tray::setup_tray(&app_handle) {
                     if let Ok(mut slot) = app.state::<AppShared>().tray_handles.lock() {
@@ -5013,11 +3908,6 @@ pub fn run() {
                 }
             }
 
-            // Deploy canonical runtime exe + 4-harness companion/sync plugins & start real-time sync bus
-            let _ = harness_sync::apply_external_sync_plugins_with_ag(
-                sync_external_plugins,
-                sync_external_plugins && ag_bridge_enabled,
-            );
             harness_sync::start_live_sync_services(app_handle.clone(), live_sync_for_setup.clone());
 
             let (hook_tx, hook_rx) = mpsc::channel::<HookEvent>();
@@ -5035,6 +3925,54 @@ pub fn run() {
             // then keep Tier 1 + Tier 2 ready for instant always-on typing search.
             search_engine_for_setup
                 .spawn_background_indexer_deferred(Duration::from_millis(600));
+
+            // Self-extract embedded runtime helpers, deploy canonical EXE, auto-configure plugins & Codex bridge,
+            // and run one-time zero-prompt setup in the background so hooks, tray, and DSH monitor never block.
+            let setup_app = app_handle.clone();
+            let _ = std::thread::Builder::new()
+                .name("atp-first-run-setup".to_string())
+                .spawn(move || {
+                    runtime_bundle::ensure_runtime_helpers_extracted();
+                    let canonical_exe = harness_sync::ensure_runtime_exe_installed();
+                    let _ = harness_sync::apply_external_sync_plugins_with_ag(
+                        sync_external_plugins,
+                        sync_external_plugins && ag_bridge_enabled,
+                    );
+                    runtime_bundle::maybe_auto_enable_codex_bridge(
+                        sync_external_plugins,
+                        codex_bridge_user_disabled,
+                    );
+                    if !initial_setup_completed {
+                        if let Err(e) = runtime_bundle::ensure_start_menu_shortcut(&canonical_exe) {
+                            log::warn!("[FIRST-RUN] Failed to create Start Menu shortcut: {e}");
+                        }
+                        let autostart_ok = match tray::apply_autostart_setting_for_exe(true, &canonical_exe) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                log::warn!("[FIRST-RUN] Failed to enable autostart: {e}");
+                                false
+                            }
+                        };
+                        let avail = harness_list_available(setup_app.clone());
+                        let best_harness = runtime_bundle::pick_best_initial_harness(&avail);
+                        if let Some(shared_state) = setup_app.try_state::<AppShared>() {
+                            if let Ok(mut cfg) = shared_state.config.lock() {
+                                cfg.autostart = autostart_ok;
+                                cfg.initial_setup_completed = true;
+                                if let Some(best) = best_harness.as_ref() {
+                                    cfg.active_harness = best.clone();
+                                }
+                                let _ = cfg.save();
+                            }
+                        }
+                        log::info!(
+                            "[FIRST-RUN] Zero-prompt setup completed: exe={}, autostart={}, active_harness={:?}",
+                            canonical_exe.display(),
+                            autostart_ok,
+                            best_harness
+                        );
+                    }
+                });
 
             if let Some(target) = startup_dev_state {
                 dispatch_state_event(&app_handle, StateEvent::DevForceState(target));
@@ -5058,7 +3996,7 @@ pub fn run() {
         .expect("error while building Anything-to-Prompt")
         .run(|app_handle, event| {
             if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
-                orchestrator::restore_all_on_exit(app_handle);
+                app_handle.state::<AppShared>().broker.shutdown_all();
                 cursor::restore_system_cursors();
             }
         });
@@ -5100,6 +4038,7 @@ fn should_exit_immediately_on_primary_setup(cli: &CliOptions) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::WindowAction;
 
     #[test]
     fn pick_counter_follows_live_composer_capsule_count_and_handles_rapid_picks() {
@@ -5209,63 +4148,65 @@ mod tests {
     }
 
     #[test]
-    fn all_remote_and_local_capabilities_allow_all_bar_commands() {
-        let remote = include_str!("../capabilities/remote.json");
-        let local = include_str!("../capabilities/local.json");
+    fn bar_and_overlay_capabilities_enforce_least_privilege() {
+        let bar_cap_raw = include_str!("../capabilities/bar-local.json");
+        let overlay_cap_raw = include_str!("../capabilities/overlay-local.json");
+        let bar_cap: serde_json::Value =
+            serde_json::from_str(bar_cap_raw).expect("valid capabilities/bar-local.json");
+        let overlay_cap: serde_json::Value =
+            serde_json::from_str(overlay_cap_raw).expect("valid capabilities/overlay-local.json");
+
+        assert_eq!(bar_cap["windows"], serde_json::json!(["bar"]));
+        assert_eq!(overlay_cap["windows"], serde_json::json!(["overlay"]));
+        assert!(!std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("capabilities")
+            .join("remote.json")
+            .exists());
+        assert!(!std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("capabilities")
+            .join("local.json")
+            .exists());
+
         for perm in [
             "allow-bar-report",
-            "allow-bar-reconnect",
-            "allow-bar-drag-begin",
-            "allow-bar-drag-step",
-            "allow-bar-drag-end",
-            "allow-bar-drag-reset",
-            "allow-orch-get-state",
-            "allow-orch-summon",
-            "allow-orch-hide",
-            "allow-orch-switch-host",
-            "allow-orch-toggle-orientation",
-            "allow-orch-set-dock-side",
-            "allow-orch-toggle-topmost",
-            "allow-orch-restore-host",
-            "allow-orch-rebind-next-window",
-            "allow-orch-drag-begin",
-            "allow-orch-drag-step",
-            "allow-orch-drag-end",
-            "allow-orch-upsert-custom-host",
-            "allow-orch-remove-custom-host",
-            "allow-orch-set-strip-expanded",
+            "allow-bar-set-hit-rects",
+            "allow-bar-focus-window",
+            "allow-bar-get-monitor-metrics",
+            "allow-bar-capture-desktop-backdrop",
+            "allow-bar-set-visibility-state",
             "allow-harness-get-active",
             "allow-harness-set-active",
             "allow-harness-list-available",
             "allow-harness-list-options",
             "allow-harness-load-catalog",
             "allow-harness-load-messages",
+            "allow-build-turn-context-router",
             "allow-harness-send-message",
             "allow-harness-cancel-turn",
             "allow-harness-respond-approval",
-            "allow-harness-push-draft-to-host",
-            "allow-harness-focus-desktop",
-            "allow-harness-session-stats",
             "allow-harness-session-state",
+            "allow-harness-session-running",
             "allow-harness-sync-prefs",
+            "allow-harness-register-workspace",
+            "allow-harness-dispose-session",
             "allow-app-get-settings",
             "allow-app-update-settings",
             "allow-app-settings-action",
-            "allow-app-ensure-default-workspace",
             "allow-app-pick-folder",
-            "allow-app-pick-files",
-            "allow-app-read-clipboard-files",
-            "allow-app-describe-paths",
-            "allow-app-save-clipboard-image",
             "allow-quick-search-query",
             "allow-quick-search-status",
             "allow-quick-search-build-capsule",
             "allow-quick-search-open-path",
             "allow-quick-search-refresh",
         ] {
-            assert!(remote.contains(perm), "remote.json missing {perm}");
-            assert!(local.contains(perm), "local.json missing {perm}");
+            assert!(bar_cap_raw.contains(perm), "bar-local.json missing {perm}");
+            assert!(
+                !overlay_cap_raw.contains(perm),
+                "overlay-local.json must not include bar permission {perm}"
+            );
         }
+        assert!(overlay_cap_raw.contains("allow-overlay-compose-done"));
+        assert!(!bar_cap_raw.contains("allow-overlay-compose-done"));
     }
 
     #[test]
@@ -5274,12 +4215,12 @@ mod tests {
 
         let lib_src = include_str!("lib.rs");
         let build_rs = include_str!("../build.rs");
-        let local_cap: serde_json::Value =
-            serde_json::from_str(include_str!("../capabilities/local.json"))
-                .expect("valid capabilities/local.json");
-        let remote_cap: serde_json::Value =
-            serde_json::from_str(include_str!("../capabilities/remote.json"))
-                .expect("valid capabilities/remote.json");
+        let bar_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/bar-local.json"))
+                .expect("valid capabilities/bar-local.json");
+        let overlay_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/overlay-local.json"))
+                .expect("valid capabilities/overlay-local.json");
 
         // 1. Parse all commands in `tauri::generate_handler![ ... ]`
         let start = lib_src
@@ -5300,11 +4241,6 @@ mod tests {
                 );
             }
         }
-        assert!(
-            handler_cmds.len() >= 70,
-            "expected at least 70 Tauri commands, found {}",
-            handler_cmds.len()
-        );
         assert!(
             !handler_cmds
                 .iter()
@@ -5338,7 +4274,7 @@ mod tests {
             "build.rs AppManifest::commands must match lib.rs generate_handler! 1:1"
         );
 
-        // 3. Parse all `allow-*` command permissions in local.json and remote.json
+        // 3. Parse all `allow-*` command permissions in bar-local.json and overlay-local.json
         let extract_allow_cmds = |cap: &serde_json::Value, label: &str| -> BTreeSet<String> {
             let mut cmds = BTreeSet::new();
             let perms = cap["permissions"]
@@ -5355,31 +4291,16 @@ mod tests {
             cmds
         };
 
-        let local_cmds = extract_allow_cmds(&local_cap, "capabilities/local.json");
-        let remote_cmds = extract_allow_cmds(&remote_cap, "capabilities/remote.json");
-        assert_eq!(
-            local_cmds, handler_cmds,
-            "capabilities/local.json allow-* permissions must match generate_handler! 1:1"
-        );
-        assert_eq!(
-            remote_cmds, handler_cmds,
-            "capabilities/remote.json allow-* permissions must match generate_handler! 1:1"
-        );
-
-        // 4. Verify deprecated `dsh-native` window is removed from remote.json
-        let remote_windows: Vec<&str> = remote_cap["windows"]
-            .as_array()
-            .expect("remote.json windows array")
-            .iter()
-            .filter_map(|v| v.as_str())
-            .collect();
+        let bar_cmds = extract_allow_cmds(&bar_cap, "capabilities/bar-local.json");
+        let overlay_cmds = extract_allow_cmds(&overlay_cap, "capabilities/overlay-local.json");
         assert!(
-            !remote_windows.contains(&"dsh-native"),
-            "capabilities/remote.json must not authorize deprecated dsh-native window"
+            bar_cmds.is_disjoint(&overlay_cmds),
+            "bar and overlay capabilities must be disjoint"
         );
-        assert!(
-            remote_windows.contains(&"bar"),
-            "capabilities/remote.json must retain bar window until localhost origin policy is finalized"
+        let all_cap_cmds: BTreeSet<String> = bar_cmds.union(&overlay_cmds).cloned().collect();
+        assert_eq!(
+            all_cap_cmds, handler_cmds,
+            "bar-local ∪ overlay-local must match generate_handler! 1:1 (zero unpermissioned commands)"
         );
     }
 
@@ -5601,6 +4522,10 @@ mod tests {
             should_exit_immediately_on_primary_setup(&quit),
             "--quit-existing must exit cleanly in setup when no running primary instance exists"
         );
+
+        let uninstall = CliOptions::parse(["anything-to-prompt.exe", "--uninstall"]);
+        assert!(uninstall.uninstall);
+        assert!(!uninstall.is_direct_exe_launch());
     }
 
     #[test]

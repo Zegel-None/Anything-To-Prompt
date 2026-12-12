@@ -31,8 +31,8 @@ use windows::Win32::System::Com::{
     SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
-    SafeArrayAccessData, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype,
-    SafeArrayUnaccessData,
+    SafeArrayAccessData, SafeArrayGetDim, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayGetVartype, SafeArrayUnaccessData,
 };
 use windows::Win32::System::Variant::{
     VARIANT, VT_ARRAY, VT_BOOL, VT_BSTR, VT_BYREF, VT_I2, VT_I4, VT_I8, VT_R8, VT_UI1, VT_UI2,
@@ -205,6 +205,9 @@ pub struct FastUiaHoverResult {
     /// when a direct hit lands on an anonymous layout wrapper). Used exclusively for
     /// `resolve_padded_card_from_ancestors` — never exposed as a scroll/hierarchy stack.
     pub card_ancestors: Vec<UiaElementInfo>,
+    /// True when the drilled hit ended on a hollow container wrapper (`Pane`/`Window`/`Document`/
+    /// `ToolBar`) with zero visible semantic children beneath it.
+    pub is_hollow_container: bool,
 }
 
 struct LightDrillHit {
@@ -212,6 +215,7 @@ struct LightDrillHit {
     snap: CachedUiaSnapshot,
     has_foreground_child: bool,
     ancestors_inner_to_outer: Vec<CachedUiaSnapshot>,
+    is_hollow_container: bool,
 }
 
 impl LightDrillHit {
@@ -220,11 +224,21 @@ impl LightDrillHit {
         snap: CachedUiaSnapshot,
         has_foreground_child: bool,
     ) -> Self {
+        Self::leaf_with_hollow(el, snap, has_foreground_child, false)
+    }
+
+    fn leaf_with_hollow(
+        el: IUIAutomationElement,
+        snap: CachedUiaSnapshot,
+        has_foreground_child: bool,
+        is_hollow_container: bool,
+    ) -> Self {
         Self {
             el,
             snap,
             has_foreground_child,
             ancestors_inner_to_outer: Vec::new(),
+            is_hollow_container,
         }
     }
 }
@@ -1035,16 +1049,22 @@ fn variant_as_i32_vec(var: &VARIANT) -> Vec<i32> {
         if psa.is_null() {
             return Vec::new();
         }
+        if SafeArrayGetDim(psa) != 1 {
+            return Vec::new();
+        }
         let Ok(lbound) = SafeArrayGetLBound(psa, 1) else {
             return Vec::new();
         };
         let Ok(ubound) = SafeArrayGetUBound(psa, 1) else {
             return Vec::new();
         };
-        if ubound < lbound {
+        let count = (ubound as i64)
+            .saturating_sub(lbound as i64)
+            .saturating_add(1);
+        if count <= 0 || count > 65536 {
             return Vec::new();
         }
-        let len = ((ubound - lbound + 1) as usize).min(MAX_RUNTIME_ID_LEN);
+        let len = (count as usize).min(MAX_RUNTIME_ID_LEN);
         let Ok(elem_vt) = SafeArrayGetVartype(psa) else {
             return Vec::new();
         };
@@ -1053,10 +1073,18 @@ fn variant_as_i32_vec(var: &VARIANT) -> Vec<i32> {
             return Vec::new();
         }
         let out = if elem_vt == VT_I4 {
-            std::slice::from_raw_parts(data as *const i32, len).to_vec()
+            if (data as usize) % std::mem::align_of::<i32>() == 0 {
+                std::slice::from_raw_parts(data as *const i32, len).to_vec()
+            } else {
+                Vec::new()
+            }
         } else if elem_vt == VT_VARIANT {
-            let slice = std::slice::from_raw_parts(data as *const VARIANT, len);
-            slice.iter().filter_map(variant_as_i32).collect()
+            if (data as usize) % std::mem::align_of::<VARIANT>() == 0 {
+                let slice = std::slice::from_raw_parts(data as *const VARIANT, len);
+                slice.iter().filter_map(variant_as_i32).collect()
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
         };
@@ -1365,6 +1393,7 @@ impl FastUiaSession {
             .map(|ms| Instant::now() + Duration::from_millis(ms));
         let budget_expired = |d: Option<Instant>| d.is_some_and(|dl| Instant::now() >= dl);
         let mut direct_window_fallback: Option<LightDrillHit> = None;
+        let mut failed_direct_rid: Option<Vec<i32>> = None;
 
         if let Ok(direct) = unsafe {
             self.automation
@@ -1437,8 +1466,12 @@ impl FastUiaSession {
                     }
                     let drilled =
                         self.drill_from_root_light(cur_el.clone(), snap.clone(), x, y, deadline);
-                    if !Self::snapshots_same_element(&drilled.snap, &snap)
-                        || !matches!(drilled.snap.control_type_id, CT_WINDOW | CT_DOCUMENT | CT_PANE)
+                    if !drilled.is_hollow_container
+                        && (!Self::snapshots_same_element(&drilled.snap, &snap)
+                            || !matches!(
+                                drilled.snap.control_type_id,
+                                CT_WINDOW | CT_DOCUMENT | CT_PANE
+                            ))
                     {
                         if is_chromium_window
                             && !matches!(
@@ -1463,16 +1496,24 @@ impl FastUiaSession {
                         if let Some(rescued) =
                             self.rescue_out_of_flow_popup_light(&cur_el, x, y, win_rc, deadline)
                         {
-                            if !Self::snapshots_same_element(&rescued.snap, &snap)
-                                || !matches!(rescued.snap.control_type_id, CT_WINDOW | CT_DOCUMENT | CT_PANE)
+                            if !rescued.is_hollow_container
+                                && (!Self::snapshots_same_element(&rescued.snap, &snap)
+                                    || !matches!(
+                                        rescued.snap.control_type_id,
+                                        CT_WINDOW | CT_DOCUMENT | CT_PANE
+                                    ))
                             {
                                 return Some(rescued);
                             }
                         }
                     }
-                    // Direct hit landed on an undrilled/empty shell (such as Electron's
-                    // `data:text/html` splash Document) — keep it as fallback and fall through to
-                    // root_hwnd top-down drill so sibling `[1] Document` trees can be searched!
+                    // Direct hit landed on an undrilled/hollow shell (such as Electron's
+                    // `data:text/html` splash Document or Win11 legacy taskbar wrapper `Pane`s) —
+                    // remember its RuntimeId to skip it during root_hwnd top-down drill so sibling
+                    // branches (such as `[1] Document` or XAML Island hosts) can be reached!
+                    if !snap.runtime_id.is_empty() {
+                        failed_direct_rid = Some(snap.runtime_id.clone());
+                    }
                     direct_window_fallback = Some(drilled);
                 } else {
                     if is_chromium_window
@@ -1502,24 +1543,53 @@ impl FastUiaSession {
         .map(|root_el| {
             let root_snap = Self::read_light_snapshot(&root_el);
             let root_class = root_snap.class_name.clone();
-            let mut drilled =
-                self.drill_from_root_light(root_el.clone(), root_snap.clone(), x, y, deadline);
-            if matches!(drilled.snap.control_type_id, CT_WINDOW | CT_DOCUMENT | CT_PANE)
+            let mut drilled = self.drill_from_root_light_with_skip(
+                root_el.clone(),
+                root_snap.clone(),
+                x,
+                y,
+                deadline,
+                failed_direct_rid.as_deref(),
+            );
+            if (drilled.is_hollow_container
+                || matches!(
+                    drilled.snap.control_type_id,
+                    CT_WINDOW | CT_DOCUMENT | CT_PANE
+                ))
                 && !budget_expired(deadline)
             {
                 if let Some(pop_hit) =
                     self.rescue_out_of_flow_popup_light(&root_el, x, y, win_rc, deadline)
                 {
-                    drilled = pop_hit;
+                    if !pop_hit.is_hollow_container
+                        || !Self::snapshots_same_element(&pop_hit.snap, &root_snap)
+                    {
+                        drilled = pop_hit;
+                    }
                 }
             }
             let stuck_at_root = drilled.snap.control_type_id == CT_WINDOW
                 && (Self::snapshots_same_element(&drilled.snap, &root_snap)
                     || root_class.eq_ignore_ascii_case("ApplicationFrameWindow"));
-            (drilled, stuck_at_root)
+            let fallback_is_tighter = (drilled.is_hollow_container
+                || Self::snapshots_same_element(&drilled.snap, &root_snap))
+                && direct_window_fallback.as_ref().is_some_and(|fb| {
+                    !Self::snapshots_same_element(&fb.snap, &root_snap)
+                        && fb.snap.rect.w > 0
+                        && fb.snap.rect.h > 0
+                        && (fb.snap.rect.w as i64) * (fb.snap.rect.h as i64)
+                            < (drilled.snap.rect.w.max(1) as i64)
+                                * (drilled.snap.rect.h.max(1) as i64)
+                });
+            (drilled, stuck_at_root, fallback_is_tighter)
         });
 
-        if let Some((drilled, stuck_at_root)) = handle_drill {
+        if let Some((drilled, stuck_at_root, fallback_is_tighter)) = handle_drill {
+            if fallback_is_tighter {
+                if let Some(fb) = direct_window_fallback {
+                    return Some(fb);
+                }
+            }
             if !stuck_at_root || budget_expired(deadline) {
                 return Some(drilled);
             }
@@ -1547,6 +1617,18 @@ impl FastUiaSession {
         y: i32,
         deadline: Option<Instant>,
     ) -> LightDrillHit {
+        self.drill_from_root_light_with_skip(root_el, root_snap, x, y, deadline, None)
+    }
+
+    fn drill_from_root_light_with_skip(
+        &self,
+        root_el: IUIAutomationElement,
+        root_snap: CachedUiaSnapshot,
+        x: i32,
+        y: i32,
+        deadline: Option<Instant>,
+        skip_runtime_id: Option<&[i32]>,
+    ) -> LightDrillHit {
         let mut guard =
             RuntimeIdCycleGuard::new(uia_logic::MAX_PHYSICAL_DEPTH + DRILL_CYCLE_GUARD_SLACK);
         let _ = guard.visit(&root_snap.runtime_id);
@@ -1564,6 +1646,7 @@ impl FastUiaSession {
             &mut guard,
             deadline,
             &mut walk_budget,
+            skip_runtime_id,
         )
     }
 
@@ -1960,6 +2043,7 @@ impl FastUiaSession {
         guard: &mut RuntimeIdCycleGuard,
         deadline: Option<Instant>,
         walk_budget: &mut uia_logic::UiaWalkBudget,
+        skip_runtime_id: Option<&[i32]>,
     ) -> LightDrillHit {
         if !budget.can_descend()
             || walk_budget
@@ -1971,9 +2055,15 @@ impl FastUiaSession {
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
             return LightDrillHit::leaf(el, snap, true);
         }
+        let snap_ct_id = snap.control_type_id;
         let children = self.fetch_children_light(&el);
         if children.is_empty() {
-            return LightDrillHit::leaf(el, snap, false);
+            return LightDrillHit::leaf_with_hollow(
+                el,
+                snap,
+                false,
+                uia_logic::is_hollow_container_control_type(snap_ct_id),
+            );
         }
         let metas: Vec<uia_logic::DrillCandidateMeta> = children
             .iter()
@@ -1988,11 +2078,19 @@ impl FastUiaSession {
                 is_offscreen: cs.is_offscreen,
             })
             .collect();
-        // Zero-extra-RPC check: evaluate directly over already-fetched child `metas`.
+        // Zero-extra-RPC checks: evaluate directly over already-fetched child `metas`.
         let has_fg_child = uia_logic::has_foreground_child_at(&metas, (x, y));
-        let ranked = uia_logic::rank_drill_candidates(&metas, x, y);
+        let has_vis_children = uia_logic::has_any_visible_semantic_child(&metas);
+        let allow_xaml_probe = budget.physical_depth <= 1;
+        let ranked =
+            uia_logic::rank_drill_candidates_for_depth(&metas, x, y, allow_xaml_probe);
         if ranked.is_empty() {
-            return LightDrillHit::leaf(el, snap, has_fg_child);
+            return LightDrillHit::leaf_with_hollow(
+                el,
+                snap,
+                has_fg_child,
+                !has_vis_children && uia_logic::is_hollow_container_control_type(snap_ct_id),
+            );
         }
         let push_ancestor_if_eligible = |hit: &mut LightDrillHit, parent: &CachedUiaSnapshot| {
             if hit.ancestors_inner_to_outer.len() < uia_logic::MAX_PROMOTION_ANCESTOR_HOPS
@@ -2002,12 +2100,24 @@ impl FastUiaSession {
                 hit.ancestors_inner_to_outer.push(parent.clone());
             }
         };
+        let branch_limit = if budget.physical_depth <= 1 {
+            uia_logic::MAX_ROOT_BACKTRACK_BRANCHES
+        } else {
+            uia_logic::MAX_BACKTRACK_BRANCHES
+        };
         let mut fallback: Option<LightDrillHit> = None;
-        for &cand_idx in ranked.iter().take(uia_logic::MAX_BACKTRACK_BRANCHES) {
+        for &cand_idx in ranked.iter().take(branch_limit) {
             if deadline.is_some_and(|dl| Instant::now() >= dl) {
                 break;
             }
             let (ref chosen, ref chosen_snap) = children[cand_idx];
+            if budget.physical_depth == 0
+                && skip_runtime_id.is_some_and(|skip| {
+                    !skip.is_empty() && skip == chosen_snap.runtime_id.as_slice()
+                })
+            {
+                continue;
+            }
             if !guard.visit(&chosen_snap.runtime_id) {
                 continue;
             }
@@ -2028,6 +2138,7 @@ impl FastUiaSession {
                 guard,
                 deadline,
                 walk_budget,
+                skip_runtime_id,
             );
             let is_dead = uia_logic::is_dead_end_render_shell(
                 &child_hit.snap.control_type,
@@ -2036,23 +2147,37 @@ impl FastUiaSession {
                 &child_hit.snap.automation_id,
             );
             let descended = !Self::snapshots_same_element(&child_hit.snap, chosen_snap);
-            let is_meaningful = uia_logic::is_meaningful_drill_hit(
+            let is_meaningful = uia_logic::is_meaningful_drill_hit_with_hollow(
                 child_hit.snap.control_type_id,
                 &child_hit.snap.name,
                 &child_hit.snap.automation_id,
                 is_dead,
                 descended,
+                child_hit.is_hollow_container,
             );
             if is_meaningful {
                 push_ancestor_if_eligible(&mut child_hit, &snap);
                 return child_hit;
             }
-            if fallback.is_none() && !is_dead {
-                push_ancestor_if_eligible(&mut child_hit, &snap);
-                fallback = Some(child_hit);
+            if !is_dead {
+                let replace_fallback = match &fallback {
+                    None => true,
+                    Some(prev) => prev.is_hollow_container && !child_hit.is_hollow_container,
+                };
+                if replace_fallback {
+                    push_ancestor_if_eligible(&mut child_hit, &snap);
+                    fallback = Some(child_hit);
+                }
             }
         }
-        fallback.unwrap_or_else(|| LightDrillHit::leaf(el, snap, has_fg_child))
+        fallback.unwrap_or_else(|| {
+            LightDrillHit::leaf_with_hollow(
+                el,
+                snap,
+                has_fg_child,
+                !has_vis_children && uia_logic::is_hollow_container_control_type(snap_ct_id),
+            )
+        })
     }
 
     fn hydrate_winner(
@@ -2106,6 +2231,7 @@ impl FastUiaSession {
             snap: light_snap,
             mut has_foreground_child,
             mut ancestors_inner_to_outer,
+            mut is_hollow_container,
         } = self.find_target_light(root_hwnd, target_pid, x, y)?;
         let (mut el, mut snap) =
             self.hydrate_winner(light_el, light_snap, include_ancestors_and_text);
@@ -2158,6 +2284,7 @@ impl FastUiaSession {
                 snap = decision.promoted_snapshot;
                 has_foreground_child = false;
                 ancestors_inner_to_outer.clear();
+                is_hollow_container = false;
             }
         }
 
@@ -2367,6 +2494,7 @@ impl FastUiaSession {
             ),
             has_foreground_child_under_cursor: has_foreground_child,
             card_ancestors,
+            is_hollow_container,
         })
     }
 }

@@ -1270,6 +1270,61 @@ pub(crate) fn should_replace_coarse_uia_with_subband_entry(
         || sub_rect.h + 16 < uia_rect.h
 }
 
+/// Guards non-blocking MSAA/Win32 refinement for hollow non-interactive `Pane`/`ToolBar` wrappers
+/// (`TrayNotifyWnd`, `MSTaskSwWClass`, legacy Win32 panels) without ever touching Web/IDE DOMs,
+/// populated containers, or interactive button controls.
+pub(crate) fn should_refine_hollow_pane_via_msaa(
+    info: &UiaElementInfo,
+    is_hollow_container: bool,
+    prof: &profile::AppUiProfile,
+    child_class: &str,
+) -> bool {
+    is_hollow_container
+        && matches!(info.control_type.as_str(), "Pane" | "ToolBar")
+        && !uia_logic::has_explicit_pattern_or_action_info(info)
+        && prof
+            .preferred_layers
+            .contains(&profile::GroundingLayer::MsaaHitMap)
+        && !should_block_non_uia_hitmap_on_child(prof, child_class, false)
+        && (info.rect.w >= 80 || info.rect.h >= 80)
+}
+
+/// Accepts an MSAA child entry over a hollow `Pane` only when it is visibly sized (`>= 12x12`)
+/// and strictly smaller than the enclosing `Pane` by at least 2x area.
+pub(crate) fn should_replace_hollow_pane_with_msaa_entry(
+    pane_rect: ScreenRect,
+    entry_rect: ScreenRect,
+) -> bool {
+    if entry_rect.w < 12 || entry_rect.h < 12 {
+        return false;
+    }
+    let pane_area = (pane_rect.w.max(0) as i64) * (pane_rect.h.max(0) as i64);
+    let entry_area = (entry_rect.w as i64) * (entry_rect.h as i64);
+    pane_area >= entry_area * 2
+}
+
+fn try_refine_hollow_pane_msaa(
+    root_hwnd: HWND,
+    x: i32,
+    y: i32,
+    info: &UiaElementInfo,
+    is_hollow_container: bool,
+    prof: &profile::AppUiProfile,
+) -> Option<(hitmap::HitMapEntry, HWND, String)> {
+    let (child_hwnd, child_class, child_rect) = resolve_child_hwnd_at(root_hwnd, x, y);
+    if !should_refine_hollow_pane_via_msaa(info, is_hollow_container, prof, &child_class) {
+        return None;
+    }
+    if let hitmap::MsaaLookup::Hit(entry) =
+        hitmap::lookup_or_build_msaa(child_hwnd, child_rect, x, y)
+    {
+        if should_replace_hollow_pane_with_msaa_entry(info.rect, entry.rect) {
+            return Some((entry, child_hwnd, child_class));
+        }
+    }
+    None
+}
+
 fn inspect_office_subband_visual_at(
     root_hwnd: HWND,
     subband: office::OfficeChromeSubBand,
@@ -1355,8 +1410,7 @@ pub fn invalidate_office_and_visio_hover_caches() {
     write_micro_state(&WORD_HOVER_MICRO_STATE, 0, None);
     write_micro_state(&VISIO_HOVER_MICRO_STATE, 0, None);
     write_micro_state(&AUTOCAD_HOVER_MICRO_STATE, 0, None);
-    office::invalidate_ppt_hover_cache();
-    autocad_com::invalidate_autocad_hover_cache();
+    adapters::invalidate_ppt_hover_cache();
 }
 
 fn resolve_hover_broker(app: Option<&AppHandle>) -> std::sync::Arc<crate::broker::BrokerClient> {
@@ -1771,7 +1825,8 @@ pub fn inspect_hover_at(x: i32, y: i32, own_pid: u32) -> HoverInspection {
 pub(crate) fn resolve_child_hwnd_at(root_hwnd: HWND, x: i32, y: i32) -> (HWND, String, ScreenRect) {
     use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::UI::WindowsAndMessaging::{
-        ChildWindowFromPointEx, GetClassNameW, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT,
+        ChildWindowFromPointEx, GetAncestor, GetClassNameW, CWP_SKIPINVISIBLE,
+        CWP_SKIPTRANSPARENT, GA_ROOT,
     };
     let mut target = unsafe { WindowFromPoint(POINT { x, y }) };
     if target.0.is_null() {
@@ -1789,6 +1844,9 @@ pub(crate) fn resolve_child_hwnd_at(root_hwnd: HWND, x: i32, y: i32) -> (HWND, S
             break;
         }
         target = next;
+    }
+    if !root_hwnd.0.is_null() && unsafe { GetAncestor(target, GA_ROOT) } != root_hwnd {
+        target = root_hwnd;
     }
     let mut cls_buf = [0u16; 128];
     let clen = unsafe { GetClassNameW(target, &mut cls_buf) }.max(0) as usize;
@@ -2280,6 +2338,7 @@ fn inspect_hover_at_with_context_inner(
                 info: extract_uia_element_info(&el, walker, false),
                 has_foreground_child_under_cursor: false,
                 card_ancestors: Vec::new(),
+                is_hollow_container: false,
             })
         }),
     };
@@ -2396,6 +2455,49 @@ fn inspect_hover_at_with_context_inner(
                                 };
                             }
                         }
+                    }
+                }
+                if locked_card_anc_idx.is_none() {
+                    if let Some((entry, child_hwnd, _child_class)) = try_refine_hollow_pane_msaa(
+                        root_hwnd,
+                        x,
+                        y,
+                        info,
+                        hit.is_hollow_container,
+                        &prof,
+                    ) {
+                        let enriched = enricher::enrich_box_semantics(
+                            child_hwnd,
+                            target_pid,
+                            &target_exe,
+                            entry.rect,
+                            &entry.label,
+                            &entry.description,
+                            &entry.role,
+                            None,
+                            false,
+                        );
+                        let lbl = if enriched.label.is_empty() {
+                            enriched.role
+                        } else {
+                            truncate_chars(&enriched.label, 32)
+                        };
+                        return HoverInspection {
+                            ok: true,
+                            kind: HoverTargetKind::Element,
+                            target_key: format!(
+                                "hm:{}:{}:{}:{}:{}",
+                                child_hwnd.0 as isize,
+                                entry.rect.x,
+                                entry.rect.y,
+                                entry.rect.w,
+                                entry.rect.h
+                            ),
+                            rect: Some(entry.rect),
+                            cursor,
+                            label: lbl,
+                            ..HoverInspection::default()
+                        };
                     }
                 }
                 scout::record_uia_native_hit(&target_exe);
@@ -3193,6 +3295,7 @@ pub fn execute_tap_pick(
                     info: extract_uia_element_info(&el, &walker, true),
                     has_foreground_child_under_cursor: false,
                     card_ancestors: Vec::new(),
+                    is_hollow_container: false,
                 })
             }),
         }
@@ -3214,6 +3317,7 @@ pub fn execute_tap_pick(
                     },
                     has_foreground_child_under_cursor: false,
                     card_ancestors: Vec::new(),
+                    is_hollow_container: false,
                 });
             }
         }
@@ -3273,6 +3377,18 @@ pub fn execute_tap_pick(
                                 Some((entry, child_hwnd, subband.class_hint().to_string()));
                         }
                     }
+                }
+            }
+            if picked_hitmap.is_none() && anc_idx.is_none() {
+                if let Some((entry, child_hwnd, child_class)) = try_refine_hollow_pane_msaa(
+                    root_hwnd,
+                    x,
+                    y,
+                    info,
+                    hit.is_hollow_container,
+                    &prof,
+                ) {
+                    picked_hitmap = Some((entry, child_hwnd, child_class));
                 }
             }
         } else {
@@ -4306,7 +4422,8 @@ fn build_capsule_payload(
         lines.push(format!("install_dir: {}", proc_meta.install_dir));
     }
     if !proc_meta.cmdline.is_empty() {
-        lines.push(format!("cmdline: {}", proc_meta.cmdline));
+        let safe_cmd = redaction::redact_sensitive_text(&proc_meta.cmdline);
+        lines.push(format!("cmdline: {safe_cmd}"));
     }
     if let Some(cwd) = &proc_meta.cwd {
         lines.push(format!("process_cwd: {cwd}"));
@@ -4349,9 +4466,14 @@ fn build_capsule_payload(
             lines.push(format!("  shortcut: {}", el.shortcut_key));
         }
         if !el.ancestors.is_empty() {
+            let safe_ancestors: Vec<String> = el
+                .ancestors
+                .iter()
+                .map(|a| grounding::sanitize_prompt_inline(a))
+                .collect();
             lines.push(format!(
                 "  uia_ancestors (inner->outer): {}",
-                el.ancestors.join(" -> ")
+                safe_ancestors.join(" -> ")
             ));
         }
         if !el.text_snippet.is_empty() {
@@ -4379,9 +4501,9 @@ fn build_capsule_payload(
                 "  [{}] {} name=\"{}\" value=\"{}\" id=\"{}\"{}",
                 idx + 1,
                 s.control_type,
-                truncate_chars(&s.name, 80),
-                truncate_chars(&s.value, 80),
-                truncate_chars(&s.automation_id, 40),
+                grounding::sanitize_prompt_inline(&truncate_chars(&s.name, 80)),
+                grounding::sanitize_prompt_inline(&truncate_chars(&s.value, 80)),
+                grounding::sanitize_prompt_inline(&truncate_chars(&s.automation_id, 40)),
                 center_hint,
             ));
         }
@@ -5205,8 +5327,7 @@ pub(super) fn inject_capsule_into_bar_with_meta(
         }
     }
 
-    let image_paths =
-        crate::orchestrator::native_inject::extract_existing_screenshot_paths(&capsule.text);
+    let image_paths = crate::captures::extract_existing_screenshot_paths(&capsule.text);
 
     // Full-Stage Bar UI direct injection: emit structured two-tier pick capsule straight into bar-ui.html!
     if crate::window::is_full_stage_bar_active() {
@@ -5248,83 +5369,30 @@ pub(super) fn inject_capsule_into_bar_with_meta(
         }
         return;
     }
-
-    let pick_item = crate::orchestrator::native_inject::NativePickItem {
-        title: capsule.summary.title.clone(),
-        image_paths,
-        prompt_text: capsule.text.clone(),
-    };
-
-    let (queued_len, pen_active) = if let Some(shared) = app.try_state::<AppShared>() {
-        let len = shared
-            .pending_native_picks
-            .lock()
-            .map(|mut q| {
-                q.push(pick_item);
-                q.len()
-            })
-            .unwrap_or(1);
-        let pen = shared
-            .state_machine
-            .lock()
-            .map(|sm| sm.pen_active)
-            .unwrap_or(false);
-        (len, pen)
-    } else {
-        (1, false)
-    };
-
-    let host_label = crate::orchestrator::active_host_display_label(app);
-    if pen_active {
-        emit_pick_toast(
-            app,
-            &format!("已选 {}（共 {} 项）· 松开 Ctrl 立刻进入 {}", capsule.summary.title, queued_len, host_label),
-        );
-        crate::orchestrator::push_snapshot_to_strip(app);
-    } else {
-        // Ctrl already released (or one-shot pick / quick search): flush immediately into native host!
-        crate::orchestrator::flush_pending_native_picks(app.clone());
-    }
 }
 
 #[allow(dead_code)]
 pub(super) fn patch_capsule_in_bar(app: &AppHandle, capsule_id: &str, patched: &CapsulePayload) {
-    if crate::window::is_full_stage_bar_active() {
-        let trimmed_id = capsule_id.trim();
-        if !trimmed_id.is_empty() {
-            let image_paths =
-                crate::orchestrator::native_inject::extract_existing_screenshot_paths(&patched.text);
-            let image_path_strings: Vec<String> = image_paths
-                .into_iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect();
-            let effective_meta = enrich_capsule_meta_with_display_name(patched, None);
-            let payload = build_pick_captured_payload(
-                patched,
-                Some(trimmed_id),
-                Some(&effective_meta),
-                image_path_strings,
-            );
-            if let Some(bar_win) = app.get_webview_window("bar") {
-                if let Ok(payload_json) = serde_json::to_value(&payload) {
-                    crate::window::push_bar_lifecycle(&bar_win, "pick-updated", payload_json);
-                }
-            }
-        }
+    if !crate::window::is_full_stage_bar_active() {
         return;
     }
-    // If an enriched pick patch arrives before Ctrl release in legacy native mode, replace the queued item cleanly
-    if let Some(shared) = app.try_state::<AppShared>() {
-        if let Ok(mut q) = shared.pending_native_picks.lock() {
-            let is_single = q.len() == 1;
-            if let Some(last) = q.last_mut() {
-                if last.title == patched.summary.title || is_single {
-                    last.image_paths =
-                        crate::orchestrator::native_inject::extract_existing_screenshot_paths(
-                            &patched.text,
-                        );
-                    last.prompt_text = patched.text.clone();
-                }
+    let trimmed_id = capsule_id.trim();
+    if !trimmed_id.is_empty() {
+        let image_paths = crate::captures::extract_existing_screenshot_paths(&patched.text);
+        let image_path_strings: Vec<String> = image_paths
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let effective_meta = enrich_capsule_meta_with_display_name(patched, None);
+        let payload = build_pick_captured_payload(
+            patched,
+            Some(trimmed_id),
+            Some(&effective_meta),
+            image_path_strings,
+        );
+        if let Some(bar_win) = app.get_webview_window("bar") {
+            if let Ok(payload_json) = serde_json::to_value(&payload) {
+                crate::window::push_bar_lifecycle(&bar_win, "pick-updated", payload_json);
             }
         }
     }
@@ -7240,5 +7308,97 @@ mod tests {
                 owner_pid: 888,
             }
         );
+    }
+
+    #[test]
+    fn hollow_non_interactive_pane_msaa_refinement_guard_protects_cards_browsers_and_populated_panes() {
+        let explorer_prof = profile::get_effective_profile("explorer.exe");
+        let browser_prof = profile::get_effective_profile("msedge.exe");
+        let pane_rc = ScreenRect { x: 2165, y: 1380, w: 395, h: 60 };
+        let hollow_pane = UiaElementInfo {
+            name: "11：24中2026/12/12".into(),
+            control_type: "Pane".into(),
+            class_name: "TrayNotifyWnd".into(),
+            rect: pane_rc,
+            ..Default::default()
+        };
+
+        // Allowed for hollow non-interactive explorer Pane
+        assert!(should_refine_hollow_pane_via_msaa(
+            &hollow_pane,
+            true,
+            &explorer_prof,
+            "TrayNotifyWnd",
+        ));
+
+        // Allowed for hollow non-interactive explorer Pane even when Win32 reports focusable=true
+        let focusable_hollow_pane = UiaElementInfo {
+            affordance: Some(UiaAffordance {
+                enabled: true,
+                focusable: true,
+                offscreen: false,
+                patterns: vec![],
+                state_summary: String::new(),
+                default_action: String::new(),
+                shortcut: String::new(),
+                runtime_id: vec![42, 66268],
+            }),
+            ..hollow_pane.clone()
+        };
+        assert!(should_refine_hollow_pane_via_msaa(
+            &focusable_hollow_pane,
+            true,
+            &explorer_prof,
+            "TrayNotifyWnd",
+        ));
+
+        // Never touches populated containers (is_hollow_container=false)
+        assert!(!should_refine_hollow_pane_via_msaa(
+            &hollow_pane,
+            false,
+            &explorer_prof,
+            "TrayNotifyWnd",
+        ));
+
+        // Never touches interactive buttons/controls or Group/Custom cards
+        let interactive_pane = UiaElementInfo {
+            legacy_default_action: "按".into(),
+            ..hollow_pane.clone()
+        };
+        assert!(!should_refine_hollow_pane_via_msaa(
+            &interactive_pane,
+            true,
+            &explorer_prof,
+            "TrayNotifyWnd",
+        ));
+        let group_card = UiaElementInfo {
+            control_type: "Group".into(),
+            ..hollow_pane.clone()
+        };
+        assert!(!should_refine_hollow_pane_via_msaa(
+            &group_card,
+            true,
+            &explorer_prof,
+            "Card",
+        ));
+
+        // Never touches Chromium/Electron/browser render children
+        assert!(!should_refine_hollow_pane_via_msaa(
+            &hollow_pane,
+            true,
+            &browser_prof,
+            "Chrome_RenderWidgetHostHWND",
+        ));
+
+        // Area guard: rejects giant full-pane match and tiny 8x8 noise, accepts real 40x60 button
+        assert!(should_replace_hollow_pane_with_msaa_entry(
+            pane_rc,
+            ScreenRect { x: 2204, y: 1380, w: 40, h: 60 },
+        ));
+        assert!(!should_replace_hollow_pane_with_msaa_entry(pane_rc, pane_rc));
+        assert!(!should_replace_hollow_pane_with_msaa_entry(
+            pane_rc,
+            ScreenRect { x: 2204, y: 1380, w: 8, h: 8 },
+        ));
     }
 }

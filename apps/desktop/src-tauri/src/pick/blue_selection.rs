@@ -2831,16 +2831,7 @@ pub(super) fn coalesce_inline_text_runs(mut elements: Vec<UiaElementInfo>) -> Ve
 
     // Sort in natural reading order (same visual line left-to-right, then top-to-bottom)
     // so adjacent streaming text fragments are contiguous before merging.
-    elements.sort_by(|a, b| {
-        let a_cy = a.rect.y + a.rect.h / 2;
-        let b_cy = b.rect.y + b.rect.h / 2;
-        let line_tol = (a.rect.h.min(b.rect.h).max(12) / 2).clamp(6, 14);
-        if (a_cy - b_cy).abs() <= line_tol {
-            a.rect.x.cmp(&b.rect.x)
-        } else {
-            a.rect.y.cmp(&b.rect.y)
-        }
-    });
+    crate::pick::types::sort_by_reading_row_band(&mut elements, |el| el.rect, 6, 14, 12);
 
     fn is_mergeable_text(el: &UiaElementInfo) -> bool {
         el.control_type == "Text"

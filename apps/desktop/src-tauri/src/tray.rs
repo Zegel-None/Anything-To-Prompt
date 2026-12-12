@@ -18,7 +18,16 @@ pub struct TrayHandles {
 }
 
 pub fn apply_autostart_setting(enable: bool) -> Result<()> {
-    let exe = std::env::current_exe()?;
+    let canonical = AppConfig::runtime_exe_path();
+    let exe = if canonical.is_file() {
+        canonical
+    } else {
+        std::env::current_exe()?
+    };
+    apply_autostart_setting_for_exe(enable, &exe)
+}
+
+pub fn apply_autostart_setting_for_exe(enable: bool, exe: &std::path::Path) -> Result<()> {
     let exe_str = exe.to_string_lossy().to_string();
 
     if enable {
@@ -45,7 +54,7 @@ pub fn apply_autostart_setting(enable: bool) -> Result<()> {
 
         // Fallback: HKCU Run key
         let quoted = format!("\"{exe_str}\"");
-        let _ = Command::new("reg.exe")
+        let reg_status = Command::new("reg.exe")
             .args([
                 "add",
                 RUN_REG_KEY,
@@ -59,15 +68,45 @@ pub fn apply_autostart_setting(enable: bool) -> Result<()> {
             ])
             .creation_flags(CREATE_NO_WINDOW.0)
             .status()?;
+        if !reg_status.success() {
+            anyhow::bail!(
+                "reg.exe add {} failed with status {:?}",
+                RUN_REG_KEY,
+                reg_status.code()
+            );
+        }
     } else {
-        let _ = Command::new("schtasks.exe")
+        let st_del = Command::new("schtasks.exe")
             .args(["/Delete", "/TN", TASK_NAME, "/F"])
             .creation_flags(CREATE_NO_WINDOW.0)
             .status();
-        let _ = Command::new("reg.exe")
+        if matches!(st_del, Ok(ref s) if !s.success()) {
+            // Only fail if the scheduled task still exists after deletion failed
+            if matches!(
+                Command::new("schtasks.exe")
+                    .args(["/Query", "/TN", TASK_NAME])
+                    .creation_flags(CREATE_NO_WINDOW.0)
+                    .status(),
+                Ok(s) if s.success()
+            ) {
+                anyhow::bail!("failed to remove scheduled task {}", TASK_NAME);
+            }
+        }
+        let reg_del = Command::new("reg.exe")
             .args(["delete", RUN_REG_KEY, "/v", TASK_NAME, "/f"])
             .creation_flags(CREATE_NO_WINDOW.0)
             .status();
+        if matches!(reg_del, Ok(ref s) if !s.success()) {
+            if matches!(
+                Command::new("reg.exe")
+                    .args(["query", RUN_REG_KEY, "/v", TASK_NAME])
+                    .creation_flags(CREATE_NO_WINDOW.0)
+                    .status(),
+                Ok(s) if s.success()
+            ) {
+                anyhow::bail!("failed to remove HKCU Run autostart entry {}", TASK_NAME);
+            }
+        }
     }
     Ok(())
 }

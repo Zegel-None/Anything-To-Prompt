@@ -1,8 +1,0 @@
-{
-  "name": "Anything-to-Prompt",
-  "description": "面向 Windows 11 的桌面万物直通 AI Prompt 悬浮条与四家官方品牌停靠动效工作台",
-  "requestFramePermissions": [],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
-}

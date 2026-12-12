@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex, MutexGuard};
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use windows::core::PCWSTR;
@@ -25,10 +25,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::FileSystem::{
     MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowDisplayAffinity, GetWindowRect, GetWindowThreadProcessId, SetWindowDisplayAffinity,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY,
-};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, GetWindowThreadProcessId};
 
 #[link(name = "user32")]
 extern "system" {
@@ -38,7 +35,6 @@ extern "system" {
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 const SELF_BAR_CAPTURE_PADDING_DIP: i32 = 28;
 static CAPTURE_INDEX_LOCK: Mutex<()> = Mutex::new(());
-static PRINT_WINDOW_AFFINITY_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenRect {
@@ -253,74 +249,6 @@ pub fn rotate_captures_on_send(cfg: &AppConfig) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AffinityRestorePlan {
-    ApplyWindowState(bool),
-    RestoreRaw(WINDOW_DISPLAY_AFFINITY),
-}
-
-fn plan_print_window_affinity_restore(
-    was_user_hide: bool,
-    current_user_hide: bool,
-    prev_affinity: WINDOW_DISPLAY_AFFINITY,
-) -> AffinityRestorePlan {
-    if was_user_hide {
-        AffinityRestorePlan::ApplyWindowState(current_user_hide)
-    } else {
-        AffinityRestorePlan::RestoreRaw(prev_affinity)
-    }
-}
-
-struct PrintWindowAffinityGuard {
-    _lock: MutexGuard<'static, ()>,
-    hwnd: HWND,
-    restore: Option<(bool, WINDOW_DISPLAY_AFFINITY)>,
-}
-
-impl PrintWindowAffinityGuard {
-    unsafe fn relax_if_own_excluded(target_hwnd: HWND) -> Option<Self> {
-        let mut target_pid = 0u32;
-        GetWindowThreadProcessId(target_hwnd, Some(&mut target_pid));
-        if target_pid != std::process::id() {
-            return None;
-        }
-        let lock = PRINT_WINDOW_AFFINITY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut cur_aff: u32 = 0;
-        let restore = if GetWindowDisplayAffinity(target_hwnd, &mut cur_aff).is_ok()
-            && cur_aff == WDA_EXCLUDEFROMCAPTURE.0
-        {
-            let was_user_hide = crate::window::is_user_hide_from_capture();
-            SetWindowDisplayAffinity(target_hwnd, WDA_NONE)
-                .ok()
-                .map(|()| (was_user_hide, WDA_EXCLUDEFROMCAPTURE))
-        } else {
-            None
-        };
-        Some(Self { _lock: lock, hwnd: target_hwnd, restore })
-    }
-
-    fn did_relax(&self) -> bool {
-        self.restore.is_some()
-    }
-}
-
-impl Drop for PrintWindowAffinityGuard {
-    fn drop(&mut self) {
-        let Some((was_user_hide, prev)) = self.restore.take() else {
-            return;
-        };
-        let cur_hide = crate::window::is_user_hide_from_capture();
-        match plan_print_window_affinity_restore(was_user_hide, cur_hide, prev) {
-            AffinityRestorePlan::ApplyWindowState(exclude) => {
-                crate::window::apply_capture_affinity(self.hwnd, exclude);
-            }
-            AffinityRestorePlan::RestoreRaw(aff) => unsafe {
-                let _ = SetWindowDisplayAffinity(self.hwnd, aff);
-            },
-        }
-    }
-}
-
 /// Strict allowlist of external executable basenames permitted to receive synchronous
 /// `PrintWindow(PW_RENDERFULLCONTENT)` (`WM_PRINT`) in capture paths.
 ///
@@ -493,7 +421,7 @@ fn capture_own_bar_stage_bitblt(
     // If `hideFromScreenCapture` is enabled on the bar window, temporarily relax affinity to
     // `WDA_NONE` and flush two DWM composition frames so the bar composites into the screen DC
     // before BitBlt; the pick overlay keeps `WDA_EXCLUDEFROMCAPTURE` and stays invisible.
-    let affinity_guard = unsafe { PrintWindowAffinityGuard::relax_if_own_excluded(target_hwnd) };
+    let affinity_guard = crate::window::acquire_print_window_affinity_relax(target_hwnd);
     if affinity_guard.as_ref().is_some_and(|g| g.did_relax()) {
         unsafe {
             let _ = DwmFlush();
@@ -607,7 +535,7 @@ pub fn capture_hwnd_via_print_window(target_hwnd: HWND) -> Result<RawScreenCaptu
 
         // If capturing Anything-to-Prompt's own window while WDA_EXCLUDEFROMCAPTURE is active,
         // briefly relax display affinity for the ~5ms PrintWindow call under a serialized RAII guard.
-        let affinity_guard = PrintWindowAffinityGuard::relax_if_own_excluded(target_hwnd);
+        let affinity_guard = crate::window::acquire_print_window_affinity_relax(target_hwnd);
 
         let old_obj = SelectObject(mem_dc, bmp.into());
         let mut pw_ok = PrintWindow(target_hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0;
@@ -1831,6 +1759,117 @@ pub fn save_dual_captures_with_geometry(
     (saved_annot, saved_clean)
 }
 
+fn percent_decode_utf8_uri_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Pure parser extracting annotated + clean screenshot paths from a structured `[DSB-PICK]` capsule
+/// or an `atp.ctx/1` `router.json` file link.
+pub fn parse_screenshot_paths_from_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        for prefix in [
+            "screenshot_annotated_path:",
+            "screenshot_clean_path:",
+            "screenshot_path:",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let candidate = rest.trim().trim_matches('"').trim();
+                if !candidate.is_empty() && seen.insert(candidate.to_ascii_lowercase()) {
+                    out.push(candidate.to_string());
+                }
+            }
+        }
+    }
+
+    let mut rest = text;
+    while let Some(idx) = rest.find("file:///") {
+        let after = &rest[idx + 8..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || c == ')' || c == ']' || c == '"')
+            .unwrap_or(after.len());
+        let encoded = &after[..end];
+        if encoded.to_ascii_lowercase().ends_with("router.json") {
+            let decoded = percent_decode_utf8_uri_path(encoded);
+            let router_path = Path::new(&decoded);
+            if crate::win32_util::is_safe_local_non_unc_path(router_path) {
+                if let (Ok(canon_dir), Ok(canon_router)) = (
+                    fs::canonicalize(AppConfig::captures_dir()),
+                    fs::canonicalize(router_path),
+                ) {
+                    if canon_router.is_file() && canon_router.starts_with(&canon_dir) {
+                        for img in crate::pick::context_tree::extract_visual_paths_from_router_file(
+                            &canon_router,
+                        ) {
+                            if seen.insert(img.to_ascii_lowercase()) {
+                                out.push(img);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rest = &after[end..];
+    }
+
+    out
+}
+
+fn is_allowed_capture_image_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Extracts existing screenshot image paths strictly confined within `AppConfig::captures_dir()`.
+pub fn extract_existing_screenshot_paths(text: &str) -> Vec<PathBuf> {
+    let Ok(canon_captures_dir) = fs::canonicalize(AppConfig::captures_dir()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in parse_screenshot_paths_from_text(text) {
+        let p = PathBuf::from(&raw);
+        if !crate::win32_util::is_safe_local_non_unc_path(&p) || !is_allowed_capture_image_ext(&p) {
+            continue;
+        }
+        let Ok(canon_file) = fs::canonicalize(&p) else {
+            continue;
+        };
+        if canon_file.is_file()
+            && canon_file.starts_with(&canon_captures_dir)
+            && seen.insert(canon_file.to_string_lossy().to_ascii_lowercase())
+        {
+            out.push(p);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1950,14 +1989,6 @@ mod tests {
             .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
         assert!(!has_tmp, "temp capture index files leaked");
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn print_window_affinity_restore_respects_user_hide_state_changes() {
-        assert_eq!(plan_print_window_affinity_restore(true, true, WDA_EXCLUDEFROMCAPTURE), AffinityRestorePlan::ApplyWindowState(true));
-        assert_eq!(plan_print_window_affinity_restore(true, false, WDA_EXCLUDEFROMCAPTURE), AffinityRestorePlan::ApplyWindowState(false));
-        assert_eq!(plan_print_window_affinity_restore(false, false, WDA_EXCLUDEFROMCAPTURE), AffinityRestorePlan::RestoreRaw(WDA_EXCLUDEFROMCAPTURE));
-        assert_eq!(plan_print_window_affinity_restore(false, true, WDA_EXCLUDEFROMCAPTURE), AffinityRestorePlan::RestoreRaw(WDA_EXCLUDEFROMCAPTURE));
     }
 
     #[test]

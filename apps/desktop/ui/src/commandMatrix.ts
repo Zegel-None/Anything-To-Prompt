@@ -118,7 +118,7 @@ export const HARNESS_MATRIX: Record<CompanyHarnessId, HarnessMatrixDef> = {
     workspaces: [
       {
         id: "ag-ws-1",
-        label: "Deepseek Bar",
+        label: "anything-to-prompt",
         sessions: [
           { id: "ag-s-1", label: "悬浮窗 7 列面板与动效", time: "刚刚" },
           { id: "ag-s-2", label: "修复 Ctrl 拾取固定态", time: "18m" },
@@ -131,7 +131,7 @@ export const HARNESS_MATRIX: Record<CompanyHarnessId, HarnessMatrixDef> = {
       },
       {
         id: "ag-ws-2",
-        label: "SolidWorks 插件",
+        label: "CAD 工程插件",
         sessions: [
           { id: "ag-s-3", label: "BOM 自动汇总导出", time: "2h" },
           { id: "ag-s-4", label: "装配体轻化重建校验", time: "昨天" },
@@ -140,7 +140,7 @@ export const HARNESS_MATRIX: Record<CompanyHarnessId, HarnessMatrixDef> = {
       },
       {
         id: "ag-ws-3",
-        label: "WeKnora 知识库",
+        label: "Docs 知识库",
         sessions: [
           { id: "ag-s-5", label: "国标文档切块检索", time: "3d" },
           { id: "ag-s-new3", label: "+ 新建对话", time: "" },
@@ -200,27 +200,27 @@ export const HARNESS_MATRIX: Record<CompanyHarnessId, HarnessMatrixDef> = {
     workspaces: [
       {
         id: "cdx-ws-1",
-        label: "Paper-DoneGate",
+        label: "demo-workspace",
         sessions: [
           { id: "cdx-s-1", label: "了解工作区", time: "刚刚" },
-          { id: "cdx-s-2", label: "ZoomCockpit 评测", time: "40m" },
+          { id: "cdx-s-2", label: "性能基准评测", time: "40m" },
           { id: "cdx-s-new", label: "+ 新建对话", time: "" },
         ],
       },
       {
         id: "cdx-ws-2",
-        label: "DSH-ZegelUI",
+        label: "desktop-shell",
         sessions: [
-          { id: "cdx-s-3", label: "排查 Alt+Space 悬浮条", time: "3h" },
-          { id: "cdx-s-4", label: "制定 ZegelUI 计划", time: "昨天" },
+          { id: "cdx-s-3", label: "排查热键唤醒悬浮条", time: "3h" },
+          { id: "cdx-s-4", label: "制定 UI 重构计划", time: "昨天" },
           { id: "cdx-s-new2", label: "+ 新建对话", time: "" },
         ],
       },
     ],
     models: [
       {
-        id: "gpt-6-astra",
-        label: "GPT-6 Astra",
+        id: "gpt-5.3-codex",
+        label: "GPT-5.3 Codex",
         note: "OpenAI 旗舰多档推理",
         efforts: [
           { id: "none", label: "None", note: "无额外思考" },
@@ -233,8 +233,8 @@ export const HARNESS_MATRIX: Record<CompanyHarnessId, HarnessMatrixDef> = {
         defaultEffort: "high",
       },
       {
-        id: "gpt-5.4-codex",
-        label: "GPT-5.4 Codex",
+        id: "gpt-5.2-codex",
+        label: "GPT-5.2 Codex",
         note: "专精代码重构与单测",
         efforts: [
           { id: "low", label: "Low", note: "快速补全" },
@@ -262,7 +262,7 @@ export const HARNESS_MATRIX: Record<CompanyHarnessId, HarnessMatrixDef> = {
     workspaces: [
       {
         id: "ds-ws-1",
-        label: "Deepseek Bar",
+        label: "anything-to-prompt",
         sessions: [
           { id: "ds-s-1", label: "原生文件句柄注入验证", time: "5m" },
           { id: "ds-s-2", label: "热键状态机排查", time: "1h" },

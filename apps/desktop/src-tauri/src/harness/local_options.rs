@@ -6,11 +6,6 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-#[cfg(windows)]
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
-
 use super::{
     basename_of_path, format_claude_model_label, format_codex_model_display,
     parse_codex_config_toml_top_level, ExternalHarnessCatalog, ExternalWorkspaceGroup,
@@ -67,22 +62,9 @@ pub fn resolve_antigravity_gemini_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".gemini"))
 }
 
-/// Build a local Windows `Command`, automatically wrapping `.cmd`/`.bat` shims via `cmd.exe /C`.
-pub fn build_local_command(exe: &Path, args: &[String]) -> Command {
-    let lower = exe.to_string_lossy().to_ascii_lowercase();
-    let mut cmd = if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-        let mut c = Command::new("cmd.exe");
-        c.arg("/C").arg(exe);
-        c.args(args);
-        c
-    } else {
-        let mut c = Command::new(exe);
-        c.args(args);
-        c
-    };
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW.0);
-    cmd
+/// Build a local Windows `Command`, unwrapping npm `.cmd` shims safely or validating shell metacharacters.
+pub fn build_local_command(exe: &Path, args: &[String]) -> std::io::Result<Command> {
+    crate::win32_util::build_safe_command(exe, args)
 }
 
 fn normalize_workspace_key(raw: &str) -> String {
@@ -177,7 +159,7 @@ pub fn probe_codex_options_via_app_server(codex_exe: &Path) -> Option<HarnessCom
     }
 
     let args = vec!["app-server".to_string()];
-    let mut cmd = build_local_command(codex_exe, &args);
+    let mut cmd = build_local_command(codex_exe, &args).ok()?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -233,8 +215,10 @@ pub fn probe_codex_options_via_app_server(codex_exe: &Path) -> Option<HarnessCom
 
     while Instant::now() < deadline {
         let remain = deadline.saturating_duration_since(Instant::now());
-        let Ok(line) = rx.recv_timeout(remain.min(Duration::from_millis(400))) else {
-            break;
+        let line = match rx.recv_timeout(remain.min(Duration::from_millis(400))) {
+            Ok(l) => l,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
             continue;
@@ -589,7 +573,7 @@ pub(crate) fn build_claude_options_from_docs(
         default_effort = "high".to_string();
     }
     if default_mode.is_empty() {
-        default_mode = "auto".to_string();
+        default_mode = "manual".to_string();
     }
 
     let effort_ids: Vec<String> = vec![
@@ -1024,17 +1008,21 @@ pub fn load_antigravity_options_local() -> HarnessComposerOptions {
     };
 
     if let Some(ref exe) = local_exe {
-        let cmd = build_local_command(exe, &["acp".to_string()]);
-        let cwd = super::ensure_default_workspace_dir()
-            .to_string_lossy()
-            .to_string();
-        if let Some(mut probed) = crate::acp::probe_acp_options_via_command(
-            &format!("agy:local:{}", exe.to_string_lossy()),
-            "antigravity",
-            cmd,
-            &cwd,
-            4500,
-        ) {
+        let probed_opt = build_local_command(exe, &["acp".to_string()])
+            .ok()
+            .and_then(|cmd| {
+                let cwd = super::ensure_default_workspace_dir()
+                    .to_string_lossy()
+                    .to_string();
+                crate::acp::probe_acp_options_via_command(
+                    &format!("agy:local:{}", exe.to_string_lossy()),
+                    "antigravity",
+                    cmd,
+                    &cwd,
+                    4500,
+                )
+            });
+        if let Some(mut probed) = probed_opt {
             if probed.efforts.is_empty() {
                 probed.efforts = default_efforts;
             }

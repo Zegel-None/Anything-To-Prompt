@@ -74,6 +74,7 @@ export interface SchemeComponentProps {
   editingSessionDraft?: string;
   onEditingSessionDraftChange?: (value: string) => void;
   onCommitSessionName?: (title: string) => void;
+  onCancelRenameSession?: () => void;
   onStartRenameSession?: (sessionId: string, currentLabel: string) => void;
   onDisposeSession?: (sessionId: string, action: "archive" | "delete") => void;
   picks: PickAttachment[];
@@ -171,6 +172,7 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
   editingSessionDraft,
   onEditingSessionDraftChange,
   onCommitSessionName,
+  onCancelRenameSession,
   onStartRenameSession,
   onDisposeSession,
   picks,
@@ -287,20 +289,22 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
     onInteractChange?.(panelOpen || drawerOpen || inlineSearch.visible || focused);
   }, [panelOpen, drawerOpen, inlineSearch.visible, focused, onInteractChange]);
 
+  const inlineSearchVisible = inlineSearch.visible;
+  const inlineSearchDismiss = inlineSearch.dismiss;
   useEffect(() => {
-    if (!panelOpen && !drawerOpen && !inlineSearch.visible) return;
+    if (!panelOpen && !drawerOpen && !inlineSearchVisible) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setPanelOpen(false);
         setDrawerOpen(false);
-        inlineSearch.dismiss();
+        inlineSearchDismiss();
       }
     };
     const onDown = (e: MouseEvent) => {
       if (nativePickerOpen) return;
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setPanelOpen(false);
-        inlineSearch.dismiss();
+        inlineSearchDismiss();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -309,7 +313,7 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("mousedown", onDown);
     };
-  }, [panelOpen, drawerOpen, inlineSearch, nativePickerOpen, setPanelOpen]);
+  }, [panelOpen, drawerOpen, inlineSearchVisible, inlineSearchDismiss, nativePickerOpen, setPanelOpen]);
 
   const toggleMenuPanel = () => {
     setPanelOpen((prev) => {
@@ -817,7 +821,7 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
                   <CompanyLogo id={selection.harness} className="size-5" />
                   <p className="text-xs font-medium">暂无对话记录</p>
                   <p className="text-[11px]">
-                    在下方输入指令，或点顶部「模拟收到新消息」测试未读推送
+                    在下方输入指令开始对话
                   </p>
                 </div>
               </AuiIf>
@@ -919,6 +923,7 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
             editingSessionDraft={editingSessionDraft}
             onEditingSessionDraftChange={onEditingSessionDraftChange}
             onCommitSessionName={onCommitSessionName}
+            onCancelRenameSession={onCancelRenameSession}
             onStartRenameSession={onStartRenameSession}
             onDisposeSession={onDisposeSession}
             dockEdge={dockEdge}
@@ -1135,6 +1140,7 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
   editingSessionDraft,
   onEditingSessionDraftChange,
   onCommitSessionName,
+  onCancelRenameSession,
   onStartRenameSession,
   onDisposeSession,
   picks,
@@ -1241,19 +1247,21 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
     onInteractChange?.(panelOpen || inlineSearch.visible || focused);
   }, [panelOpen, inlineSearch.visible, focused, onInteractChange]);
 
+  const verticalInlineSearchVisible = inlineSearch.visible;
+  const verticalInlineSearchDismiss = inlineSearch.dismiss;
   useEffect(() => {
-    if (!panelOpen && !inlineSearch.visible) return;
+    if (!panelOpen && !verticalInlineSearchVisible) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setPanelOpen(false);
-        inlineSearch.dismiss();
+        verticalInlineSearchDismiss();
       }
     };
     const onDown = (e: MouseEvent) => {
       if (nativePickerOpen) return;
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
         setPanelOpen(false);
-        inlineSearch.dismiss();
+        verticalInlineSearchDismiss();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -1262,7 +1270,7 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("mousedown", onDown);
     };
-  }, [panelOpen, inlineSearch, nativePickerOpen, setPanelOpen]);
+  }, [panelOpen, verticalInlineSearchVisible, verticalInlineSearchDismiss, nativePickerOpen, setPanelOpen]);
 
   const shellCls =
     scheme === "liquid"

@@ -1006,14 +1006,28 @@ pub fn sanitize_prompt_inline(raw: &str) -> String {
         prev_space = ch.is_whitespace();
     }
     let mut out = cleaned.trim().to_string();
-    // Case-insensitive neutralization of `[DSB-PICK` and `[/DSB-PICK` spoof tags.
+    // Case-insensitive neutralization of `[DSB-PICK`, `[ATP-PICK`, `[CUA-TARGET`, `[SW-TARGET` spoof tags.
+    const SPOOF_TAGS: &[(&str, &str)] = &[
+        ("[/dsb-pick", "[/DSB_PICK"),
+        ("[dsb-pick", "[DSB_PICK"),
+        ("[/atp-pick", "[/ATP_PICK"),
+        ("[atp-pick", "[ATP_PICK"),
+        ("[/cua-target", "[/CUA_TARGET"),
+        ("[cua-target", "[CUA_TARGET"),
+        ("[/sw-target", "[/SW_TARGET"),
+        ("[sw-target", "[SW_TARGET"),
+    ];
     loop {
         let lower = out.to_ascii_lowercase();
-        if let Some(pos) = lower.find("[dsb-pick") {
-            out.replace_range(pos..pos + 9, "[DSB_PICK");
-        } else if let Some(pos) = lower.find("[/dsb-pick") {
-            out.replace_range(pos..pos + 10, "[/DSB_PICK");
-        } else {
+        let mut replaced = false;
+        for &(pat, rep) in SPOOF_TAGS {
+            if let Some(pos) = lower.find(pat) {
+                out.replace_range(pos..pos + pat.len(), rep);
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
             break;
         }
     }

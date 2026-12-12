@@ -110,7 +110,7 @@ pub(super) fn load_antigravity_project_defs(
         } else if !path.is_empty() {
             basename_of_path(&path)
         } else {
-            format!("项目 {}", &id[..id.len().min(8)])
+            format!("项目 {}", short_id(&id, 8))
         };
         user_projects.insert(id, (label, path));
     }
@@ -379,7 +379,7 @@ pub(super) fn load_antigravity_catalog_groups_from_dir(
                     } else if !ws_path.is_empty() {
                         basename_of_path(&ws_path)
                     } else {
-                        format!("项目 {}", &normalized_pid[..normalized_pid.len().min(8)])
+                        format!("项目 {}", short_id(&normalized_pid, 8))
                     };
 
                     let is_empty = step_count <= 0;
@@ -390,7 +390,7 @@ pub(super) fn load_antigravity_catalog_groups_from_dir(
                     } else if is_empty {
                         "未命名对话".to_string()
                     } else {
-                        format!("对话 {}", &conv_id[..conv_id.len().min(8)])
+                        format!("对话 {}", short_id(&conv_id, 8))
                     };
 
                     let mut updated_ms = if updated_at > 0 && updated_at < 10_000_000_000 {
@@ -522,7 +522,7 @@ pub fn lookup_antigravity_conversation_meta(
             } else if !ws_path.is_empty() {
                 basename_of_path(&ws_path)
             } else {
-                format!("项目 {}", &normalized_pid[..normalized_pid.len().min(8)])
+                format!("项目 {}", short_id(&normalized_pid, 8))
             };
             let display_title = if !title.trim().is_empty() {
                 sanitize_title(&title, "新对话")
@@ -785,7 +785,7 @@ pub fn load_codex_catalog() -> ExternalHarnessCatalog {
                 } else if !first_msg.trim().is_empty() {
                     sanitize_title(&first_msg, "Codex 会话")
                 } else {
-                    format!("会话 {}", &id[..id.len().min(8)])
+                    format!("会话 {}", short_id(&id, 8))
                 };
                 all_threads.push((
                     ExternalConversation {
@@ -1533,15 +1533,15 @@ mod codex_workspace_tests {
     #[test]
     fn decodes_antigravity_file_uri_and_filters_sidecar_projects() {
         assert_eq!(
-            decode_file_uri_to_windows_path("file:///d%3A/Agent-Studio/Antigravity-Workspace/Deepseek%20Bar"),
-            r"d:\Agent-Studio\Antigravity-Workspace\Deepseek Bar"
+            decode_file_uri_to_windows_path("file:///d%3A/Projects/Workspace/Deepseek%20Bar"),
+            r"d:\Projects\Workspace\Deepseek Bar"
         );
         let tmp = std::env::temp_dir().join(format!("atp-ag-proj-test-{}", std::process::id()));
         let proj_dir = tmp.join("config").join("projects");
         let _ = fs::create_dir_all(&proj_dir);
         let _ = fs::write(
             proj_dir.join("p-real.json"),
-            r#"{"id":"p-real","name":"Deepseek Bar","projectResources":{"resources":[{"folderUri":"file:///d%3A/Agent-Studio/Deepseek%20Bar"}]}}"#,
+            r#"{"id":"p-real","name":"Deepseek Bar","projectResources":{"resources":[{"folderUri":"file:///d%3A/Projects/Deepseek%20Bar"}]}}"#,
         );
         let _ = fs::write(
             proj_dir.join("p-sidecar.json"),
@@ -1552,7 +1552,7 @@ mod codex_workspace_tests {
         assert!(!users.contains_key("p-sidecar"));
         let real = users.get("p-real").expect("user project must load");
         assert_eq!(real.0, "Deepseek Bar");
-        assert_eq!(real.1, r"d:\Agent-Studio\Deepseek Bar");
+        assert_eq!(real.1, r"d:\Projects\Deepseek Bar");
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1574,7 +1574,7 @@ mod codex_workspace_tests {
 
         fs::write(
             proj_dir.join("p-real.json"),
-            r#"{"id":"p-real","name":"Deepseek Bar","projectResources":{"resources":[{"folderUri":"file:///d%3A/Agent-Studio/Antigravity-Workspace/Deepseek%20Bar"}]}}"#,
+            r#"{"id":"p-real","name":"Deepseek Bar","projectResources":{"resources":[{"folderUri":"file:///d%3A/Projects/Workspace/Deepseek%20Bar"}]}}"#,
         )
         .expect("write project json");
         fs::write(ann_dir.join("conv-archived.pbtxt"), "archived: true\n")
@@ -1615,7 +1615,7 @@ mod codex_workspace_tests {
         conn.execute_batch(
             "INSERT INTO conversation_summaries VALUES
              ('conv-archived', 'Old Archived', '', '2026-12-06 02:20:43+00:00', '', '', 'p-real', '', 787, 0),
-             ('conv-real-1', 'Debug V0.13.0 Issue', '', '2026-12-07 16:54:30+00:00', '[\"file:///d%3A/Agent-Studio/Antigravity-Workspace/Deepseek%20Bar\"]', '', 'p-real', '', 4563, 0),
+             ('conv-real-1', 'Debug V0.13.0 Issue', '', '2026-12-07 16:54:30+00:00', '[\"file:///d%3A/Projects/Workspace/Deepseek%20Bar\"]', '', 'p-real', '', 4563, 0),
              ('conv-draft-1', '', '', '0001-01-01 00:00:00+00:00', '', '', 'p-real', '', 0, 0);",
         )
         .expect("insert target rows");

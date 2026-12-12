@@ -336,19 +336,15 @@ pub fn discover_or_start_dsh(
     if let Some(dsh_cmd) = resolve_dsh_cmd_path() {
         let entry_log = dsh_home.join("web.stdout.log");
         let spawned_at = std::time::SystemTime::now();
-        let command = format!(
-            "call \"{}\" web --no-open >> \"{}\" 2>&1",
-            dsh_cmd.display(),
-            entry_log.display()
-        );
         log::info!(
             "No live DSH found; spawning dsh web via medium broker (entry log: {:?})",
             entry_log
         );
-        let resp = broker.call(BrokerRequest::Spawn {
-            exe: "cmd.exe".to_string(),
-            args: vec!["/C".to_string(), command],
+        let resp = broker.call(BrokerRequest::SpawnWithLog {
+            exe: dsh_cmd.to_string_lossy().to_string(),
+            args: vec!["web".to_string(), "--no-open".to_string()],
             cwd: dirs::home_dir().map(|p| p.to_string_lossy().to_string()),
+            log_path: entry_log.to_string_lossy().to_string(),
             hidden: true,
         });
         if !resp.ok {
@@ -438,7 +434,6 @@ pub fn apply_discovery_to_bar(
                 st.status_label = format!("DSH 已连接 (端口 {port})");
             }
             log::info!("DSH discovered on port {port}; syncing native DSH window if created");
-            crate::orchestrator::adapters::sync_dsh_native_window_url(app, &launch_url);
         }
 
         DiscoveryOutcome::MissingPlugin { port } => {
@@ -449,7 +444,6 @@ pub fn apply_discovery_to_bar(
                 st.launch_url = Some(fallback_url.clone());
                 st.status_label = format!("DSH 已运行 (端口 {port})");
             }
-            crate::orchestrator::adapters::sync_dsh_native_window_url(app, &fallback_url);
         }
 
         DiscoveryOutcome::Unavailable { reason } => {
@@ -464,7 +458,6 @@ pub fn apply_discovery_to_bar(
     }
 
     crate::tray::refresh_tray_status(app);
-    crate::orchestrator::push_snapshot_to_strip(app);
 }
 
 #[cfg(test)]

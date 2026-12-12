@@ -283,7 +283,7 @@ fn send_notice_to_pipe(pipe_path: &str, notice: &HookSyncNotice) -> std::io::Res
     file.flush()
 }
 
-fn write_if_changed(path: &Path, content: &str) -> std::io::Result<bool> {
+pub(crate) fn write_if_changed(path: &Path, content: &str) -> std::io::Result<bool> {
     if let Ok(existing) = fs::read_to_string(path) {
         if existing == content {
             return Ok(false);
@@ -292,7 +292,26 @@ fn write_if_changed(path: &Path, content: &str) -> std::io::Result<bool> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, content)?;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.tmp.{}.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("sync"),
+        std::process::id(),
+        seq
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, content)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        #[cfg(windows)]
+        {
+            if fs::remove_file(path).is_ok() && fs::rename(&tmp_path, path).is_ok() {
+                return Ok(true);
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     Ok(true)
 }
 
@@ -497,13 +516,17 @@ pub fn apply_external_sync_plugins_with_ag(
     enable: bool,
     enable_ag_sidecar: bool,
 ) -> ExternalSyncPluginStatus {
-    let dsh_ok = crate::config::AppConfig::dsh_home_dir()
+    let staged_dsh_ok = crate::plugin_sync::standalone_dsh_bundle_dir()
+        .map(|d| d.join("package.json").is_file())
+        .unwrap_or(false);
+    let profile_dsh_ok = crate::config::AppConfig::dsh_home_dir()
         .join("profiles")
         .join("web")
         .join("local-plugins")
         .join("anything-to-prompt")
         .join("package.json")
         .is_file();
+    let dsh_ok = staged_dsh_ok || profile_dsh_ok;
 
     let Some(home) = dirs::home_dir() else {
         return ExternalSyncPluginStatus {
@@ -520,8 +543,6 @@ pub fn apply_external_sync_plugins_with_ag(
         };
     };
 
-    let exe = ensure_runtime_exe_installed();
-    let exe_display = exe.to_string_lossy().to_string();
     let ag_dir = antigravity_plugin_dir(&home);
     let cc_dir = claude_code_plugin_dir(&home);
     let cx_dir = codex_plugin_dir(&home);
@@ -541,10 +562,15 @@ pub fn apply_external_sync_plugins_with_ag(
             claude_code_plugin: false,
             codex_plugin: false,
             codex_live_watch: false,
-            runtime_exe_path: exe_display,
+            runtime_exe_path: crate::config::AppConfig::runtime_exe_path()
+                .to_string_lossy()
+                .to_string(),
             pipe_name: sync_pipe_full_path(),
         };
     }
+
+    let exe = ensure_runtime_exe_installed();
+    let exe_display = exe.to_string_lossy().to_string();
 
     // 1. Antigravity native plugin (`plugin.json` + root `hooks.json` + `mcp_config.json` + `sidecars/desktop-bridge/sidecar.json`)
     let mut ag_ok = false;
@@ -642,13 +668,17 @@ pub fn apply_external_sync_plugins_with_ag(
 }
 
 pub fn query_external_sync_status(enabled: bool) -> ExternalSyncPluginStatus {
-    let dsh_ok = crate::config::AppConfig::dsh_home_dir()
+    let staged_dsh_ok = crate::plugin_sync::standalone_dsh_bundle_dir()
+        .map(|d| d.join("package.json").is_file())
+        .unwrap_or(false);
+    let profile_dsh_ok = crate::config::AppConfig::dsh_home_dir()
         .join("profiles")
         .join("web")
         .join("local-plugins")
         .join("anything-to-prompt")
         .join("package.json")
         .is_file();
+    let dsh_ok = staged_dsh_ok || profile_dsh_ok;
     let runtime_exe = crate::config::AppConfig::runtime_exe_path()
         .to_string_lossy()
         .to_string();
@@ -700,12 +730,7 @@ pub fn push_harness_state_sync_to_bar(app: &AppHandle, harness: &str, reason: &s
             "reason": reason,
             "updatedAtMs": now_ms(),
         });
-        if let Ok(json) = serde_json::to_string(&payload) {
-            let js = format!(
-                "(function(){{ if (typeof window.__DSB_HARNESS_STATE_SYNC__ === 'function') {{ window.__DSB_HARNESS_STATE_SYNC__({json}); }} }})();"
-            );
-            let _ = bar_win.eval(&js);
-        }
+        crate::window::push_bar_lifecycle(&bar_win, "harness-state-sync", payload);
     }
 }
 
@@ -853,33 +878,26 @@ fn build_sync_payload_from_hook(notice: &HookSyncNotice) -> Option<HarnessSyncPa
 
 fn create_inbound_sync_pipe(pipe_full: &str) -> Option<HANDLE> {
     let pipe_w = to_wide(pipe_full);
-    let sid = current_user_sid_string();
-    let sddl = sid.map(|s| format!("D:(A;;GA;;;{s})"));
-    let sddl_w = sddl.as_deref().map(to_wide);
+    let sid = current_user_sid_string()?;
+    let sddl = format!("D:(A;;GA;;;{sid})S:(ML;;NW;;;ME)");
+    let sddl_w = to_wide(&sddl);
     let mut sd = PSECURITY_DESCRIPTOR::default();
-    let mut sa = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: std::ptr::null_mut(),
-        bInheritHandle: false.into(),
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_w.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .is_ok()
     };
-    let sa_ptr = if let Some(ref sw) = sddl_w {
-        let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                PCWSTR(sw.as_ptr()),
-                SDDL_REVISION_1,
-                &mut sd,
-                None,
-            )
-            .is_ok()
-        };
-        if ok {
-            sa.lpSecurityDescriptor = sd.0;
-            Some(&sa as *const SECURITY_ATTRIBUTES)
-        } else {
-            None
-        }
-    } else {
-        None
+    if !ok || sd.0.is_null() {
+        return None;
+    }
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: false.into(),
     };
 
     let handle_res = unsafe {
@@ -891,13 +909,11 @@ fn create_inbound_sync_pipe(pipe_full: &str) -> Option<HANDLE> {
             0,
             65536,
             0,
-            sa_ptr,
+            Some(&sa),
         )
     };
-    if !sd.0.is_null() {
-        unsafe {
-            let _ = LocalFree(Some(HLOCAL(sd.0)));
-        }
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
     }
 
     if handle_res != INVALID_HANDLE_VALUE && !handle_res.0.is_null() {
@@ -1424,8 +1440,29 @@ pub(crate) fn enable_antigravity_sidecar_in_config_with_fallback(
     fallback_project_id: Option<String>,
 ) {
     let cfg_path = home.join(".gemini").join("config").join("config.json");
-    let mut root: serde_json::Value = if let Ok(raw) = fs::read_to_string(&cfg_path) {
-        serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}))
+    let mut root: serde_json::Value = if cfg_path.exists() {
+        let Ok(raw) = fs::read_to_string(&cfg_path) else {
+            log::warn!(
+                "[ATP-SYNC] unable to read Antigravity config {}; refusing to overwrite",
+                cfg_path.display()
+            );
+            return;
+        };
+        let cleaned = raw.trim_start_matches('\u{feff}').trim();
+        if cleaned.is_empty() {
+            serde_json::json!({})
+        } else {
+            match serde_json::from_str(cleaned) {
+                Ok(v) => v,
+                Err(e) => {
+                    log::error!(
+                        "[ATP-SYNC] refusing to overwrite corrupt Antigravity config {}: {e}",
+                        cfg_path.display()
+                    );
+                    return;
+                }
+            }
+        }
     } else {
         if !enable {
             return;
@@ -1474,6 +1511,44 @@ fn enable_antigravity_sidecar_in_config(home: &Path, enable: bool) {
         enable,
         crate::harness::latest_antigravity_desktop_project_id(),
     );
+}
+
+/// Removes `ANTIGRAVITY_SIDECAR_ID` from `~/.gemini/config/config.json`'s `"sidecars"` object
+/// using BOM-safe parsing and refuses to overwrite corrupt JSON.
+pub(crate) fn remove_antigravity_sidecar_entry(home: &Path) {
+    let cfg_path = home.join(".gemini").join("config").join("config.json");
+    if !cfg_path.is_file() {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(&cfg_path) else {
+        log::warn!(
+            "[ATP-SYNC] unable to read Antigravity config {}; refusing to modify",
+            cfg_path.display()
+        );
+        return;
+    };
+    let cleaned = raw.trim_start_matches('\u{feff}').trim();
+    if cleaned.is_empty() {
+        return;
+    }
+    let mut root: serde_json::Value = match serde_json::from_str(cleaned) {
+        Ok(v) => v,
+        Err(e) => {
+            log::error!(
+                "[ATP-SYNC] refusing to modify corrupt Antigravity config {}: {e}",
+                cfg_path.display()
+            );
+            return;
+        }
+    };
+    let Some(sc_map) = root.get_mut("sidecars").and_then(|v| v.as_object_mut()) else {
+        return;
+    };
+    if sc_map.remove(ANTIGRAVITY_SIDECAR_ID).is_some() {
+        if let Ok(pretty) = serde_json::to_string_pretty(&root) {
+            let _ = write_if_changed(&cfg_path, &pretty);
+        }
+    }
 }
 
 pub fn is_antigravity_sidecar_configured() -> bool {
@@ -1621,6 +1696,24 @@ pub fn bound_cli_prompt_arg(prompt: &str) -> String {
     }
     let dir = std::env::temp_dir().join("atp-prompts");
     let _ = fs::create_dir_all(&dir);
+    if let Ok(entries) = fs::read_dir(&dir) {
+        let now = std::time::SystemTime::now();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if fname.starts_with("prompt-") && fname.ends_with(".md") {
+                if let Ok(meta) = entry.metadata() {
+                    if let Ok(modified) = meta.modified() {
+                        if now.duration_since(modified).unwrap_or_default()
+                            > Duration::from_secs(3600)
+                        {
+                            let _ = fs::remove_file(&p);
+                        }
+                    }
+                }
+            }
+        }
+    }
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())

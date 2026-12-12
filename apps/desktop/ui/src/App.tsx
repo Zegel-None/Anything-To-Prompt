@@ -107,7 +107,7 @@ const RichDesktopBackdrop: React.FC<{
               <span className="size-2.5 rounded-full bg-[#FB7185]" />
               <span className="size-2.5 rounded-full bg-[#FBBF24]" />
               <span className="size-2.5 rounded-full bg-[#34D399]" />
-              <span className="ml-2 font-medium">SolidWorks_BOM_Review.md — Antigravity IDE</span>
+              <span className="ml-2 font-medium">Review_Notes.md — Workspace IDE</span>
             </div>
             <span className="font-mono-tech opacity-65">UTF-8 · Rust / TSX</span>
           </div>

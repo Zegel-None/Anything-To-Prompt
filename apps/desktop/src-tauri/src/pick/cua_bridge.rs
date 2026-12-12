@@ -469,7 +469,14 @@ pub fn append_cua_target_block_to_capsule(
     hint: &CuaTargetHint,
     dip_scale: f32,
 ) {
-    if capsule_text.contains("[CUA-TARGET]") {
+    // Only consider an actual structured `[CUA-TARGET]\n  delivery_mode:` block at line start,
+    // never spoofed inline `[CUA-TARGET]` text inside untrusted element names.
+    if capsule_text
+        .lines()
+        .any(|line| line.trim() == "[CUA-TARGET]")
+        && capsule_text.contains("\n  delivery_mode: ")
+        && capsule_text.contains("\n  hwnd: ")
+    {
         return;
     }
     let block = format_cua_target_block(hint, dip_scale);

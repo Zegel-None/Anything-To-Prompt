@@ -4,54 +4,14 @@
 //! - Safe multi-level popup drawer crawler (`Dose 2`, max depth 4, Esc/release instant abort,
 //!   with `hooks::set_suppress_synthetic_esc` guard so synthetic Esc NEVER exits Selection Mode!)
 
-use crate::captures::{capture_screen_rect_rgba, ScreenRect};
-use crate::pick::hitmap::{self, HitMapEntry, HitMapSource};
-use crate::pick::self_heal;
-use std::collections::HashSet;
+use crate::captures::ScreenRect;
+use crate::pick::hitmap::{HitMapEntry, HitMapSource};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
-use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, VK_ESCAPE,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetCursorPos, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsWindowVisible, SetCursorPos, GWL_STYLE,
-};
-
-pub const MAX_MENU_DEPTH: usize = 4;
-const DRAWER_TOTAL_BUDGET: Duration = Duration::from_millis(3500);
-const DRAWER_POPUP_WAIT: Duration = Duration::from_millis(240);
-const SUBMENU_HOVER_DWELL: Duration = Duration::from_millis(240);
-
-/// Default state for the experimental Dose 2 synthetic-input menu crawler
-/// (`SetCursorPos + SendInput + Esc`). Strictly `false` by default to uphold the zero-side-effect
-/// Pick Mode invariant.
-pub const DEFAULT_EXPERIMENTAL_DOSE2_AUTO_CLICK: bool = false;
-
-static EXPERIMENTAL_DOSE2_AUTO_CLICK_ENABLED: AtomicBool =
-    AtomicBool::new(DEFAULT_EXPERIMENTAL_DOSE2_AUTO_CLICK);
-
-/// Returns whether the experimental Dose 2 destructive synthetic auto-click menu crawler is
-/// explicitly enabled. Always `false` unless opted in at runtime.
-pub fn is_experimental_dose2_auto_click_enabled() -> bool {
-    EXPERIMENTAL_DOSE2_AUTO_CLICK_ENABLED.load(Ordering::Acquire)
-}
-
-/// Explicitly toggles the experimental Dose 2 synthetic auto-click menu crawler.
-pub fn set_experimental_dose2_auto_click_enabled(enabled: bool) {
-    EXPERIMENTAL_DOSE2_AUTO_CLICK_ENABLED.store(enabled, Ordering::Release);
-}
-
-/// Pure policy guard deciding whether Dose 2 `SetCursorPos + SendInput + Esc` menu crawling is
-/// permitted to run.
-pub const fn should_run_dose2_auto_click(explicit_opt_in: bool) -> bool {
-    explicit_opt_in
-}
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
 /// True geometric overlap deduplication.
 pub fn rects_overlap_significantly(a: ScreenRect, b: ScreenRect) -> bool {
@@ -97,7 +57,6 @@ struct RevealSessionState {
 struct RevealController {
     state: Mutex<RevealSessionState>,
     abort_flag: Arc<AtomicBool>,
-    crawl_running: AtomicBool,
 }
 
 static CONTROLLER: OnceLock<RevealController> = OnceLock::new();
@@ -106,7 +65,6 @@ fn ctrl() -> &'static RevealController {
     CONTROLLER.get_or_init(|| RevealController {
         state: Mutex::new(RevealSessionState::default()),
         abort_flag: Arc::new(AtomicBool::new(false)),
-        crawl_running: AtomicBool::new(false),
     })
 }
 
@@ -213,66 +171,6 @@ pub fn on_selection_session_end() {
     }
 }
 
-fn publish_menu_items(app: &AppHandle, items: Vec<HitMapEntry>) {
-    if items.is_empty() || is_abort_flagged() {
-        return;
-    }
-    let mut newly_revealed: Vec<serde_json::Value> = Vec::new();
-    let total_after: usize;
-    {
-        let Ok(mut st) = ctrl().state.lock() else {
-            return;
-        };
-        st.active = true;
-        for entry in items {
-            if st
-                .revealed
-                .iter()
-                .any(|ex| rects_overlap_significantly(ex.rect, entry.rect))
-            {
-                continue;
-            }
-            let key = format!(
-                "menu:{}:{}:{}:{}",
-                entry.rect.x, entry.rect.y, entry.rect.w, entry.rect.h
-            );
-            let lbl = if entry.label.trim().is_empty() {
-                "子菜单项".to_string()
-            } else {
-                entry.label.clone()
-            };
-            st.revealed.push(RevealedEntry {
-                key: key.clone(),
-                rect: entry.rect,
-                role: entry.role.clone(),
-                label: lbl.clone(),
-                semantic_kind: "menu_item".to_string(),
-                polygon: None,
-            });
-            newly_revealed.push(serde_json::json!({
-                "key": key,
-                "rect": entry.rect,
-                "label": lbl,
-                "role": entry.role,
-                "semanticKind": "menu_item",
-                "isExpandable": entry.is_expandable,
-            }));
-        }
-        total_after = st.revealed.len();
-    }
-    if !newly_revealed.is_empty() {
-        emit_overlay(
-            app,
-            "pen:scan_reveal",
-            serde_json::json!({
-                "items": newly_revealed,
-                "replaceKeys": [],
-                "totalCount": total_after,
-            }),
-        );
-    }
-}
-
 // =============================================================================
 // Deep UIA Sibling/Descendant Sampling & Paragraph Coalescing (Dose 1)
 // =============================================================================
@@ -336,16 +234,7 @@ pub fn coalesce_text_paragraphs(mut entries: Vec<HitMapEntry>) -> Vec<HitMapEntr
         return non_text;
     }
 
-    text_items.sort_by(|a, b| {
-        let a_cy = a.rect.y + a.rect.h / 2;
-        let b_cy = b.rect.y + b.rect.h / 2;
-        let tol = (a.rect.h.min(b.rect.h).max(12) / 2).clamp(6, 14);
-        if (a_cy - b_cy).abs() <= tol {
-            a.rect.x.cmp(&b.rect.x)
-        } else {
-            a.rect.y.cmp(&b.rect.y)
-        }
-    });
+    crate::pick::types::sort_by_reading_row_band(&mut text_items, |it| it.rect, 6, 14, 12);
 
     let mut merged: Vec<HitMapEntry> = Vec::new();
     for item in text_items {
@@ -621,336 +510,6 @@ fn collect_uia_nearby_siblings(
 
 // =============================================================================
 // Safe Multi-Level Expandable Drawer Crawler (Dose 2A)
-// =============================================================================
-
-fn snapshot_pid_popups(target_pid: u32) -> Vec<(HWND, String, ScreenRect)> {
-    struct Ctx {
-        pid: u32,
-        out: Vec<(HWND, String, ScreenRect)>,
-    }
-    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = &mut *(lparam.0 as *mut Ctx);
-        if !IsWindowVisible(hwnd).as_bool() {
-            return BOOL(1);
-        }
-        let mut p = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut p));
-        if p != ctx.pid {
-            return BOOL(1);
-        }
-        let mut cls_buf = [0u16; 128];
-        let clen = GetClassNameW(hwnd, &mut cls_buf).max(0) as usize;
-        let cls = String::from_utf16_lossy(&cls_buf[..clen]);
-        let cls_lower = cls.to_ascii_lowercase();
-        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        const WS_POPUP_BIT: u32 = 0x8000_0000;
-        const WS_CAPTION_BIT: u32 = 0x00C0_0000;
-        let is_pop = cls_lower == "#32768"
-            || cls_lower.contains("popup")
-            || cls_lower.contains("bcgppopup")
-            || ((style & WS_POPUP_BIT) != 0 && (style & WS_CAPTION_BIT) != WS_CAPTION_BIT);
-        if is_pop {
-            let mut rc = RECT::default();
-            if GetWindowRect(hwnd, &mut rc).is_ok() {
-                let srect = ScreenRect {
-                    x: rc.left,
-                    y: rc.top,
-                    w: (rc.right - rc.left).max(0),
-                    h: (rc.bottom - rc.top).max(0),
-                };
-                if (60..=760).contains(&srect.w) && (24..=1200).contains(&srect.h) {
-                    ctx.out.push((hwnd, cls, srect));
-                }
-            }
-        }
-        BOOL(1)
-    }
-    let mut ctx = Ctx {
-        pid: target_pid,
-        out: Vec::new(),
-    };
-    unsafe {
-        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut Ctx as isize));
-    }
-    ctx.out
-}
-
-fn sleep_abortable(dur: Duration) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < dur {
-        if is_abort_flagged() {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    !is_abort_flagged()
-}
-
-/// Safely dismisses crawled popups while masking synthetic `VK_ESCAPE` from our own Raw Input
-/// keyboard listener so dismissing a popup NEVER cancels Selection Mode!
-/// Hard-gated behind `is_experimental_dose2_auto_click_enabled()`.
-fn send_esc_dismiss_guarded(times: usize) {
-    if !should_run_dose2_auto_click(is_experimental_dose2_auto_click_enabled()) {
-        return;
-    }
-    crate::hooks::set_suppress_synthetic_esc(true);
-    for _ in 0..times {
-        let inputs = [
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_ESCAPE,
-                        ..Default::default()
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_ESCAPE,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        ..Default::default()
-                    },
-                },
-            },
-        ];
-        unsafe {
-            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    std::thread::sleep(Duration::from_millis(35));
-    crate::hooks::set_suppress_synthetic_esc(false);
-}
-
-fn send_targeted_chevron_click(x: i32, y: i32) {
-    if !should_run_dose2_auto_click(is_experimental_dose2_auto_click_enabled()) {
-        return;
-    }
-    unsafe {
-        let _ = SetCursorPos(x, y);
-    }
-    std::thread::sleep(Duration::from_millis(18));
-    let inputs = [
-        INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dwFlags: MOUSEEVENTF_LEFTDOWN,
-                    dwExtraInfo: 0xD5B0_00E8,
-                    ..Default::default()
-                },
-            },
-        },
-        INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dwFlags: MOUSEEVENTF_LEFTUP,
-                    dwExtraInfo: 0xD5B0_00E8,
-                    ..Default::default()
-                },
-            },
-        },
-    ];
-    unsafe {
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
-}
-
-/// Expands a single `▾`/`▸` menu trigger safely (hover-160ms-first then targeted click, max depth 4),
-/// reveals clickable `menu_item` boxes with native `#32768`/MSAA labels, and dismisses the live popup
-/// with guarded `Esc` (never killing Selection Mode!).
-///
-/// Hard-gated behind `is_experimental_dose2_auto_click_enabled()` (defaults to `false`) so
-/// normal Pick Mode strictly never injects synthetic `SetCursorPos + SendInput + Esc`.
-pub fn expand_single_trigger_safe(
-    app: &AppHandle,
-    _exe_name: &str,
-    target_pid: u32,
-    trigger_pt: (i32, i32),
-    _entry_rect: ScreenRect,
-) {
-    if !should_run_dose2_auto_click(is_experimental_dose2_auto_click_enabled()) {
-        log::debug!(
-            "Dose 2 synthetic menu auto-click blocked (experimental opt-in disabled by default; target_pid={target_pid})"
-        );
-        return;
-    }
-    let c = ctrl();
-    if c.crawl_running
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-    c.abort_flag.store(false, Ordering::Release);
-
-    let mut orig_pt = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut orig_pt);
-    }
-    let budget_start = Instant::now();
-    let before: HashSet<isize> = snapshot_pid_popups(target_pid)
-        .into_iter()
-        .map(|(h, _, _)| h.0 as isize)
-        .collect();
-
-    unsafe {
-        let _ = SetCursorPos(trigger_pt.0, trigger_pt.1);
-    }
-    let mut opened: Option<(HWND, String, ScreenRect)> = None;
-    if sleep_abortable(Duration::from_millis(160)) {
-        for pop in snapshot_pid_popups(target_pid) {
-            if !before.contains(&(pop.0 .0 as isize)) {
-                opened = Some(pop);
-                break;
-            }
-        }
-    }
-    if opened.is_none() && !is_abort_flagged() {
-        send_targeted_chevron_click(trigger_pt.0, trigger_pt.1);
-        let wait_t0 = Instant::now();
-        while wait_t0.elapsed() < DRAWER_POPUP_WAIT {
-            if is_abort_flagged() {
-                break;
-            }
-            for pop in snapshot_pid_popups(target_pid) {
-                if !before.contains(&(pop.0 .0 as isize)) {
-                    opened = Some(pop);
-                    break;
-                }
-            }
-            if opened.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-    }
-
-    if let Some((pop_hwnd, pop_cls, pop_rect)) = opened {
-        let mut known = before;
-        known.insert(pop_hwnd.0 as isize);
-        let max_depth = crawl_popup_recursive(
-            app,
-            target_pid,
-            pop_hwnd,
-            &pop_cls,
-            pop_rect,
-            1,
-            &mut known,
-            budget_start,
-        );
-        send_esc_dismiss_guarded(max_depth + 1);
-        let _ = sleep_abortable(Duration::from_millis(50));
-        self_heal::emit_status_hint(
-            app,
-            "多级子菜单已展开采集完成，可直接点选浮出的菜单项",
-            Some(trigger_pt),
-            "done",
-            2400,
-        );
-    }
-
-    unsafe {
-        let _ = SetCursorPos(orig_pt.x, orig_pt.y);
-    }
-    c.crawl_running.store(false, Ordering::Release);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn crawl_popup_recursive(
-    app: &AppHandle,
-    target_pid: u32,
-    popup_hwnd: HWND,
-    popup_cls: &str,
-    popup_rect: ScreenRect,
-    depth: usize,
-    known_popups: &mut HashSet<isize>,
-    budget_start: Instant,
-) -> usize {
-    if depth > MAX_MENU_DEPTH || is_abort_flagged() || budget_start.elapsed() >= DRAWER_TOTAL_BUDGET
-    {
-        return depth;
-    }
-
-    let mut items =
-        crate::pick::win32_controls::read_native_win32_control_entries(popup_hwnd, popup_cls);
-    if items.is_empty() {
-        items = hitmap::build_msaa_entries(popup_hwnd, popup_rect);
-    }
-    if !items.is_empty() {
-        hitmap::merge_entries_into_hitmap(
-            popup_hwnd.0 as isize,
-            popup_rect,
-            HitMapSource::MsaaSnapshot,
-            items.clone(),
-        );
-    }
-    if let Ok(cap) = capture_screen_rect_rgba(popup_rect.x, popup_rect.y, popup_rect.w, popup_rect.h)
-    {
-        let visual = hitmap::segment_tree_or_menu_rows_entries(
-            &cap.image,
-            cap.origin_x,
-            cap.origin_y,
-            true,
-        );
-        if !visual.is_empty() {
-            hitmap::merge_entries_into_hitmap(
-                popup_hwnd.0 as isize,
-                popup_rect,
-                HitMapSource::StaticVisual,
-                visual.clone(),
-            );
-            items.extend(visual);
-        }
-    }
-
-    let submenu_rows: Vec<(i32, i32)> = items
-        .iter()
-        .filter(|e| e.is_expandable)
-        .filter_map(|e| e.trigger_pt)
-        .take(3)
-        .collect();
-
-    publish_menu_items(app, items);
-
-    let mut deepest = depth;
-    if depth < MAX_MENU_DEPTH {
-        for (sx, sy) in submenu_rows {
-            if is_abort_flagged() || budget_start.elapsed() >= DRAWER_TOTAL_BUDGET {
-                break;
-            }
-            unsafe {
-                let _ = SetCursorPos(sx, sy);
-            }
-            if !sleep_abortable(SUBMENU_HOVER_DWELL) {
-                break;
-            }
-            let new_sub = snapshot_pid_popups(target_pid)
-                .into_iter()
-                .find(|(h, _, _)| !known_popups.contains(&(h.0 as isize)));
-            if let Some((sub_hwnd, sub_cls, sub_rect)) = new_sub {
-                known_popups.insert(sub_hwnd.0 as isize);
-                let d = crawl_popup_recursive(
-                    app,
-                    target_pid,
-                    sub_hwnd,
-                    &sub_cls,
-                    sub_rect,
-                    depth + 1,
-                    known_popups,
-                    budget_start,
-                );
-                deepest = deepest.max(d);
-            }
-        }
-    }
-    deepest
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1020,22 +579,5 @@ mod tests {
             100
         )
         .is_empty());
-    }
-
-    #[test]
-    fn dose2_auto_click_crawler_is_disabled_by_default_and_explicitly_gated() {
-        const _: () = assert!(!DEFAULT_EXPERIMENTAL_DOSE2_AUTO_CLICK);
-        assert!(!should_run_dose2_auto_click(false));
-        assert!(should_run_dose2_auto_click(true));
-        assert!(
-            !is_experimental_dose2_auto_click_enabled(),
-            "Dose 2 SetCursorPos+SendInput+Esc crawler must be disabled by default"
-        );
-
-        // Verify explicit opt-in toggle and restore default `false`
-        set_experimental_dose2_auto_click_enabled(true);
-        assert!(is_experimental_dose2_auto_click_enabled());
-        set_experimental_dose2_auto_click_enabled(false);
-        assert!(!is_experimental_dose2_auto_click_enabled());
     }
 }

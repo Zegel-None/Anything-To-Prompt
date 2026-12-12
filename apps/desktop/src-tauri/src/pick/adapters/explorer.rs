@@ -2671,55 +2671,6 @@ struct ExplorerUiaProbe {
 }
 
 #[cfg(target_os = "windows")]
-struct ComMtaGuard(bool);
-
-#[cfg(target_os = "windows")]
-impl ComMtaGuard {
-    fn init() -> Self {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Self(hr.is_ok())
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl Drop for ComMtaGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe {
-                windows::Win32::System::Com::CoUninitialize();
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn create_explorer_budgeted_uia() -> Option<(uiautomation::UIAutomation, ComMtaGuard)> {
-    use windows::core::Interface;
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-    use windows::Win32::UI::Accessibility::{
-        CUIAutomation, CUIAutomation8, ConnectionRecoveryBehaviorOptions_Enabled, IUIAutomation,
-        IUIAutomation6,
-    };
-
-    let com = ComMtaGuard::init();
-    let automation: IUIAutomation = unsafe {
-        CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
-            .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
-            .ok()?
-    };
-    if let Ok(auto6) = automation.cast::<IUIAutomation6>() {
-        unsafe {
-            let _ =
-                auto6.SetConnectionRecoveryBehavior(ConnectionRecoveryBehaviorOptions_Enabled);
-            let _ = auto6.SetConnectionTimeout(EXPLORER_UIA_TIMEOUT_MS);
-            let _ = auto6.SetTransactionTimeout(EXPLORER_UIA_TIMEOUT_MS);
-        }
-    }
-    Some((uiautomation::UIAutomation::from(automation), com))
-}
-
-#[cfg(target_os = "windows")]
 fn probe_explorer_uia_tab_context(
     hwnd: isize,
     pid: u32,
@@ -2734,9 +2685,10 @@ fn probe_explorer_uia_tab_context(
     }
 
     let started = Instant::now();
-    let Some((automation, _com)) = create_explorer_budgeted_uia() else {
+    let Some(uia) = super::BudgetedUia::new(EXPLORER_UIA_TIMEOUT_MS) else {
         return out;
     };
+    let automation = &uia.automation;
     let Ok(root) = automation.element_from_handle(UiaHandle::from(hwnd)) else {
         return out;
     };

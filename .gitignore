@@ -8,7 +8,9 @@ release/*.msi
 
 __pycache__/
 *.pyc
-.donegate/
-apps/setup-wizard/src-tauri/gen/
-apps/setup-wizard/ui/dist/
+*.bak
+*.bak-*
+*.tmp
+*.tmp.*
 GEMINI_TASK.md
+.donegate/

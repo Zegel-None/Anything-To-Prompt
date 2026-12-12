@@ -46,7 +46,6 @@ const WATCH_BUF_BYTES: usize = 16 * 1024;
 const WATCH_BUF_WORDS: usize = WATCH_BUF_BYTES / std::mem::size_of::<u32>();
 const WATCH_EVENT_QUEUE_CAP: usize = 256;
 
-static CHANGE_TX: OnceLock<SyncSender<CodexChange>> = OnceLock::new();
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
 static FLUSH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -97,9 +96,6 @@ pub fn start_codex_state_watcher(app: tauri::AppHandle) {
         return;
     };
     let (tx, rx) = sync_channel::<CodexChange>(WATCH_EVENT_QUEUE_CAP);
-    if CHANGE_TX.set(tx.clone()).is_err() {
-        return;
-    }
 
     log::info!(
         "[CODEX-WATCH] watcher starting on {}",
@@ -118,25 +114,39 @@ pub fn start_codex_state_watcher(app: tauri::AppHandle) {
     spawn_dir_watcher(lock_dir, tx, DirKind::Locks);
 
     std::thread::spawn(move || {
-        // Debounce: a single turn touches the WAL dozens of times. Coalesce bursts into one event
-        // so the frontend re-reads once per burst instead of once per write.
+        // Debounce: a single turn touches the WAL dozens of times. Coalesce bursts cleanly per kind
+        // so Settings / Catalog / WriterLocks never drop one another during concurrent bursts.
         const QUIET: Duration = Duration::from_millis(220);
-        let mut pending: Option<(CodexChange, Instant)> = None;
+        let mut pending_settings: Option<Instant> = None;
+        let mut pending_catalog: Option<Instant> = None;
+        let mut pending_locks: Option<Instant> = None;
         loop {
             match rx.recv_timeout(Duration::from_millis(120)) {
                 Ok(change) => {
-                    let merged = match (pending, change) {
-                        (Some((prev, _)), next) if prev == next => prev,
-                        (Some((prev, _)), CodexChange::Settings) => prev,
-                        _ => change,
-                    };
-                    pending = Some((merged, Instant::now()));
+                    let now = Instant::now();
+                    match change {
+                        CodexChange::Settings => pending_settings = Some(now),
+                        CodexChange::Catalog => pending_catalog = Some(now),
+                        CodexChange::WriterLocks => pending_locks = Some(now),
+                    }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some((change, at)) = pending {
+                    if let Some(at) = pending_locks {
                         if at.elapsed() >= QUIET {
-                            pending = None;
-                            emit_change(change);
+                            pending_locks = None;
+                            emit_change(CodexChange::WriterLocks);
+                        }
+                    }
+                    if let Some(at) = pending_catalog {
+                        if at.elapsed() >= QUIET {
+                            pending_catalog = None;
+                            emit_change(CodexChange::Catalog);
+                        }
+                    }
+                    if let Some(at) = pending_settings {
+                        if at.elapsed() >= QUIET {
+                            pending_settings = None;
+                            emit_change(CodexChange::Settings);
                         }
                     }
                 }

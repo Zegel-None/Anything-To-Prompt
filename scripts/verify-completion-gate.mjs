@@ -4,12 +4,13 @@
  *
  * Verifies every release/fix precondition before claiming a task finished:
  *   G1: Living docs integrity (CODEBASE_INDEX.md, FIX_HISTORY.md, ADR.md) + zero dead repo links
- *   G2: UI single-file bundle consistency (`scripts/verify-ui-bundle.mjs` + bar-ui.html updated with UI changes)
- *   G3: Mandatory living-doc updates matching the active git changeset (or `--base <ref>`)
- *   G4: Clean workspace (no stale `apps/desktop/ui/dist` or `.old.` / `.bak` / `.tmp` leftovers)
- *   G5: Full TypeScript check, frontend unit tests, and Rust `cargo test --lib` suite
+ *   G2: UI single-file bundle consistency (`scripts/verify-ui-bundle.mjs` + bar-ui.html updated with UI/config/build changes)
+ *   G3: Mandatory living-doc updates matching the active git changeset (or `--base <ref>` / `--base=<ref>`)
+ *   G4: Clean workspace (no stale `apps/desktop/ui/dist`, `.old.`, `.bak`, `.tmp`, or `__pycache__`)
+ *   G5: Full TypeScript check, frontend unit tests, Rust `cargo test --locked --lib --bins`, and script syntax checks (JS/MJS + PS 5.1 AST)
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -18,9 +19,21 @@ const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const argv = process.argv.slice(2);
 const skipTests = argv.includes("--skip-tests");
 const requireAdr = argv.includes("--require-adr");
-const baseIdx = argv.indexOf("--base");
-const baseRef = baseIdx !== -1 ? argv[baseIdx + 1] : null;
 
+function parseBaseRef(args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === "--base" && i + 1 < args.length) {
+      return args[i + 1];
+    }
+    if (a.startsWith("--base=")) {
+      return a.slice("--base=".length);
+    }
+  }
+  return null;
+}
+
+const baseRef = parseBaseRef(argv);
 const isWin = process.platform === "win32";
 const results = [];
 
@@ -33,11 +46,13 @@ function record(id, name, ok, details = []) {
   }
 }
 
-function runCmd(cmd, args, cwd = rootDir) {
+function runCmd(cmd, args, cwd = rootDir, timeoutMs = 120_000) {
   let exec = cmd;
   let execArgs = args;
   if (cmd === "node") {
     exec = process.execPath;
+  } else if (cmd === "git") {
+    execArgs = ["-c", "core.quotepath=false", ...args];
   } else if (isWin && cmd === "npm") {
     const npmExec = process.env.npm_execpath;
     if (npmExec && /\.(c|m)?js$/i.test(npmExec) && fs.existsSync(npmExec)) {
@@ -51,6 +66,7 @@ function runCmd(cmd, args, cwd = rootDir) {
   const res = spawnSync(exec, execArgs, {
     cwd,
     encoding: "utf8",
+    timeout: timeoutMs,
     stdio: ["ignore", "pipe", "pipe"],
   });
   return {
@@ -137,7 +153,6 @@ function collectChanges() {
         errs.push(`docs/FIX_HISTORY.md missing section marker "${heading}"`);
       }
     }
-    // Enforce that the topmost entry strictly follows the 4-section Chinese rollback template.
     const entryMatches = [...historyText.matchAll(/^##\s+.+$/gm)];
     if (entryMatches.length === 0) {
       errs.push("docs/FIX_HISTORY.md has no `## <version>` entry headings");
@@ -184,9 +199,7 @@ function collectChanges() {
       "apps/",
       "scripts/",
       "docs/",
-      "harnesses/",
       "packages/",
-      "tools/",
     ];
     const checked = new Set();
     for (const span of backtickSpans) {
@@ -215,14 +228,21 @@ const changedPaths = new Set(changes.map((c) => c.path));
     errs.push((bundleRes.stderr || bundleRes.stdout).trim() || "verify-ui-bundle.mjs failed");
   }
 
+  const UI_BUNDLE_TRIGGERS = new Set([
+    "apps/desktop/ui/index.html",
+    "apps/desktop/ui/vite.config.ts",
+    "apps/desktop/ui/package.json",
+    "scripts/build-ui-bundle.mjs",
+  ]);
+
   const nonTestUiChanges = changes.filter(
     (c) =>
-      c.path.startsWith("apps/desktop/ui/src/") &&
-      !/\.test\.(ts|tsx)$/.test(c.path),
+      (c.path.startsWith("apps/desktop/ui/src/") && !/\.test\.(ts|tsx)$/.test(c.path)) ||
+      UI_BUNDLE_TRIGGERS.has(c.path),
   );
   if (nonTestUiChanges.length > 0 && !changedPaths.has("apps/desktop/src/bar-ui.html")) {
     errs.push(
-      `UI source changed (${nonTestUiChanges[0].path}) without updating apps/desktop/src/bar-ui.html — run \`npm run build\``,
+      `UI/config/build input changed (${nonTestUiChanges[0].path}) without updating apps/desktop/src/bar-ui.html — run \`npm run build\``,
     );
   }
   record("G2", "UI single-file bundle (`bar-ui.html`) verification", errs.length === 0, errs);
@@ -242,10 +262,8 @@ const changedPaths = new Set(changes.map((c) => c.path));
         c.path === "apps/desktop/src-tauri/Cargo.toml" ||
         c.path === "apps/desktop/src-tauri/build.rs" ||
         c.path.startsWith("apps/desktop/src-tauri/capabilities/") ||
-        c.path.startsWith("tools/") ||
         c.path.startsWith("scripts/") ||
-        c.path.startsWith("packages/") ||
-        c.path.startsWith("harnesses/"),
+        c.path.startsWith("packages/"),
     );
 
     const structuralChanged = changes.some((c) => {
@@ -254,8 +272,8 @@ const changedPaths = new Set(changes.map((c) => c.path));
         isAddDelRename &&
         (c.path.startsWith("apps/desktop/ui/src/") ||
           c.path.startsWith("apps/desktop/src-tauri/src/") ||
-          c.path.startsWith("tools/") ||
           c.path.startsWith("scripts/") ||
+          c.path.startsWith("packages/") ||
           c.path.startsWith("docs/"))
       ) {
         return true;
@@ -297,11 +315,11 @@ const changedPaths = new Set(changes.map((c) => c.path));
   if (fs.existsSync(distDir)) {
     errs.push("Temporary `apps/desktop/ui/dist/` directory still exists (run `npm run build` or remove it).");
   }
-  const leftovers = changes.filter((c) => /(\.old\.|\.bak$|\.tmp$)/i.test(c.path));
+  const leftovers = changes.filter((c) => /(\.old\.|\.bak|\.tmp|__pycache__)/i.test(c.path));
   for (const item of leftovers) {
     errs.push(`Temporary/backup file in git tree: ${item.path}`);
   }
-  record("G4", "Workspace free of dist / backup / temporary artifacts", errs.length === 0, errs);
+  record("G4", "Workspace free of dist / backup / temporary / __pycache__ artifacts", errs.length === 0, errs);
 }
 
 /* ==================== G5: Verification Suites ==================== */
@@ -342,15 +360,24 @@ if (skipTests) {
     uiTestRes.ok ? [] : [(uiTestRes.stderr || uiTestRes.stdout).trim().slice(0, 800)],
   );
 
-  const cargoRes = runCmd("cargo", [
-    "test",
-    "--manifest-path",
-    "apps/desktop/src-tauri/Cargo.toml",
-    "--lib",
-  ]);
-  const summaryLine = (cargoRes.stdout + "\n" + cargoRes.stderr)
+  const cargoRes = runCmd(
+    "cargo",
+    [
+      "test",
+      "--locked",
+      "--manifest-path",
+      "apps/desktop/src-tauri/Cargo.toml",
+      "--lib",
+      "--bins",
+      "--",
+      "--test-threads=1",
+    ],
+    rootDir,
+    180_000,
+  );
+  const summaryLines = (cargoRes.stdout + "\n" + cargoRes.stderr)
     .split(/\r?\n/)
-    .find((l) => l.includes("test result:"));
+    .filter((l) => l.includes("test result:"));
   const cargoFailDetails = [];
   if (!cargoRes.ok) {
     const failBlock = cargoRes.stdout.includes("failures:")
@@ -361,9 +388,75 @@ if (skipTests) {
   }
   record(
     "G5c",
-    `Rust backend unit tests (${summaryLine ? summaryLine.trim() : "cargo test --lib"})`,
+    `Rust backend unit tests (${summaryLines.length > 0 ? summaryLines.map((s) => s.trim()).join(" | ") : "cargo test --locked --lib --bins"})`,
     cargoRes.ok,
     cargoFailDetails,
+  );
+
+  // G5d: JS/MJS syntax check + Windows PowerShell 5.1 AST parse check for scripts/*.ps1
+  const syntaxErrors = [];
+  const scriptsDir = path.join(rootDir, "scripts");
+  const jsFiles = [
+    "packages/anything-to-prompt/lib/index.js",
+    "packages/anything-to-prompt/lib/client.js",
+    ...fs
+      .readdirSync(scriptsDir)
+      .filter((n) => n.endsWith(".mjs"))
+      .sort()
+      .map((n) => `scripts/${n}`),
+  ];
+  for (const rel of jsFiles) {
+    const full = path.join(rootDir, rel);
+    if (!fs.existsSync(full)) {
+      syntaxErrors.push(`missing JS/MJS script: ${rel}`);
+      continue;
+    }
+    const chk = runCmd("node", ["--check", rel]);
+    if (!chk.ok) {
+      syntaxErrors.push(`node --check ${rel}: ${(chk.stderr || chk.stdout).trim().slice(0, 400)}`);
+    }
+  }
+
+  if (isWin) {
+    const tmpPsCheck = path.join(os.tmpdir(), `atp-gate-ps51-${process.pid}.ps1`);
+    const psAstCode = [
+      "param([string]$Dir)",
+      "$files = Get-ChildItem -Path $Dir -Filter '*.ps1' -File",
+      "foreach ($f in $files) {",
+      "  $tokens = $null; $errors = $null",
+      "  $null = [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors)",
+      "  if ($errors -and $errors.Count -gt 0) {",
+      "    Write-Error ($f.Name + ': ' + $errors[0].Message)",
+      "    exit 1",
+      "  }",
+      "}",
+      "exit 0",
+    ].join("\n");
+    try {
+      fs.writeFileSync(tmpPsCheck, psAstCode, "utf8");
+      const psRes = runCmd("powershell.exe", [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        tmpPsCheck,
+        "-Dir",
+        scriptsDir,
+      ]);
+      if (!psRes.ok) {
+        syntaxErrors.push(`PowerShell 5.1 AST check: ${(psRes.stderr || psRes.stdout).trim().slice(0, 500)}`);
+      }
+    } finally {
+      fs.rmSync(tmpPsCheck, { force: true });
+    }
+  }
+
+  record(
+    "G5d",
+    "Plugin/script syntax check (node --check on lib/*.js & scripts/*.mjs + PS 5.1 AST on scripts/*.ps1)",
+    syntaxErrors.length === 0,
+    syntaxErrors,
   );
 }
 

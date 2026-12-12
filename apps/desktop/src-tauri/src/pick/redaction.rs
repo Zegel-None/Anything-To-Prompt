@@ -8,11 +8,15 @@ const KEYWORD_PREFIXES: &[&str] = &[
     "access_token",
     "refresh_token",
     "client_secret",
+    "bearer_token",
+    "session_token",
+    "auth_token",
     "secret_key",
     "api_key",
     "apikey",
     "password",
     "passwd",
+    "secret",
 ];
 
 fn is_token_char(b: u8) -> bool {
@@ -68,11 +72,19 @@ fn try_match_inline_kv_secret(s: &str, i: usize) -> Option<(usize, String)> {
     if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
         return None;
     }
-    let rest_lower = s[i..].get(..24).unwrap_or(&s[i..]).to_ascii_lowercase();
-    let matched_kw = KEYWORD_PREFIXES
-        .iter()
-        .find(|&&kw| rest_lower.starts_with(kw))?;
+    let prefix_bytes = &bytes[i..bytes.len().min(i + 24)];
+    let matched_kw = KEYWORD_PREFIXES.iter().find(|&&kw| {
+        prefix_bytes.len() >= kw.len()
+            && prefix_bytes[..kw.len()].eq_ignore_ascii_case(kw.as_bytes())
+    })?;
     let mut p = i + matched_kw.len();
+    let key_close_quote = if p < bytes.len() && matches!(bytes[p], b'"' | b'\'') {
+        let q = bytes[p] as char;
+        p += 1;
+        Some(q)
+    } else {
+        None
+    };
     while p < bytes.len() && bytes[p] == b' ' {
         p += 1;
     }
@@ -119,12 +131,43 @@ fn try_match_inline_kv_secret(s: &str, i: usize) -> Option<(usize, String)> {
         p
     };
     let original_key = &s[i..i + matched_kw.len()];
+    let kq = key_close_quote.map(|c| c.to_string()).unwrap_or_default();
     let replacement = if let Some(q) = quote {
-        format!("{original_key}{sep}{q}[REDACTED]{q}")
+        format!("{original_key}{kq}{sep}{q}[REDACTED]{q}")
     } else {
-        format!("{original_key}{sep}[REDACTED]")
+        format!("{original_key}{kq}{sep}[REDACTED]")
     };
     Some((consume_end, replacement))
+}
+
+fn try_match_url_userinfo(bytes: &[u8], i: usize) -> Option<(usize, &'static str)> {
+    if !bytes[i..].starts_with(b"://") {
+        return None;
+    }
+    let start = i + 3;
+    let mut p = start;
+    let mut colon_pos = None;
+    let mut at_pos = None;
+    while p < bytes.len() && p - start < 256 {
+        let b = bytes[p];
+        if b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'"' | b'\'' | b'<' | b'>') {
+            break;
+        }
+        if b == b':' && colon_pos.is_none() {
+            colon_pos = Some(p);
+        } else if b == b'@' {
+            at_pos = Some(p);
+            break;
+        }
+        p += 1;
+    }
+    let c = colon_pos?;
+    let a = at_pos?;
+    if c > start && a > c + 1 {
+        Some((a + 1, "://[REDACTED_CREDENTIALS]@"))
+    } else {
+        None
+    }
 }
 
 /// Redacts secrets, tokens, private keys, and inline credential assignments from `raw`.
@@ -144,8 +187,12 @@ pub fn redact_sensitive_text(raw: &str) -> String {
         }
         let rest = &raw[i..];
 
-        // 1. PEM private key blocks
-        if rest.starts_with("-----BEGIN ") && rest[..rest.len().min(64)].contains("PRIVATE KEY-----") {
+        // 1. PEM private key blocks (byte-safe prefix window avoids UTF-8 boundary panic)
+        if rest.starts_with("-----BEGIN ")
+            && bytes[i..bytes.len().min(i + 64)]
+                .windows(b"PRIVATE KEY-----".len())
+                .any(|w| w == b"PRIVATE KEY-----")
+        {
             if let Some(end_idx) = rest.find("PRIVATE KEY-----") {
                 let search_after = end_idx + "PRIVATE KEY-----".len();
                 if let Some(tail_rel) = rest[search_after..].find("-----END ") {
@@ -216,8 +263,46 @@ pub fn redact_sensitive_text(raw: &str) -> String {
             }
         }
 
-        // 6. `Bearer <token>` authorization headers
-        if (rest.starts_with("Bearer ") || rest.starts_with("bearer "))
+        // 5b. Google `AIza...`, Slack `xox*-...`, HuggingFace `hf_...` tokens
+        if rest.starts_with("AIza")
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let end = scan_token_end(bytes, i + 4);
+            if end - i >= 34 {
+                out.push_str("[REDACTED_API_KEY]");
+                i = end;
+                continue;
+            }
+        }
+        if (rest.starts_with("xoxb-")
+            || rest.starts_with("xoxp-")
+            || rest.starts_with("xoxa-")
+            || rest.starts_with("xoxr-")
+            || rest.starts_with("xoxs-"))
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let end = scan_token_end(bytes, i + 5);
+            if end - i >= 18 {
+                out.push_str("[REDACTED_TOKEN]");
+                i = end;
+                continue;
+            }
+        }
+        if rest.starts_with("hf_")
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let end = scan_token_end(bytes, i + 3);
+            if end - i >= 23 {
+                out.push_str("[REDACTED_TOKEN]");
+                i = end;
+                continue;
+            }
+        }
+
+        // 6. `Bearer <token>` authorization headers (case-insensitive)
+        if rest
+            .get(..7)
+            .is_some_and(|pfx| pfx.eq_ignore_ascii_case("bearer "))
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
         {
             let tok_start = i + 7;
@@ -228,6 +313,13 @@ pub fn redact_sensitive_text(raw: &str) -> String {
                 i = end;
                 continue;
             }
+        }
+
+        // 6b. URL embedded credentials `://user:pass@host`
+        if let Some((cred_end, rep)) = try_match_url_userinfo(bytes, i) {
+            out.push_str(rep);
+            i = cred_end;
+            continue;
         }
 
         // 7. Inline `password=...` / `api_key=...` / `secret_key:...`
@@ -278,5 +370,31 @@ mod tests {
 
         let safe = "Button \"提交订单\" rect=(10,20,120x36) url=https://localhost:3000/api/items";
         assert_eq!(redact_sensitive_text(safe), safe);
+    }
+
+    #[test]
+    fn redacts_json_secrets_urls_provider_tokens_and_handles_cjk_pem_without_panicking() {
+        let json_payload = r#"{"password": "myJsonPassword99", "api_key": "value123456", "secret": "topSecretVal1"}"#;
+        let cleaned_json = redact_sensitive_text(json_payload);
+        assert!(!cleaned_json.contains("myJsonPassword99"));
+        assert!(!cleaned_json.contains("value123456"));
+        assert!(!cleaned_json.contains("topSecretVal1"));
+
+        let url_and_tokens = format!(
+            "url=https://admin:superPass42@db.example.com/prod {} {} {}",
+            ["AIza", "SyA1234567890abcdefghijklmnopqrstuv"].concat(),
+            ["xoxb-", "1234567890-abcdef123456"].concat(),
+            ["hf_", "AbCdEfGhIjKlMnOpQrStUvWxYz"].concat(),
+        );
+        let cleaned_tokens = redact_sensitive_text(&url_and_tokens);
+        assert!(!cleaned_tokens.contains("superPass42"));
+        assert!(!cleaned_tokens.contains("SyA1234567890"));
+        assert!(!cleaned_tokens.contains("abcdef123456"));
+        assert!(!cleaned_tokens.contains("AbCdEfGhIjKlMnOpQrStUvWxYz"));
+        assert!(cleaned_tokens.contains("://[REDACTED_CREDENTIALS]@db.example.com/prod"));
+
+        // Ensure byte index 64 falling inside a 3-byte CJK character never panics
+        let cjk_pem = format!("-----BEGIN {}PRIVATE KEY-----", "中".repeat(25));
+        let _ = redact_sensitive_text(&cjk_pem);
     }
 }

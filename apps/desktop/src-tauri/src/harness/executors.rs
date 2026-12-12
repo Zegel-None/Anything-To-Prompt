@@ -147,7 +147,7 @@ fn process_antigravity_stream_frame(
                         turn_id: turn_id.to_string(),
                         harness: "antigravity".to_string(),
                         kind: "session".to_string(),
-                        session_id: Some(sid.clone()),
+                        session_id: Some(sid.to_string()),
                         text: None,
                         tool_name: None,
                         error: None,
@@ -525,17 +525,17 @@ pub(super) fn try_run_antigravity_via_desktop_sidecar(
         }
     }
     let prompt = legacy_full_prompt;
-    let home = dirs::home_dir();
-    let (baseline_byte_offset, baseline_reply_count) = match (&home, target_sid) {
-        (Some(h), Some(sid)) => {
-            let tp = h
-                .join(".gemini")
-                .join("antigravity")
-                .join("brain")
-                .join(sid)
-                .join(".system_generated")
-                .join("logs")
-                .join("transcript.jsonl");
+    let gemini_dir = super::local_options::resolve_antigravity_gemini_dir();
+    let (baseline_byte_offset, baseline_reply_count) =
+        match (&gemini_dir, target_sid.and_then(super::transcript::sanitize_safe_session_id)) {
+            (Some(g), Some(sid)) => {
+                let tp = g
+                    .join("antigravity")
+                    .join("brain")
+                    .join(sid)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl");
             let len = fs::metadata(&tp).map(|m| m.len()).unwrap_or(0);
             let cnt = fs::read_to_string(&tp)
                 .ok()
@@ -706,11 +706,15 @@ pub(super) fn try_run_antigravity_via_desktop_sidecar(
     );
 
     // Tail transcript.jsonl silently in the background until Antigravity finishes the turn
-    if let (Some(h), Some(ref sid)) = (home, &resolved_sid) {
+    if let (Some(g), Some(sid)) = (
+        gemini_dir,
+        resolved_sid
+            .as_deref()
+            .and_then(super::transcript::sanitize_safe_session_id),
+    ) {
         use std::io::{Read, Seek, SeekFrom};
 
-        let tp = h
-            .join(".gemini")
+        let tp = g
             .join("antigravity")
             .join("brain")
             .join(sid)
@@ -765,7 +769,7 @@ pub(super) fn try_run_antigravity_via_desktop_sidecar(
                         turn_id: turn_id.to_string(),
                         harness: "antigravity".to_string(),
                         kind: "error".to_string(),
-                        session_id: Some(sid.clone()),
+                        session_id: Some(sid.to_string()),
                         text: None,
                         tool_name: None,
                         error: Some("已取消本次发送".to_string()),
@@ -789,7 +793,7 @@ pub(super) fn try_run_antigravity_via_desktop_sidecar(
                                 turn_id: turn_id.to_string(),
                                 harness: "antigravity".to_string(),
                                 kind: "replace".to_string(),
-                                session_id: Some(sid.clone()),
+                                session_id: Some(sid.to_string()),
                                 text: Some(last_reply.clone()),
                                 tool_name: None,
                                 error: None,
@@ -824,7 +828,7 @@ pub(super) fn try_run_antigravity_via_desktop_sidecar(
                             turn_id: turn_id.to_string(),
                             harness: "antigravity".to_string(),
                             kind: "completed".to_string(),
-                            session_id: Some(sid.clone()),
+                            session_id: Some(sid.to_string()),
                             text: Some(last_reply),
                             tool_name: None,
                             error: None,
@@ -847,7 +851,7 @@ pub(super) fn try_run_antigravity_via_desktop_sidecar(
                             turn_id: turn_id.to_string(),
                             harness: "antigravity".to_string(),
                             kind: "completed".to_string(),
-                            session_id: Some(sid.clone()),
+                            session_id: Some(sid.to_string()),
                             text: final_text,
                             tool_name: None,
                             error: None,
@@ -868,7 +872,7 @@ pub(super) fn try_run_antigravity_via_desktop_sidecar(
                     turn_id: turn_id.to_string(),
                     harness: "antigravity".to_string(),
                     kind: "error".to_string(),
-                    session_id: Some(sid.clone()),
+                    session_id: Some(sid.to_string()),
                     text: None,
                     tool_name: None,
                     error: Some("等待 Antigravity 回复超时，请切换到 Antigravity 窗口确认".to_string()),
@@ -1062,8 +1066,17 @@ pub(super) fn run_antigravity_turn_in_medium(
 
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
+        let _ = child.wait();
         return;
     };
+    let stderr_handle = child.stderr.take().map(|mut se| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let mut limited = std::io::Read::take(&mut se, 64 * 1024);
+            let _ = std::io::Read::read_to_string(&mut limited, &mut buf);
+            buf
+        })
+    });
 
     let reader = BufReader::new(stdout);
     let mut resolved_session_id = session_id.map(|s| s.to_string());
@@ -1206,11 +1219,10 @@ pub(super) fn run_antigravity_turn_in_medium(
     }
 
     let status = child.wait();
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     if !completed {
-        let mut stderr_text = String::new();
-        if let Some(mut se) = child.stderr.take() {
-            let _ = std::io::Read::read_to_string(&mut se, &mut stderr_text);
-        }
         let ok = status.map(|s| s.success()).unwrap_or(false);
         if ok {
             emit_stream_event(
@@ -1499,7 +1511,8 @@ pub fn sync_codex_prefs_via_app_server(
         ws.send_close();
     }
 
-    let mut cmd = build_local_command(&local_exe, &["app-server".to_string()]);
+    let mut cmd = build_local_command(&local_exe, &["app-server".to_string()])
+        .map_err(|e| format!("构造 codex app-server 启动命令失败: {e}"))?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -1678,7 +1691,8 @@ pub fn archive_codex_thread_via_app_server(thread_id: &str) -> Result<(), String
         ws.send_close();
     }
 
-    let mut cmd = build_local_command(&local_exe, &["app-server".to_string()]);
+    let mut cmd = build_local_command(&local_exe, &["app-server".to_string()])
+        .map_err(|e| format!("构造 codex app-server 启动命令失败: {e}"))?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -1759,6 +1773,15 @@ pub fn archive_codex_thread_via_app_server(thread_id: &str) -> Result<(), String
         )
         .map_err(|e| format!("发送 initialize 失败: {e}"))?;
         wait_rpc_resp(&mut reader, 1)?;
+        send_jsonrpc_line(
+            &mut stdin,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "initialized",
+                "params": {}
+            }),
+        )
+        .map_err(|e| format!("发送 initialized 失败: {e}"))?;
 
         send_jsonrpc_line(
             &mut stdin,
@@ -1988,7 +2011,24 @@ pub(super) fn run_codex_app_server_turn_in_medium(
         return;
     }
 
-    let mut cmd = build_local_command(exe_path, &["app-server".to_string()]);
+    let mut cmd = match build_local_command(exe_path, &["app-server".to_string()]) {
+        Ok(c) => c,
+        Err(e) => {
+            emit_stream_event(
+                pipe_writer,
+                &HarnessStreamEvent {
+                    turn_id: turn_id.to_string(),
+                    harness: "codex".to_string(),
+                    kind: "error".to_string(),
+                    session_id: None,
+                    text: None,
+                    tool_name: None,
+                    error: Some(format!("构造 Codex 启动命令失败: {e}")),
+                },
+            );
+            return;
+        }
+    };
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -2031,7 +2071,7 @@ pub(super) fn run_codex_app_server_turn_in_medium(
             "clientInfo": {
                 "name": "anything-to-prompt",
                 "title": "Anything-to-Prompt",
-                "version": "0.12.2"
+                "version": env!("CARGO_PKG_VERSION")
             },
             "capabilities": {
                 "experimentalApi": true
@@ -2314,34 +2354,66 @@ pub(super) fn run_codex_app_server_turn_in_medium(
                             },
                         );
                     }
-                    let decision = rx
-                        .recv_timeout(Duration::from_secs(180))
-                        .unwrap_or_else(|_| "decline".to_string());
-                    unregister_approval_waiter(&approval_id);
-                    let (clean_decision, result_val) =
-                        build_codex_approval_response(method, p, &decision);
-                    let reply = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id_val,
-                        "result": result_val
-                    });
-                    let _ = send_jsonrpc_line(&mut stdin, &reply);
-                    emit_stream_event(
-                        pipe_writer,
-                        &HarnessStreamEvent {
-                            turn_id: turn_id.to_string(),
-                            harness: "codex".to_string(),
-                            kind: "tool".to_string(),
-                            session_id: resolved_thread_id.clone(),
-                            text: None,
-                            tool_name: Some(if clean_decision == "decline" {
-                                "已拒绝敏感操作".to_string()
-                            } else {
-                                "已放行操作，继续执行".to_string()
-                            }),
-                            error: None,
-                        },
-                    );
+                    match rx.recv_timeout(Duration::from_secs(180)) {
+                        Ok(decision) => {
+                            unregister_approval_waiter(&approval_id);
+                            let (clean_decision, result_val) =
+                                build_codex_approval_response(method, p, &decision);
+                            let reply = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id_val,
+                                "result": result_val
+                            });
+                            let _ = send_jsonrpc_line(&mut stdin, &reply);
+                            emit_stream_event(
+                                pipe_writer,
+                                &HarnessStreamEvent {
+                                    turn_id: turn_id.to_string(),
+                                    harness: "codex".to_string(),
+                                    kind: "tool".to_string(),
+                                    session_id: resolved_thread_id.clone(),
+                                    text: None,
+                                    tool_name: Some(if clean_decision == "decline" {
+                                        "已拒绝敏感操作".to_string()
+                                    } else {
+                                        "已放行操作，继续执行".to_string()
+                                    }),
+                                    error: None,
+                                },
+                            );
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            unregister_approval_waiter(&approval_id);
+                            let (clean_decision, result_val) =
+                                build_codex_approval_response(method, p, "decline");
+                            let reply = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id_val,
+                                "result": result_val
+                            });
+                            let _ = send_jsonrpc_line(&mut stdin, &reply);
+                            emit_stream_event(
+                                pipe_writer,
+                                &HarnessStreamEvent {
+                                    turn_id: turn_id.to_string(),
+                                    harness: "codex".to_string(),
+                                    kind: "tool".to_string(),
+                                    session_id: resolved_thread_id.clone(),
+                                    text: None,
+                                    tool_name: Some(if clean_decision == "decline" {
+                                        "审批超时，已自动拒绝敏感操作".to_string()
+                                    } else {
+                                        "已放行操作，继续执行".to_string()
+                                    }),
+                                    error: None,
+                                },
+                            );
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            unregister_approval_waiter(&approval_id);
+                            break;
+                        }
+                    }
                 }
             }
             continue;
@@ -2351,6 +2423,11 @@ pub(super) fn run_codex_app_server_turn_in_medium(
         let Some(method) = v.get("method").and_then(|m| m.as_str()) else {
             continue;
         };
+        if let Some(ref tid) = resolved_thread_id {
+            if !event_matches_thread(v.get("params"), tid) {
+                continue;
+            }
+        }
         if emit_codex_notification(
             turn_id,
             method,
@@ -2669,7 +2746,7 @@ mod tests {
             &[],
             &[TurnAttachment {
                 kind: "context_router".to_string(),
-                path: "C:/Users/Zegel/AppData/Local/AnythingToPrompt/captures/turn-1/router.json".to_string(),
+                path: "C:/Users/tester/AppData/Local/AnythingToPrompt/captures/turn-1/router.json".to_string(),
                 name: "router.json".to_string(),
             }],
             "① 这个不需要，删了",
@@ -3056,12 +3133,20 @@ fn run_codex_turn_over_bridge_ws(
 
                 let wait_start = Instant::now();
                 let mut handled_by_desktop = false;
+                let mut approval_aborted = false;
                 let mut resolved_decision: Option<String> = None;
 
                 while wait_start.elapsed() < Duration::from_secs(180) {
-                    if let Ok(d) = rx.try_recv() {
-                        resolved_decision = Some(d);
-                        break;
+                    match rx.try_recv() {
+                        Ok(d) => {
+                            resolved_decision = Some(d);
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            approval_aborted = true;
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
                     }
                     if cancel_flag.load(Ordering::Acquire) {
                         resolved_decision = Some("decline".to_string());
@@ -3085,7 +3170,7 @@ fn run_codex_turn_over_bridge_ws(
                         }
                         Ok(None) => {}
                         Err(_) => {
-                            resolved_decision = Some("decline".to_string());
+                            approval_aborted = true;
                             break;
                         }
                     }
@@ -3106,6 +3191,8 @@ fn run_codex_turn_over_bridge_ws(
                             error: None,
                         },
                     );
+                } else if approval_aborted {
+                    break;
                 } else {
                     let decision = resolved_decision.unwrap_or_else(|| "decline".to_string());
                     let (clean_decision, result_val) =
@@ -3171,13 +3258,14 @@ fn run_codex_turn_over_bridge_ws(
 }
 
 pub(super) fn sanitize_claude_permission_mode(raw: Option<&str>) -> &'static str {
-    match raw.map(|s| s.trim()).unwrap_or("auto") {
+    match raw.map(|s| s.trim()).unwrap_or("manual") {
+        "auto" => "auto",
         "acceptEdits" => "acceptEdits",
         "plan" => "plan",
         "dontAsk" => "dontAsk",
         "bypassPermissions" => "bypassPermissions",
-        "manual" => "manual",
-        _ => "auto",
+        "manual" | "default" | "" => "manual",
+        _ => "manual",
     }
 }
 
@@ -3448,11 +3536,11 @@ pub(super) fn run_claude_code_turn_in_medium(
     if chrome_enabled == Some(true) {
         cli_args.push("--chrome".to_string());
     }
-    if let Some(m) = model.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(m) = model.and_then(crate::win32_util::sanitize_cli_identifier) {
         cli_args.push("--model".to_string());
         cli_args.push(m.to_string());
     }
-    if let Some(e) = effort.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+    if let Some(e) = effort.and_then(crate::win32_util::sanitize_cli_identifier) {
         cli_args.push("--effort".to_string());
         cli_args.push(e.to_string());
     }
@@ -3466,9 +3554,9 @@ pub(super) fn run_claude_code_turn_in_medium(
         }
     }
     cli_args.extend(build_claude_context_router_cli_args(&router_paths));
-    if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+    if let Some(sid) = session_id.and_then(super::sanitize_safe_session_id) {
         cli_args.push("--resume".to_string());
-        cli_args.push(sid.trim().to_string());
+        cli_args.push(sid.to_string());
     }
 
     let cleaned_cwd = resolve_effective_workspace_dir(cwd);
@@ -3489,10 +3577,27 @@ pub(super) fn run_claude_code_turn_in_medium(
         return;
     }
 
-    let mut cmd = build_local_command(exe_path, &cli_args);
+    let mut cmd = match build_local_command(exe_path, &cli_args) {
+        Ok(c) => c,
+        Err(e) => {
+            emit_stream_event(
+                pipe_writer,
+                &HarnessStreamEvent {
+                    turn_id: turn_id.to_string(),
+                    harness: "claude_code".to_string(),
+                    kind: "error".to_string(),
+                    session_id: None,
+                    text: None,
+                    tool_name: None,
+                    error: Some(format!("拒绝存在命令元字符的参数: {e}")),
+                },
+            );
+            return;
+        }
+    };
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     if let Some(ref dir) = cleaned_cwd {
         cmd.current_dir(dir);
     }

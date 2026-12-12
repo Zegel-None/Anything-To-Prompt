@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  bridgeWindowRectToDockedEdge,
   clampAnchorOffsetToViewport,
   collectActiveHitRectsFromSpecs,
   computeEffectiveVerticalHeight,
@@ -587,5 +588,140 @@ test("computeVerticalFlyoutLayout shifts flyout upward past railTop=0 to stay in
   });
   assert.ok(lowRail.top < 0);
   assert.ok(540 + lowRail.top + 340 <= 864 - 12);
+});
+
+test("detectFloatingSnapCandidate respects Top/Left/Right taskbar work boundaries", () => {
+  // Top taskbar = 48px -> workTop = 48; cursor at y=60 is inside [48, 72] top snap band
+  assert.equal(
+    detectFloatingSnapCandidate({
+      clientX: 960,
+      clientY: 60,
+      stageW: 1920,
+      workH: 1032,
+      workLeft: 0,
+      workTop: 48,
+      workRight: 1920,
+      workBottom: 1080,
+      winLeft: 650,
+      winRight: 1270,
+      winTop: 62,
+      winBottom: 154,
+      orientation: "horizontal",
+      gapPx: 12,
+      movedDistancePx: 60,
+      startedFromDragHandle: true,
+    }),
+    "top",
+  );
+
+  // Left taskbar = 64px -> workLeft = 64; cursor at x=80 is inside [64, 88] left snap band
+  assert.equal(
+    detectFloatingSnapCandidate({
+      clientX: 80,
+      clientY: 500,
+      stageW: 1920,
+      workH: 1080,
+      workLeft: 64,
+      workTop: 0,
+      workRight: 1920,
+      workBottom: 1080,
+      winLeft: 76,
+      winRight: 448,
+      winTop: 300,
+      winBottom: 800,
+      orientation: "vertical",
+      gapPx: 12,
+      movedDistancePx: 90,
+      startedFromDragHandle: true,
+    }),
+    "left",
+  );
+
+  // Right taskbar = 64px -> workRight = 1856; cursor at x=1840 is inside [1832, 1856] right snap band
+  assert.equal(
+    detectFloatingSnapCandidate({
+      clientX: 1840,
+      clientY: 500,
+      stageW: 1920,
+      workH: 1080,
+      workLeft: 0,
+      workTop: 0,
+      workRight: 1856,
+      workBottom: 1080,
+      winLeft: 1472,
+      winRight: 1844,
+      winTop: 300,
+      winBottom: 800,
+      orientation: "vertical",
+      gapPx: 12,
+      movedDistancePx: 90,
+      startedFromDragHandle: true,
+    }),
+    "right",
+  );
+});
+
+test("bridgeWindowRectToDockedEdge stops at taskbar inner seam and reaches monitor border when inset is 0", () => {
+  // Bottom taskbar 48px on 1080p stage -> bridged bottom hit rect stops at y+h = 1032 (taskbar stays clickable!)
+  const bottomBridged = bridgeWindowRectToDockedEdge(
+    { x: 600, y: 920, w: 640, h: 100 },
+    "bottom",
+    1920,
+    1080,
+    { top: 0, bottom: 48, left: 0, right: 0 },
+  );
+  assert.equal(bottomBridged.y + bottomBridged.h, 1032);
+
+  // Fullscreen / auto-hide (bottom inset = 0) -> bridges all the way to 1080
+  const bottomFullscreen = bridgeWindowRectToDockedEdge(
+    { x: 600, y: 968, w: 640, h: 100 },
+    "bottom",
+    1920,
+    1080,
+    { top: 0, bottom: 0, left: 0, right: 0 },
+  );
+  assert.equal(bottomFullscreen.y + bottomFullscreen.h, 1080);
+
+  // Top taskbar 48px -> bridged top hit rect starts at y = 48
+  const topBridged = bridgeWindowRectToDockedEdge(
+    { x: 600, y: 60, w: 640, h: 100 },
+    "top",
+    1920,
+    1080,
+    { top: 48, bottom: 0, left: 0, right: 0 },
+  );
+  assert.equal(topBridged.y, 48);
+  assert.equal(topBridged.h, 112);
+
+  // Left taskbar 64px -> bridged left hit rect starts at x = 64
+  const leftBridged = bridgeWindowRectToDockedEdge(
+    { x: 76, y: 200, w: 380, h: 520 },
+    "left",
+    1920,
+    1080,
+    { top: 0, bottom: 0, left: 64, right: 0 },
+  );
+  assert.equal(leftBridged.x, 64);
+  assert.equal(leftBridged.w, 392);
+
+  // Right taskbar 64px -> bridged right hit rect ends at x+w = 1856
+  const rightBridged = bridgeWindowRectToDockedEdge(
+    { x: 1464, y: 200, w: 380, h: 520 },
+    "right",
+    1920,
+    1080,
+    { top: 0, bottom: 0, left: 0, right: 64 },
+  );
+  assert.equal(rightBridged.x + rightBridged.w, 1856);
+});
+
+test("collectActiveHitRectsFromSpecs yields empty rects when Option B suppresses collapsed edge in fullscreen", () => {
+  const rects = collectActiveHitRectsFromSpecs([], false, {
+    dockEdge: "bottom",
+    stageWidth: 1920,
+    stageHeight: 1080,
+    taskbarInsets: { top: 0, bottom: 0, left: 0, right: 0 },
+  });
+  assert.deepEqual(rects, []);
 });
 

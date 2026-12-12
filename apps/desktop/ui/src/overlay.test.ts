@@ -435,10 +435,10 @@ test("overlay renders all 5 CapturedGeometry shapes across pen:hover, pen:show, 
   assert.equal(h.mainCtx.calls.filter((c) => c.op === "closePath").length, 1);
   assert.equal(h.mainCtx.calls.filter((c) => c.op === "fill").length, 1);
 
-  // 4. edge_chain_3d via pick-captured: multi-layer electric-blue glow, ZERO 2D box even if rect is present
+  // 4. edge_chain_3d via pen:picked: multi-layer electric-blue glow, ZERO 2D box even if rect is present
   h.emit("pen:show", { monitorRect: { x: 0, y: 0 }, scale: 1 });
   h.mainCtx.calls.length = 0;
-  h.emit("pick-captured", {
+  h.emit("pen:picked", {
     id: "sw-edge-1",
     n: 1,
     rect: { x: 10, y: 10, w: 32, h: 32 },
@@ -473,10 +473,10 @@ test("overlay renders all 5 CapturedGeometry shapes across pen:hover, pen:show, 
   // Anchor outer halo arc + inner dot arc + number badge arc
   assert.ok(h.mainCtx.calls.filter((c) => c.op === "arc").length >= 3);
 
-  // 5. multi_node via pick-captured: draws each node contour + checkmark, NO outer union box
+  // 5. multi_node via pen:picked: draws each node contour + checkmark, NO outer union box
   h.emit("pen:show", { monitorRect: { x: 0, y: 0 }, scale: 1 });
   h.mainCtx.calls.length = 0;
-  h.emit("pick-captured", {
+  h.emit("pen:picked", {
     id: "canvas-nodes-1",
     n: 3,
     geometry: {
@@ -497,10 +497,10 @@ test("overlay renders all 5 CapturedGeometry shapes across pen:hover, pen:show, 
   assert.equal(h.mainCtx.calls.filter((c) => c.op === "arc").length, 4);
   assert.equal(h.mainCtx.calls.filter((c) => c.op === "moveTo").length, 3);
 
-  // 6. Fallback to rect when geometry is absent on pick-captured
+  // 6. Fallback to rect when geometry is absent on pen:picked
   h.emit("pen:show", { monitorRect: { x: 0, y: 0 }, scale: 1 });
   h.mainCtx.calls.length = 0;
-  h.emit("pick-captured", {
+  h.emit("pen:picked", {
     id: "fallback-rect-1",
     n: 4,
     rect: { x: 40, y: 50, w: 120, h: 60 },

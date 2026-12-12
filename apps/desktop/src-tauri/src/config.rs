@@ -235,6 +235,12 @@ pub struct AppConfig {
     /// Automatically capture a frozen monitor frame before showing the pick overlay on transient popups/menus.
     #[serde(default = "default_auto_freeze_popups")]
     pub auto_freeze_popups: bool,
+    /// Marks whether first-run zero-prompt auto-configuration (shortcut, autostart, initial harness) ran.
+    #[serde(default)]
+    pub initial_setup_completed: bool,
+    /// Set to `true` when the user manually turns off Codex bridge so startup won't re-enable it.
+    #[serde(default)]
+    pub codex_bridge_user_disabled: bool,
 }
 
 fn default_auto_freeze_popups() -> bool {
@@ -291,6 +297,8 @@ impl Default for AppConfig {
             explicit_user_quit: false,
             custom_workspaces: HashMap::new(),
             auto_freeze_popups: true,
+            initial_setup_completed: false,
+            codex_bridge_user_disabled: false,
         }
     }
 }

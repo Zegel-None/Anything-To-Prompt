@@ -1444,7 +1444,10 @@ pub fn resolve_pdf_document_info(
     }
 
     // Priority 2: Full disk path embedded directly in active window title or UIA document/tab hint.
-    if let Some(path) = uia_hint.full_path {
+    if let Some(path) = uia_hint
+        .full_path
+        .filter(|p| crate::win32_util::is_safe_local_non_unc_path(Path::new(p)))
+    {
         let fname = file_name_from_path(&path).or(active_file_name);
         return PdfDocumentInfo {
             file_path: Some(path),
@@ -1455,7 +1458,10 @@ pub fn resolve_pdf_document_info(
             cmdline_mismatched: false,
         };
     }
-    if let Some(path) = title_hint.full_path {
+    if let Some(path) = title_hint
+        .full_path
+        .filter(|p| crate::win32_util::is_safe_local_non_unc_path(Path::new(p)))
+    {
         let fname = file_name_from_path(&path).or(active_file_name);
         return PdfDocumentInfo {
             file_path: Some(path),
@@ -1788,17 +1794,30 @@ fn push_unique_case_insensitive(vec: &mut Vec<String>, item: String) {
 }
 
 fn extract_pdf_info_from_url(raw_url: &str) -> (Option<String>, Option<String>, Option<String>) {
+    extract_pdf_info_from_url_depth(raw_url, 0)
+}
+
+fn extract_pdf_info_from_url_depth(
+    raw_url: &str,
+    depth: u8,
+) -> (Option<String>, Option<String>, Option<String>) {
+    if depth >= 4 {
+        return (None, None, None);
+    }
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
         return (None, None, None);
     }
     if let Some(unwrapped) = unwrap_pdf_extension_url(trimmed) {
-        return extract_pdf_info_from_url(&unwrapped);
+        return extract_pdf_info_from_url_depth(&unwrapped, depth + 1);
     }
     if is_absolute_windows_path(trimmed) {
         let clean = trimmed.split(['#', '?']).next().unwrap_or(trimmed);
         if clean.to_ascii_lowercase().ends_with(".pdf") {
             let norm = normalize_windows_path(clean);
+            if !crate::win32_util::is_safe_local_non_unc_path(Path::new(&norm)) {
+                return (None, None, None);
+            }
             let fname = file_name_from_path(&norm);
             return (Some(norm), None, fname);
         }
@@ -1813,7 +1832,9 @@ fn extract_pdf_info_from_url(raw_url: &str) -> (Option<String>, Option<String>, 
     match parsed.scheme() {
         "file" => {
             if let Some(local) = decode_file_url_to_windows_path(&parsed) {
-                if local.to_ascii_lowercase().ends_with(".pdf") {
+                if local.to_ascii_lowercase().ends_with(".pdf")
+                    && crate::win32_util::is_safe_local_non_unc_path(Path::new(&local))
+                {
                     let fname = file_name_from_path(&local);
                     return (Some(local), None, fname);
                 }
@@ -3148,54 +3169,6 @@ fn extract_quoted_field<'a>(entry: &'a str, key: &str) -> Option<&'a str> {
 }
 
 #[cfg(target_os = "windows")]
-struct ComMtaGuard(bool);
-
-#[cfg(target_os = "windows")]
-impl ComMtaGuard {
-    fn init() -> Self {
-        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Self(hr.is_ok())
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl Drop for ComMtaGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe {
-                windows::Win32::System::Com::CoUninitialize();
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn create_pdf_budgeted_uia() -> Option<(uiautomation::UIAutomation, ComMtaGuard)> {
-    use windows::core::Interface;
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-    use windows::Win32::UI::Accessibility::{
-        CUIAutomation, CUIAutomation8, ConnectionRecoveryBehaviorOptions_Enabled, IUIAutomation,
-        IUIAutomation6,
-    };
-
-    let com = ComMtaGuard::init();
-    let automation: IUIAutomation = unsafe {
-        CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
-            .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
-            .ok()?
-    };
-    if let Ok(auto6) = automation.cast::<IUIAutomation6>() {
-        unsafe {
-            let _ = auto6.SetConnectionRecoveryBehavior(ConnectionRecoveryBehaviorOptions_Enabled);
-            let _ = auto6.SetConnectionTimeout(PDF_UIA_TIMEOUT_MS);
-            let _ = auto6.SetTransactionTimeout(PDF_UIA_TIMEOUT_MS);
-        }
-    }
-    Some((uiautomation::UIAutomation::from(automation), com))
-}
-
-#[cfg(target_os = "windows")]
 fn probe_pdf_uia_metadata(hwnd: isize, pid: u32, is_browser: bool) -> PdfUiaProbe {
     use uiautomation::types::{ControlType, Handle as UiaHandle, TreeScope, UIProperty};
 
@@ -3205,9 +3178,10 @@ fn probe_pdf_uia_metadata(hwnd: isize, pid: u32, is_browser: bool) -> PdfUiaProb
     }
 
     let started = Instant::now();
-    let Some((automation, _com)) = create_pdf_budgeted_uia() else {
+    let Some(uia) = super::BudgetedUia::new(PDF_UIA_TIMEOUT_MS) else {
         return out;
     };
+    let automation = &uia.automation;
     let Ok(root) = automation.element_from_handle(UiaHandle::from(hwnd)) else {
         return out;
     };

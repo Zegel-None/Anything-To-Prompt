@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "assets": {
+    "gozd.exe": {
+      "sha256": "3c22796d0c91ce63b42f063f2c49ae186bbc32dc4649c7a682d0af6fabacff5d",
+      "size": 5109248
+    }
+  }
+}

@@ -63,8 +63,9 @@ pub fn bridge_state_path() -> Option<PathBuf> {
     bridge_dir().map(|d| d.join(BRIDGE_STATE_FILENAME))
 }
 
-/// Generates `n` cryptographically random bytes using Windows CNG (`BCryptGenRandom`).
-pub fn random_bytes(len: usize) -> Vec<u8> {
+/// Generates `n` cryptographically random bytes using Windows CNG (`BCryptGenRandom`),
+/// failing closed on error instead of falling back to weak pseudo-random sources.
+pub fn try_random_bytes(len: usize) -> Result<Vec<u8>, String> {
     let mut buf = vec![0u8; len];
     #[cfg(windows)]
     {
@@ -76,22 +77,76 @@ pub fn random_bytes(len: usize) -> Vec<u8> {
             )
         };
         if status.is_ok() {
-            return buf;
+            return Ok(buf);
         }
+        return Err(format!("BCryptGenRandom 失败: {:?}", status));
     }
-    // Fallback entropy mixing only if BCryptGenRandom unexpectedly fails.
-    let mut seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x517cc1b727220a95)
-        ^ ((std::process::id() as u64) << 32);
-    for b in &mut buf {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        *b = (seed & 0xff) as u8;
+    #[cfg(not(windows))]
+    {
+        let _ = &mut buf;
+        Err("非 Windows 平台缺少安全随机数源".to_string())
     }
-    buf
+}
+
+fn sha1_digest(input: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let bit_len = (input.len() as u64) * 8;
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
+                _ => (b ^ c ^ d, 0xCA62C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+pub(crate) fn compute_ws_accept(sec_key: &str) -> String {
+    let mut accept_src = sec_key.as_bytes().to_vec();
+    accept_src.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    base64::engine::general_purpose::STANDARD.encode(sha1_digest(&accept_src))
 }
 
 /// Returns `true` when `pid` is non-zero and currently alive (`GetExitCodeProcess == STILL_ACTIVE`).
@@ -193,7 +248,8 @@ pub struct LoopbackWsWriter {
 
 impl LoopbackWsWriter {
     pub fn send_text(&self, text: &str) -> Result<(), String> {
-        let frame = encode_client_frame(0x1, text.as_bytes(), &random_bytes(4));
+        let mask = try_random_bytes(4)?;
+        let frame = encode_client_frame(0x1, text.as_bytes(), &mask);
         let mut guard = self
             .stream
             .lock()
@@ -216,7 +272,8 @@ impl LoopbackWsWriter {
         } else {
             payload
         };
-        let frame = encode_client_frame(0xA, safe_payload, &random_bytes(4));
+        let mask = try_random_bytes(4)?;
+        let frame = encode_client_frame(0xA, safe_payload, &mask);
         let mut guard = self
             .stream
             .lock()
@@ -228,7 +285,10 @@ impl LoopbackWsWriter {
     }
 
     pub fn send_close(&self) {
-        let frame = encode_client_frame(0x8, &[], &random_bytes(4));
+        let Ok(mask) = try_random_bytes(4) else {
+            return;
+        };
+        let frame = encode_client_frame(0x8, &[], &mask);
         if let Ok(mut guard) = self.stream.lock() {
             let _ = guard.write_all(&frame);
             let _ = guard.flush();
@@ -263,10 +323,14 @@ impl LoopbackWsReader {
                         opcode: 0x1, // Text
                         payload,
                     } => {
+                        const MAX_WS_FRAG_BYTES: usize = 64 * 1024 * 1024;
                         if fin && !self.frag_active {
                             let s = String::from_utf8(payload)
                                 .map_err(|e| format!("WebSocket UTF-8 解码失败: {e}"))?;
                             return Ok(Some(s));
+                        }
+                        if payload.len() > MAX_WS_FRAG_BYTES {
+                            return Err("WebSocket 分片消息超过 64 MiB 上限".to_string());
                         }
                         self.frag_buf.clear();
                         self.frag_buf.extend_from_slice(&payload);
@@ -278,8 +342,14 @@ impl LoopbackWsReader {
                         opcode: 0x0, // Continuation
                         payload,
                     } => {
+                        const MAX_WS_FRAG_BYTES: usize = 64 * 1024 * 1024;
                         if !self.frag_active {
                             return Err("收到未预期的前序缺失 WebSocket 分片帧".to_string());
+                        }
+                        if self.frag_buf.len().saturating_add(payload.len()) > MAX_WS_FRAG_BYTES {
+                            self.frag_buf.clear();
+                            self.frag_active = false;
+                            return Err("WebSocket 分片消息超过 64 MiB 上限".to_string());
                         }
                         self.frag_buf.extend_from_slice(&payload);
                         if fin {
@@ -355,7 +425,7 @@ impl LoopbackWsClient {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
 
-        let key = base64::engine::general_purpose::STANDARD.encode(random_bytes(16));
+        let key = base64::engine::general_purpose::STANDARD.encode(try_random_bytes(16)?);
         let mut req = format!(
             "GET {path_q} HTTP/1.1\r\nHost: {host_hdr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
         );
@@ -391,6 +461,19 @@ impl LoopbackWsClient {
         let status_line = header_text.lines().next().unwrap_or_default().trim();
         if !status_line.contains(" 101 ") && !status_line.ends_with(" 101") {
             return Err(format!("WebSocket 握手被拒绝: {status_line}"));
+        }
+        let expected_accept = compute_ws_accept(&key);
+        let server_accept = header_text
+            .lines()
+            .skip(1)
+            .find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("sec-websocket-accept")
+                    .then(|| val.trim())
+            });
+        if server_accept != Some(expected_accept.as_str()) {
+            return Err("WebSocket 握手 Sec-WebSocket-Accept 校验失败".to_string());
         }
 
         let leftover = hdr_buf[(split_at + 4)..].to_vec();
@@ -679,19 +762,10 @@ pub fn inspect_user_codex_cli_path_conflict(cur: Option<&str>) -> Option<String>
     }
 }
 
-/// Locates the deployed `atp-codex-bridge.exe` beside `current_exe` or in `%LOCALAPPDATA%\AnythingToPrompt\bin`.
+/// Locates the deployed `atp-codex-bridge.exe` in `bin\runtime\` (preferred), beside
+/// `current_exe\runtime\`, beside `current_exe`, or in legacy `%LOCALAPPDATA%\AnythingToPrompt\bin`.
 pub fn resolve_installed_bridge_exe() -> Option<PathBuf> {
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            let sibling = dir.join("atp-codex-bridge.exe");
-            if sibling.is_file() {
-                return Some(sibling);
-            }
-        }
-    }
-    bridge_dir()
-        .map(|d| d.join("bin").join("atp-codex-bridge.exe"))
-        .filter(|p| p.is_file())
+    crate::runtime_bundle::resolve_runtime_helper("atp-codex-bridge.exe")
 }
 
 /// Resolves `codex.exe` from the parent process directory when spawned by Codex Desktop (`ChatGPT.exe`).
@@ -898,61 +972,6 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
-    fn sha1_digest(input: &[u8]) -> [u8; 20] {
-        let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
-        let bit_len = (input.len() as u64) * 8;
-        let mut msg = input.to_vec();
-        msg.push(0x80);
-        while (msg.len() % 64) != 56 {
-            msg.push(0);
-        }
-        msg.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in msg.chunks_exact(64) {
-            let mut w = [0u32; 80];
-            for i in 0..16 {
-                w[i] = u32::from_be_bytes([
-                    chunk[i * 4],
-                    chunk[i * 4 + 1],
-                    chunk[i * 4 + 2],
-                    chunk[i * 4 + 3],
-                ]);
-            }
-            for i in 16..80 {
-                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-            }
-            let [mut a, mut b, mut c, mut d, mut e] = h;
-            for (i, &wi) in w.iter().enumerate() {
-                let (f, k) = match i {
-                    0..=19 => ((b & c) | ((!b) & d), 0x5A827999u32),
-                    20..=39 => (b ^ c ^ d, 0x6ED9EBA1u32),
-                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDCu32),
-                    _ => (b ^ c ^ d, 0xCA62C1D6u32),
-                };
-                let temp = a
-                    .rotate_left(5)
-                    .wrapping_add(f)
-                    .wrapping_add(e)
-                    .wrapping_add(k)
-                    .wrapping_add(wi);
-                e = d;
-                d = c;
-                c = b.rotate_left(30);
-                b = a;
-                a = temp;
-            }
-            h[0] = h[0].wrapping_add(a);
-            h[1] = h[1].wrapping_add(b);
-            h[2] = h[2].wrapping_add(c);
-            h[3] = h[3].wrapping_add(d);
-            h[4] = h[4].wrapping_add(e);
-        }
-        let mut out = [0u8; 20];
-        for (i, word) in h.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-
     #[test]
     fn reject_non_loopback_ws_urls() {
         assert!(parse_loopback_ws_url("ws://127.0.0.1:4321").is_ok());
@@ -1001,7 +1020,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!(
             "atp_bridge_unit_{}_{}",
             std::process::id(),
-            random_bytes(2)[0]
+            try_random_bytes(2).unwrap()[0]
         ));
         let _ = fs::create_dir_all(&tmp);
         let tok_path = tmp.join("bridge.token");

@@ -1345,6 +1345,10 @@ pub(crate) fn sanitize_title(raw: &str, fallback: &str) -> String {
     }
 }
 
+pub(crate) fn short_id(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
 pub fn push_harness_event_to_bar(app: &AppHandle, evt: &HarnessStreamEvent) {
     if let Some(bar_win) = app.get_webview_window("bar") {
         if let Ok(json) = serde_json::to_string(evt) {
@@ -1399,12 +1403,12 @@ mod tests {
     #[test]
     fn cleans_windows_verbatim_paths_and_extracts_basename() {
         assert_eq!(
-            clean_windows_path(r"\\?\D:\Agent-Studio\Deepseek-Harness\DSH-ZegelUI"),
-            r"D:\Agent-Studio\Deepseek-Harness\DSH-ZegelUI"
+            clean_windows_path(r"\\?\D:\Projects\Deepseek-Harness\DSH-SampleUI"),
+            r"D:\Projects\Deepseek-Harness\DSH-SampleUI"
         );
         assert_eq!(
-            basename_of_path(r"\\?\D:\Agent-Studio\Deepseek-Harness\DSH-ZegelUI"),
-            "DSH-ZegelUI"
+            basename_of_path(r"\\?\D:\Projects\Deepseek-Harness\DSH-SampleUI"),
+            "DSH-SampleUI"
         );
     }
 

@@ -89,6 +89,8 @@ interface DockMotionShellProps {
   scheme: SchemeId;
   polarity: ThemePolarity;
   motion: DockMotionParams;
+  /** Option B: hide collapsed edge hairline & disable hover-peek when a fullscreen game occludes this monitor */
+  suppressCollapsedEdge?: boolean;
   onExpand: (reason: TriggerReason) => void;
   onRetract: (reason: TriggerReason) => void;
   onWindowEnter?: () => void;
@@ -129,6 +131,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   scheme,
   polarity,
   motion,
+  suppressCollapsedEdge = false,
   onExpand,
   onRetract,
   onWindowEnter,
@@ -256,10 +259,22 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   const busyLiveRef = useRef(busy);
   const edgeLiveRef = useRef(edge);
   const expandedLiveRef = useRef(expanded);
+  const taskbarInsetsLiveRef = useRef({
+    top: motion.taskbarTopPx ?? 0,
+    bottom: motion.taskbarHeightPx,
+    left: motion.taskbarLeftPx ?? 0,
+    right: motion.taskbarRightPx ?? 0,
+  });
   pinnedLiveRef.current = pinned;
   busyLiveRef.current = busy;
   edgeLiveRef.current = edge;
   expandedLiveRef.current = expanded;
+  taskbarInsetsLiveRef.current = {
+    top: motion.taskbarTopPx ?? 0,
+    bottom: motion.taskbarHeightPx,
+    left: motion.taskbarLeftPx ?? 0,
+    right: motion.taskbarRightPx ?? 0,
+  };
 
   useEffect(() => {
     if (prevExpandedRef.current && !expanded) {
@@ -276,6 +291,16 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
       hoverTimerRef.current = undefined;
     }
   }, [clearTimers, expanded]);
+
+  useEffect(() => {
+    if (suppressCollapsedEdge && !expanded) {
+      setHandleHovered(false);
+      if (hoverTimerRef.current !== undefined) {
+        window.clearTimeout(hoverTimerRef.current);
+        hoverTimerRef.current = undefined;
+      }
+    }
+  }, [suppressCollapsedEdge, expanded]);
 
   useEffect(() => {
     if (pinned || busy || edge === "floating") {
@@ -343,6 +368,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
             edgeLiveRef.current,
             stageW,
             stageH,
+            taskbarInsetsLiveRef.current,
           ),
         );
       } else {
@@ -595,8 +621,15 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
 
     const { stageW, stageH, winW, winH } = st;
     const gapPx = motion.edgeGapPx;
-    const workH = Math.max(240, stageH - motion.taskbarHeightPx);
-    const maxOffsetX = Math.max(0, Math.floor((stageW - winW) / 2 - gapPx));
+    const tbTop = motion.taskbarTopPx ?? 0;
+    const tbBottom = motion.taskbarHeightPx;
+    const tbLeft = motion.taskbarLeftPx ?? 0;
+    const tbRight = motion.taskbarRightPx ?? 0;
+    const workW = Math.max(320, stageW - tbLeft - tbRight);
+    const workH = Math.max(240, stageH - tbTop - tbBottom);
+    const workCenterX = tbLeft + workW / 2;
+    const workCenterY = tbTop + workH / 2;
+    const maxOffsetX = Math.max(0, Math.floor((workW - winW) / 2 - gapPx));
     const maxOffsetY = Math.max(0, Math.floor((workH - winH) / 2 - gapPx));
 
     const clamp = (v: number, min: number, max: number) =>
@@ -632,13 +665,13 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
         let floatOriginX = st.originX;
         let floatOriginY = st.originY;
         if (st.activeEdge === "top") {
-          floatOriginY = -(workH / 2 - gapPx - winH / 2);
+          floatOriginY = -(workH / 2 - Math.max(gapPx, 28) - winH / 2);
         } else if (st.activeEdge === "bottom") {
           floatOriginY = workH / 2 - gapPx - winH / 2;
         } else if (st.activeEdge === "left") {
-          floatOriginX = -(stageW / 2 - gapPx - winW / 2);
+          floatOriginX = -(workW / 2 - gapPx - winW / 2);
         } else if (st.activeEdge === "right") {
-          floatOriginX = stageW / 2 - gapPx - winW / 2;
+          floatOriginX = workW / 2 - gapPx - winW / 2;
         }
         st.activeEdge = "floating";
         st.undockedInDrag = true;
@@ -666,15 +699,19 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
 
       let candidate: DockEdge | null = null;
       if (onDockEdgeChange) {
-        const winTop = workH / 2 + nextOff.y - winH / 2;
-        const winBottom = workH / 2 + nextOff.y + winH / 2;
-        const winLeft = stageW / 2 + nextOff.x - winW / 2;
-        const winRight = stageW / 2 + nextOff.x + winW / 2;
+        const winTop = workCenterY + nextOff.y - winH / 2;
+        const winBottom = workCenterY + nextOff.y + winH / 2;
+        const winLeft = workCenterX + nextOff.x - winW / 2;
+        const winRight = workCenterX + nextOff.x + winW / 2;
         candidate = detectFloatingSnapCandidate({
           clientX: e.clientX,
           clientY: e.clientY,
           stageW,
           workH,
+          workLeft: tbLeft,
+          workTop: tbTop,
+          workRight: stageW - tbRight,
+          workBottom: stageH - tbBottom,
           winLeft,
           winRight,
           winTop,
@@ -767,6 +804,10 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
       const stageRect = stageEl?.getBoundingClientRect();
       const stageW = stageRect?.width ?? 1200;
       const stageH = stageRect?.height ?? 800;
+      const workW = Math.max(
+        320,
+        stageW - (motion.taskbarLeftPx ?? 0) - (motion.taskbarRightPx ?? 0),
+      );
       const workH = Math.max(
         360,
         stageH - motion.taskbarHeightPx - (motion.taskbarTopPx ?? 0),
@@ -783,7 +824,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
         ),
         startOffsetX: anchorOffset.x,
         startOffsetY: anchorOffset.y,
-        stageW,
+        stageW: workW,
         workH,
       };
       setIsResizing(side);
@@ -873,11 +914,13 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   let collapsedTransform = "";
   let expandedTransform = "translate3d(0, 0, 0) scale(1)";
 
+  const responsiveWidthCap = `min(${widthPx}px, calc(100% - ${taskbarLeft + taskbarRight + 32}px))`;
+
   if (edge === "floating") {
     anchorStyle = {
       left: `calc(50% + ${centerShiftX + offX}px)`,
       top: `calc(50% + ${centerShiftY + offY}px)`,
-      width: `min(${widthPx}px, calc(100% - 32px))`,
+      width: responsiveWidthCap,
     };
     expandedTransform = "translate3d(-50%, -50%, 0) scale(1)";
     collapsedTransform = `translate3d(-50%, calc(-50% + ${motion.summonTranslateYPx}px), 0) scale(${motion.summonScaleFrom})`;
@@ -886,7 +929,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     anchorStyle = {
       left: `calc(50% + ${centerShiftX + offX}px)`,
       top: `${taskbarTop + Math.max(gap, 28)}px`,
-      width: `min(${widthPx}px, calc(100% - 32px))`,
+      width: responsiveWidthCap,
     };
     expandedTransform = "translate3d(-50%, 0, 0) scale(1)";
     collapsedTransform = "translate3d(-50%, calc(-100% - 36px), 0) scale(0.985)";
@@ -894,7 +937,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     anchorStyle = {
       left: `calc(50% + ${centerShiftX + offX}px)`,
       bottom: `${taskbar + gap}px`,
-      width: `min(${widthPx}px, calc(100% - 32px))`,
+      width: responsiveWidthCap,
     };
     expandedTransform = "translate3d(-50%, 0, 0) scale(1)";
     collapsedTransform = "translate3d(-50%, calc(100% + 28px), 0) scale(0.985)";
@@ -902,7 +945,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     anchorStyle = {
       left: `${taskbarLeft + gap}px`,
       top: `calc(50% + ${centerShiftY + offY}px)`,
-      width: `min(${widthPx}px, calc(100% - 32px))`,
+      width: responsiveWidthCap,
     };
     expandedTransform = "translate3d(0, -50%, 0) scale(1)";
     collapsedTransform = "translate3d(calc(-100% - 28px), -50%, 0) scale(0.985)";
@@ -910,7 +953,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
     anchorStyle = {
       right: `${taskbarRight + gap}px`,
       top: `calc(50% + ${centerShiftY + offY}px)`,
-      width: `min(${widthPx}px, calc(100% - 32px))`,
+      width: responsiveWidthCap,
     };
     expandedTransform = "translate3d(0, -50%, 0) scale(1)";
     collapsedTransform = "translate3d(calc(100% + 28px), -50%, 0) scale(0.985)";
@@ -965,9 +1008,9 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   /* ===== Collapsed Screen-Edge Hit Zone & Visual Handle Rules ===== */
   let handleHitStyle: CSSProperties = {};
   if (edge === "top") {
-    // Inset top collapsed handle downward by 10px to avoid Windows Snap Layouts & screen top edge clipping (#1)
+    // Only inset downward by 10px when no top taskbar exists (avoids Windows Snap Layouts bar at y=0)
     handleHitStyle = {
-      top: `${taskbarTop + 10}px`,
+      top: `${taskbarTop > 0 ? taskbarTop : 10}px`,
       left: `calc(50% + ${centerShiftX + offX}px)`,
       transform: "translateX(-50%)",
       width: `${motion.handleLengthPx + 52}px`,
@@ -1079,7 +1122,7 @@ export const DockMotionShell: FC<DockMotionShellProps> = ({
   return (
     <>
       {/* 1. Collapsed Screen-Edge Trigger Zone */}
-      {!isFloating && (
+      {!isFloating && !(suppressCollapsedEdge && !expanded) && (
         <div
           data-atp-hit="edge"
           role="button"

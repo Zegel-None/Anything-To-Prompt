@@ -373,7 +373,10 @@ pub fn is_supported_web_source_ext(ext: &str) -> bool {
 /// percent-encoding, percent-encoded Windows drive colons (`%3A`), query strings, and fragments.
 pub fn decode_file_url_to_path(raw_url: &str) -> Option<PathBuf> {
     let trimmed = raw_url.trim();
-    if trimmed.len() < 5 || !trimmed[..5].eq_ignore_ascii_case("file:") {
+    if !trimmed
+        .get(..5)
+        .is_some_and(|pfx| pfx.eq_ignore_ascii_case("file:"))
+    {
         return None;
     }
 
@@ -383,7 +386,9 @@ pub fn decode_file_url_to_path(raw_url: &str) -> Option<PathBuf> {
             parsed.set_query(None);
             parsed.set_fragment(None);
             if let Ok(path) = parsed.to_file_path() {
-                if !path.as_os_str().is_empty() {
+                if !path.as_os_str().is_empty()
+                    && crate::win32_util::is_safe_local_non_unc_path(&path)
+                {
                     return Some(path);
                 }
             }
@@ -401,8 +406,9 @@ pub fn decode_file_url_to_path(raw_url: &str) -> Option<PathBuf> {
         .strip_prefix("//")
         .unwrap_or(without_query_frag);
 
-    let host_stripped = if after_slashes.len() >= 10
-        && after_slashes[..10].eq_ignore_ascii_case("localhost/")
+    let host_stripped = if after_slashes
+        .get(..10)
+        .is_some_and(|pfx| pfx.eq_ignore_ascii_case("localhost/"))
     {
         &after_slashes[9..]
     } else {
@@ -429,24 +435,30 @@ pub fn decode_file_url_to_path(raw_url: &str) -> Option<PathBuf> {
     }
 
     if cfg!(windows) {
-        // Preserve UNC prefix `\\server\share` when the input was `file://server/share/...`.
-        let is_unc = !after_slashes.starts_with('/')
-            && !after_slashes.to_ascii_lowercase().starts_with("localhost/")
-            && !(path_str.len() >= 2
-                && path_str.as_bytes()[0].is_ascii_alphabetic()
-                && path_str.as_bytes()[1] == b':');
-        let replaced = path_str.replace('/', "\\");
-        if is_unc && !replaced.starts_with("\\\\") {
-            path_str = format!("\\\\{replaced}");
-        } else {
-            path_str = replaced;
+        // Reject UNC `file://server/share/...` from untrusted browser URLs to prevent outbound SMB NTLM leaks.
+        let is_drive_path = path_str.len() >= 2
+            && path_str.as_bytes()[0].is_ascii_alphabetic()
+            && path_str.as_bytes()[1] == b':';
+        if !after_slashes.starts_with('/')
+            && !after_slashes
+                .get(..10)
+                .is_some_and(|pfx| pfx.eq_ignore_ascii_case("localhost/"))
+            && !is_drive_path
+        {
+            return None;
         }
+        path_str = path_str.replace('/', "\\");
     }
 
     if path_str.trim().is_empty() {
         None
     } else {
-        Some(PathBuf::from(path_str))
+        let p = PathBuf::from(path_str);
+        if crate::win32_util::is_safe_local_non_unc_path(&p) {
+            Some(p)
+        } else {
+            None
+        }
     }
 }
 
@@ -974,6 +986,16 @@ pub fn locate_in_local_html(
     query: &WebLocateQuery,
     budget: Duration,
 ) -> Option<WebSourceMatch> {
+    if !crate::win32_util::is_safe_local_non_unc_path(path) {
+        return None;
+    }
+    let ext_ok = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm" | "xhtml" | "svg"));
+    if !ext_ok {
+        return None;
+    }
     let start = Instant::now();
     let deadline = start + budget;
 

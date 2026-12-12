@@ -194,6 +194,7 @@ export interface HitRectCollectOptions {
   dockEdge?: DockEdge;
   stageWidth?: number;
   stageHeight?: number;
+  taskbarInsets?: TaskbarInsetsDip;
 }
 
 /**
@@ -243,29 +244,38 @@ export function isPointInUnionWithMargin(
 
 /**
  * Extends an expanded window hit rect across the small `edgeGapPx` seam all the way to the
- * docked screen border so moving between the screen edge and bar body never leaves a dead gap.
+ * docked work-area border (stopping cleanly at the visible taskbar inner edge, never overlapping
+ * taskbar icons) so moving between the screen/taskbar seam and bar body never leaves a dead gap.
  */
 export function bridgeWindowRectToDockedEdge(
   rect: HitRectDip,
   dockEdge?: DockEdge,
   stageWidth?: number,
   stageHeight?: number,
+  insets?: TaskbarInsetsDip,
 ): HitRectDip {
   const sw = typeof stageWidth === "number" && stageWidth > 0 ? Math.ceil(stageWidth) : 0;
   const sh = typeof stageHeight === "number" && stageHeight > 0 ? Math.ceil(stageHeight) : 0;
+  const topBound = Math.max(0, Math.round(insets?.top ?? 0));
+  const bottomInset = Math.max(0, Math.round(insets?.bottom ?? 0));
+  const leftBound = Math.max(0, Math.round(insets?.left ?? 0));
+  const rightInset = Math.max(0, Math.round(insets?.right ?? 0));
+  const rightBound = sw > 0 ? Math.max(leftBound, sw - rightInset) : 0;
+  const bottomBound = sh > 0 ? Math.max(topBound, sh - bottomInset) : 0;
+
   let { x, y, w, h } = rect;
-  if (dockEdge === "left") {
+  if (dockEdge === "left" && x > leftBound) {
     const right = x + w;
-    x = 0;
-    w = Math.max(w, right);
-  } else if (dockEdge === "right" && sw > 0 && x < sw) {
-    w = Math.max(w, sw - x);
-  } else if (dockEdge === "top") {
+    x = leftBound;
+    w = Math.max(w, right - leftBound);
+  } else if (dockEdge === "right" && rightBound > 0 && x < rightBound) {
+    w = Math.max(w, rightBound - x);
+  } else if (dockEdge === "top" && y > topBound) {
     const bottom = y + h;
-    y = 0;
-    h = Math.max(h, bottom);
-  } else if (dockEdge === "bottom" && sh > 0 && y < sh) {
-    h = Math.max(h, sh - y);
+    y = topBound;
+    h = Math.max(h, bottom - topBound);
+  } else if (dockEdge === "bottom" && bottomBound > 0 && y < bottomBound) {
+    h = Math.max(h, bottomBound - y);
   }
   return { x, y, w, h };
 }
@@ -304,7 +314,7 @@ export function collectActiveHitRectsFromSpecs(
       continue;
     }
     if (!expanded) {
-      if (s.kind !== "edge" || s.pointerEvents === "none") {
+      if ((s.kind !== "edge" && s.kind !== "approval") || s.pointerEvents === "none") {
         continue;
       }
       rects.push({
@@ -338,7 +348,13 @@ export function collectActiveHitRectsFromSpecs(
         h: Math.ceil(s.height + 56),
       };
       rects.push(
-        bridgeWindowRectToDockedEdge(padded, options?.dockEdge, sw, sh),
+        bridgeWindowRectToDockedEdge(
+          padded,
+          options?.dockEdge,
+          sw,
+          sh,
+          options?.taskbarInsets,
+        ),
       );
     } else if (s.kind === "drag-handle") {
       rects.push({
@@ -385,6 +401,10 @@ export interface FloatingSnapInput {
   clientY: number;
   stageW: number;
   workH: number;
+  workLeft?: number;
+  workTop?: number;
+  workRight?: number;
+  workBottom?: number;
   winLeft: number;
   winRight: number;
   winTop: number;
@@ -399,9 +419,11 @@ export interface FloatingSnapInput {
 /**
  * Computes the magnetic edge-snap candidate while a dragged bar is in floating state.
  * - Enforces `DRAG_MOVED_ENOUGH_PX` (14px) before snapping.
+ * - Snaps against the usable work-area inner boundaries (`[workLeft..workRight]`, `[workTop..workBottom]`)
+ *   so Top/Bottom/Left/Right Windows taskbars are respected identically.
  * - For vertical sidebars dragged by the top drag handle (`-top-6`), excludes window-top proximity
- *   (`winTop <= gapPx + 6`) so grabbing or nudging the top handle never accidentally snaps to Top;
- *   explicit cursor entry into the top snap band (`clientY <= snapMargin`) is required instead.
+ *   (`winTop <= workTop + gapPx + 6`) so grabbing or nudging the top handle never accidentally snaps to Top;
+ *   explicit cursor entry into the top snap band (`clientY <= workTop + snapMargin`) is required instead.
  */
 export function detectFloatingSnapCandidate(
   input: FloatingSnapInput,
@@ -423,22 +445,32 @@ export function detectFloatingSnapCandidate(
     gapPx,
     startedFromDragHandle,
   } = input;
+  const workLeft = input.workLeft ?? 0;
+  const workTop = input.workTop ?? 0;
+  const workRight = input.workRight ?? stageW;
+  const workBottom = input.workBottom ?? workH;
 
   const allowWindowTopSnap = !(
     orientation === "vertical" && startedFromDragHandle
   );
-  if (clientY <= snapMargin || (allowWindowTopSnap && winTop <= gapPx + 6)) {
+  if (
+    clientY <= workTop + snapMargin ||
+    (allowWindowTopSnap && winTop <= workTop + gapPx + 6)
+  ) {
     return "top";
   }
-  if (clientY >= workH - snapMargin || winBottom >= workH - gapPx - 6) {
+  if (
+    clientY >= workBottom - snapMargin ||
+    winBottom >= workBottom - gapPx - 6
+  ) {
     return "bottom";
   }
   // Both Horizontal and Vertical bars can snap to Left/Right (#2):
   // Horizontal -> Left/Right automatically transitions to Vertical sidebar in resolveDockEdgeChange.
-  if (clientX <= snapMargin || winLeft <= gapPx + 6) {
+  if (clientX <= workLeft + snapMargin || winLeft <= workLeft + gapPx + 6) {
     return "left";
   }
-  if (clientX >= stageW - snapMargin || winRight >= stageW - gapPx - 6) {
+  if (clientX >= workRight - snapMargin || winRight >= workRight - gapPx - 6) {
     return "right";
   }
   return null;

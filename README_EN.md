@@ -11,7 +11,7 @@ Built with **Tauri v2 + Rust + React 19** (Win32 / UI Automation / NTFS USN MFT 
 
 ---
 
-## Key Features (v0.12.10)
+## Key Features (v0.15.0)
 
 ### 1. Unified Local-Only Multi-Harness Workbench & 6-Column Sync Matrix
 All legacy remote/sandbox connection paths have been removed so every Harness talks cleanly to your **local machine only**. The switcher panel (**7 horizontal columns / 2-level vertical dock**) unifies **Harness, Workspace, Session, Model, Effort, Permission**, plus **Theme**:
@@ -61,8 +61,8 @@ All legacy remote/sandbox connection paths have been removed so every Harness ta
 ## Quick Start
 
 ### Option A: Prebuilt Binary (Recommended)
-Download **`anything-to-prompt.exe`** for the latest version (e.g. `v0.12.10`) from [GitHub Releases](https://github.com/Zegel-None/Anything-To-Prompt/releases):
-- Portable single executable — automatically deploys into `%LOCALAPPDATA%\AnythingToPrompt\bin\anything-to-prompt.exe` and registers companion plugins for installed Harnesses (or run [`scripts/install-plugins.ps1`](./scripts/install-plugins.ps1)).
+Download **`anything-to-prompt.exe`** for the latest release from [GitHub Releases](https://github.com/Zegel-None/Anything-To-Prompt/releases):
+- Self-contained single executable — automatically deploys into `%LOCALAPPDATA%\AnythingToPrompt\bin\anything-to-prompt.exe`, extracts runtime helpers under `runtime\`, and stages a standalone DSH bundle under `%LOCALAPPDATA%\AnythingToPrompt\dsh-bundles\anything-to-prompt\` alongside Antigravity / Codex / Claude Code companion setup (or run [`scripts/install-plugins.ps1`](./scripts/install-plugins.ps1); pass `--uninstall` to clean up ATP-owned registrations).
 - Double-tap `Ctrl` after the startup cursor breath pulse to open the bar.
 
 ### Option B: Build from Source & Run Completion Gate
@@ -105,7 +105,7 @@ Output binary: `apps/desktop/src-tauri/target/release/anything-to-prompt.exe`.
 
 - [CODEBASE_INDEX.md](./docs/CODEBASE_INDEX.md) — 30-second task lookup, directory map, data flows, and IPC contract
 - [HARNESS_SYNC_MATRIX.md](./docs/HARNESS_SYNC_MATRIX.md) — Authoritative 4-Harness × 6-column sync matrix & UI consistency rules
-- [ADR.md](./docs/ADR.md) — Architectural Decision Records (`ADR-001` – `ADR-015`)
+- [ADR.md](./docs/ADR.md) — Architectural Decision Records (`ADR-001` – `ADR-022`)
 - [FIX_HISTORY.md](./docs/FIX_HISTORY.md) — Release fix logs, modified symbols, and rollback commands
 - [ROADMAP_NEXT.md](./docs/ROADMAP_NEXT.md) — Next-stage roadmap, coverage plan, and owner decision register
 - [CODEX_INTEGRATION_BOUNDARY.md](./docs/CODEX_INTEGRATION_BOUNDARY.md) — Codex integration capabilities & boundaries

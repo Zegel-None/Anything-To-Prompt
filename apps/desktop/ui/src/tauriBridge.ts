@@ -87,6 +87,7 @@ export interface MonitorMetricsDip {
   taskbarTopDip?: number;
   taskbarLeftDip?: number;
   taskbarRightDip?: number;
+  fullscreenOccluded?: boolean;
   scaleFactor: number;
 }
 
@@ -590,28 +591,6 @@ export async function registerHarnessWorkspace(
   }
 }
 
-export async function createHarnessSession(
-  id: CompanyHarnessId,
-  cwd?: string,
-  opts?: { workspaceId?: string; model?: string; effort?: string; title?: string },
-): Promise<{ ok: boolean; sessionId?: string; error?: string }> {
-  const fn = getTauriInvoke();
-  if (!fn) return { ok: false, error: "not-tauri" };
-  try {
-    const sessionId = await fn<string>("harness_create_session", {
-      harness: toBackendHarness(id),
-      cwd: cwd || null,
-      workspaceId: opts?.workspaceId || null,
-      model: opts?.model || null,
-      effort: opts?.effort || null,
-      title: opts?.title?.trim() || null,
-    });
-    return { ok: true, sessionId };
-  } catch (err) {
-    return { ok: false, error: String(err) };
-  }
-}
-
 export async function disposeHarnessSession(
   id: CompanyHarnessId,
   sessionId: string,
@@ -878,8 +857,12 @@ export async function getCodexBridgeStatus(): Promise<CodexBridgeStatusDto | nul
 export async function setCodexBridgeEnabled(
   enabled: boolean,
 ): Promise<{ ok: boolean; status: CodexBridgeStatusDto | null; error?: string }> {
+  const fn = getTauriInvoke();
+  if (!fn) {
+    return { ok: false, status: null, error: "仅桌面端可用" };
+  }
   try {
-    const raw = await invokeTauri<string>("app_settings_action", {
+    const raw = await fn<string>("app_settings_action", {
       action: enabled ? "codex_bridge_enable" : "codex_bridge_disable",
     });
     const status = raw ? (JSON.parse(raw) as CodexBridgeStatusDto) : null;
@@ -914,8 +897,12 @@ export async function getAntigravityBridgeStatus(): Promise<AntigravityBridgeSta
 export async function setAntigravityBridgeEnabled(
   enabled: boolean,
 ): Promise<{ ok: boolean; status: AntigravityBridgeStatusDto | null; error?: string }> {
+  const fn = getTauriInvoke();
+  if (!fn) {
+    return { ok: false, status: null, error: "仅桌面端可用" };
+  }
   try {
-    const raw = await invokeTauri<string>("app_settings_action", {
+    const raw = await fn<string>("app_settings_action", {
       action: enabled ? "antigravity_bridge_enable" : "antigravity_bridge_disable",
     });
     const status = raw ? (JSON.parse(raw) as AntigravityBridgeStatusDto) : null;

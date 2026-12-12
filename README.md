@@ -11,7 +11,7 @@
 
 ---
 
-## 核心特性（v0.12.10）
+## 核心特性（v0.15.0）
 
 ### 1. 四大纯本地 Harness 统一控制台与 6 列一致同步矩阵
 已在架构层彻底移除远端与沙盒连接代码，所有 Harness 均**仅直连本机环境**。点击左下角配置入口即可展开 **7 列横向 / 2 级竖向**面板，统一管理 **Harness、工作区、对话、模型、模型等级、授权等级** 与第 7 列**皮肤**：
@@ -61,8 +61,8 @@
 ## 快速开始
 
 ### 方式一：下载 GitHub Releases 预编译版（推荐）
-前往 [GitHub Releases](https://github.com/Zegel-None/Anything-To-Prompt/releases) 下载最新版本（如 `v0.12.10`）的 **`anything-to-prompt.exe`**：
-1. 绿色单文件便携版，运行后自动镜像部署到 `%LOCALAPPDATA%\AnythingToPrompt\bin\anything-to-prompt.exe`，并为已安装的 DSH / Antigravity / Codex / Claude Code 注册伴随同步插件（也可单独运行 [`scripts/install-plugins.ps1`](./scripts/install-plugins.ps1)）。
+前往 [GitHub Releases](https://github.com/Zegel-None/Anything-To-Prompt/releases) 下载最新版本的 **`anything-to-prompt.exe`**：
+1. 单文件自包含便携版，运行后自动镜像部署到 `%LOCALAPPDATA%\AnythingToPrompt\bin\anything-to-prompt.exe`，提取内置运行时助手至 `runtime\`，并在 `%LOCALAPPDATA%\AnythingToPrompt\dsh-bundles\anything-to-prompt\` 暂存 DSH 独立插件 Bundle（同时按设置同步 Antigravity / Codex / Claude Code；也可单独运行 [`scripts/install-plugins.ps1`](./scripts/install-plugins.ps1) 或执行 `anything-to-prompt.exe --uninstall` 一键卸载清理）。
 2. 就绪后鼠标光晕会温和呼吸闪烁一次；**双击 `Ctrl`** 即可唤出悬浮条。
 
 ### 方式二：从源码构建与运行完工门禁
@@ -110,7 +110,7 @@ cargo build --manifest-path .\apps\desktop\src-tauri\Cargo.toml --release
 
 - [CODEBASE_INDEX.md](./docs/CODEBASE_INDEX.md) — 30 秒按任务定位索引、目录地图、核心数据流与 IPC 契约
 - [HARNESS_SYNC_MATRIX.md](./docs/HARNESS_SYNC_MATRIX.md) — 四大 Harness × 6 列同步策略权威矩阵与一致前端规范
-- [ADR.md](./docs/ADR.md) — 核心架构决策记录（`ADR-001` ~ `ADR-015`）
+- [ADR.md](./docs/ADR.md) — 核心架构决策记录（`ADR-001` ~ `ADR-022`）
 - [FIX_HISTORY.md](./docs/FIX_HISTORY.md) — 版本级缺陷根因、修复符号与一键回滚命令
 - [ROADMAP_NEXT.md](./docs/ROADMAP_NEXT.md) — 下一阶段演进路线图、覆盖率计划与待业主决策清单
 - [CODEX_INTEGRATION_BOUNDARY.md](./docs/CODEX_INTEGRATION_BOUNDARY.md) — Codex 集成实测能力边界说明

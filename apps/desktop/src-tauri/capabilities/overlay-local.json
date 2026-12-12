@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "overlay-local-capability",
+  "description": "Least-privilege permissions for local overlay webview window",
+  "windows": ["overlay"],
+  "local": true,
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "allow-overlay-compose-done"
+  ]
+}

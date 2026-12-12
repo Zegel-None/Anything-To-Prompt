@@ -1328,31 +1328,39 @@ pub fn build_quick_search_capsule(
     }
 }
 
+fn strip_win32_verbatim_prefix(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 /// Launches a matched file, folder, or shortcut strictly at normal (medium) integrity via Broker.
 pub fn open_search_path_medium(broker: &BrokerClient, path_str: &str) -> Result<(), String> {
     let trimmed = path_str.trim();
-    if trimmed.is_empty() {
-        return Err("路径为空".to_string());
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
+        return Err("路径无效或为空".to_string());
     }
     let path = Path::new(trimmed);
-    let resp = if path.is_dir() {
+    if !path.exists() {
+        return Err("目标路径不存在".to_string());
+    }
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let clean_target = strip_win32_verbatim_prefix(&canonical);
+    let resp = if canonical.is_dir() {
         broker.call(BrokerRequest::Spawn {
             exe: "explorer.exe".to_string(),
-            args: vec![trimmed.to_string()],
+            args: vec![clean_target],
             cwd: None,
             hidden: false,
         })
     } else {
-        broker.call(BrokerRequest::Spawn {
-            exe: "cmd.exe".to_string(),
-            args: vec![
-                "/C".to_string(),
-                "start".to_string(),
-                "".to_string(),
-                trimmed.to_string(),
-            ],
-            cwd: path.parent().map(|p| p.to_string_lossy().to_string()),
-            hidden: true,
+        broker.call(BrokerRequest::OpenShellPath {
+            path: clean_target,
         })
     };
     if resp.ok {
@@ -1446,7 +1454,7 @@ mod tests {
             make_search_entry(
                 SearchEntryKind::File,
                 "报销发票.xlsx".to_string(),
-                Path::new(r"C:\Users\Zegel\Desktop\报销发票.xlsx"),
+                Path::new(r"C:\Users\tester\Desktop\报销发票.xlsx"),
                 0,
                 150,
             ),

@@ -4,7 +4,7 @@
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Anything-to-Prompt 官方内置插件：提供桌面悬浮条极简对话卡、会话选择胶囊与桌面指针引用胶囊注入（不修改 DSH 原生 WebUI）。",
+  "description": "Anything-to-Prompt companion plugin for DSH: provides webServer discovery metadata and uiWorkspace session deep-link routing without altering WebUI DOM.",
   "icon": "./icon.svg",
   "main": "./lib/index.js",
   "exports": {
@@ -30,17 +30,12 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-api-session-controller",
-        "@deepseek-ai/dsh-api-workspace-controller",
-        "@deepseek-ai/dsh-client-locale",
-        "@deepseek-ai/dsh-client-ui-session",
-        "@deepseek-ai/dsh-client-ui-workspace",
-        "@deepseek-ai/dsh-client-ui-conversation"
+        "@deepseek-ai/dsh-client-ui-workspace"
       ]
     }
   },
   "engines": {
     "node": ">=22.14.0",
-    "dsh": ">=0.2.2-alpha.2"
+    "dsh": ">=0.2.3-alpha.3"
   }
 }

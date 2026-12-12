@@ -1,12 +1,13 @@
 {
   "name": "anything-to-prompt-workspace",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "private": true,
   "description": "面向 Windows 11 的桌面万物直通 AI Prompt 悬浮条与四家官方品牌停靠动效工作台",
   "scripts": {
     "postinstall": "node scripts/build-ui-bundle.mjs ensure-deps",
     "dev": "node scripts/build-ui-bundle.mjs dev",
     "build": "node scripts/build-ui-bundle.mjs build",
+    "build:release": "node scripts/build-single-exe.mjs",
     "lint": "node apps/desktop/ui/node_modules/typescript/bin/tsc -p apps/desktop/ui/tsconfig.json --noEmit && node apps/desktop/ui/node_modules/typescript/bin/tsc -p apps/desktop/ui/tsconfig.test.json --noEmit",
     "test": "node scripts/run-ui-tests.mjs",
     "verify:bundle": "node scripts/verify-ui-bundle.mjs",

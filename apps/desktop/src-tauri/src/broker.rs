@@ -1,5 +1,5 @@
 use crate::elevation::{is_elevated, spawn_medium};
-use crate::win32_util::{current_user_sid_string, to_wide};
+use crate::win32_util::{current_user_sid_string, to_wide, KillOnDropJob};
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,6 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::FromRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -18,7 +17,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     CloseHandle, LocalFree, ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING,
     ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -26,13 +25,16 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{
     PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
 };
-use windows::Win32::Storage::FileSystem::{ReadFile, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
+use windows::Win32::Storage::FileSystem::{
+    ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, ResetEvent, WaitForSingleObject, CREATE_NO_WINDOW,
+    CreateEventW, OpenProcess, ResetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    CREATE_NO_WINDOW, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
@@ -97,6 +99,16 @@ pub enum BrokerRequest {
         cwd: Option<String>,
         hidden: bool,
     },
+    SpawnWithLog {
+        exe: String,
+        args: Vec<String>,
+        cwd: Option<String>,
+        log_path: String,
+        hidden: bool,
+    },
+    OpenShellPath {
+        path: String,
+    },
     StartHarnessTurn {
         turn_id: String,
         harness: String,
@@ -154,6 +166,8 @@ impl BrokerRequest {
             Self::Ping
             | Self::SolidWorksPick { .. }
             | Self::Spawn { .. }
+            | Self::SpawnWithLog { .. }
+            | Self::OpenShellPath { .. }
             | Self::StartHarnessTurn { .. }
             | Self::CancelHarnessTurn { .. }
             | Self::RespondHarnessApproval { .. } => None,
@@ -190,6 +204,8 @@ impl PipeSlot {
     fn for_request_on(channel: BrokerChannel, req: &BrokerRequest) -> Self {
         match req {
             BrokerRequest::Spawn { .. }
+            | BrokerRequest::SpawnWithLog { .. }
+            | BrokerRequest::OpenShellPath { .. }
             | BrokerRequest::StartHarnessTurn { .. }
             | BrokerRequest::CancelHarnessTurn { .. }
             | BrokerRequest::RespondHarnessApproval { .. } => Self::Control,
@@ -506,6 +522,7 @@ struct Ps51StaProcess {
     stdin: Option<ChildStdin>,
     stdout_rx: mpsc::Receiver<std::io::Result<String>>,
     stderr_tail: Arc<Mutex<String>>,
+    _job: Option<KillOnDropJob>,
     killed: bool,
 }
 
@@ -603,6 +620,11 @@ impl Ps51StaProcess {
             })
             .context("failed to spawn STA stderr drain thread")?;
 
+        let job = KillOnDropJob::create_kill_on_close();
+        if let Some(ref j) = job {
+            let _ = j.assign(&child);
+        }
+
         let bootstrap_line = format!("{PS51_STA_BOOTSTRAP_SCRIPT}\n");
         if let Err(e) = stdin
             .write_all(bootstrap_line.as_bytes())
@@ -618,6 +640,7 @@ impl Ps51StaProcess {
             stdin: Some(stdin),
             stdout_rx,
             stderr_tail,
+            _job: job,
             killed: false,
         };
 
@@ -1106,6 +1129,87 @@ foreach ($w in $wins) {{
             }
         }
 
+        BrokerRequest::SpawnWithLog {
+            exe,
+            args,
+            cwd,
+            log_path,
+            hidden,
+        } => {
+            let mut cmd = match crate::win32_util::build_safe_command(Path::new(&exe), &args) {
+                Ok(c) => c,
+                Err(e) => return BrokerResponse::err(e.to_string()),
+            };
+            if let Some(ref dir) = cwd {
+                if !dir.trim().is_empty() {
+                    cmd.current_dir(dir);
+                }
+            }
+            if hidden {
+                cmd.creation_flags(CREATE_NO_WINDOW.0);
+            }
+            let log_p = Path::new(&log_path);
+            if let Some(parent) = log_p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let log_file = match OpenOptions::new().create(true).append(true).open(log_p) {
+                Ok(f) => f,
+                Err(e) => return BrokerResponse::err(format!("open log failed: {e}")),
+            };
+            let log_err = match log_file.try_clone() {
+                Ok(f) => f,
+                Err(e) => return BrokerResponse::err(format!("clone log handle failed: {e}")),
+            };
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::from(log_file))
+                .stderr(Stdio::from(log_err));
+            match cmd.spawn() {
+                Ok(child) => BrokerResponse {
+                    ok: true,
+                    paths: Vec::new(),
+                    text: String::new(),
+                    pid: Some(child.id()),
+                    error: None,
+                },
+                Err(e) => BrokerResponse::err(format!("spawn failed: {e}")),
+            }
+        }
+
+        BrokerRequest::OpenShellPath { path } => {
+            let trimmed = path.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
+                return BrokerResponse::err("无效路径");
+            }
+            let p = Path::new(trimmed);
+            if !p.exists() {
+                return BrokerResponse::err("目标路径不存在");
+            }
+            let verb_w = to_wide("open");
+            let target_w = to_wide(trimmed);
+            let cwd_w = p
+                .parent()
+                .filter(|parent| parent.is_dir())
+                .map(|parent| to_wide(&parent.to_string_lossy()));
+            let res = unsafe {
+                windows::Win32::UI::Shell::ShellExecuteW(
+                    None,
+                    PCWSTR(verb_w.as_ptr()),
+                    PCWSTR(target_w.as_ptr()),
+                    PCWSTR::null(),
+                    cwd_w
+                        .as_ref()
+                        .map(|v| PCWSTR(v.as_ptr()))
+                        .unwrap_or(PCWSTR::null()),
+                    windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+                )
+            };
+            if (res.0 as isize) > 32 {
+                BrokerResponse::ok_text(String::new())
+            } else {
+                BrokerResponse::err(format!("ShellExecuteW failed (code={})", res.0 as isize))
+            }
+        }
+
         BrokerRequest::StartHarnessTurn {
             turn_id,
             harness,
@@ -1247,15 +1351,132 @@ pub fn run_broker_client(pipe_name: &str) -> Result<()> {
 }
 
 struct ActivePipeConn {
-    reader: BufReader<std::fs::File>,
-    writer: std::fs::File,
     raw_handle: HANDLE,
+    read_event: HANDLE,
+    write_event: HANDLE,
+    read_buf: Vec<u8>,
+    _job: Option<KillOnDropJob>,
+}
+
+impl ActivePipeConn {
+    fn write_all_timeout(&mut self, mut data: &[u8], timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        while !data.is_empty() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(anyhow!("broker pipe write timed out"));
+            }
+            let rem_ms = rem.as_millis().min(u32::MAX as u128) as u32;
+            unsafe {
+                let _ = ResetEvent(self.write_event);
+                let mut ov = OVERLAPPED {
+                    hEvent: self.write_event,
+                    ..Default::default()
+                };
+                let mut written = 0u32;
+                let wait = match WriteFile(self.raw_handle, Some(data), None, Some(&mut ov)) {
+                    Ok(()) => false,
+                    Err(e) if is_win32_err(&e, ERROR_IO_PENDING) => true,
+                    Err(e) => return Err(anyhow!("broker pipe WriteFile failed: {e}")),
+                };
+                if wait {
+                    let w = WaitForSingleObject(self.write_event, rem_ms);
+                    if w != WAIT_OBJECT_0 {
+                        let _ = CancelIoEx(self.raw_handle, Some(&ov));
+                        let mut cancelled = 0u32;
+                        let _ = GetOverlappedResult(self.raw_handle, &ov, &mut cancelled, true);
+                        return Err(anyhow!("broker pipe write timed out after {rem_ms}ms"));
+                    }
+                }
+                GetOverlappedResult(self.raw_handle, &ov, &mut written, false)
+                    .map_err(|e| anyhow!("broker pipe GetOverlappedResult(write) failed: {e}"))?;
+                if written == 0 {
+                    return Err(anyhow!("broker pipe wrote 0 bytes"));
+                }
+                data = &data[written as usize..];
+            }
+        }
+        Ok(())
+    }
+
+    fn read_line_timeout(&mut self, timeout: Duration) -> Result<String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(nl_pos) = self.read_buf.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = self.read_buf.drain(..=nl_pos).collect();
+                return String::from_utf8(line_bytes)
+                    .map_err(|e| anyhow!("broker pipe non-utf8 response: {e}"));
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(anyhow!("broker pipe read timed out"));
+            }
+            let rem_ms = rem.as_millis().min(u32::MAX as u128) as u32;
+            let mut chunk = [0u8; 8192];
+            unsafe {
+                let _ = ResetEvent(self.read_event);
+                let mut ov = OVERLAPPED {
+                    hEvent: self.read_event,
+                    ..Default::default()
+                };
+                let mut bytes_read = 0u32;
+                let wait = match ReadFile(self.raw_handle, Some(&mut chunk), None, Some(&mut ov)) {
+                    Ok(()) => false,
+                    Err(e) if is_win32_err(&e, ERROR_IO_PENDING) => true,
+                    Err(e) if is_pipe_eof_err(&e) => {
+                        if self.read_buf.is_empty() {
+                            return Err(anyhow!("broker pipe closed EOF"));
+                        }
+                        let rest = std::mem::take(&mut self.read_buf);
+                        return String::from_utf8(rest)
+                            .map_err(|err| anyhow!("broker pipe non-utf8 response: {err}"));
+                    }
+                    Err(e) => return Err(anyhow!("broker pipe ReadFile failed: {e}")),
+                };
+                if wait {
+                    let w = WaitForSingleObject(self.read_event, rem_ms);
+                    if w != WAIT_OBJECT_0 {
+                        let _ = CancelIoEx(self.raw_handle, Some(&ov));
+                        let mut cancelled = 0u32;
+                        let _ = GetOverlappedResult(self.raw_handle, &ov, &mut cancelled, true);
+                        return Err(anyhow!("broker pipe read timed out after {rem_ms}ms"));
+                    }
+                }
+                match GetOverlappedResult(self.raw_handle, &ov, &mut bytes_read, false) {
+                    Ok(()) => {
+                        if bytes_read == 0 {
+                            if self.read_buf.is_empty() {
+                                return Err(anyhow!("broker pipe closed EOF"));
+                            }
+                            let rest = std::mem::take(&mut self.read_buf);
+                            return String::from_utf8(rest)
+                                .map_err(|err| anyhow!("broker pipe non-utf8 response: {err}"));
+                        }
+                        self.read_buf.extend_from_slice(&chunk[..bytes_read as usize]);
+                    }
+                    Err(e) if is_pipe_eof_err(&e) => {
+                        if self.read_buf.is_empty() {
+                            return Err(anyhow!("broker pipe closed EOF"));
+                        }
+                        let rest = std::mem::take(&mut self.read_buf);
+                        return String::from_utf8(rest)
+                            .map_err(|err| anyhow!("broker pipe non-utf8 response: {err}"));
+                    }
+                    Err(e) => return Err(anyhow!("broker pipe GetOverlappedResult(read) failed: {e}")),
+                }
+            }
+        }
+    }
 }
 
 impl Drop for ActivePipeConn {
     fn drop(&mut self) {
         unsafe {
+            let _ = CancelIoEx(self.raw_handle, None);
             let _ = DisconnectNamedPipe(self.raw_handle);
+            let _ = CloseHandle(self.read_event);
+            let _ = CloseHandle(self.write_event);
+            let _ = CloseHandle(self.raw_handle);
         }
     }
 }
@@ -1424,7 +1645,7 @@ impl Default for BrokerClient {
 impl BrokerClient {
     pub fn new() -> Self {
         Self {
-            elevated: is_elevated(),
+            elevated: if cfg!(test) { false } else { is_elevated() },
             office_sta_conn: Mutex::new(None),
             cad_sta_conn: Mutex::new(None),
             shell_misc_conn: Mutex::new(None),
@@ -1441,6 +1662,21 @@ impl BrokerClient {
             PipeSlot::SolidWorks => &self.solidworks_conn,
             PipeSlot::Control => &self.control_conn,
         }
+    }
+
+    pub fn shutdown_all(&self) {
+        for slot in [
+            &self.office_sta_conn,
+            &self.cad_sta_conn,
+            &self.shell_misc_conn,
+            &self.solidworks_conn,
+            &self.control_conn,
+        ] {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = None;
+            }
+        }
+        shutdown_sta_hosts();
     }
 
     pub fn create_oneshot_read_pipe(&self, tag: &str) -> Result<(String, OneshotReadPipe)> {
@@ -1583,16 +1819,23 @@ impl BrokerClient {
         BrokerResponse::err("medium broker unavailable")
     }
 
+    fn roundtrip_timeout_for(req: &BrokerRequest) -> Duration {
+        let base_ms = match req {
+            BrokerRequest::OfficeCom(c)
+            | BrokerRequest::VisioCom(c)
+            | BrokerRequest::AutoCadCom(c) => c.timeout_ms,
+            BrokerRequest::RunPs51 { timeout_ms, .. }
+            | BrokerRequest::SolidWorksPick { timeout_ms, .. } => *timeout_ms,
+            BrokerRequest::StartHarnessTurn { .. } => 120_000,
+            _ => 15_000,
+        };
+        Duration::from_millis(base_ms.saturating_add(15_000).clamp(20_000, 180_000))
+    }
+
     fn roundtrip(conn: &mut ActivePipeConn, req: &BrokerRequest) -> Result<BrokerResponse> {
         let line_out = serde_json::to_string(req)? + "\n";
-        conn.writer.write_all(line_out.as_bytes())?;
-        conn.writer.flush()?;
-
-        let mut line_in = String::new();
-        let n = conn.reader.read_line(&mut line_in)?;
-        if n == 0 {
-            return Err(anyhow!("broker pipe closed EOF"));
-        }
+        conn.write_all_timeout(line_out.as_bytes(), Duration::from_secs(5))?;
+        let line_in = conn.read_line_timeout(Self::roundtrip_timeout_for(req))?;
         let resp = serde_json::from_str::<BrokerResponse>(line_in.trim())?;
         Ok(resp)
     }
@@ -1634,7 +1877,7 @@ impl BrokerClient {
 
             let pipe_handle = CreateNamedPipeW(
                 PCWSTR(pipe_w.as_ptr()),
-                PIPE_ACCESS_DUPLEX,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 65536,
@@ -1648,31 +1891,92 @@ impl BrokerClient {
                 return Err(anyhow!("CreateNamedPipeW failed for {full_pipe}"));
             }
 
+            let connect_event = match CreateEventW(None, true, false, None) {
+                Ok(ev) => ev,
+                Err(e) => {
+                    let _ = CloseHandle(pipe_handle);
+                    return Err(anyhow!("CreateEventW(broker connect) failed: {e}"));
+                }
+            };
+
             let exe = std::env::current_exe().context("current_exe failed for broker")?;
             let args = vec!["--broker".to_string(), pipe_short];
-            if let Err(e) = spawn_medium(&exe, &args, None, true) {
-                let _ = CloseHandle(pipe_handle);
-                return Err(e);
-            }
-
-            if let Err(e) = ConnectNamedPipe(pipe_handle, None) {
-                // ERROR_PIPE_CONNECTED (535 -> 0x80070217) is success when client connected before ConnectNamedPipe
-                let win_err = windows::core::Error::from_thread();
-                if win_err.code().0 as u32 != 0x80070217 && e.code().0 as u32 != 0x80070217 {
+            let child_pid = match spawn_medium(&exe, &args, None, true) {
+                Ok(pid) => pid,
+                Err(e) => {
+                    let _ = CloseHandle(connect_event);
                     let _ = CloseHandle(pipe_handle);
-                    return Err(anyhow!("ConnectNamedPipe failed: {e}"));
+                    return Err(e);
                 }
+            };
+
+            let job = KillOnDropJob::create_kill_on_close();
+            if let Some(ref j) = job {
+                let _ = j.assign_pid(child_pid);
             }
 
-            let file = std::fs::File::from_raw_handle(pipe_handle.0);
-            let writer = file
-                .try_clone()
-                .context("failed to clone server pipe file")?;
-            let reader = BufReader::new(file);
+            let child_proc = OpenProcess(PROCESS_SYNCHRONIZE, false, child_pid).ok();
+            let mut ov = OVERLAPPED {
+                hEvent: connect_event,
+                ..Default::default()
+            };
+
+            let connect_res = match ConnectNamedPipe(pipe_handle, Some(&mut ov)) {
+                Ok(()) => Ok(()),
+                Err(e) if is_win32_err(&e, ERROR_PIPE_CONNECTED) => Ok(()),
+                Err(e) if is_win32_err(&e, ERROR_IO_PENDING) => {
+                    let wait_res = if let Some(proc_h) = child_proc {
+                        let handles = [connect_event, proc_h];
+                        WaitForMultipleObjects(&handles, false, 5000)
+                    } else {
+                        WaitForSingleObject(connect_event, 5000)
+                    };
+                    if wait_res == WAIT_OBJECT_0 {
+                        let mut transferred = 0u32;
+                        GetOverlappedResult(pipe_handle, &ov, &mut transferred, false)
+                            .map_err(|err| anyhow!("GetOverlappedResult(broker connect) failed: {err}"))
+                    } else {
+                        let _ = CancelIoEx(pipe_handle, Some(&ov));
+                        let mut cancelled = 0u32;
+                        let _ = GetOverlappedResult(pipe_handle, &ov, &mut cancelled, true);
+                        if wait_res == windows::Win32::Foundation::WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+                            Err(anyhow!("medium broker child (pid={child_pid}) exited before connecting"))
+                        } else if wait_res == WAIT_TIMEOUT {
+                            Err(anyhow!("ConnectNamedPipe(broker) timed out after 5000ms"))
+                        } else {
+                            Err(anyhow!("ConnectNamedPipe(broker) wait failed: {:?}", wait_res))
+                        }
+                    }
+                }
+                Err(e) => Err(anyhow!("ConnectNamedPipe failed: {e}")),
+            };
+
+            if let Some(proc_h) = child_proc {
+                let _ = CloseHandle(proc_h);
+            }
+            if let Err(err) = connect_res {
+                let _ = CloseHandle(connect_event);
+                let _ = CloseHandle(pipe_handle);
+                return Err(err);
+            }
+
+            let write_event = match CreateEventW(None, true, false, None) {
+                Ok(ev) => ev,
+                Err(e) => {
+                    let _ = DisconnectNamedPipe(pipe_handle);
+                    let _ = CloseHandle(connect_event);
+                    let _ = CloseHandle(pipe_handle);
+                    return Err(anyhow!("CreateEventW(broker write) failed: {e}"));
+                }
+            };
+            let _ = ResetEvent(connect_event);
+
             Ok(ActivePipeConn {
-                reader,
-                writer,
                 raw_handle: pipe_handle,
+                read_event: connect_event,
+                write_event,
+                read_buf: Vec::with_capacity(4096),
+                _job: job,
             })
         }
     }

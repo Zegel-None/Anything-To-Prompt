@@ -6,6 +6,127 @@
 
 ---
 
+## v0.16.0+fullscreen-game-taskbar-occlusion-and-4edge — 全屏游戏/自动隐藏任务栏自适应贴边（方案 B 隐线）与上/下/左/右四边任务栏全闭环
+
+### 症状
+
+1. 在全屏/无边框全屏游戏场景下停靠到底部时，Windows 任务栏虽被游戏窗口遮挡，悬浮条仍保留 `48dip` 任务栏底部留白悬在半空；开启任务栏自动隐藏时也存在同样留白；
+2. 用户将系统任务栏设为顶部、左侧或右侧时，悬浮条的拖拽偏移上限、QQ 式脱靠起跳坐标、边缘磁吸、`widthResize`、审批弹窗与边缘热区桥接未扣齐对应边任务栏，导致顶/左/右任务栏被轻微压入、吸边偏移或被热区误挡图标。
+
+### 根因
+
+1. `window.rs` 的 `query_taskbar_geometry` 只探测 `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` 是否可见，未沿桌面 Z-order 判断全屏窗口是否盖在任务栏之前，也未调用 `SHAppBarMessage(ABM_GETSTATE)` 检查 `ABS_AUTOHIDE`，且窗口子类未监听 `WM_SETTINGCHANGE` / 后台热区轮询未检测任务栏遮挡态跃迁；
+2. `DockMotionShell.tsx`、`dockStateLogic.ts`、`DesktopBarApp.tsx` 的拖拽边界、脱靠、磁吸、热区桥接与审批浮层仍假定工作区只在底部扣 `taskbarHeightPx` 或仅使用全屏坐标。
+
+### 改动位置
+
+- `apps/desktop/src-tauri/src/window.rs`：新增 `ZOrderWindowKind`、`is_taskbar_occluded_in_zorder`、`resolve_effective_taskbar`、`is_taskbar_auto_hide_enabled`、`query_monitor_fullscreen_occlusion`、`query_effective_taskbar_state`，在 `MonitorMetricsDip` 新增 `fullscreen_occluded`（同步更新 `lib.rs::bar_get_monitor_metrics` 回退值）；子类监听 `WM_SETTINGCHANGE`（`SPI_SETWORKAREA` / `wparam == 0`），并在 `start_stage_hit_poller` 每 ~256ms 仅在四边占位或 `fullscreen_occluded` 发生变化时推送 `stage-resynced`；补充 Z-order 遮挡与四边/自动隐藏归零单测；
+- `apps/desktop/ui/src/tauriBridge.ts`：`MonitorMetricsDip` 新增 `fullscreenOccluded?: boolean`；
+- `apps/desktop/ui/src/dockStateLogic.ts` & `dockStateLogic.test.ts`：`bridgeWindowRectToDockedEdge`（经 `collectActiveHitRectsFromSpecs`）只桥接到对应边可见任务栏内沿，不覆盖任务栏图标；`detectFloatingSnapCandidate` 支持 `workLeft/workTop/workRight/workBottom` 四边工作区磁吸并补充对应单测；
+- `apps/desktop/ui/src/components/DockMotionShell.tsx` & `DesktopBarApp.tsx` & `motionConfig.ts`：全量四边任务栏扣除拖拽/脱靠/磁吸/调宽/响应式宽度上限与顶部细线留隙；按方案 B 在 `fullscreenOccluded && !expanded` 时完全隐藏 2px 贴边细线并立即清空边栏热区（全屏中仍可双击 Ctrl 贴紧真正屏边唤出，按 `Win` 键或退出游戏后自动恢复）；审批弹窗避让右下双边任务栏；同步 `apps/desktop/src/bar-ui.html`。
+
+### 回滚方法
+
+- 在未提交前对上述文件执行 `git checkout -- ...` 还原并重跑 `npm run build` 与 `npm run gate`。
+
+---
+
+## v0.16.0+audit-remediation-security-protocol-cleanup — 六维代码审计闭环：安全加固、单文件锁表、`--uninstall`、DSH 0.2.3 协议对齐与大规模减法治理
+
+### 症状
+
+1. Tauri capability（`local.json`/`remote.json`）授权过宽、部分命令参数/管道/Shell 调用存在注入或路径边界隐患，且单测与 UI 构建产物中混入本机个人路径信息或模拟器入口；
+2. 单文件分发构建缺少外部助手 SHA-256 锁表与 `--uninstall` 完整卸载入口，首次启动助手解压与插件同步在 `.setup()` 中同步阻塞；
+3. `@local/anything-to-prompt` DSH 插件残留废弃 Twin 路由并直接改写 `~/.dsh/profiles/web/`，`.ps1` 脚本包含非 ASCII 字符并在 PowerShell 5.1 存在兼容隐患；
+4. 仓库残留已退役 `orchestrator/`、`harnesses/`、`harness_registry.rs`、`control-strip.*`、`tools/ui_overlap_gate.py` 与 41 个不再使用的 Tauri 命令及死拾取分支。
+
+### 根因
+
+- 历史演进阶段从旧版窗口编排架构、多文件安装向导与 DSH 旧版 WebUI 协议逐步切换至全舞台单文件架构时，未同步完成 Capability 收紧、协议切换、脚本清理与死代码删除，也未将构建一致性与脚本 AST 检查纳入 `verify-completion-gate.mjs`。
+
+### 改动位置
+
+- **安全与权限边界**：移除 `capabilities/{local,remote}.json`，改为最小权限 `capabilities/bar-local.json`（30 命令）与 `overlay-local.json`（1 命令）并在 `lib.rs::all_tauri_commands_registered_in_build_manifest_and_local_capability` 强校验 1:1 相等；加固 `tauri.conf.json` CSP、`atpbackdrop` Origin 校验、`win32_util.rs` / `broker.rs` / `harness_sync.rs` 管道 SDDL 与原子写、`captures.rs` / `search.rs` / `pick/` 边界检查与脱敏、UI 构建与前端 `DesktopBarApp.tsx` / `SixColumnPanel.tsx` / `overlay.js` 竞态与缩放修复；
+- **单文件与 `--uninstall` 闭环**：`runtime_bundle.rs`（`AtomicU64` 临时文件、`is_lock_or_sharing_error`、`resolve_runtime_helper`、`uninstall_all`）、`goz_ipc.rs`、`codex_bridge.rs`、`tray.rs`、`lib.rs`（新增 `--uninstall`、`plugin_sync` 开关门控、后台 `atp-first-run-setup` 线程）；新增 `scripts/runtime-assets.lock.json` 并加固 `scripts/build-single-exe.mjs` 与 `build.rs`；
+- **DSH 0.2.3+ 与脚本加固**：重写 `packages/anything-to-prompt/{lib/index.js,lib/client.js,package.json,locale/*.json,docs/preview.svg}` 并新增 `docs/DETAIL.en.md`；更新 `plugin_sync.rs` 仅向 `%LOCALAPPDATA%\AnythingToPrompt\dsh-bundles\anything-to-prompt\` 暂存独立 Bundle；删除 `scripts/install-plugin.ps1`，将 `scripts/install-{office,solidworks}-mcp.ps1` 重写为纯 ASCII 独立 Bundle 暂存并扩展 `scripts/test-install-scripts.ps1` 与 `scripts/build-ui-bundle.mjs`；
+- **大规模减法与门禁升级**：删除 `orchestrator/`、`harnesses/`、`harness_registry.rs`、`tools/`、`public/`、`metadata.json`、`control-strip.{html,js}`、`apps/desktop/src/index.html`、41 个退役 Tauri 命令及 stale permission `.toml`、旧 `office.rs` COM 悬停、`rebrush.rs` 旧 `RebrushTracker`、`brush_scan.rs` Dose-2 自动点击爬虫、`.terminal-cursor-blink` 与 `clsx`/`tailwind-merge`；清洗 Rust 测试夹具个人路径并升级 `scripts/verify-ui-bundle.mjs`、`scripts/verify-completion-gate.mjs`（含 `G5c` / `G5d`）、`docs/CODEBASE_INDEX.md`、`docs/ADR.md`（新增 `ADR-022`）及 `README*.md`。
+
+### 回滚方法
+
+- 在未执行 `git commit` 前，可通过 `git checkout -- <path>` 与 `git clean` 按模块回退改动文件（或恢复已删文件）；对应 `ADR-022` 记录了本次能力边界与分发约定。
+
+---
+
+## v0.16.0+single-exe-zero-wizard-delivery — 退役图形化安装向导，升级为单文件自包含开箱即用 EXE
+
+### 症状
+
+1. `%LOCALAPPDATA%\AnythingToPrompt\bin\` 同时散落 `anything-to-prompt.exe`、`atp-codex-bridge.exe`、`atp-setup-wizard.exe`、`gozd.exe` 与无用 CLI `goz.exe` 共 5 个文件，且多步图形化安装向导增加小白用户心智负担。
+
+### 根因
+
+- 独立目录 `apps/setup-wizard/` 与桌面主程序分离分发；`goz.exe` 未在任何路径被调用却被一同滞留；主程序未内嵌运行时助手、也未在首次启动时静默完成快捷方式、开机自启、默认 Harness 与 Codex 桥接自动配置。
+
+### 改动位置
+
+- 移除 `apps/setup-wizard/`、`scripts/build-setup-wizard-ui.mjs`、`scripts/setup-modules/`；新增 `scripts/build-single-exe.mjs`（`package.json` `build:release`）；
+- `apps/desktop/src-tauri/Cargo.toml` & `build.rs`：引入 `flate2` / `sha2`，新增 `emit_embedded_runtime_manifest` 按 `ATP_EMBED_RUNTIME_DIR` 编译期可选内嵌 `atp-codex-bridge.exe.gz` 与 `gozd.exe.gz`；
+- 新增 `apps/desktop/src-tauri/src/runtime_bundle.rs` 并在 `lib.rs`、`config.rs`、`tray.rs`、`goz_ipc.rs`、`harness/codex_bridge.rs` 接入：`ensure_runtime_helpers_extracted`、`cleanup_legacy_bin_clutter`、`ensure_start_menu_shortcut`、`pick_best_initial_harness`、`maybe_auto_enable_codex_bridge`、`initial_setup_completed` / `codex_bridge_user_disabled`；
+- 同步更新 `AGENTS.md`、`docs/CODEBASE_INDEX.md`、`docs/ADR.md`（新增 `ADR-021`，归档取代 `ADR-016`）。
+
+### 回滚方法
+
+- 从 git 历史还原 `apps/setup-wizard/`、`scripts/build-setup-wizard-ui.mjs`、`scripts/setup-modules/`，移除 `runtime_bundle.rs` 与 `build-single-exe.mjs` 并还原 `Cargo.toml` / `build.rs` / `config.rs` / `tray.rs` / `goz_ipc.rs` / `codex_bridge.rs` / `lib.rs` 对应段落与文档条目，重跑 `npm run gate`。
+
+---
+
+## v0.16.0+hollow-shell-backtrack-and-winrect-fix — 修复混合宿主窗口空壳 `Pane` 截胡导致多个按钮合在一起识别及 `win_rect_px` 负高度
+
+### 症状
+
+1. 在 Windows 11 任务栏（`Shell_TrayWnd`）等 Win32 遗留壳与 XAML Island 混合宿主窗口中拾取托盘区或任务栏按钮时，识别结果把多个图标合在一起锁定为整块 `TrayNotifyWnd`（`395×60`）或 `MSTaskSwWClass`（`165×60`）空壳 `Pane`，而无法命中各自独立的单个按钮；
+2. `context_tree.rs` 输出的非零原点窗口 `cua.json` 中 `win_rect_px` 高度被错误减去 `y`（如 `[0, 1380, 2560, -1320]`）。
+
+### 根因
+
+1. `uia_logic::is_meaningful_drill_hit` 对携带 `name` 但零可见子节点的空壳 `Pane` 直接返回 `true`，在 `drill_deepest_light` 中截胡返回，阻断了向同级 XAML Island 兄弟树回溯；`is_dead_end_render_shell` 对 `Windows.UI.Input.InputSite.WindowClass` 无条件排到末尾且根层回溯仅限 3 路，`find_target_light` 回退 `root_hwnd` 时也未跳过刚失败的直击 `runtime_id`；
+2. 无交互空壳 `Pane` 因面积 `< 55%` 被直接放行为 `HoverTargetKind::Element`，绕过了已启用的非阻塞 `MsaaHitMap` 细化；
+3. `context_tree.rs::parse_cua_context` 将 `grounding.rs` 输出的 `rect_px=(x,y,w,h)` 误当作 `(l,t,r,b)` 做了 `r-l` / `b-t` 减法。
+
+### 改动位置
+
+- `apps/desktop/src-tauri/src/pick/uia_logic.rs`：新增 `MAX_ROOT_BACKTRACK_BRANCHES`、`is_xaml_island_host_class`、`is_hollow_container_control_type`（严格排除 `Group`/`Custom` 保护 Qt 按钮与卡片留白）、`has_any_visible_semantic_child`、`is_meaningful_drill_hit_with_hollow`、`rank_drill_candidates_for_depth` 及 2 条回归单测；
+- `apps/desktop/src-tauri/src/pick/uia_fast.rs`：在 `LightDrillHit` / `FastUiaHoverResult` 透传 `is_hollow_container`，`drill_deepest_light` 区分实容器（弹窗留白不穿透）与空壳容器，根层允许 6 路回溯及跳过已失败的直击 `runtime_id` 并保留紧致兜底；
+- `apps/desktop/src-tauri/src/pick/mod.rs`：新增 `should_refine_hollow_pane_via_msaa`、`should_replace_hollow_pane_with_msaa_entry`、`try_refine_hollow_pane_msaa` 在 Hover/Tap 命中无交互空壳 `Pane` 时尝试非阻塞 MSAA 细化，并补充单元测试；
+- `apps/desktop/src-tauri/src/pick/context_tree.rs`：修复 `parse_cua_context` 对 `window: rect_px=(x,y,w,h)` 的直接赋值与单测断言。
+
+### 回滚方法
+
+- 还原 `uia_logic.rs`、`uia_fast.rs`、`pick/mod.rs`、`context_tree.rs` 中的上述改动段落并重跑 `npm run gate`。
+
+---
+
+## v0.15.0+calm-edge-breath-cadence — 舒缓贴边呼吸灯节奏与光带形态，提升从容感
+
+### 症状
+
+1. 收起态贴边把手在对话思考中呈现光学呼吸灯时，扫光节奏过快且首尾紧贴，视觉感受偏急促、缺少从容感。
+
+### 根因
+
+- `apps/desktop/ui/src/index.css` 中 `atpEdgeBreathSweepH` / `atpEdgeBreathSweepV` 使用 `0.85s linear infinite` 匀速紧贴循环，且光波遮罩（`39%..61%`）与白色高光核心（`43%..57%`、`rgba(255,255,255,0.96)`）偏窄偏锐。
+
+### 改动位置
+
+- `apps/desktop/ui/src/index.css`（`atpEdgeBreathSweepH`、`atpEdgeBreathSweepV`、`.atp-edge-breath-sweep-h/v`、`.atp-edge-breath-glint-h/v`）：周期放缓为 `2.6s` 并改用 `cubic-bezier(0.37, 0, 0.63, 1)` 缓入缓出曲线，在关键帧 `84%..100%` 保留约 `0.42s` 柔和静息气口，同时将扫光遮罩放宽至 `35%..65%`、高光核心柔化为 `40%..60%`（峰值 `rgba(255,255,255,0.84)`）；
+- `apps/desktop/src/bar-ui.html`：同步重建前端单文件产物。
+
+### 回滚方法
+
+- 将 `apps/desktop/ui/src/index.css` 中上述关键帧与 `.atp-edge-breath-sweep-*` / `.atp-edge-breath-glint-*` 还原为 `0.85s linear infinite` 与原遮罩梯度，并重跑 `npm run build` 更新 `apps/desktop/src/bar-ui.html`。
+
+---
+
 ## v0.14.0+atp-context-router-tree — 拾取上下文重构为 `atp.ctx/1` 单顶层路由树 + 选项 A + 四大 Harness 隐身/极简投递
 
 ### 症状

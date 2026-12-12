@@ -17,7 +17,7 @@
 use crate::captures::{
     capture_hwnd_via_print_window, capture_screen_rect_rgba, RawScreenCapture, ScreenRect,
 };
-use crate::pick::adapters::{office, ppt_com, solidworks};
+use crate::pick::adapters::{office, solidworks};
 use crate::pick::hitmap::{self, ContainerLayoutKind, HitMapEntry, HitMapSource};
 use crate::pick::profile::{self, UiaPolicy};
 use crate::pick::rebrush::{DoseCellKey, DoseEscalation, ShakeDoseDetector};
@@ -285,8 +285,7 @@ pub fn on_scroll_invalidate(app: &AppHandle) {
     enricher::clear_session_cache();
     hover_diff::on_selection_session_end();
     brush_scan::clear_revealed_cutouts(app);
-    ppt_com::invalidate_ppt_cache_all();
-    office::invalidate_ppt_hover_cache();
+    crate::pick::adapters::invalidate_ppt_hover_cache();
 
     let last_pt = if let Ok(mut st) = ctrl().state.lock() {
         st.scouted_tiles.clear();
@@ -904,58 +903,11 @@ fn spawn_dose2_boost(
         serde_json::json!({ "tier": 2, "x": x, "y": y }),
     );
 
-    let app_c = app.clone();
     let spawn_res = std::thread::Builder::new()
         .name("atp-dose2-boost".to_string())
         .spawn(move || {
             let _guard = DoseInflightGuard(&ctrl().dose_inflight);
-            let (root_hwnd, target_pid, _win_title, _win_class) =
-                crate::pick::resolve_root_window_at(x, y);
-            if target_pid != 0 && (own_pid == 0 || target_pid != own_pid) {
-                let target_exe = office::fast_exe_basename_for_pid(target_pid);
-                let (child_hwnd, _child_class, _child_rect) =
-                    crate::pick::resolve_child_hwnd_at(root_hwnd, x, y);
-                let hwnd_raw = child_hwnd.0 as isize;
-
-                // Branch 2A: Expandable `▾`/`▸` trigger nearby -> safe multi-level drawer crawl!
-                // Guarded by the explicit experimental Dose 2 opt-in (default false; #11 follow-up)
-                // so default read-only mode never flashes the status hint or invokes synthetic clicks.
-                if should_run_dose2_menu_expand_hint(
-                    brush_scan::is_experimental_dose2_auto_click_enabled(),
-                ) {
-                    let expandable_hit = hitmap::lookup_cached_any_source(hwnd_raw, x, y)
-                        .filter(|e| e.is_expandable && e.trigger_pt.is_some());
-                    if let Some(exp) = expandable_hit {
-                        if let Some(tpt) = exp.trigger_pt {
-                            self_heal::emit_status_hint(
-                                &app_c,
-                                "续加剂量：正在展开多级子菜单…",
-                                Some(tpt),
-                                "working",
-                                2400,
-                            );
-                            brush_scan::expand_single_trigger_safe(
-                                &app_c,
-                                &target_exe,
-                                target_pid,
-                                tpt,
-                                exp.rect,
-                            );
-                            if ctrl().session_gen.load(Ordering::Acquire) == gen {
-                                if let Ok(mut st) = ctrl().state.lock() {
-                                    st.shake.mark_dose2_complete(cell, Instant::now());
-                                }
-                                if let Some((cx, cy)) =
-                                    ctrl().state.lock().ok().and_then(|s| s.last_cursor)
-                                {
-                                    on_refresh(cx, cy);
-                                }
-                            }
-                            return;
-                        }
-                    }
-                }
-            }
+            let _ = (x, y, own_pid);
 
             if ctrl().session_gen.load(Ordering::Acquire) != gen {
                 return;
@@ -1017,12 +969,6 @@ pub fn is_uia_proven_healthy(exe_name: &str) -> bool {
     uia_native_hit_count(exe_name) >= 2
 }
 
-/// Pure guard deciding whether Dose 2 may emit the menu-expansion status hint and invoke
-/// the experimental synthetic auto-click crawler (disabled by default).
-pub const fn should_run_dose2_menu_expand_hint(experimental_dose2_enabled: bool) -> bool {
-    brush_scan::should_run_dose2_auto_click(experimental_dose2_enabled)
-}
-
 /// Pure decision rule for whether Dose 1 should permanently learn `auto_wake_omniparser`.
 /// Blocks Scheme B hijacking when a `UiaPolicy::Preferred` app already proves healthy native UIA.
 pub fn should_learn_scheme_b_auto_wake(
@@ -1053,15 +999,5 @@ mod phase2_tests {
         assert!(should_learn_scheme_b_auto_wake(UiaPolicy::Forbidden, 0, 5, 8, 2));
         // Too few omni boxes -> blocked
         assert!(!should_learn_scheme_b_auto_wake(UiaPolicy::Forbidden, 0, 0, 2, 0));
-    }
-
-    #[test]
-    fn dose2_menu_expand_hint_is_blocked_by_default_experimental_gate() {
-        assert!(!should_run_dose2_menu_expand_hint(
-            brush_scan::DEFAULT_EXPERIMENTAL_DOSE2_AUTO_CLICK
-        ));
-        assert!(!should_run_dose2_menu_expand_hint(false));
-        assert!(should_run_dose2_menu_expand_hint(true));
-        assert!(!brush_scan::is_experimental_dose2_auto_click_enabled());
     }
 }

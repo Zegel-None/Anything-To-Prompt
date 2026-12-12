@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 /**
- * Guards against committing a stale or mismatched `apps/desktop/src/bar-ui.html`.
+ * Guards against committing a stale, mismatched, or leaked `apps/desktop/src/bar-ui.html`.
  *
  * Checks:
- *  1. `apps/desktop/src/bar-ui.html` exists and is non-empty.
+ *  1. `apps/desktop/src/bar-ui.html` exists and meets minimum byte size (`>= 50_000` bytes).
  *  2. Every critical UI feature marker present in `apps/desktop/ui/src/` also exists
  *     in the compiled `apps/desktop/src/bar-ui.html` bundle.
- *  3. Unless `--skip-mtime` is passed, warns/fails if any UI source file is newer than `bar-ui.html`.
+ *  3. Zero personal path PII (`Zegel`, `Agent-Studio`), zero `font/woff` bloat, and zero preview simulator leaks.
+ *  4. Unless `--skip-mtime` is passed, fails if any UI source/config/build input is newer than `bar-ui.html`.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -23,6 +24,11 @@ const EXTRA_MTIME_INPUTS = [
   path.join(uiDir, "index.html"),
   path.join(uiDir, "vite.config.ts"),
   path.join(uiDir, "package.json"),
+  path.join(uiDir, "postcss.config.js"),
+  path.join(uiDir, "postcss.config.mjs"),
+  path.join(uiDir, "tailwind.config.js"),
+  path.join(uiDir, "tailwind.config.ts"),
+  path.join(rootDir, "scripts", "build-ui-bundle.mjs"),
 ];
 
 const REQUIRED_MARKERS = [
@@ -67,11 +73,11 @@ if (!fs.existsSync(bundlePath)) {
 }
 
 const bundleStat = fs.statSync(bundlePath);
-const bundleText = fs.readFileSync(bundlePath, "utf8");
-if (bundleText.length < 50_000) {
-  console.error(`[verify-ui-bundle] FAIL: bundle suspiciously small (${bundleText.length} bytes)`);
+if (bundleStat.size < 50_000) {
+  console.error(`[verify-ui-bundle] FAIL: bundle suspiciously small (${bundleStat.size} bytes)`);
   process.exit(1);
 }
+const bundleText = fs.readFileSync(bundlePath, "utf8");
 
 const srcFiles = collectFiles(uiSrcDir);
 const combinedSrc = srcFiles.map((f) => fs.readFileSync(f, "utf8")).join("\n");
@@ -87,6 +93,16 @@ for (const marker of REQUIRED_MARKERS) {
   if (!inBundle) {
     failures.push(`marker "${marker}" missing from apps/desktop/src/bar-ui.html (bundle is stale — run \`npm run build\`)`);
   }
+}
+
+if (/Zegel|Agent-Studio/i.test(bundleText)) {
+  failures.push("personal path/PII token (`Zegel` or `Agent-Studio`) leaked into apps/desktop/src/bar-ui.html");
+}
+if (/font\/woff(?!2)/i.test(bundleText)) {
+  failures.push("unexpected legacy webfont (`font/woff`) payload found in apps/desktop/src/bar-ui.html");
+}
+if (bundleText.includes("__ATP_PREVIEW_SIM__") || bundleText.includes("DockMotionSimulator")) {
+  failures.push("preview simulator code leaked into production apps/desktop/src/bar-ui.html");
 }
 
 if (!skipMtime) {

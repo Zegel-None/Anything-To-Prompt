@@ -14,6 +14,14 @@ pub mod pdf;
 pub mod autocad_com;
 pub use browser::web_source_locate;
 
+/// Invalidates all Office / Visio / AutoCAD COM hover caches cleanly from a single entry point.
+pub fn invalidate_ppt_hover_cache() {
+    ppt_com::invalidate_ppt_cache_all();
+    word_com::invalidate_word_hover_cache();
+    visio_com::invalidate_visio_hover_cache();
+    autocad_com::invalidate_autocad_hover_cache();
+}
+
 use crate::broker::BrokerClient;
 use crate::captures::ScreenRect;
 use crate::pick::process::ProcessMetadata;
@@ -97,6 +105,67 @@ pub(crate) fn is_uia_forbidden_context(ctx: &AdapterContext) -> bool {
         return true;
     }
     ctx.proc_meta.pid != 0 && crate::pick::uia_fast::is_uia_forbidden_for_pid(ctx.proc_meta.pid)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) struct ComMtaGuard(bool);
+
+#[cfg(target_os = "windows")]
+impl ComMtaGuard {
+    pub(crate) fn init() -> Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self(hr.is_ok())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Budgeted UIAutomation wrapper whose drop order releases `automation` BEFORE `_com` calls `CoUninitialize`.
+#[cfg(target_os = "windows")]
+pub(crate) struct BudgetedUia {
+    pub automation: uiautomation::UIAutomation,
+    _com: ComMtaGuard,
+}
+
+#[cfg(target_os = "windows")]
+impl BudgetedUia {
+    pub(crate) fn new(timeout_ms: u32) -> Option<Self> {
+        use windows::core::Interface;
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+        use windows::Win32::UI::Accessibility::{
+            CUIAutomation, CUIAutomation8, ConnectionRecoveryBehaviorOptions_Enabled,
+            IUIAutomation, IUIAutomation6,
+        };
+
+        let com = ComMtaGuard::init();
+        let automation: IUIAutomation = unsafe {
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+                .ok()?
+        };
+        if let Ok(auto6) = automation.cast::<IUIAutomation6>() {
+            unsafe {
+                let _ =
+                    auto6.SetConnectionRecoveryBehavior(ConnectionRecoveryBehaviorOptions_Enabled);
+                let _ = auto6.SetConnectionTimeout(timeout_ms);
+                let _ = auto6.SetTransactionTimeout(timeout_ms);
+            }
+        }
+        Some(Self {
+            automation: uiautomation::UIAutomation::from(automation),
+            _com: com,
+        })
+    }
 }
 
 /// Runs all built-in Wave A / Wave B adapters within `timeout_ms` budget (default 1500ms).

@@ -7,7 +7,8 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use windows::core::{BOOL, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmFlush, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY,
+    DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_CLOAKED,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_NCRENDERING_POLICY,
 };
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW,
@@ -20,25 +21,25 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, RemoveWindowSubclass, SHAppBarMessage, SHQueryUserNotificationState,
+    SetWindowSubclass, ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, QUNS_RUNNING_D3D_FULL_SCREEN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow,
-    GetWindow, GetWindowDisplayAffinity, EnumWindows, GetClassNameW, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
-    SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOP,
-    HWND_TOPMOST,
-    SC_KEYMENU, STYLESTRUCT,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE,
-    SW_SHOW,
+    BringWindowToTop, EnumWindows, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetTopWindow, GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, WindowFromPoint,
+    GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOP,
+    HWND_TOPMOST, SC_KEYMENU, SPI_SETWORKAREA, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
     SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS, WINDOW_DISPLAY_AFFINITY,
-    WM_DPICHANGED, WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
-    WM_NCPAINT, WM_STYLECHANGING, WM_SYSCOMMAND,
-    WM_WINDOWPOSCHANGING, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME,
-    WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_STATICEDGE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
+    WM_NCPAINT, WM_SETTINGCHANGE, WM_STYLECHANGING, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING,
+    WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW,
+    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_STATICEDGE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 
 pub const BOTTOM_MARGIN_DIP: i32 = 12;
@@ -157,8 +158,37 @@ pub struct MonitorMetricsDip {
     pub taskbar_left_dip: i32,
     #[serde(default)]
     pub taskbar_right_dip: i32,
+    #[serde(default)]
+    pub fullscreen_occluded: bool,
     pub scale_factor: f64,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StageMetricsSignature {
+    width_dip: i32,
+    height_dip: i32,
+    taskbar_height_dip: i32,
+    taskbar_top_dip: i32,
+    taskbar_left_dip: i32,
+    taskbar_right_dip: i32,
+    fullscreen_occluded: bool,
+}
+
+impl From<&MonitorMetricsDip> for StageMetricsSignature {
+    fn from(m: &MonitorMetricsDip) -> Self {
+        Self {
+            width_dip: m.width_dip,
+            height_dip: m.height_dip,
+            taskbar_height_dip: m.taskbar_height_dip,
+            taskbar_top_dip: m.taskbar_top_dip,
+            taskbar_left_dip: m.taskbar_left_dip,
+            taskbar_right_dip: m.taskbar_right_dip,
+            fullscreen_occluded: m.fullscreen_occluded,
+        }
+    }
+}
+
+static LAST_PUBLISHED_STAGE_METRICS: Mutex<Option<StageMetricsSignature>> = Mutex::new(None);
 
 static FULL_STAGE_BAR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STAGE_HIT_RECTS: Mutex<Vec<HitRectDip>> = Mutex::new(Vec::new());
@@ -386,6 +416,12 @@ pub fn compute_taskbar_insets_dip(taskbar: TaskbarGeometry, scale: f64) -> (i32,
     }
 }
 
+fn record_published_stage_metrics(metrics: &MonitorMetricsDip) {
+    if let Ok(mut guard) = LAST_PUBLISHED_STAGE_METRICS.lock() {
+        *guard = Some(StageMetricsSignature::from(metrics));
+    }
+}
+
 fn notify_full_stage_resynced() {
     if !is_full_stage_bar_active() {
         return;
@@ -393,6 +429,7 @@ fn notify_full_stage_resynced() {
     if let Some(app) = STAGE_APP_HANDLE.get() {
         if let Some(bar_win) = app.get_webview_window("bar") {
             let metrics = query_stage_monitor_metrics(&bar_win);
+            record_published_stage_metrics(&metrics);
             if let Ok(payload) = serde_json::to_value(metrics) {
                 push_bar_lifecycle(&bar_win, "stage-resynced", payload);
             }
@@ -743,6 +780,200 @@ pub fn classify_taskbar_rect(
         rect,
         thickness: thickness.max(0),
     }
+}
+
+/// Z-order classification for windows checked on a monitor when determining whether a
+/// fullscreen game or video occludes the Windows taskbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZOrderWindowKind {
+    Taskbar,
+    FullscreenCandidate,
+    Other,
+}
+
+/// Pure top-to-bottom Z-order occlusion classifier:
+/// Returns `true` if a `FullscreenCandidate` appears before any `Taskbar` window on the same monitor,
+/// or if neither is found and exclusive D3D fullscreen is active on that monitor.
+/// If a `Taskbar` appears above the fullscreen window (e.g. Start Menu / Win key pressed over a game),
+/// returns `false` so the Bar immediately restores taskbar clearance.
+pub fn is_taskbar_occluded_in_zorder(
+    zorder_top_to_bottom: &[ZOrderWindowKind],
+    d3d_exclusive_fullscreen: bool,
+) -> bool {
+    for kind in zorder_top_to_bottom {
+        match kind {
+            ZOrderWindowKind::Taskbar => return false,
+            ZOrderWindowKind::FullscreenCandidate => return true,
+            ZOrderWindowKind::Other => {}
+        }
+    }
+    d3d_exclusive_fullscreen
+}
+
+/// Resolves the effective taskbar geometry after factoring in Windows Auto-Hide (`ABS_AUTOHIDE`)
+/// and fullscreen game/video occlusion on the target monitor.
+pub fn resolve_effective_taskbar(
+    raw_taskbar: TaskbarGeometry,
+    auto_hide_enabled: bool,
+    fullscreen_occluded: bool,
+) -> TaskbarGeometry {
+    if fullscreen_occluded || auto_hide_enabled {
+        TaskbarGeometry::absent()
+    } else {
+        raw_taskbar
+    }
+}
+
+/// Returns `true` when Windows taskbar auto-hide (`ABS_AUTOHIDE`) is enabled globally.
+pub fn is_taskbar_auto_hide_enabled() -> bool {
+    let mut abd = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        ..Default::default()
+    };
+    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) };
+    (state & (ABS_AUTOHIDE as usize)) != 0
+}
+
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+    };
+    ok && cloaked != 0
+}
+
+fn extended_or_window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rc = RECT::default();
+    let dwm_ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rc as *mut RECT as *mut std::ffi::c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok()
+    };
+    if dwm_ok && rc.right > rc.left && rc.bottom > rc.top {
+        return Some(rc);
+    }
+    if unsafe { GetWindowRect(hwnd, &mut rc).is_ok() } && rc.right > rc.left && rc.bottom > rc.top {
+        Some(rc)
+    } else {
+        None
+    }
+}
+
+fn is_non_app_shell_host_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "XamlExplorerHostIslandWindow"
+            | "NotifyIconOverflowWindow"
+            | "EdgeUiInputTopWndClass"
+            | "NativeHWNDHost"
+    )
+}
+
+fn query_monitor_fullscreen_occlusion(monitor: (i32, i32, i32, i32), own_pid: u32) -> bool {
+    let (ml, mt, mr, mb) = monitor;
+    if mr <= ml || mb <= mt {
+        return false;
+    }
+    unsafe {
+        let hmon = MonitorFromPoint(
+            POINT {
+                x: (ml + mr) / 2,
+                y: (mt + mb) / 2,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+
+        let mut zorder: Vec<ZOrderWindowKind> = Vec::with_capacity(16);
+        let mut cur = GetTopWindow(None).unwrap_or_default();
+        let mut steps = 0usize;
+        while !cur.0.is_null() && steps < 512 {
+            steps += 1;
+            let next = GetWindow(cur, GW_HWNDNEXT).unwrap_or_default();
+
+            if IsWindowVisible(cur).as_bool()
+                && !IsIconic(cur).as_bool()
+                && !is_window_cloaked(cur)
+            {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(cur, Some(&mut pid));
+                // Skip our own Bar / Overlay windows so summoning or clicking the Bar over a
+                // fullscreen game keeps fullscreen occlusion active.
+                if pid != own_pid {
+                    let cls = get_hwnd_class_name(cur);
+                    if cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" {
+                        if let Some(rc) = extended_or_window_rect(cur) {
+                            let overlap_w = (rc.right.min(mr) - rc.left.max(ml)).max(0);
+                            let overlap_h = (rc.bottom.min(mb) - rc.top.max(mt)).max(0);
+                            if overlap_w > 0 && overlap_h > 0 {
+                                zorder.push(ZOrderWindowKind::Taskbar);
+                                break;
+                            }
+                        }
+                    } else if !is_non_app_shell_host_class(&cls) {
+                        let ex = GetWindowLongPtrW(cur, GWL_EXSTYLE) as u32;
+                        let is_tool = (ex & WS_EX_TOOLWINDOW.0) != 0;
+                        let is_clickthrough_overlay = (ex & WS_EX_TRANSPARENT.0) != 0
+                            && (ex & WS_EX_LAYERED.0) != 0;
+                        if !is_tool && !is_clickthrough_overlay {
+                            if let Some(rc) = extended_or_window_rect(cur) {
+                                let covers_mon = rc.left <= ml + 2
+                                    && rc.top <= mt + 2
+                                    && rc.right >= mr - 2
+                                    && rc.bottom >= mb - 2;
+                                if covers_mon {
+                                    let win_mon = MonitorFromWindow(cur, MONITOR_DEFAULTTONEAREST);
+                                    if win_mon == hmon || (mr - ml > 0 && mb - mt > 0) {
+                                        zorder.push(ZOrderWindowKind::FullscreenCandidate);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            cur = next;
+        }
+
+        let mut d3d_exclusive = false;
+        if let Ok(quns) = SHQueryUserNotificationState() {
+            if quns == QUNS_RUNNING_D3D_FULL_SCREEN {
+                let fg = GetForegroundWindow();
+                if !fg.0.is_null() {
+                    let mut fg_pid = 0u32;
+                    GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                    if fg_pid == own_pid || MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == hmon
+                    {
+                        d3d_exclusive = true;
+                    }
+                }
+            }
+        }
+
+        is_taskbar_occluded_in_zorder(&zorder, d3d_exclusive)
+    }
+}
+
+fn query_effective_taskbar_state(monitor: (i32, i32, i32, i32)) -> (TaskbarGeometry, bool) {
+    let raw = query_taskbar_geometry(monitor);
+    let auto_hide = is_taskbar_auto_hide_enabled();
+    let fullscreen_occluded = query_monitor_fullscreen_occlusion(monitor, std::process::id());
+    let effective = resolve_effective_taskbar(raw, auto_hide, fullscreen_occluded);
+    (effective, fullscreen_occluded)
 }
 
 /// Usable area of `monitor` once the real taskbar is removed from the side it occupies.
@@ -1253,7 +1484,7 @@ fn query_monitor_work_bounds_at(pt: POINT) -> (i32, i32, i32, i32) {
                 mi.rcMonitor.right,
                 mi.rcMonitor.bottom,
             );
-            work_bounds_from_taskbar(monitor, query_taskbar_geometry(monitor))
+            work_bounds_from_taskbar(monitor, query_effective_taskbar_state(monitor).0)
         } else {
             (0, 0, 1920, 1032)
         }
@@ -1759,6 +1990,17 @@ unsafe extern "system" fn bar_borderless_subclass_proc(
             });
             DefSubclassProc(hwnd, msg, wparam, lparam)
         }
+        WM_SETTINGCHANGE => {
+            let action = wparam.0 as u32;
+            if action == SPI_SETWORKAREA.0 || wparam.0 == 0 {
+                let raw = hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    sync_stage_geometry_hwnd(HWND(raw as *mut std::ffi::c_void));
+                });
+            }
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
         WM_NCDESTROY => {
             let _ = RemoveWindowSubclass(hwnd, Some(bar_borderless_subclass_proc), uid_subclass);
             DefSubclassProc(hwnd, msg, wparam, lparam)
@@ -1824,34 +2066,6 @@ pub fn init_bar_window(bar_win: &WebviewWindow, exclude_from_capture: bool, widt
     };
     apply_bar_layout(bar_win, width_dip, BAR_STAGE_HEIGHT_DIP, &[default_shape]);
     log_window_diagnostics(bar_win, "init");
-}
-
-/// Initializes the lightweight transparent top Control Strip (`bar` window) at compact 640x38 DIP
-/// without creating a giant 960x680 backing stage or any GDI window regions.
-pub fn init_control_strip_window(bar_win: &WebviewWindow, exclude_from_capture: bool) {
-    let Some(hwnd) = hwnd_of(bar_win) else {
-        return;
-    };
-    let scale = dpi_scale_for_hwnd(hwnd);
-    let phys_w = ((crate::orchestrator::win_tracker::STRIP_BASE_WIDTH_DIP as f64) * scale).round() as u32;
-    let phys_h = ((crate::orchestrator::win_tracker::STRIP_BASE_HEIGHT_DIP as f64) * scale).round() as u32;
-    let _ = bar_win.set_size(tauri::PhysicalSize::new(phys_w.max(460), phys_h.max(36)));
-    unsafe {
-        let _ = SetWindowSubclass(hwnd, Some(bar_borderless_subclass_proc), BAR_SUBCLASS_ID, 0);
-        let _ = enforce_borderless_popup_style(hwnd, true);
-        let _ = SetWindowRgn(hwnd, None, false);
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
-        apply_capture_affinity(hwnd, exclude_from_capture);
-    }
-    log_window_diagnostics(bar_win, "init_control_strip");
 }
 
 /// Initializes `"bar"` as a full-monitor transparent DirectComposition stage with ZERO GDI `SetWindowRgn`
@@ -1949,7 +2163,7 @@ pub fn sync_stage_geometry_hwnd(hwnd: HWND) -> bool {
         mon.monitor_right,
         mon.monitor_bottom,
     );
-    let taskbar = query_taskbar_geometry(monitor_rect);
+    let (taskbar, fullscreen_occluded) = query_effective_taskbar_state(monitor_rect);
     let work = work_bounds_from_taskbar(monitor_rect, taskbar);
     let scale = dpi_scale_for_hwnd(hwnd).max(0.5);
 
@@ -2067,7 +2281,14 @@ pub fn sync_stage_geometry_hwnd(hwnd: HWND) -> bool {
         guard.work_bounds = work;
     }
 
-    if changed || (full_stage && work_changed) {
+    let fs_changed = LAST_PUBLISHED_STAGE_METRICS
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .map(|s| s.fullscreen_occluded != fullscreen_occluded)
+        .unwrap_or(fullscreen_occluded);
+
+    if changed || (full_stage && (work_changed || fs_changed)) {
         notify_full_stage_resynced();
     }
 
@@ -2118,7 +2339,7 @@ pub fn query_stage_monitor_metrics(bar_win: &WebviewWindow) -> MonitorMetricsDip
     };
     let width_dip = (((mon.monitor_right - mon.monitor_left) as f64) / scale).round() as i32;
     let height_dip = (((mon.monitor_bottom - mon.monitor_top) as f64) / scale).round() as i32;
-    let taskbar = query_taskbar_geometry((
+    let (taskbar, fullscreen_occluded) = query_effective_taskbar_state((
         mon.monitor_left,
         mon.monitor_top,
         mon.monitor_right,
@@ -2133,6 +2354,7 @@ pub fn query_stage_monitor_metrics(bar_win: &WebviewWindow) -> MonitorMetricsDip
         taskbar_top_dip,
         taskbar_left_dip,
         taskbar_right_dip,
+        fullscreen_occluded,
         scale_factor: scale,
     }
 }
@@ -2149,25 +2371,122 @@ pub struct DesktopBackdropPayload {
 struct BarAffinityState {
     user_hide: bool,
     temp_count: usize,
+    print_relax_count: usize,
 }
 
 static BAR_AFFINITY_STATE: Mutex<BarAffinityState> = Mutex::new(BarAffinityState {
     user_hide: false,
     temp_count: 0,
+    print_relax_count: 0,
 });
 
 #[inline]
-fn needs_temporary_capture_exclusion(current_affinity: u32) -> bool {
-    current_affinity != WDA_EXCLUDEFROMCAPTURE.0
-}
-
-#[inline]
-fn resolve_effective_bar_capture_exclusion(user_hide: bool, temp_exclusion_count: usize) -> bool {
-    user_hide || temp_exclusion_count > 0
+fn resolve_effective_bar_capture_exclusion(
+    user_hide: bool,
+    temp_exclusion_count: usize,
+    print_relax_count: usize,
+) -> bool {
+    print_relax_count == 0 && (user_hide || temp_exclusion_count > 0)
 }
 
 pub(crate) fn is_user_hide_from_capture() -> bool {
-    BAR_AFFINITY_STATE.lock().map(|st| st.user_hide).unwrap_or(false)
+    BAR_AFFINITY_STATE
+        .lock()
+        .map(|st| st.user_hide)
+        .unwrap_or(false)
+}
+
+#[inline]
+fn apply_bar_affinity_if_needed(hwnd: HWND, exclude: bool) {
+    let affinity = if exclude {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
+    unsafe {
+        let _ = SetWindowDisplayAffinity(hwnd, affinity);
+    }
+}
+
+pub(crate) struct PrintWindowRelaxGuard {
+    hwnd: HWND,
+    is_bar: bool,
+    did_relax: bool,
+}
+
+impl PrintWindowRelaxGuard {
+    pub(crate) fn did_relax(&self) -> bool {
+        self.did_relax
+    }
+}
+
+impl Drop for PrintWindowRelaxGuard {
+    fn drop(&mut self) {
+        if self.is_bar {
+            let Ok(mut st) = BAR_AFFINITY_STATE.lock() else {
+                return;
+            };
+            st.print_relax_count = st.print_relax_count.saturating_sub(1);
+            let effective = resolve_effective_bar_capture_exclusion(
+                st.user_hide,
+                st.temp_count,
+                st.print_relax_count,
+            );
+            apply_bar_affinity_if_needed(self.hwnd, effective);
+        } else if self.did_relax {
+            unsafe {
+                let _ = SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE);
+            }
+        }
+    }
+}
+
+/// Temporarily relaxes display affinity (`WDA_NONE`) for ATP's own window during `PrintWindow` / self-BitBlt.
+/// Releases `BAR_AFFINITY_STATE` immediately so `DwmFlush` / `PrintWindow` never run under a lock.
+pub(crate) fn acquire_print_window_affinity_relax(
+    target_hwnd: HWND,
+) -> Option<PrintWindowRelaxGuard> {
+    let mut target_pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(target_hwnd, Some(&mut target_pid));
+    }
+    if target_pid != std::process::id() {
+        return None;
+    }
+    let overlay_raw = OVERLAY_HWND_RAW.load(Ordering::Acquire);
+    let is_bar = overlay_raw == 0 || overlay_raw != (target_hwnd.0 as usize as u64);
+    if is_bar {
+        let Ok(mut st) = BAR_AFFINITY_STATE.lock() else {
+            return None;
+        };
+        let was_excluded = resolve_effective_bar_capture_exclusion(
+            st.user_hide,
+            st.temp_count,
+            st.print_relax_count,
+        );
+        st.print_relax_count = st.print_relax_count.saturating_add(1);
+        if was_excluded
+            && unsafe { SetWindowDisplayAffinity(target_hwnd, WDA_NONE) }.is_err()
+        {
+            st.print_relax_count = st.print_relax_count.saturating_sub(1);
+            return None;
+        }
+        return Some(PrintWindowRelaxGuard {
+            hwnd: target_hwnd,
+            is_bar: true,
+            did_relax: was_excluded,
+        });
+    }
+
+    let mut cur_aff: u32 = WDA_NONE.0;
+    let did_relax = unsafe { GetWindowDisplayAffinity(target_hwnd, &mut cur_aff).is_ok() }
+        && cur_aff == WDA_EXCLUDEFROMCAPTURE.0
+        && unsafe { SetWindowDisplayAffinity(target_hwnd, WDA_NONE) }.is_ok();
+    Some(PrintWindowRelaxGuard {
+        hwnd: target_hwnd,
+        is_bar: false,
+        did_relax,
+    })
 }
 
 pub(crate) struct TemporaryExcludeFromCaptureGuard {
@@ -2180,15 +2499,12 @@ impl Drop for TemporaryExcludeFromCaptureGuard {
             return;
         };
         st.temp_count = st.temp_count.saturating_sub(1);
-        let effective = resolve_effective_bar_capture_exclusion(st.user_hide, st.temp_count);
-        let affinity = if effective {
-            WDA_EXCLUDEFROMCAPTURE
-        } else {
-            WDA_NONE
-        };
-        unsafe {
-            let _ = SetWindowDisplayAffinity(self.hwnd, affinity);
-        }
+        let effective = resolve_effective_bar_capture_exclusion(
+            st.user_hide,
+            st.temp_count,
+            st.print_relax_count,
+        );
+        apply_bar_affinity_if_needed(self.hwnd, effective);
     }
 }
 
@@ -2200,20 +2516,24 @@ pub(crate) fn acquire_temporary_capture_exclusion(
         let Ok(mut st) = BAR_AFFINITY_STATE.lock() else {
             return None;
         };
-        let mut cur_aff: u32 = WDA_NONE.0;
-        unsafe {
-            let _ = GetWindowDisplayAffinity(hwnd, &mut cur_aff);
-        }
-        if st.temp_count == 0 && !needs_temporary_capture_exclusion(cur_aff) {
-            st.user_hide = true;
-        }
-        let need_set = needs_temporary_capture_exclusion(cur_aff);
-        if need_set {
-            if unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_err() {
-                return None;
-            }
-        }
+        let was_eff = resolve_effective_bar_capture_exclusion(
+            st.user_hide,
+            st.temp_count,
+            st.print_relax_count,
+        );
         st.temp_count = st.temp_count.saturating_add(1);
+        let new_eff = resolve_effective_bar_capture_exclusion(
+            st.user_hide,
+            st.temp_count,
+            st.print_relax_count,
+        );
+        let need_set = !was_eff && new_eff;
+        if need_set
+            && unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_err()
+        {
+            st.temp_count = st.temp_count.saturating_sub(1);
+            return None;
+        }
         need_set
     };
     if need_flush && flush_frames > 0 {
@@ -2645,6 +2965,7 @@ pub fn start_stage_hit_poller(app: AppHandle) {
             let epoch = std::time::Instant::now();
             let mut was_inside = false;
             let mut leave_tracker = StagePollerLeaveTracker::new();
+            let mut metrics_tick: u32 = 0;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(16));
                 let Some(bar_win) = app.get_webview_window("bar") else {
@@ -2750,6 +3071,31 @@ pub fn start_stage_hit_poller(app: AppHandle) {
                 if !lbtn_down || inside {
                     was_inside = inside;
                 }
+                metrics_tick = metrics_tick.wrapping_add(1);
+                if metrics_tick % 16 == 0 && is_full_stage_bar_active() && !dragging_capture {
+                    let metrics = query_stage_monitor_metrics(&bar_win);
+                    let sig = StageMetricsSignature::from(&metrics);
+                    let changed = LAST_PUBLISHED_STAGE_METRICS
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g)
+                        .map(|prev| prev != sig)
+                        .unwrap_or(true);
+                    if changed {
+                        record_published_stage_metrics(&metrics);
+                        if let Ok(payload) = serde_json::to_value(metrics) {
+                            log::info!(
+                                "[STAGE] taskbar/fullscreen metrics changed: top={} bottom={} left={} right={} fullscreen={}",
+                                metrics.taskbar_top_dip,
+                                metrics.taskbar_height_dip,
+                                metrics.taskbar_left_dip,
+                                metrics.taskbar_right_dip,
+                                metrics.fullscreen_occluded
+                            );
+                            push_bar_lifecycle(&bar_win, "stage-resynced", payload);
+                        }
+                    }
+                }
             }
         })
         .ok();
@@ -2811,15 +3157,12 @@ pub fn apply_capture_affinity(hwnd: HWND, exclude: bool) {
     if is_bar {
         if let Ok(mut st) = BAR_AFFINITY_STATE.lock() {
             st.user_hide = exclude;
-            let effective = resolve_effective_bar_capture_exclusion(st.user_hide, st.temp_count);
-            let affinity: WINDOW_DISPLAY_AFFINITY = if effective {
-                WDA_EXCLUDEFROMCAPTURE
-            } else {
-                WDA_NONE
-            };
-            unsafe {
-                let _ = SetWindowDisplayAffinity(hwnd, affinity);
-            }
+            let effective = resolve_effective_bar_capture_exclusion(
+                st.user_hide,
+                st.temp_count,
+                st.print_relax_count,
+            );
+            apply_bar_affinity_if_needed(hwnd, effective);
         }
         return;
     }
@@ -3211,9 +3554,7 @@ pub fn slide_docked_bar(
             focus_hwnd_without_sendinput(hwnd);
             let _ = bar_win.set_focus();
             raise_overlay_topmost_if_visible();
-            let _ = bar_win.eval(
-                "if (window.__DSB_BRIDGE__) { window.__DSB_BRIDGE__.focusComposer(); setTimeout(() => window.__DSB_BRIDGE__ && window.__DSB_BRIDGE__.focusComposer(), 60); }",
-            );
+            push_bar_lifecycle(bar_win, "focus-composer", serde_json::Value::Null);
         }
         return;
     }
@@ -3341,12 +3682,13 @@ pub fn apply_bar_layout(
                     mon.monitor_right,
                     mon.monitor_bottom,
                 ),
-                query_taskbar_geometry((
+                query_effective_taskbar_state((
                     mon.monitor_left,
                     mon.monitor_top,
                     mon.monitor_right,
                     mon.monitor_bottom,
-                )),
+                ))
+                .0,
             )
         };
         let (stage_w, stage_h) = compute_constant_stage_phys(bounds, scale);
@@ -3533,9 +3875,7 @@ pub fn activate_and_focus_bar(bar_win: &WebviewWindow) {
     let _ = bar_win.set_focus();
     // If Selection Mode overlay is active, re-assert Overlay strictly above Bar after SetForegroundWindow/set_focus
     raise_overlay_topmost_if_visible();
-    let _ = bar_win.eval(
-        "if (window.__DSB_BRIDGE__) { window.__DSB_BRIDGE__.focusComposer(); setTimeout(() => window.__DSB_BRIDGE__ && window.__DSB_BRIDGE__.focusComposer(), 60); }",
-    );
+    push_bar_lifecycle(bar_win, "focus-composer", serde_json::Value::Null);
     if !LOGGED_FIRST_ACTIVATE.swap(true, Ordering::AcqRel) {
         log_window_diagnostics(bar_win, "first-activate");
     }
@@ -4306,6 +4646,68 @@ mod tests {
     }
 
     #[test]
+    fn zorder_fullscreen_occlusion_respects_taskbar_and_d3d_state() {
+        assert!(is_taskbar_occluded_in_zorder(
+            &[ZOrderWindowKind::FullscreenCandidate, ZOrderWindowKind::Taskbar],
+            false,
+        ));
+        // Win key / Start menu brings Taskbar above fullscreen game -> must restore taskbar clearance
+        assert!(!is_taskbar_occluded_in_zorder(
+            &[ZOrderWindowKind::Taskbar, ZOrderWindowKind::FullscreenCandidate],
+            true,
+        ));
+        assert!(!is_taskbar_occluded_in_zorder(
+            &[ZOrderWindowKind::Other, ZOrderWindowKind::Taskbar],
+            false,
+        ));
+        // Taskbar-less secondary monitor with fullscreen window or exclusive D3D fullscreen
+        assert!(is_taskbar_occluded_in_zorder(
+            &[ZOrderWindowKind::FullscreenCandidate],
+            false,
+        ));
+        assert!(is_taskbar_occluded_in_zorder(&[], true));
+        assert!(!is_taskbar_occluded_in_zorder(&[], false));
+    }
+
+    #[test]
+    fn effective_taskbar_collapses_on_fullscreen_occlusion_or_auto_hide() {
+        for raw in [
+            TaskbarGeometry {
+                edge: TaskbarEdge::Bottom,
+                rect: (0, 1380, 2560, 1440),
+                thickness: 60,
+            },
+            TaskbarGeometry {
+                edge: TaskbarEdge::Top,
+                rect: (0, 0, 1920, 48),
+                thickness: 48,
+            },
+            TaskbarGeometry {
+                edge: TaskbarEdge::Left,
+                rect: (0, 0, 72, 1080),
+                thickness: 72,
+            },
+            TaskbarGeometry {
+                edge: TaskbarEdge::Right,
+                rect: (1848, 0, 1920, 1080),
+                thickness: 72,
+            },
+        ] {
+            let normal = resolve_effective_taskbar(raw, false, false);
+            assert_eq!(normal.edge, raw.edge);
+            assert_eq!(normal.thickness, raw.thickness);
+
+            let auto_hidden = resolve_effective_taskbar(raw, true, false);
+            assert_eq!(auto_hidden.edge, TaskbarEdge::Absent);
+            assert_eq!(compute_taskbar_insets_dip(auto_hidden, 1.0), (0, 0, 0, 0));
+
+            let occluded = resolve_effective_taskbar(raw, false, true);
+            assert_eq!(occluded.edge, TaskbarEdge::Absent);
+            assert_eq!(compute_taskbar_insets_dip(occluded, 1.25), (0, 0, 0, 0));
+        }
+    }
+
+    #[test]
     fn stage_ex_style_and_visible_guard_never_clobber_full_stage_visibility() {
         let base_ex = WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
         let ignored = compute_stage_ex_style_for_ignore(base_ex, true);
@@ -4399,12 +4801,11 @@ mod tests {
 
     #[test]
     fn temporary_capture_exclusion_only_toggles_when_not_already_excluded() {
-        assert!(needs_temporary_capture_exclusion(WDA_NONE.0));
-        assert!(!needs_temporary_capture_exclusion(WDA_EXCLUDEFROMCAPTURE.0));
-        assert!(!resolve_effective_bar_capture_exclusion(false, 0));
-        assert!(resolve_effective_bar_capture_exclusion(true, 0));
-        assert!(resolve_effective_bar_capture_exclusion(false, 1));
-        assert!(resolve_effective_bar_capture_exclusion(true, 1));
+        assert!(!resolve_effective_bar_capture_exclusion(false, 0, 0));
+        assert!(resolve_effective_bar_capture_exclusion(true, 0, 0));
+        assert!(resolve_effective_bar_capture_exclusion(false, 1, 0));
+        assert!(resolve_effective_bar_capture_exclusion(true, 1, 0));
+        assert!(!resolve_effective_bar_capture_exclusion(true, 1, 1));
     }
 
     #[test]
@@ -4597,5 +4998,14 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn bar_capture_exclusion_state_machine_respects_relax_temp_and_user_hide() {
+        assert!(!resolve_effective_bar_capture_exclusion(false, 0, 0));
+        assert!(resolve_effective_bar_capture_exclusion(true, 0, 0));
+        assert!(resolve_effective_bar_capture_exclusion(false, 1, 0));
+        assert!(!resolve_effective_bar_capture_exclusion(true, 1, 1));
+        assert!(!resolve_effective_bar_capture_exclusion(true, 0, 1));
     }
 }

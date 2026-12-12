@@ -96,7 +96,9 @@ pub fn start_antigravity_state_watcher(app: tauri::AppHandle) {
         const CATALOG_COOLDOWN: Duration = Duration::from_millis(1500);
         let mut last_catalog_emit: Option<Instant> = None;
         let mut pending_catalog: Option<Instant> = None;
-        let mut pending_state: Option<(AgChange, Instant)> = None;
+        let mut pending_projects: Option<Instant> = None;
+        let mut pending_settings: Option<Instant> = None;
+        let mut pending_annotations: Option<(String, Instant)> = None;
         loop {
             match rx.recv_timeout(Duration::from_millis(120)) {
                 Ok(change) => {
@@ -106,30 +108,35 @@ pub fn start_antigravity_state_watcher(app: tauri::AppHandle) {
                             pending_catalog = Some(now);
                         }
                         AgChange::Projects => {
-                            // Workspace changes (`~/.gemini/config/projects/*.json`) never fire during AI turns;
-                            // deliver promptly without waiting for conversation_summaries.db cooldown.
-                            pending_state = Some((AgChange::Projects, now));
+                            pending_projects = Some(now);
                         }
                         AgChange::Settings => {
-                            // Preserve a more specific pending Annotations change if one is waiting
-                            if !matches!(pending_state, Some((AgChange::Annotations(_), _))) {
-                                pending_state = Some((AgChange::Settings, now));
-                            } else if let Some((AgChange::Annotations(sid), _)) = pending_state.take() {
-                                pending_state = Some((AgChange::Annotations(sid), now));
-                            }
+                            pending_settings = Some(now);
                         }
                         AgChange::Annotations(sid) => {
-                            pending_state = Some((AgChange::Annotations(sid), now));
+                            pending_annotations = Some((sid, now));
                         }
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    // Always emit Settings / Annotations promptly (~220ms), never blocked by Catalog cooldown
-                    if let Some((change, at)) = pending_state.take() {
+                    // Always emit Settings / Annotations / Projects promptly (~220ms), never overwriting each other or blocked by Catalog cooldown
+                    if let Some((sid, at)) = pending_annotations.take() {
                         if at.elapsed() >= QUIET {
-                            emit_change(change);
+                            emit_change(AgChange::Annotations(sid));
                         } else {
-                            pending_state = Some((change, at));
+                            pending_annotations = Some((sid, at));
+                        }
+                    }
+                    if let Some(at) = pending_settings {
+                        if at.elapsed() >= QUIET {
+                            pending_settings = None;
+                            emit_change(AgChange::Settings);
+                        }
+                    }
+                    if let Some(at) = pending_projects {
+                        if at.elapsed() >= QUIET {
+                            pending_projects = None;
+                            emit_change(AgChange::Projects);
                         }
                     }
                     if let Some(at) = pending_catalog {

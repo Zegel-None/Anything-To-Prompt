@@ -1,4 +1,5 @@
 import type { PickAttachment } from "./harnesses";
+import { formatCircledSeq } from "./capsuleFormat";
 
 export type ComposerSegment =
   | { kind: "text"; text: string }
@@ -13,30 +14,6 @@ export interface InlineSubmissionPayload {
   orderedPickIds: string[];
 }
 
-const CIRCLED_DIGITS = [
-  "",
-  "①",
-  "②",
-  "③",
-  "④",
-  "⑤",
-  "⑥",
-  "⑦",
-  "⑧",
-  "⑨",
-  "⑩",
-  "⑪",
-  "⑫",
-  "⑬",
-  "⑭",
-  "⑮",
-  "⑯",
-  "⑰",
-  "⑱",
-  "⑲",
-  "⑳",
-];
-
 // Strip bidirectional formatting controls & C0/DEL controls (keep \n and \t).
 const BIDI_CONTROL_RE = /[\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 const DISALLOWED_CTRL_RE = /[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g;
@@ -44,10 +21,7 @@ const DSB_PICK_SPOOF_RE = /\[DSB-PICK\b/gi;
 const DSB_PICK_SEQ_ATTR_RE = /(\[DSB-PICK\s+)seq=(\d+)/gi;
 
 export function formatInlineCircledSeq(seq: number): string {
-  if (seq >= 1 && seq < CIRCLED_DIGITS.length) {
-    return CIRCLED_DIGITS[seq];
-  }
-  return `#${seq}`;
+  return formatCircledSeq(seq);
 }
 
 /**

@@ -188,7 +188,7 @@
 ## ADR-016 · 独立双模式引导安装器（`apps/setup-wizard/`）与轻量本体零膨胀及 DSH Bundle 边界
 
 - **日期**：2026-12-06
-- **状态**：已采纳（现行）
+- **状态**：已被 `ADR-021` 取代（历史归档；源码与脚本已从主仓移除）
 - **背景**：普通新手用户在首次落地 Anything-to-Prompt 全栈工作流时，不仅需要核心悬浮条，往往还希望一键配齐 DeepSeek Harness、后台窗口操控底座 `cua-driver` 以及本机已安装的 Office / WPS / SOLIDWORKS / AutoCAD 实时 MCP 服务；与此同时，进阶极简用户要求核心悬浮条保持毫秒级启动、零额外包体积膨胀且绝不擅自触碰个人 AI 客户端配置；此外，直接手改 `~/.dsh/profiles/web/package.json` 或在 profile 内跑 `pnpm add` 会覆盖破坏用户本地私有插件（如 `@local/dsh-donegate`）。
 - **决策**：
   1. **物理隔离独立引导器（主程序零膨胀）**：在独立目录 `apps/setup-wizard/` 构建轻量 Tauri v2 + Rust 引导安装器 `atp-setup-wizard.exe`（配 `apps/setup-wizard/nsis/installer-hooks.nsi` NSIS 外壳与 `scripts/setup-modules/*.ps1` 模块化脚本），前端通过 `scripts/build-setup-wizard-ui.mjs` 离线联接复用 `apps/desktop/ui/node_modules` 打包为单文件 `apps/setup-wizard/src/index.html`，`apps/desktop/**` 保持 0 依赖新增、0 代码耦合。
@@ -250,6 +250,34 @@
   2. **选项 A（视觉节点收进树内）**：截图路径（`annotated` / `clean`）统一收敛到 `router.json` 的 `nodes.visual`，提交时不再自动向对话附加两张 PNG 大图；同时扩展 `captures.rs` 目录回收与 `native_inject.rs` 从 `router.json` 回查截图路径。
   3. **四大 Harness 原生隐身/极简指针投递**（`apps/desktop/src-tauri/src/harness/executors.rs`、`transcript.rs`、`apps/desktop/ui/src/DesktopBarApp.tsx`、`inlineComposerModel.ts`）：行内标记简化为 `①`、`②`；`context_router` 附件在 Codex 走 `additionalContext["atp.context.router"]`、在 Claude Code 走 `--append-system-prompt` + `--add-dir`（用户消息零路径暴露），在 Antigravity / DSH / ACP / Universal / `codex queue` 兜底走置于用户指令末尾的 1 枚超短 `[📎 atp-context](file:///.../router.json)` 链接。
 - **后果与红线**：禁止恢复在用户消息正文中堆叠 `[DSB-PICK]` 全量文本墙或默认强塞两张 PNG 附件；`turn-*` 目录必须注册进 `CaptureIndex` 并由 `remove_dir_all` 回收。
+
+---
+
+## ADR-021 · 单文件自包含零向导交付（`runtime_bundle`）与首次静默自动决策
+
+- **日期**：2026-12-12
+- **状态**：已采纳（现行）
+- **背景**：1）多文件 `bin\` 目录（同时散落 `anything-to-prompt.exe`、`atp-codex-bridge.exe`、`atp-setup-wizard.exe`、`gozd.exe`、冗余 `goz.exe`）与多步图形化安装向导对 AI 新手构成明显使用门槛；2）若把 `atp-codex-bridge.exe` 或 `gozd.exe` 物理并死为同一进程二进制，正在运行的 Codex 桌面端会长期锁死文件导致主程序无法热更新。
+- **决策**：
+  1. **退役 `apps/setup-wizard/` 与单文件发行构建**（`scripts/build-single-exe.mjs`、`apps/desktop/src-tauri/build.rs`、`Cargo.toml`）：全仓彻底移除 `apps/setup-wizard/`、`scripts/build-setup-wizard-ui.mjs` 与 `scripts/setup-modules/`；通过 `npm run build:release` 将 gzip 压缩后的 `atp-codex-bridge.exe` 与 `gozd.exe`（连同 SHA-256）在编译期通过 `ATP_EMBED_RUNTIME_DIR` 内嵌进唯一分发的 `anything-to-prompt.exe`（未设该环境变量时退化为空载荷以保持 `cargo test` 零外部依赖）。
+  2. **运行期静默子目录释放与清理**（`apps/desktop/src-tauri/src/runtime_bundle.rs`、`goz_ipc.rs`、`codex_bridge.rs`）：启动时先镜像主程序至 `%LOCALAPPDATA%\AnythingToPrompt\bin\anything-to-prompt.exe`，再按 SHA-256 幂等解压助手到 `%LOCALAPPDATA%\AnythingToPrompt\bin\runtime\`（遇 Codex 占用锁则记录 `SkippedLocked` 跳过不崩溃），并清扫 `bin\goz.exe`、`bin\atp-setup-wizard.exe`、`bin\*.old.*` 与根目录旧副本。
+  3. **零弹窗首次自动决策**（`config.rs`、`tray.rs`、`lib.rs`）：首次启动（`!initial_setup_completed`）静默创建开始菜单快捷方式、基于稳定镜像路径开启开机自启、按优先级 `antigravity > codex > claude_code > dsh` 选定运行中或已安装的默认 Harness 并持久化 `initial_setup_completed = true`（尊重用户后续手动取消）；检测到本机装有 Codex 且无自定义冲突且用户未手动关闭（`!codex_bridge_user_disabled`）时静默配置 `HKCU\Environment\CODEX_CLI_PATH` 指向 `runtime\atp-codex-bridge.exe`。
+- **后果与红线**：禁止重新引入交互式多步安装向导或把冗余 `goz.exe` 放回 `bin\`；严格禁止为写入/更新 `atp-codex-bridge.exe` 或使 `CODEX_CLI_PATH` 生效而强杀或重启正在运行的 Codex 桌面端。
+
+---
+
+## ADR-022 · 最小权限能力隔离、单文件锁表、`--uninstall` 与 DSH 0.2.3 独立 Bundle 分发及大规模减法治理
+
+- **日期**：2026-12-12
+- **状态**：已采纳（现行）
+- **背景**：全仓六维代码审计暴露出多处结构性与安全隐患：1）`capabilities/local.json` 与 `remote.json` 暴露过宽权限、UI 曾无条件打包模拟器和字面路径；2）`runtime_bundle` 缺少外部二进制 SHA-256/尺寸锁表、`SkippedLocked` 掩盖非锁 I/O 错误、`--uninstall` 入口缺失且首次同步在 `.setup()` 主链阻塞执行；3）`packages/anything-to-prompt` 仍残留已退役 Twin 路由、旧式 hash 跳转与直接改写 `~/.dsh/profiles/web/` 的行为，而 `.ps1` 安装脚本包含非 ASCII 字符串与对外部 profile 的直写；4）已退役的 `orchestrator/`、`harnesses/`、`harness_registry.rs`、`control-strip.*`、`tools/ui_overlap_gate.py` 与 41 个废弃 Tauri 命令长期滞留增大攻击面。
+- **决策**：
+  1. **最小权限 capability 与 IPC 收敛**（`capabilities/bar-local.json`、`overlay-local.json`、`tauri.conf.json`、`lib.rs`、`build.rs`）：拆分并收紧 `bar`（30 命令）与 `overlay`（1 命令）最小权限清单，单测强断言 `bar ∪ overlay == generate_handler!`（31 命令 1:1 一致）；收敛 `atpbackdrop://` CORS Origin 与 CSP 策略；彻底消除命令注入风险、UNC 路径穿越、剪贴板/上下文敏感到处泄漏与管道 SDDL 过宽问题。
+  2. **单文件锁表与全链路卸载闭环**（`scripts/runtime-assets.lock.json`、`build-single-exe.mjs`、`build.rs`、`runtime_bundle.rs`、`tray.rs`、`lib.rs`）：锁定 `gozd.exe` SHA-256 与字节大小，`build.rs` 对失效的 `ATP_EMBED_RUNTIME_DIR` 快速失败；新增 `--uninstall` CLI 幂等清理 ATP 自有注册表项、开始菜单快捷方式、外部 Harness 插件与独立暂存 Bundle；首次配置与助手释放后置到后台线程不阻塞 hooks/托盘/DSH 监视器启动。
+  3. **DSH 0.2.3+ 协议对齐与独立 Bundle 暂存**（`packages/anything-to-prompt/*`、`plugin_sync.rs`、`scripts/install-{office,solidworks}-mcp.ps1`）：宿主机仅保留 `webServer` 发现文件生命周期与 `webserver/entry-url` 联动，前端使用 `uiWorkspace.openSession()` + `layout.selectPanel(null)` + `history.replaceState`；所有插件与安装脚本严格只向 `%LOCALAPPDATA%\AnythingToPrompt\dsh-bundles\*` 原子暂存独立 Bundle，绝不直接修改 `~/.dsh/profiles/web/`；`.ps1` 全文保持纯 ASCII English 并通过 Windows PowerShell 5.1 AST 校验。
+  4. **大规模减法与门禁加固**：彻底移除 `orchestrator/`、`harnesses/`、`harness_registry.rs`、`control-strip.*`、`tools/`、`public/`、`metadata.json`、41 个退役 Tauri 命令、死 COM/Dose-2/Rebrush 遗留逻辑与测试 PII 路径，并升级 `verify-ui-bundle.mjs` 与 `verify-completion-gate.mjs`（含 `G5c --locked --lib --bins` 与 `G5d` JS/PS 5.1 语法门禁）。
+- **后果与红线**：禁止任何构建/安装脚本或运行时代码直接修改 `~/.dsh/profiles/web/` 下的用户运行态文件；禁止在未更新 `scripts/runtime-assets.lock.json`（除非显式 `--allow-unverified-gozd`）的情况下变更内嵌 `gozd.exe`；禁止重新引入已退役的 `orchestrator` 或无对应 capability 授权的 Tauri 命令。
+
 
 
 

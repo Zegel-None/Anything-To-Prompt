@@ -176,13 +176,23 @@ pub enum FunctionalAtomKind {
 }
 
 fn has_interactive_affordance_info(info: &UiaElementInfo) -> bool {
+    if has_explicit_pattern_or_action_info(info) {
+        return true;
+    }
+    info.affordance.as_ref().is_some_and(|aff| aff.focusable)
+}
+
+/// Checks only explicit interactive patterns (`Invoke`/`Toggle`/`SelectionItem`/`ExpandCollapse`/
+/// `Value`/`RangeValue`) or default actions, excluding bare `focusable` flags commonly set on
+/// Win32 wrapper `Pane`s such as `TrayNotifyWnd` and `MSTaskSwWClass`.
+pub(crate) fn has_explicit_pattern_or_action_info(info: &UiaElementInfo) -> bool {
     if !info.legacy_default_action.trim().is_empty() {
         return true;
     }
     let Some(aff) = info.affordance.as_ref() else {
         return false;
     };
-    if !aff.default_action.trim().is_empty() || aff.focusable {
+    if !aff.default_action.trim().is_empty() {
         return true;
     }
     aff.patterns.iter().any(|p| {
@@ -875,6 +885,9 @@ pub fn is_effectively_offscreen(
 
 /// Maximum number of top-ranked child branches attempted with bounded backtracking per level.
 pub const MAX_BACKTRACK_BRANCHES: usize = 3;
+/// Expanded branch ceiling for top-level shells (`physical_depth <= 1`) where multiple overlapping
+/// Win32 legacy wrappers, XAML Islands (`InputSite`), or multi-Document hosts coexist.
+pub const MAX_ROOT_BACKTRACK_BRANCHES: usize = 6;
 /// Maximum children inspected locally from a single 1-RPC `FindAllBuildCache(TreeScope_Children)`.
 pub const MAX_BATCH_CHILDREN_SCAN: usize = 512;
 /// Maximum popup candidates scanned during 1-RPC out-of-flow popup rescue.
@@ -1051,6 +1064,38 @@ pub fn is_generic_document_automation_id(aid: &str) -> bool {
     aid.trim().eq_ignore_ascii_case("RootWebArea")
 }
 
+/// Identifies Win11 XAML Island / Composition host window classes that may host real child UIA
+/// controls underneath a multi-tree desktop window (such as `Shell_TrayWnd`), while still remaining
+/// ineligible as final leaf pick targets when empty.
+pub fn is_xaml_island_host_class(class_name: &str) -> bool {
+    let cls = class_name.trim();
+    cls.eq_ignore_ascii_case("Windows.UI.Input.InputSite.WindowClass")
+        || cls.eq_ignore_ascii_case("Windows.UI.Composition.DesktopWindowContentBridge")
+}
+
+/// Identifies container control types that can act as empty legacy Win32/DOM wrappers when they
+/// contain zero visible semantic children. Strictly excludes `CT_GROUP` / `CT_CUSTOM` so compact
+/// custom buttons (e.g. Qt `KToolButton`/`KPromeTab`) and padded Web cards are never downgraded.
+pub fn is_hollow_container_control_type(control_type_id: i32) -> bool {
+    use crate::pick::uia_fast::{CT_DOCUMENT, CT_PANE, CT_TOOL_BAR, CT_WINDOW};
+    matches!(
+        control_type_id,
+        CT_PANE | CT_WINDOW | CT_DOCUMENT | CT_TOOL_BAR
+    )
+}
+
+/// Returns `true` when at least one child is visibly rendered on screen and is not a dead-end GPU/input shell.
+/// Used to distinguish real populated containers (such as floating dialogs whose padding the cursor rests on)
+/// from empty legacy Win32 shell wrappers (`TrayNotifyWnd`, `MSTaskSwWClass`, splash `Document`).
+pub fn has_any_visible_semantic_child(children: &[DrillCandidateMeta]) -> bool {
+    children.iter().any(|c| {
+        !c.is_offscreen
+            && c.rect.w > MIN_VISIBLE_RECT_PX
+            && c.rect.h > MIN_VISIBLE_RECT_PX
+            && !is_dead_end_render_shell(&c.control_type, &c.class_name, &c.name, &c.automation_id)
+    })
+}
+
 /// Evaluates whether a drilled child hit represents a concrete, meaningful element rather than
 /// an undrilled container shell (`Window`, `Document`, or unnamed/generic `Pane`/`Group`/`Custom`).
 pub fn is_meaningful_drill_hit(
@@ -1079,6 +1124,27 @@ pub fn is_meaningful_drill_hit(
     true
 }
 
+/// Hollow-aware variant of [`is_meaningful_drill_hit`]: refuses to let an empty legacy wrapper
+/// (`Pane`/`Window`/`Document`/`ToolBar` with zero visible semantic children) short-circuit sibling
+/// backtracking merely because it carries a window/caption string, while strictly preserving
+/// populated containers (`is_hollow_container == false`) so modal/popover whitespace never penetrates.
+pub fn is_meaningful_drill_hit_with_hollow(
+    control_type_id: i32,
+    name: &str,
+    automation_id: &str,
+    is_dead: bool,
+    descended_deeper: bool,
+    is_hollow_container: bool,
+) -> bool {
+    if is_dead {
+        return false;
+    }
+    if is_hollow_container && is_hollow_container_control_type(control_type_id) {
+        return false;
+    }
+    is_meaningful_drill_hit(control_type_id, name, automation_id, is_dead, descended_deeper)
+}
+
 /// Returns `true` if a candidate child is likely a concrete interactive/content node rather than
 /// an anonymous container wrapper.
 pub fn is_semantic_leaf_or_control(meta: &DrillCandidateMeta) -> bool {
@@ -1101,6 +1167,20 @@ pub fn is_semantic_leaf_or_control(meta: &DrillCandidateMeta) -> bool {
 /// Prefers exact hit over 1px DPI-padded hit, non-dead-end render shells, tighter bounding area,
 /// concrete semantic controls on tie, and later z-order siblings (front-most overlay).
 pub fn rank_drill_candidates(candidates: &[DrillCandidateMeta], x: i32, y: i32) -> Vec<usize> {
+    rank_drill_candidates_for_depth(candidates, x, y, false)
+}
+
+/// Depth-aware sibling ranking: when `allow_xaml_host_probe` is `true` (shallow root shells),
+/// Win11 XAML Island hosts (`InputSite` / `DesktopWindowContentBridge`) are tiered (`1`) ahead of
+/// pure GPU dead-ends (`Intermediate D3D Window` / empty `Chrome_WidgetWin_0`, tier `2`) so shallow
+/// backtracking can still probe them for hosted XAML controls while keeping `is_dead_end_render_shell`
+/// active to reject empty shells as final leaf targets.
+pub fn rank_drill_candidates_for_depth(
+    candidates: &[DrillCandidateMeta],
+    x: i32,
+    y: i32,
+    allow_xaml_host_probe: bool,
+) -> Vec<usize> {
     let mut exact: Vec<&DrillCandidateMeta> = Vec::new();
     let mut padded: Vec<&DrillCandidateMeta> = Vec::new();
     for c in candidates {
@@ -1114,15 +1194,24 @@ pub fn rank_drill_candidates(candidates: &[DrillCandidateMeta], x: i32, y: i32) 
         }
     }
     let mut chosen = if !exact.is_empty() { exact } else { padded };
+    let dead_tier = |c: &DrillCandidateMeta| -> u8 {
+        if !is_dead_end_render_shell(&c.control_type, &c.class_name, &c.name, &c.automation_id) {
+            0
+        } else if allow_xaml_host_probe && is_xaml_island_host_class(&c.class_name) {
+            1
+        } else {
+            2
+        }
+    };
     chosen.sort_by(|a, b| {
-        let a_dead = is_dead_end_render_shell(&a.control_type, &a.class_name, &a.name, &a.automation_id);
-        let b_dead = is_dead_end_render_shell(&b.control_type, &b.class_name, &b.name, &b.automation_id);
+        let a_tier = dead_tier(a);
+        let b_tier = dead_tier(b);
         let a_area = (a.rect.w as i64) * (a.rect.h as i64);
         let b_area = (b.rect.w as i64) * (b.rect.h as i64);
         let a_sem = is_semantic_leaf_or_control(a);
         let b_sem = is_semantic_leaf_or_control(b);
-        a_dead
-            .cmp(&b_dead)
+        a_tier
+            .cmp(&b_tier)
             .then_with(|| a_area.cmp(&b_area))
             .then_with(|| b_sem.cmp(&a_sem))
             .then_with(|| b.index.cmp(&a.index))
@@ -1622,17 +1711,13 @@ pub fn merge_reading_flow_atoms(
     let min_line_h = dip_to_px(12, scale).max(4);
 
     // Reading-order sort (same visual line left-to-right, then top-to-bottom).
-    elements.sort_by(|a, b| {
-        let a_cy = a.rect.y + a.rect.h / 2;
-        let b_cy = b.rect.y + b.rect.h / 2;
-        let line_tol = (a.rect.h.min(b.rect.h).max(min_line_h) / 2)
-            .clamp(line_sort_min_tol, line_sort_max_tol);
-        if (a_cy - b_cy).abs() <= line_tol {
-            a.rect.x.cmp(&b.rect.x)
-        } else {
-            a.rect.y.cmp(&b.rect.y)
-        }
-    });
+    crate::pick::types::sort_by_reading_row_band(
+        &mut elements,
+        |el| el.rect,
+        line_sort_min_tol,
+        line_sort_max_tol,
+        min_line_h,
+    );
 
     // Pass 1: Merge adjacent inline `Text`/`span` runs on the same visual line.
     let same_line_y_tol = dip_to_px(8, scale).max(2);
@@ -3121,5 +3206,119 @@ mod tests {
         // MaxNodes fires once visited_nodes == max_nodes
         assert_eq!(budget.try_visit(1, now), Err(WalkStopReason::MaxNodes));
         assert_eq!(budget.visited_nodes(), 2);
+    }
+
+    #[test]
+    fn hollow_win32_pane_with_name_allows_backtrack_while_populated_modal_pane_never_penetrates() {
+        use crate::pick::uia_fast::{CT_CUSTOM, CT_GROUP, CT_PANE};
+
+        // 1. Hollow named Win32 wrapper Pane (TrayNotifyWnd / MSTaskSwWClass with 0 visible children)
+        // must NOT short-circuit sibling backtracking.
+        assert!(!is_meaningful_drill_hit_with_hollow(
+            CT_PANE,
+            "11：24中2026/12/12",
+            "",
+            false,
+            false,
+            true,
+        ));
+        assert!(!is_meaningful_drill_hit_with_hollow(
+            CT_PANE,
+            "运行中的应用程序",
+            "",
+            false,
+            false,
+            true,
+        ));
+
+        // 2. Populated floating dialog / card Pane whose visible children exist (cursor rests on
+        // interior padding -> descended_deeper=false, is_hollow_container=false) MUST keep returning
+        // true so we never penetrate behind the dialog/card.
+        assert!(is_meaningful_drill_hit_with_hollow(
+            CT_PANE,
+            "This Conversation",
+            "",
+            false,
+            false,
+            false,
+        ));
+
+        // 3. Compact Group/Custom buttons (Qt KToolButton / KPromeTab) are NEVER hollow wrappers.
+        assert!(!is_hollow_container_control_type(CT_GROUP));
+        assert!(!is_hollow_container_control_type(CT_CUSTOM));
+        assert!(is_meaningful_drill_hit_with_hollow(
+            CT_GROUP,
+            "保存",
+            "",
+            false,
+            false,
+            true,
+        ));
+
+        // 4. Child semantic check rejects offscreen/dead-end-only children and accepts real visible buttons.
+        let dead_only = vec![DrillCandidateMeta {
+            index: 0,
+            control_type: "Pane".into(),
+            name: String::new(),
+            automation_id: String::new(),
+            class_name: "Windows.UI.Input.InputSite.WindowClass".into(),
+            rect: ScreenRect { x: 0, y: 1380, w: 2560, h: 60 },
+            is_offscreen: false,
+        }];
+        assert!(!has_any_visible_semantic_child(&dead_only));
+
+        let with_button = vec![DrillCandidateMeta {
+            index: 0,
+            control_type: "Button".into(),
+            name: "通知".into(),
+            automation_id: String::new(),
+            class_name: String::new(),
+            rect: ScreenRect { x: 2500, y: 1380, w: 40, h: 60 },
+            is_offscreen: false,
+        }];
+        assert!(has_any_visible_semantic_child(&with_button));
+    }
+
+    #[test]
+    fn shallow_root_ranking_probes_xaml_island_host_before_gpu_sink_while_rejecting_empty_leaf() {
+        let gpu_sink = DrillCandidateMeta {
+            index: 0,
+            control_type: "Pane".into(),
+            name: String::new(),
+            automation_id: String::new(),
+            class_name: "Intermediate D3D Window".into(),
+            rect: ScreenRect { x: 2100, y: 1380, w: 400, h: 60 },
+            is_offscreen: false,
+        };
+        let xaml_host = DrillCandidateMeta {
+            index: 1,
+            control_type: "Pane".into(),
+            name: String::new(),
+            automation_id: String::new(),
+            class_name: "Windows.UI.Input.InputSite.WindowClass".into(),
+            rect: ScreenRect { x: 0, y: 1380, w: 2560, h: 60 },
+            is_offscreen: false,
+        };
+        let legacy_pane = DrillCandidateMeta {
+            index: 2,
+            control_type: "Pane".into(),
+            name: "11：24中2026/12/12".into(),
+            automation_id: String::new(),
+            class_name: "TrayNotifyWnd".into(),
+            rect: ScreenRect { x: 2165, y: 1380, w: 395, h: 60 },
+            is_offscreen: false,
+        };
+        let cands = vec![gpu_sink, xaml_host, legacy_pane];
+        // Shallow root probe: legacy_pane (tier 0) -> xaml_host (tier 1) -> gpu_sink (tier 2)
+        assert_eq!(rank_drill_candidates_for_depth(&cands, 2383, 1407, true), vec![2, 1, 0]);
+        // Non-shallow ranking preserves original tie-breaking where smaller gpu_sink precedes larger xaml_host
+        assert_eq!(rank_drill_candidates_for_depth(&cands, 2383, 1407, false), vec![2, 0, 1]);
+        // Dead-end guard remains intact so an empty InputSite can never be returned as final leaf
+        assert!(is_dead_end_render_shell(
+            "Pane",
+            "Windows.UI.Input.InputSite.WindowClass",
+            "",
+            "",
+        ));
     }
 }

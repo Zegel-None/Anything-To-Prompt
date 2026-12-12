@@ -80,6 +80,7 @@ interface SixColumnPanelProps {
   editingSessionDraft?: string;
   onEditingSessionDraftChange?: (value: string) => void;
   onCommitSessionName?: (title: string) => void;
+  onCancelRenameSession?: () => void;
   onStartRenameSession?: (sessionId: string, currentLabel: string) => void;
   onDisposeSession?: (sessionId: string, action: SessionDisposeAction) => void;
   onChange: (next: CommandSelection) => void;
@@ -151,6 +152,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
   editingSessionDraft = "",
   onEditingSessionDraftChange,
   onCommitSessionName,
+  onCancelRenameSession,
   onStartRenameSession,
   onDisposeSession,
   onChange,
@@ -173,6 +175,11 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
   const [measuredFlyoutHeight, setMeasuredFlyoutHeight] = useState<
     number | null
   >(null);
+  const [railRectState, setRailRectState] = useState<{
+    left: number;
+    right: number;
+    top: number;
+  } | null>(null);
   const [hoveredRowTip, setHoveredRowTip] = useState<{
     title: string;
     subtitle?: string;
@@ -275,6 +282,26 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
 
   const activeSchemeMeta =
     SCHEMES.find((s) => s.id === scheme) ?? SCHEMES[0];
+
+  useLayoutEffect(() => {
+    if (orientation !== "vertical" || typeof window === "undefined") {
+      setRailRectState(null);
+      return;
+    }
+    const syncRailRect = () => {
+      const el = railRef.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      setRailRectState((prev) =>
+        prev && prev.left === r.left && prev.right === r.right && prev.top === r.top
+          ? prev
+          : { left: r.left, right: r.right, top: r.top },
+      );
+    };
+    syncRailRect();
+    window.addEventListener("resize", syncRailRect);
+    return () => window.removeEventListener("resize", syncRailRect);
+  }, [orientation, hoveredSection, hoveredRowTop, dockSide, selection.harness]);
 
   useLayoutEffect(() => {
     if (orientation !== "vertical" || !hoveredSection) {
@@ -741,7 +768,11 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                           } else if (e.key === "Escape") {
                             e.preventDefault();
                             e.stopPropagation();
-                            onCommitSessionName?.("");
+                            if (onCancelRenameSession) {
+                              onCancelRenameSession();
+                            } else {
+                              onCommitSessionName?.("");
+                            }
                           }
                         }}
                         onBlur={() =>
@@ -1419,10 +1450,10 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
 
     const rawFlyoutSide: DockSide =
       dockSide === "right" &&
-      railRef.current &&
+      railRectState &&
       typeof window !== "undefined" &&
-      railRef.current.getBoundingClientRect().left < 268 &&
-      window.innerWidth - railRef.current.getBoundingClientRect().right >= 268
+      railRectState.left < 268 &&
+      window.innerWidth - railRectState.right >= 268
         ? "left"
         : dockSide;
 
@@ -1444,10 +1475,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
     };
     const estH =
       measuredFlyoutHeight ?? (hoveredSection ? estHeightMap[hoveredSection] : 220);
-    const railTop =
-      railRef.current && typeof window !== "undefined"
-        ? railRef.current.getBoundingClientRect().top
-        : 0;
+    const railTop = railRectState?.top ?? 0;
     const viewportH =
       typeof window !== "undefined" ? window.innerHeight : 900;
     const flyoutLayout = computeVerticalFlyoutLayout({
@@ -1652,7 +1680,11 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
             className={`flex items-center justify-between gap-1.5 border-t px-2.5 py-1.5 text-[10px] ${dividerCls} ${subTextCls}`}
           >
             <span className="truncate">
-              {`悬停任意表头向${dockSide === "right" ? "左" : "右"}展开选项`}
+              {syncing
+                ? "正在同步…"
+                : syncStatusText?.trim()
+                  ? syncStatusText
+                  : `悬停任意表头向${dockSide === "right" ? "左" : "右"}展开选项`}
             </span>
           </div>
         </div>
@@ -1727,6 +1759,14 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
           </span>
           <span className="opacity-40">/</span>
           <span className="opacity-80">{activeSchemeMeta.name}</span>
+          {(syncing || syncStatusText?.trim()) && (
+            <>
+              <span className="opacity-40">·</span>
+              <span className={`truncate text-[10px] ${subTextCls}`}>
+                {syncing ? "正在同步…" : syncStatusText}
+              </span>
+            </>
+          )}
         </div>
 
         <button

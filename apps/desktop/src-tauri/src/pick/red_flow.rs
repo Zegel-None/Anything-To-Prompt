@@ -421,16 +421,6 @@ fn fetch_readonly_office_snapshot(req: &ReadonlyOfficeSnapshotReq<'_>) -> Option
             req.center.1,
         )
         .map(|(slide_idx, _, _)| slide_idx)
-        .or_else(|| {
-            office::cached_ppt_slide_at(
-                req.root_hwnd,
-                req.win_rect,
-                req.dpi_scale,
-                req.center.0,
-                req.center.1,
-            )
-            .map(|(slide_idx, _)| slide_idx)
-        })
         .map(|slide_idx| RedOfficeSnapshot {
             app_kind: "ppt".to_string(),
             doc_name: req.win_title.trim().to_string(),

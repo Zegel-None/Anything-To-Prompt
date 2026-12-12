@@ -3,7 +3,7 @@
 
 use serde::Deserialize;
 use std::io::{BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -328,25 +328,7 @@ pub fn is_goz_running() -> bool {
 }
 
 pub fn find_gozd_exe() -> Option<PathBuf> {
-    if let Ok(cur) = std::env::current_exe() {
-        if let Some(dir) = cur.parent() {
-            let sibling = dir.join("gozd.exe");
-            if sibling.is_file() {
-                return Some(sibling);
-            }
-        }
-    }
-    if let Some(local_data) = dirs::data_local_dir() {
-        let installed = local_data.join("AnythingToPrompt").join("bin").join("gozd.exe");
-        if installed.is_file() {
-            return Some(installed);
-        }
-    }
-    let prog_files = Path::new(r"C:\Program Files\goz\gozd.exe");
-    if prog_files.is_file() {
-        return Some(prog_files.to_path_buf());
-    }
-    None
+    crate::runtime_bundle::resolve_runtime_helper("gozd.exe")
 }
 
 #[cfg(windows)]
@@ -557,7 +539,7 @@ mod tests {
 
     #[test]
     fn goz_frame_and_binary_results_roundtrip_cjk_emoji_folder() {
-        let sample_path = r"D:\Agent-Studio\Deepseek-Harness\DSH-Data\标准.retired-20261108\🇨🇳《国家标准》(35000+ 141G)";
+        let sample_path = r"D:\Projects\Deepseek-Harness\DSH-Data\标准.retired-20261108\🇨🇳《国家标准》(35000+ 141G)";
         let path_bytes = sample_path.as_bytes();
         // Mtime = 2026-11-05 15:47 UTC -> Unix 1793893620 -> FILETIME = (unix + diff) * 10_000_000
         let expected_unix: i64 = 1_793_893_620;

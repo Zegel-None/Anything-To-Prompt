@@ -125,23 +125,25 @@ pub fn run_for_url(
         }
     } else if is_file_scheme_url(&normalized) {
         if let Some(local_path) = web_source_locate::decode_file_url_to_path(&normalized) {
-            let p_str = local_path.to_string_lossy().to_string();
-            out.lines.push(format!("local_file_url_path: {p_str}"));
-            push_unique_path(&mut out.paths, p_str);
+            if crate::win32_util::is_safe_local_non_unc_path(&local_path) {
+                let p_str = local_path.to_string_lossy().to_string();
+                out.lines.push(format!("local_file_url_path: {p_str}"));
+                push_unique_path(&mut out.paths, p_str);
 
-            if let Some(located) =
-                web_source_locate::locate_in_local_html(&local_path, &query, budget)
-            {
-                out.badge = Some(located.location.clone());
-                apply_source_match_to_output(&mut out, &located);
-            } else if local_path.is_file() {
-                if let Some(fname) = local_path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .filter(|s| !s.is_empty())
+                if let Some(located) =
+                    web_source_locate::locate_in_local_html(&local_path, &query, budget)
                 {
-                    out.display_name = Some(fname.clone());
-                    out.badge = Some(fname);
+                    out.badge = Some(located.location.clone());
+                    apply_source_match_to_output(&mut out, &located);
+                } else if local_path.is_file() {
+                    if let Some(fname) = local_path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.display_name = Some(fname.clone());
+                        out.badge = Some(fname);
+                    }
                 }
             }
         }
@@ -192,21 +194,24 @@ pub fn run_for_url(
                     ));
                 }
                 if let Some(ref sf) = cdp.source_file {
-                    let loc = match (cdp.source_line, cdp.source_col) {
-                        (Some(line), Some(col)) => format!("{sf}:{line}:{col}"),
-                        (Some(line), None) => format!("{sf}:{line}"),
-                        _ => sf.clone(),
-                    };
-                    out.lines.push(format!(
-                        "cdp_source_location: {}",
-                        crate::pick::grounding::sanitize_prompt_inline(&loc)
-                    ));
-                    if Path::new(sf).is_file() {
-                        let abs = sf.clone();
-                        if let Some(pos) = out.paths.iter().position(|p| p.eq_ignore_ascii_case(&abs)) {
-                            out.paths.remove(pos);
+                    let sf_path = Path::new(sf);
+                    if crate::win32_util::is_safe_local_non_unc_path(sf_path) {
+                        let loc = match (cdp.source_line, cdp.source_col) {
+                            (Some(line), Some(col)) => format!("{sf}:{line}:{col}"),
+                            (Some(line), None) => format!("{sf}:{line}"),
+                            _ => sf.clone(),
+                        };
+                        out.lines.push(format!(
+                            "cdp_source_location: {}",
+                            crate::pick::grounding::sanitize_prompt_inline(&loc)
+                        ));
+                        if sf_path.is_file() {
+                            let abs = sf.clone();
+                            if let Some(pos) = out.paths.iter().position(|p| p.eq_ignore_ascii_case(&abs)) {
+                                out.paths.remove(pos);
+                            }
+                            out.paths.insert(0, abs);
                         }
-                        out.paths.insert(0, abs);
                     }
                 }
                 if !cdp.outer_html_snippet.is_empty() {
@@ -272,8 +277,9 @@ fn push_unique_path(paths: &mut Vec<String>, candidate: String) {
 }
 
 fn is_file_scheme_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("file:")
+    url.trim()
+        .get(..5)
+        .is_some_and(|pfx| pfx.eq_ignore_ascii_case("file:"))
 }
 
 fn build_browser_cua_hint(

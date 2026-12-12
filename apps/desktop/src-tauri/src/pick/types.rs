@@ -188,6 +188,58 @@ pub struct PickCapsulePayload {
     pub prompt_text: String,
 }
 
+/// Strict two-stage visual row-band reading-order sort (`driftsort`-safe, transitive).
+/// Stage 1 establishes a strict total order by vertical center `(cy, x, y)`, and Stage 2
+/// partitions consecutive items into row bands within `tol` and sorts each band by `(x, y)`.
+pub(crate) fn sort_by_reading_row_band<T>(
+    items: &mut [T],
+    get_rect: impl Fn(&T) -> ScreenRect,
+    min_tol: i32,
+    max_tol: i32,
+    min_line_h: i32,
+) {
+    if items.len() <= 1 {
+        return;
+    }
+    items.sort_by(|a, b| {
+        let ra = get_rect(a);
+        let rb = get_rect(b);
+        let a_cy = ra.y.saturating_add(ra.h / 2);
+        let b_cy = rb.y.saturating_add(rb.h / 2);
+        a_cy.cmp(&b_cy)
+            .then_with(|| ra.x.cmp(&rb.x))
+            .then_with(|| ra.y.cmp(&rb.y))
+    });
+
+    let mut band_start = 0usize;
+    while band_start < items.len() {
+        let first_r = get_rect(&items[band_start]);
+        let anchor_cy = first_r.y.saturating_add(first_r.h / 2);
+        let mut band_min_h = first_r.h;
+        let mut band_end = band_start + 1;
+        while band_end < items.len() {
+            let r = get_rect(&items[band_end]);
+            let cy = r.y.saturating_add(r.h / 2);
+            let cand_min_h = band_min_h.min(r.h).max(min_line_h);
+            let tol = (cand_min_h / 2).clamp(min_tol, max_tol);
+            if cy.saturating_sub(anchor_cy) <= tol {
+                band_min_h = band_min_h.min(r.h);
+                band_end += 1;
+            } else {
+                break;
+            }
+        }
+        if band_end - band_start > 1 {
+            items[band_start..band_end].sort_by(|a, b| {
+                let ra = get_rect(a);
+                let rb = get_rect(b);
+                ra.x.cmp(&rb.x).then_with(|| ra.y.cmp(&rb.y))
+            });
+        }
+        band_start = band_end;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,5 +421,28 @@ mod tests {
         assert_eq!(rich_json["cuaReady"], true);
         let back: PickCapsulePayload = serde_json::from_value(rich_json).unwrap();
         assert_eq!(back, rich);
+    }
+
+    #[test]
+    fn sort_by_reading_row_band_handles_staircase_y_without_driftsort_panic() {
+        // Staircase vertical centers (step = 4px within tol=10px) used to break naive
+        // intransitive epsilon comparators under driftsort on >= 32 elements.
+        let mut rects: Vec<ScreenRect> = (0..64)
+            .map(|i| ScreenRect {
+                x: ((63 - i) * 17) % 300,
+                y: i * 4,
+                w: 24,
+                h: 20,
+            })
+            .collect();
+        sort_by_reading_row_band(&mut rects, |r| *r, 6, 14, 12);
+        assert_eq!(rects.len(), 64);
+        // Items in the first row band (y=0, 4, 8 -> cy=10, 14, 18 within tol=10) are ordered by x.
+        let first_band_x: Vec<i32> = rects
+            .iter()
+            .take_while(|r| r.y <= 8)
+            .map(|r| r.x)
+            .collect();
+        assert!(first_band_x.windows(2).all(|w| w[0] <= w[1]));
     }
 }

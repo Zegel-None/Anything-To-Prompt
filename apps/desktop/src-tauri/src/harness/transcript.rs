@@ -1786,12 +1786,12 @@ mod tests {
     fn build_prompt_with_file_attachments_places_compact_router_link_after_user_prompt() {
         let atts = vec![TurnAttachment {
             kind: "context_router".to_string(),
-            path: r"C:\Users\Zegel\AppData\Local\AnythingToPrompt\captures\turn-1\router.json".to_string(),
+            path: r"C:\Users\tester\AppData\Local\AnythingToPrompt\captures\turn-1\router.json".to_string(),
             name: "router.json".to_string(),
         }];
         let out = build_prompt_with_file_attachments("① 这个不需要，删了", &atts, true);
         assert!(out.starts_with("① 这个不需要，删了\n\n"));
-        assert!(out.contains("[📎 atp-context](file:///C:/Users/Zegel/AppData/Local/AnythingToPrompt/captures/turn-1/router.json)"));
+        assert!(out.contains("[📎 atp-context](file:///C:/Users/tester/AppData/Local/AnythingToPrompt/captures/turn-1/router.json)"));
     }
 }
 
