@@ -21,9 +21,9 @@ const DEAD_PREFIX_RESET_RE = /[\\/*?]/;
  */
 export function normalizeInlineSearchQuery(rawText: string): string | null {
   if (!rawText) return null;
-  if (rawText.includes("\n") || rawText.includes("\r")) return null;
   const trimmed = rawText.trim();
   if (!trimmed || trimmed.length > INLINE_QUICK_SEARCH_MAX_CHARS) return null;
+  if (trimmed.includes("\n") || trimmed.includes("\r")) return null;
   if (CJK_SENTENCE_PUNCT_RE.test(trimmed)) return null;
   return trimmed;
 }
@@ -413,6 +413,13 @@ export function formatEngineStatusLabel(
     return "预览演示索引";
   }
   const count = status?.entryCount ?? 0;
+  if (mode === "goz" || mode.startsWith("goz_")) {
+    if (count >= 10_000) {
+      const wan = (count / 10_000).toFixed(1).replace(/\.0$/, "");
+      return `goz 全盘 · ${wan}万项`;
+    }
+    return count > 0 ? `goz 全盘 · ${count}项` : "goz 全盘实时";
+  }
   if (count >= 10_000) {
     const wan = (count / 10_000).toFixed(1).replace(/\.0$/, "");
     return `NTFS 全盘 · ${wan}万项`;

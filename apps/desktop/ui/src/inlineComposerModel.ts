@@ -7,7 +7,7 @@ export type ComposerSegment =
 export interface InlineSubmissionPayload {
   /** User-authored plain text for chat bubble display & quick inspection. */
   displayText: string;
-  /** Agent-facing inline prompt text with `[DSB-PICK #N]` markers in exact inline positions. */
+  /** Agent-facing inline prompt text with circled sequence markers (`①`, `②`, ...) in exact inline positions. */
   agentText: string;
   /** Pick attachment IDs ordered left-to-right / top-to-bottom as present in the composer. */
   orderedPickIds: string[];
@@ -159,7 +159,7 @@ export function orderPicksByIds(
  * Serializes inline composer segments + current `picks` into:
  * - `orderedPickIds`: effective left-to-right pick order
  * - `displayText`: plain user text for chat bubble display
- * - `agentText`: inline text with `[DSB-PICK #N]` tokens placed cleanly where capsules sit
+ * - `agentText`: inline text with clean circled markers (`①`, `②`, ...) placed where capsules sit
  */
 export function serializeInlineSubmission(
   segments: readonly ComposerSegment[],
@@ -204,7 +204,7 @@ export function serializeInlineSubmission(
     } else {
       const seq = seqByPickId.get(seg.pickId);
       if (!seq) continue;
-      const token = `[DSB-PICK #${seq}]`;
+      const token = formatInlineCircledSeq(seq);
       if (agentOut.length > 0 && !/\s$/.test(agentOut)) {
         agentOut += " ";
       }
@@ -218,7 +218,7 @@ export function serializeInlineSubmission(
     if (!inSegments) {
       const seq = seqByPickId.get(p.id);
       if (seq) {
-        const token = `[DSB-PICK #${seq}]`;
+        const token = formatInlineCircledSeq(seq);
         agentOut = agentOut.length > 0 ? `${agentOut} ${token}` : token;
       }
     }

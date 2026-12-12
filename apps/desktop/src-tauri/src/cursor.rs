@@ -524,6 +524,24 @@ pub fn restore_system_cursors() {
     }
 }
 
+/// Unconditionally resets system cursors via `SPI_SETCURSORS`, even when this fresh process
+/// does not hold `TECH_CURSOR_ACTIVE`/`BREATH_ACTIVE` (e.g. healing an orphaned cursor left
+/// by a previously hard-killed process).
+pub fn force_restore_system_cursors() {
+    BREATH_GENERATION.fetch_add(1, Ordering::AcqRel);
+    IBEAM_OVERRIDE_ACTIVE.store(false, Ordering::Release);
+    TECH_CURSOR_ACTIVE.store(false, Ordering::Release);
+    BREATH_ACTIVE.store(false, Ordering::Release);
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_SETCURSORS,
+            0,
+            None,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,5 +746,20 @@ mod tests {
             assert!((sum_x / sum_a - cx as f64).abs() < 1e-6);
             assert!((sum_y / sum_a - cy as f64).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn force_restore_system_cursors_resets_all_cursor_atomics_and_generation() {
+        TECH_CURSOR_ACTIVE.store(true, Ordering::Release);
+        BREATH_ACTIVE.store(true, Ordering::Release);
+        IBEAM_OVERRIDE_ACTIVE.store(true, Ordering::Release);
+        let before = BREATH_GENERATION.load(Ordering::Acquire);
+
+        force_restore_system_cursors();
+
+        assert!(!TECH_CURSOR_ACTIVE.load(Ordering::Acquire));
+        assert!(!BREATH_ACTIVE.load(Ordering::Acquire));
+        assert!(!IBEAM_OVERRIDE_ACTIVE.load(Ordering::Acquire));
+        assert!(BREATH_GENERATION.load(Ordering::Acquire) > before);
     }
 }

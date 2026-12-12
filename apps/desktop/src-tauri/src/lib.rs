@@ -9,12 +9,12 @@ pub mod cursor;
 pub mod dsh;
 pub mod elevation;
 pub mod everything_ipc;
+pub mod goz_ipc;
 pub mod harness;
 pub mod harness_registry;
 pub mod harness_sync;
 pub mod hooks;
 pub mod mcp_sidecar;
-pub mod ntfs_usn;
 pub mod orchestrator;
 pub mod pick;
 pub mod plugin_sync;
@@ -1207,8 +1207,8 @@ fn harness_set_active(app: AppHandle, harness: String) -> String {
 fn harness_list_available(app: AppHandle) -> Vec<harness::HarnessAvailability> {
     let dsh_connected = app
         .try_state::<AppShared>()
-        .and_then(|s| s.dsh_conn.lock().ok().map(|c| c.active_port.is_some()))
-        .unwrap_or(false);
+        .and_then(|s| s.dsh_conn.lock().ok().and_then(|c| c.active_port))
+        .is_some_and(|port| is_port_listening(port, 120));
     let custom_acp = read_custom_acp_list(&app);
     let target_label = app
         .try_state::<AppShared>()
@@ -1340,6 +1340,19 @@ fn harness_list_options(app: AppHandle, harness: String) -> harness::HarnessComp
         return harness::load_dsh_composer_options(active_dsh_url.as_deref());
     }
     harness::load_harness_composer_options(kind)
+}
+
+#[tauri::command]
+fn build_turn_context_router(
+    app: AppHandle,
+    turn_id: String,
+    picks: Vec<pick::context_tree::TurnContextPickInput>,
+) -> Result<pick::context_tree::TurnContextRouterOutput, String> {
+    let cfg = app
+        .try_state::<AppShared>()
+        .and_then(|s| s.config.lock().ok().map(|c| c.clone()))
+        .unwrap_or_else(AppConfig::load_or_create);
+    pick::context_tree::build_turn_context_router(&turn_id, &picks, &cfg)
 }
 
 #[tauri::command]
@@ -1604,9 +1617,13 @@ async fn harness_sync_prefs(
             // already-loaded conversation shows - and Codex overwrites the row on its next write.
             // Only the global defaults in config.toml take effect for real, and only for sessions
             // started afterwards. Claiming "已同步" here would be a lie the user cannot see through.
+            let bridge_active = harness::codex_bridge::discover_active_codex_bridge().is_some();
             let mut st = harness::load_session_state(harness::HarnessKind::Codex, &sid_clone);
+            st.read_only_in_desktop = !bridge_active;
             st.source_note = if sid_clone.trim().is_empty() {
                 "已写入 Codex 全局默认（config.toml），对之后新建的会话生效".to_string()
+            } else if bridge_active {
+                "已通过共享桥接实时同步至 Codex 当前会话".to_string()
             } else {
                 "已写入 Codex 存储，但 Codex 已加载该会话时会用它自己的内存值；需在该会话内修改，或重启 Codex 才生效"
                     .to_string()
@@ -1769,6 +1786,7 @@ async fn harness_create_session(
                 prompt: None,
                 title: clean_title,
                 model: resolved_model,
+                ..Default::default()
             };
             match harness_sync::call_antigravity_sidecar(&req) {
                 Ok(resp) if resp.ok => Ok(resp
@@ -1822,10 +1840,7 @@ async fn harness_dispose_session(
             let req = harness_sync::AntigravitySidecarRequest {
                 action: sidecar_action.to_string(),
                 conversation_id: Some(sid.clone()),
-                project_id: None,
-                prompt: None,
-                title: None,
-                model: None,
+                ..Default::default()
             };
             let resp = harness_sync::call_antigravity_sidecar(&req)?;
             if resp.ok {
@@ -2818,7 +2833,15 @@ fn app_update_settings(app: AppHandle, patch: AppSettingsPatch) -> AppSettingsSn
         }
         if let Some(enable_sync) = sync_changed {
             shared.live_sync_enabled.store(enable_sync, Ordering::Release);
-            let _ = harness_sync::apply_external_sync_plugins(enable_sync);
+            let ag_enabled = shared
+                .config
+                .lock()
+                .map(|c| c.antigravity_bridge_enabled)
+                .unwrap_or(true);
+            let _ = harness_sync::apply_external_sync_plugins_with_ag(
+                enable_sync,
+                enable_sync && ag_enabled,
+            );
         }
         if let Some(enable_auto) = autostart_changed {
             let _ = tray::apply_autostart_setting(enable_auto);
@@ -2860,9 +2883,83 @@ fn app_update_settings(app: AppHandle, patch: AppSettingsPatch) -> AppSettingsSn
     build_settings_snapshot(&app)
 }
 
+fn build_antigravity_bridge_status_json() -> serde_json::Value {
+    serde_json::json!({
+        "configured": harness_sync::is_antigravity_sidecar_configured(),
+        "active": harness_sync::ping_antigravity_sidecar_quick(),
+        "projectIdValid": harness_sync::is_antigravity_sidecar_project_id_valid(),
+    })
+}
+
+fn build_codex_bridge_status_json() -> serde_json::Value {
+    let cur = harness::codex_bridge::read_user_codex_cli_path_env();
+    let configured = cur
+        .as_deref()
+        .map(harness::codex_bridge::is_atp_bridge_cli_path)
+        .unwrap_or(false);
+    let conflict = harness::codex_bridge::inspect_user_codex_cli_path_conflict(cur.as_deref());
+    let active = harness::codex_bridge::discover_active_codex_bridge().is_some();
+    let bridge_exe = harness::codex_bridge::resolve_installed_bridge_exe()
+        .map(|p| p.to_string_lossy().to_string());
+    serde_json::json!({
+        "configured": configured,
+        "active": active,
+        "bridgeExe": bridge_exe,
+        "conflictPath": conflict,
+    })
+}
+
 #[tauri::command]
 fn app_settings_action(app: AppHandle, action: String) -> Result<String, String> {
     match action.as_str() {
+        "antigravity_bridge_status" => Ok(build_antigravity_bridge_status_json().to_string()),
+        "antigravity_bridge_enable" => {
+            if let Some(shared) = app.try_state::<AppShared>() {
+                if let Ok(mut cfg) = shared.config.lock() {
+                    cfg.antigravity_bridge_enabled = true;
+                    let _ = cfg.save();
+                }
+            }
+            harness_sync::set_antigravity_sidecar_enabled(true)?;
+            Ok(build_antigravity_bridge_status_json().to_string())
+        }
+        "antigravity_bridge_disable" => {
+            if let Some(shared) = app.try_state::<AppShared>() {
+                if let Ok(mut cfg) = shared.config.lock() {
+                    cfg.antigravity_bridge_enabled = false;
+                    let _ = cfg.save();
+                }
+            }
+            harness_sync::set_antigravity_sidecar_enabled(false)?;
+            Ok(build_antigravity_bridge_status_json().to_string())
+        }
+        "codex_bridge_status" => Ok(build_codex_bridge_status_json().to_string()),
+        "codex_bridge_enable" => {
+            let cur = harness::codex_bridge::read_user_codex_cli_path_env();
+            if let Some(conflict) =
+                harness::codex_bridge::inspect_user_codex_cli_path_conflict(cur.as_deref())
+            {
+                return Err(format!(
+                    "检测到您已配置自定义 CODEX_CLI_PATH={conflict}，为避免覆盖原有配置未自动启用"
+                ));
+            }
+            let Some(exe) = harness::codex_bridge::resolve_installed_bridge_exe() else {
+                return Err("未找到 atp-codex-bridge.exe，请先安装或部署桥接组件".to_string());
+            };
+            harness::codex_bridge::set_user_codex_cli_path_env(&exe)?;
+            Ok(build_codex_bridge_status_json().to_string())
+        }
+        "codex_bridge_disable" => {
+            let cur = harness::codex_bridge::read_user_codex_cli_path_env();
+            if cur
+                .as_deref()
+                .map(harness::codex_bridge::is_atp_bridge_cli_path)
+                .unwrap_or(false)
+            {
+                harness::codex_bridge::clear_user_codex_cli_path_env()?;
+            }
+            Ok(build_codex_bridge_status_json().to_string())
+        }
         "open_config" => {
             let p = AppConfig::config_path();
             if let Some(parent) = p.parent() {
@@ -2887,11 +2984,19 @@ fn app_settings_action(app: AppHandle, action: String) -> Result<String, String>
         }
         "resync_plugins" => {
             let _ = plugin_sync::ensure_dsh_plugin_synced();
-            let enabled = app
+            let (enabled, ag_enabled) = app
                 .try_state::<AppShared>()
-                .and_then(|s| s.config.lock().ok().map(|c| c.sync_external_plugins))
-                .unwrap_or(true);
-            let st = harness_sync::apply_external_sync_plugins(enabled);
+                .and_then(|s| {
+                    s.config
+                        .lock()
+                        .ok()
+                        .map(|c| (c.sync_external_plugins, c.antigravity_bridge_enabled))
+                })
+                .unwrap_or((true, true));
+            let st = harness_sync::apply_external_sync_plugins_with_ag(
+                enabled,
+                enabled && ag_enabled,
+            );
             serde_json::to_string(&st).map_err(|e| e.to_string())
         }
         "quit" => {
@@ -4536,7 +4641,7 @@ pub fn run() {
     if cli.is_direct_exe_launch() {
         let report = process_guard::cleanup_stale_processes_on_direct_launch(cli.relaunch_from_pid);
         if report.total_killed() > 0 {
-            cursor::restore_system_cursors();
+            cursor::force_restore_system_cursors();
             log::info!(
                 "Direct EXE launch cleaned {} residual process(es) (bar={}, broker={}, orphan_sidecar={}, webview={}; kept_live_sidecars={})",
                 report.total_killed(),
@@ -4548,6 +4653,8 @@ pub fn run() {
             );
         }
     }
+    // Always heal any orphaned blue selection/breath cursor left if a prior instance was hard-killed.
+    cursor::force_restore_system_cursors();
 
     // Ensure our single built-in DSH companion plugin (@local/anything-to-prompt) is synced into ~/.dsh/profiles/web
     let _ = plugin_sync::ensure_dsh_plugin_synced();
@@ -4565,6 +4672,7 @@ pub fn run() {
     let startup_breath_pulse = config.startup_breath_pulse;
     let show_tray_icon = config.show_tray_icon;
     let sync_external_plugins = config.sync_external_plugins;
+    let ag_bridge_enabled = config.antigravity_bridge_enabled;
     let live_sync_enabled = Arc::new(AtomicBool::new(sync_external_plugins));
     let live_sync_for_setup = live_sync_enabled.clone();
 
@@ -4787,6 +4895,7 @@ pub fn run() {
             harness_list_options,
             harness_load_catalog,
             harness_load_messages,
+            build_turn_context_router,
             harness_send_message,
             harness_cancel_turn,
             harness_respond_approval,
@@ -4905,7 +5014,10 @@ pub fn run() {
             }
 
             // Deploy canonical runtime exe + 4-harness companion/sync plugins & start real-time sync bus
-            let _ = harness_sync::apply_external_sync_plugins(sync_external_plugins);
+            let _ = harness_sync::apply_external_sync_plugins_with_ag(
+                sync_external_plugins,
+                sync_external_plugins && ag_bridge_enabled,
+            );
             harness_sync::start_live_sync_services(app_handle.clone(), live_sync_for_setup.clone());
 
             let (hook_tx, hook_rx) = mpsc::channel::<HookEvent>();

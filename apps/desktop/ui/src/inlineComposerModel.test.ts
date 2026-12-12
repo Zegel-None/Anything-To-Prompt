@@ -40,7 +40,7 @@ test("inlineComposerModel serializes interleaved capsules and text in exact DOM 
   assert.equal(res.displayText, "把这个改大一点， 改成圆角 8px");
   assert.equal(
     res.agentText,
-    "[DSB-PICK #1] 把这个改大一点， [DSB-PICK #2] 改成圆角 8px",
+    "① 把这个改大一点， ② 改成圆角 8px",
   );
 });
 
@@ -55,7 +55,7 @@ test("inlineComposerModel re-indexes sequence markers when capsules are reordere
 
   const res = serializeInlineSubmission(segments, [p1, p2]);
   assert.deepEqual(res.orderedPickIds, ["p2", "p1"]);
-  assert.equal(res.agentText, "[DSB-PICK #1] 优先处理这个 [DSB-PICK #2]");
+  assert.equal(res.agentText, "① 优先处理这个 ②");
   assert.deepEqual(
     orderPicksByIds([p1, p2], res.orderedPickIds).map((p) => p.id),
     ["p2", "p1"],
@@ -67,7 +67,7 @@ test("inlineComposerModel handles picks-only submission without inventing plain 
   const segments: ComposerSegment[] = [{ kind: "pick", pickId: "p1" }];
   const res = serializeInlineSubmission(segments, [p1]);
   assert.equal(res.displayText, "");
-  assert.equal(res.agentText, "[DSB-PICK #1]");
+  assert.equal(res.agentText, "①");
   assert.deepEqual(res.orderedPickIds, ["p1"]);
 });
 

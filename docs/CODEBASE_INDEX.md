@@ -12,7 +12,7 @@
 | 窗口显隐、置顶、全屏舞台点击穿透、多屏/任务栏适配 | `apps/desktop/src-tauri/src/window.rs`<br>`apps/desktop/ui/src/dockStateLogic.ts` | `init_full_stage_bar_window`、`start_stage_hit_poller`、`query_taskbar_geometry`、`sync_stage_geometry_hwnd`、`collectActiveHitRectsFromSpecs` |
 | 全局 `Ctrl` 双击唤出 / 双击长按选区 / 外部点击收起 | `apps/desktop/src-tauri/src/hooks.rs`<br>`apps/desktop/src-tauri/src/lib.rs` | `DoubleCtrlDetector`、`HookSharedConfig`、`dispatch_state_event` |
 | 悬浮条停靠、`2px` 贴边细线把手、拖拽吸附、调宽/调高 | `apps/desktop/ui/src/components/DockMotionShell.tsx`<br>`apps/desktop/ui/src/motionConfig.ts`<br>`apps/desktop/ui/src/dockStateLogic.ts` | `DockMotionShell`、`computeCollapsedHandleVisuals`、`isPointerInTopHandleProximity`、`resolveDockEdgeChange`、`resolveOrientationSwitch`、`computeWidthResize`、`computeVerticalHeightResize` |
-| 屏幕拾取、窗口归属（防自抢/双窗口）、胶囊分类 | `apps/desktop/src-tauri/src/pick/mod.rs`<br>`apps/desktop/ui/src/capsuleFormat.ts`<br>`apps/desktop/ui/src/components/PickPillStrip.tsx` | `resolve_root_window_at`、`resolve_owner_document_window`、`is_popup_window_class`、`is_transient_popup_window`、`is_own_bar_stage`、`classify_capsule_category`、`formatCapsulePresentation`、`PickPillStrip` |
+| 屏幕拾取、窗口归属（防自抢/双窗口）、胶囊分类与 `atp.ctx/1` 路由树 | `apps/desktop/src-tauri/src/pick/mod.rs`<br>`apps/desktop/src-tauri/src/pick/context_tree.rs`<br>`apps/desktop/ui/src/capsuleFormat.ts`<br>`apps/desktop/ui/src/components/PickPillStrip.tsx` | `resolve_root_window_at`、`resolve_owner_document_window`、`is_popup_window_class`、`is_transient_popup_window`、`is_own_bar_stage`、`build_turn_context_router`、`classify_capsule_category`、`formatCapsulePresentation`、`PickPillStrip` |
 | 原生 UIA6 两阶段 1-RPC 接地、交互提升、视觉抗污染、同步语义与 Chained Selector | `apps/desktop/src-tauri/src/pick/uia_fast.rs`<br>`apps/desktop/src-tauri/src/pick/uia_logic.rs`<br>`apps/desktop/src-tauri/src/pick/enricher.rs`<br>`apps/desktop/src-tauri/src/pick/scout.rs`<br>`apps/desktop/src-tauri/src/pick/profile.rs`<br>`apps/desktop/src-tauri/src/pick/fusion.rs`<br>`apps/desktop/src-tauri/src/pick/grounding.rs`<br>`apps/desktop/src-tauri/src/pick/probe.rs`<br>`apps/desktop/src-tauri/src/pick/hitmap.rs`<br>`apps/desktop/src-tauri/src/pick/blue_selection.rs` | `FastUiaSession`、`warmup_thread_local_session`、`inspect_point_cached_outcome`、`is_same_uia_element`、`is_light_transparent_wrapper`、`is_plausible_visual_control_rect`、`record_uia_native_hit`、`clear_auto_wake_omniparser`、`is_ocr_eligible_control_rect`、`resolve_tap_label_non_empty`、`select_stable_class_token`、`build_chained_selector`、`fuse_uia_and_visual_candidates` |
 | 5 套皮肤渲染与透明窗液态玻璃背景折射 | `apps/desktop/ui/src/brandThemes.ts`<br>`apps/desktop/ui/src/liquidGlassEngine.ts`<br>`apps/desktop/ui/src/components/LiquidGlassSvgDefs.tsx`<br>`apps/desktop/ui/src/index.css`<br>`apps/desktop/src-tauri/src/window.rs`<br>`apps/desktop/src-tauri/src/backdrop_stream.rs` | `getBrandTokens`、`generateDisplacementMap`、`buildBackdropFilterCss`、`buildRefractionLayerFilterCss`、`LiquidGlassSvgDefs`、`capture_stage_desktop_backdrop`、`start_stage_backdrop_refresher`、`StageBackdropRefreshTracker`、`BackdropRefreshAction`、`start_realtime_backdrop_stream`、`phys_rect_to_stage_roi_dip`、`clamp_dxgi_roi_to_tex`、`encode_backdrop_frame_packet`、`parseBackdropFramePacket`、`computeCanvasSliceSourceRect`、`BackdropStreamBackpressure` |
 | 主输入栏（横版 / 竖版）与 7 列 / 2 级控制面板 | `apps/desktop/ui/src/DesktopBarApp.tsx`<br>`apps/desktop/ui/src/harnessSyncPolicy.ts`<br>`apps/desktop/ui/src/components/FourSchemes.tsx`<br>`apps/desktop/ui/src/components/SixColumnPanel.tsx`<br>`docs/HARNESS_SYNC_MATRIX.md` | `DesktopBarApp`、`getColumnSyncPolicy`、`getHarnessFooterSyncHint`、`SchemeHorizontalBar`、`SchemeVerticalDock`、`SixColumnPanel` |
@@ -87,6 +87,7 @@ anything-to-prompt/
     │       └── DockMotionSimulator.tsx # 浏览器预览壳
     └── src-tauri/src/                  # Rust + Tauri v2 + Win32 原生后端
         ├── main.rs / lib.rs            # 启动入口、Tauri 命令注册、AppShared 状态、事件总线分发、STA 模态守卫与托盘控制
+        ├── bin/atp_codex_bridge.rs     # Codex app-server 透明 stdio ↔ 认证环回 WebSocket 共享桥接二进制（ADR-018）
         ├── process_guard.rs / elevation.rs # 直接启动残留进程与孤儿 WebView2 锁清理、UAC 提权重拉与中权子进程派发
         ├── config.rs                   # AppConfig 原子持久化（MoveFileExW，含 vertical_height / hide_bar_during_pick / allow_self_pick）
         ├── win32_util.rs               # Win32 基础工具（UTF-16 转换、窗口标题、usize 对齐 SID 查询）
@@ -102,20 +103,23 @@ anything-to-prompt/
         ├── acp.rs                      # Antigravity ACP 探测与会话执行
         ├── harness_sync.rs             # Hooks / Sidecar 命名管道总线与 ConversationService CreateConversation
         ├── dsh.rs                      # DSH 本地实例扫描、PID 映像校验与进程拉起
-        ├── search.rs / everything_ipc.rs # 错峰预热索引 + 自适应 USN (2s/10s) + Top-K 部分排序 + 长句收敛 + 中权打开/资源管理器定位
+        ├── search.rs / goz_ipc.rs / everything_ipc.rs # 错峰 Tier1 预热 + 开源 goz 全盘 IPC 桥接（替换自研 USN）+ Everything 兜底 + 中权定位
         ├── pick/                       # 屏幕拾取引擎（UIA6、红蓝笔迹、SolidWorks、Office、Hover-Diff）
         │   ├── uia_fast.rs             # 原生 IUIAutomation6 批量缓存、超时恢复、UWP 穿透、光标信号、Chromium 唤醒
         │   ├── uia_logic.rs            # 纯逻辑：逻辑深度钻取、交互父级提升、视口裁剪、浏览器 IsOffscreen 豁免
         │   ├── fusion.rs               # 纯逻辑：UIA-first + IoU<0.30 视觉补盲、NMS、标签借用与阅读序编号
         │   ├── adapters/               # Office / SolidWorks / Browser CDP+Fiber (`browser_cdp.rs` + `web_source_locate.rs`) 专精适配器
         │   ├── tree_snapshot.rs        # 精简缩进 UIA 上下文树、冗余节点裁剪、[ref=eN]（含 Auto-SoM 索引）与重复兄弟 [nth=K] 消歧
+        │   ├── context_tree.rs         # `atp.ctx/1` 单顶层路由树 (`router.json`) 与按需叶子分皿落盘 (`semantic/cua/env.json`)
         │   ├── frozen_session.rs       # P1-3 瞬态弹窗/菜单冻结帧采集与命中回查
         │   ├── redaction.rs / annotation_store.rs # P1-4 敏感凭据自动脱敏与 MCP 批注状态闭环台账 (`annotations.json`)
         │   └── hitmap.rs / self_heal.rs / office_flow.rs # 视觉网格聚类（wps-slide-thumbs）、进程自愈豁免与 Office 选区/套索流程
         ├── harness/                    # 多 Harness 纯本机目录/转录/执行/选项同步
         │   ├── mod.rs / catalog.rs     # 目录加载（Antigravity projects/*.json、Codex 只读 state_5.sqlite）
+        │   ├── antigravity_bridge.rs   # Antigravity Connect-RPC 流式收发（TcpStream 主动断连/分块读取）、审批镜像、动态目录与基线锚定
         │   ├── dsh_api.rs              # DSH HTTP RPC、v1 Cookie 持久化、agentAvailable 过滤
-        │   ├── executors.rs            # 各 Harness 本机流式执行（agentapi / acp / codex app-server）
+        │   ├── codex_bridge.rs         # 环回 WS 状态发现、RFC 6455 客户端、HKCU CODEX_CLI_PATH 开关与凭证随机生成
+        │   ├── executors.rs            # 各 Harness 本机流式执行（agentapi / acp / codex app-server & 共享 WS 桥接）
         │   ├── local_options.rs        # Antigravity / Codex / Claude 本机路径、选项探测与偏好原子写回
         │   ├── transcript.rs / focus.rs# 历史消息读取、会话状态还原与桌面端窗口聚焦
         └── orchestrator/               # 旧版宿主窗口编排器（全舞台激活时由 is_full_stage_bar_active 隔离）

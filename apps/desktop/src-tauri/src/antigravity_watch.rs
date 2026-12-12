@@ -31,6 +31,7 @@ use windows::Win32::Storage::FileSystem::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgChange {
     Catalog,
+    Projects,
     Settings,
     Annotations(String),
 }
@@ -92,7 +93,7 @@ pub fn start_antigravity_state_watcher(app: tauri::AppHandle) {
 
     std::thread::spawn(move || {
         const QUIET: Duration = Duration::from_millis(220);
-        const CATALOG_COOLDOWN: Duration = Duration::from_millis(8000);
+        const CATALOG_COOLDOWN: Duration = Duration::from_millis(1500);
         let mut last_catalog_emit: Option<Instant> = None;
         let mut pending_catalog: Option<Instant> = None;
         let mut pending_state: Option<(AgChange, Instant)> = None;
@@ -103,6 +104,11 @@ pub fn start_antigravity_state_watcher(app: tauri::AppHandle) {
                     match change {
                         AgChange::Catalog => {
                             pending_catalog = Some(now);
+                        }
+                        AgChange::Projects => {
+                            // Workspace changes (`~/.gemini/config/projects/*.json`) never fire during AI turns;
+                            // deliver promptly without waiting for conversation_summaries.db cooldown.
+                            pending_state = Some((AgChange::Projects, now));
                         }
                         AgChange::Settings => {
                             // Preserve a more specific pending Annotations change if one is waiting
@@ -144,7 +150,7 @@ pub fn start_antigravity_state_watcher(app: tauri::AppHandle) {
 
 fn emit_change(change: AgChange) {
     let (reason, session_id): (&str, Option<String>) = match change {
-        AgChange::Catalog => ("catalog", None),
+        AgChange::Catalog | AgChange::Projects => ("catalog", None),
         AgChange::Settings => ("settings", None),
         AgChange::Annotations(sid) => ("annotations", Some(sid)),
     };
@@ -263,7 +269,7 @@ fn classify_file_event(name: &str, kind: AgWatchDir, recent_writeback: bool) -> 
         }
         AgWatchDir::ConfigProjects => {
             if lower.ends_with(".json") {
-                Some(AgChange::Catalog)
+                Some(AgChange::Projects)
             } else {
                 None
             }
@@ -383,7 +389,7 @@ mod tests {
         let proj_buf = encode_notify_record(FILE_ACTION_ADDED.0, "4a1ef3c5.json");
         assert_eq!(
             classify_notifications(&proj_buf, AgWatchDir::ConfigProjects, false),
-            vec![AgChange::Catalog]
+            vec![AgChange::Projects]
         );
 
         let cli_buf = encode_notify_record(FILE_ACTION_MODIFIED.0, "settings.json");

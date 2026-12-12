@@ -211,4 +211,46 @@
   5. 针对 Antigravity 等多 `Document` Electron 应用：`uia_fast.rs::find_target_light` 若直接命中未下钻 `Window`/`Document`/`Pane` 壳层，须继续落入 `root_hwnd` 树钻取并屏蔽 `RootWebArea` 空壳截断回溯；健康 UIA 优先的 `ide`/`browser` Chromium 渲染区禁止退入 `StaticVisualHitMap` 盲切；`BarReportPayload` 前后端统一使用 camelCase 并保留 `serde(alias)` 兼容。
 - **后果与红线**：禁止恢复不按输入框实际余量计数的高水位胶囊分配，禁止在全屏舞台外壳或输入框上恢复 `transition-all` / 固定 `h-7`，且继续严守 `sldworks.exe`/`blender.exe` 零 UIA 与零 `.Select()` 红线。
 
+---
+
+## ADR-018 · Codex 桌面端本地共享 WebSocket 协议桥接（零焦点、无单写者锁与审批/设置同步）
+
+- **日期**：2026-12-07
+- **状态**：已采纳（现行）
+- **背景**：Codex 桌面端（`OpenAI.Codex`）以私有子进程方式拉起 `codex.exe app-server --analytics-default-enabled`（stdio），并对活跃会话持有 `thread-writer-locks/<threadId>.lock` 互斥锁且将模型/推理强度/权限等设置缓存在进程内存中，导致外部直接写 SQLite 无效、额外起一个 `codex app-server` 遇单写者锁降级 `codex queue`（无实时增量流与审批交互），而借道后台 UIA 点击 Codex 窗口在全屏游戏/全屏应用遮挡及最小化状态下会触发 Chromium 遮挡挂起或抢占用户焦点。与此同时，Codex 桌面端支持读取 `CODEX_CLI_PATH` 环境变量覆盖其内部拉起的 CLI 可执行文件路径，而 `codex app-server` 原生支持 `--listen ws://127.0.0.1:<port> --ws-auth capability-token --ws-token-file <path>` 多客户端共享 WebSocket 模式。
+- **决策**：
+  1. **轻量透明桥接二进制 `atp-codex-bridge.exe`**（`apps/desktop/src-tauri/src/bin/atp_codex_bridge.rs`）：可选通过用户级 `HKCU\Environment\CODEX_CLI_PATH`（`--atp-enable-bridge` / `--atp-disable-bridge`，带自定义路径冲突保护 `--force`）或在 ATP 面板显式开关接管 Codex 桌面端拉起的 `app-server` 子进程。非 `app-server` 调用与启动策略辅助命令（`--startup-oauth` / `--print-startup-config` / `--startup-sign-out`）经 `CREATE_NO_WINDOW` 透明透传真实 `codex.exe`；真实路径查找按「父进程句柄目录 → 用户态 AppModel 注册表 → `WindowsApps` 目录扫描 → npm / PATH」顺序执行以免疫普通 Win11 `WindowsApps` 权限限制与跨盘安装；启动 `app-server` 时将 `--mcp-launch-cwd`、`-c features.windows_sandbox_service=true` 与 `CODEX_WINDOWS_SANDBOX_PACKAGE_FAMILY` 重新补全注入，并以 `--listen ws://127.0.0.1:0 --ws-auth capability-token --ws-token-file <path>` 托管真进程（绑定 Win32 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），若 WS 启动/握手失败则自动无感回退 `run_passthrough`。
+  2. **纯本地环回握手与状态发现**（`apps/desktop/src-tauri/src/harness/codex_bridge.rs`）：采用 `BCryptGenRandom` 生成 64 位十六进制 Capability Token，原子写出 `codex-bridge.json` 与 `codex-bridge.token`，并内置严格限定的本地 RFC 6455 `ws://127.0.0.1` 客户端；`resolve_codex_exe()` 优先查 AppModel 注册表再到 `WindowsApps` 且子进程环境重置 `CODEX_CLI_PATH` 以杜绝递归。
+  3. **协议层全功能直连、安装卸载闭环与降级保留**（`apps/desktop/src-tauri/src/harness/executors.rs`、`apps/desktop/ui/src/DesktopBarApp.tsx`、`apps/setup-wizard/src-tauri/src/installer.rs`、`apps/setup-wizard/nsis/installer-hooks.nsi`）：检测到存活桥接且 PID 存活时，ATP 通过共享 WebSocket 直连同一 `codex app-server` 内存实例，严格按 `threadId` 隔离通知事件，复用 `HarnessApprovalRequest` 与 `harness_respond_approval` 在 ATP 悬浮层渲染双向审批卡，仅在桥接激活时解锁 Codex 已有会话模型/等级/授权为双向，同时保留工作区只读红线与 `stdio` + `codex queue` 降级通道；引导安装器伴随部署 `atp-codex-bridge.exe`（默认不改写注册表），并在向导卸载与 NSIS 卸载钩子中安全清理指向 ATP 桥接器的 `HKCU\Environment\CODEX_CLI_PATH`。
+- **后果与红线**：禁止在运行时触碰用户实时 `native_inject.rs`、禁止直接写 `state_5.sqlite` 伪造项目或会话设置、禁止任何 `SetForegroundWindow` 抢焦点行为或剪贴板改写；未获用户明确确认前，不擅自写入 `HKCU\Environment\CODEX_CLI_PATH` 或重启正在运行的 Codex 桌面端。
+
+---
+
+## ADR-019 · Antigravity 官方 Sidecar 协议深化、用户归因模型直传、`ADR-017` 冷却演化与卸载清理
+
+- **日期**：2026-12-08
+- **状态**：已采纳（现行）
+- **背景**：1）此前 `harness_sync.rs` 调官方 `agentapi send-message` 未传 `--as-user` 与 `--model`，导致对已有桌面对话发送的消息归因错位且不能沿用用户在 ATP 面板选择的模型/推理等级；2）`config.json` 中 `sidecars["anything-to-prompt-sync/desktop-bridge"].projectId` 若指向已删除项目会令 `sidecar_manager` 拒绝拉起 Sidecar；3）`ADR-017` 时代将 `antigravity_watch.rs` 全部目录变更统一压在 `8000ms` `CATALOG_COOLDOWN`，在已有前端 `imeComposingRef`/`inputBusy` 合并窗口后可对低频目录放行、对目录库收敛；4）卸载 ATP 时需要同步清理 `anything-to-prompt-sync` 插件目录与 `config.json` `sidecars` 条目以防卸载后 Sidecar 周期报错刷日志。
+- **决策**：
+  1. **官方公开 CLI / Connect-RPC 正门**（`apps/desktop/src-tauri/src/harness_sync.rs`、`apps/desktop/src-tauri/src/harness/executors.rs`）：优先复用官方环境变量 `ANTIGRAVITY_AGENTAPI_EXE` 或本机 `language_server.exe agentapi`；对已有桌面对话调用 `agentapi send-message --as-user`（沿用桌面当前活动模型，仅新建对话传 `--model`）；补充 `rename_conversation`（`ConversationService/UpdateConversation`）与 `list_running_conversations`（`ConversationService/ListConversations`）；严禁通过未公开内部 RPC 越权改写桌面模型或权限状态，亦不使用 UIA/CDP 注入。
+  2. **悬空 `projectId` 自愈与独立开关**（`apps/desktop/src-tauri/src/config.rs`、`harness_sync.rs`、`lib.rs`、`SixColumnPanel.tsx`）：写 `config.json` 前校验 `projectId` 在 `~/.gemini/config/projects/<id>.json` 中真实存在，失效时自动回绑最新有效工作区；增加独立配置项 `antigravity_bridge_enabled` 与面板「Antigravity 实时桥接」显式开关，启动同步及 `resync_plugins` 不再覆盖用户显式关闭。
+  3. **`ADR-017` 精准演化与诚实同步边界**（`antigravity_watch.rs`、`transcript.rs`、`harnessSyncPolicy.ts`）：将 `~/.gemini/config/projects/*.json` 拆为独立 `AgChange::Projects` 走 `220ms` 即时防抖，并将 `conversation_summaries.db` `CATALOG_COOLDOWN` 由 `8000ms` 优化至 `1500ms`（前端继续保留 `imeComposingRef` / `panelOpen` / `inputBusy` 聚合防卡顿）；官方 Sidecar 解锁「工作区 / 对话」双向同步（免焦发送、重命名/归档与工作区创建），而已有桌面对话的 **「模型」「模型等级」「授权等级」保持诚实 `只读`**（`AGY→ATP` 单向实时同步，不伪造改写宿主客户端下拉框状态，切至 `+ 新建对话` 仍为 `新对话` 可写）。
+  4. **跨机卸载清理闭环**（`apps/setup-wizard/src-tauri/src/installer.rs`、`apps/setup-wizard/nsis/installer-hooks.nsi`）：Rust `uninstall_atp` 通过 `remove_atp_antigravity_sidecar_from_config_json` 以 UTF-8 无 BOM 原子移除 `sidecars["anything-to-prompt-sync/desktop-bridge"]`（保留其他插件与旁路 sidecar）并清理三端 `anything-to-prompt-sync` 目录，NSIS `POSTUNINSTALL` 兜底移除 Antigravity 插件目录，严禁在 NSIS 脚本中文本硬改 JSON。
+- **后果与红线**：禁止恢复不传 `--as-user` 的 `send-message` 调用、禁止在已有桌面对话「授权等级」上伪造双向可写、禁止在 NSIS 脚本中直接修改用户 `config.json`。
+
+---
+
+## ADR-020 · Agent-First 单顶层路由树（`atp.ctx/1`）、选项 A 视觉按需化与四大 Harness 隐藏/极简指针投递
+
+- **日期**：2026-12-12
+- **状态**：已采纳（现行）
+- **背景**：1）此前拾取胶囊将全部坐标、UIA 祖先链、`version_info`、`cmdline`、`[CUA-TARGET]` 与重复双图提示硬塞进 `[DSB-PICK #N]` 文本块前置在用户指令前，既污染聊天气泡又导致多选或 SolidWorks/Office 场景下 Token 急剧膨胀；2）不同类型元素（UI 按钮、SolidWorks 3D 面/边/特征、音视频文件、Office 单元格、红线/蓝框选区）结构分散；3）Codex（`turn/start.additionalContext`）与 Claude Code（`--append-system-prompt`）原生支持对用户气泡完全隐身的后台上下文通道。
+- **决策**：
+  1. **统一 `atp.ctx/1` 机器原生路由树**（`apps/desktop/src-tauri/src/pick/context_tree.rs`、`lib.rs::build_turn_context_router`）：提交时按轮次落盘 `%LOCALAPPDATA%\AnythingToPrompt\captures\turn-<id>\router.json`（单行紧凑 UTF-8 JSON，全局声明一次 `policy`，省略空值，所有坐标数组化并剔除空壳祖先），按需拆分 `<id>/semantic.json`（含解析后真嵌套 `sw_target_v2` / 领域上下文）、`<id>/cua.json`（直接对齐 `cua-driver` 入参）与 `<id>/env.json`（冷诊断），并在 `router.json` 通过 `use` 标签与字节数引导 Agent 懒读取。
+  2. **选项 A（视觉节点收进树内）**：截图路径（`annotated` / `clean`）统一收敛到 `router.json` 的 `nodes.visual`，提交时不再自动向对话附加两张 PNG 大图；同时扩展 `captures.rs` 目录回收与 `native_inject.rs` 从 `router.json` 回查截图路径。
+  3. **四大 Harness 原生隐身/极简指针投递**（`apps/desktop/src-tauri/src/harness/executors.rs`、`transcript.rs`、`apps/desktop/ui/src/DesktopBarApp.tsx`、`inlineComposerModel.ts`）：行内标记简化为 `①`、`②`；`context_router` 附件在 Codex 走 `additionalContext["atp.context.router"]`、在 Claude Code 走 `--append-system-prompt` + `--add-dir`（用户消息零路径暴露），在 Antigravity / DSH / ACP / Universal / `codex queue` 兜底走置于用户指令末尾的 1 枚超短 `[📎 atp-context](file:///.../router.json)` 链接。
+- **后果与红线**：禁止恢复在用户消息正文中堆叠 `[DSB-PICK]` 全量文本墙或默认强塞两张 PNG 附件；`turn-*` 目录必须注册进 `CaptureIndex` 并由 `remove_dir_all` 回收。
+
+
+
 

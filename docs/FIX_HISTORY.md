@@ -6,6 +6,403 @@
 
 ---
 
+## v0.14.0+atp-context-router-tree — 拾取上下文重构为 `atp.ctx/1` 单顶层路由树 + 选项 A + 四大 Harness 隐身/极简投递
+
+### 症状
+
+1. 拾取元素后发往 Agent 的消息携带大量 `[DSB-PICK]` / `[CUA-TARGET]` 英文诊断文本并将用户指令压在末尾，且残留旧代号 `DSB`；
+2. 各类要素（UI 按钮、SolidWorks 3D 面/边/特征、音视频文件、Office 文档、选区涂鸦）缺少统一的 Agent-first 按需披露结构，且默认附带两张完整截图加重上下文负担。
+
+### 根因
+
+- 6 套后端拾取流程直接拼装面向人的冗余多行文本块，前端 `DesktopBarApp.tsx` 与 `inlineComposerModel.ts` 在提交时直接把整段 `promptText` 拼在用户输入前面并附带 `imagePaths`，未走各家 Harness 的原生上下文通道。
+
+### 改动位置
+
+- `apps/desktop/src-tauri/src/pick/context_tree.rs`、`pick/mod.rs`、`lib.rs`、`captures.rs`、`orchestrator/native_inject.rs`：新增 `atp.ctx/1` 机器原生路由树与 `build_turn_context_router` 命令，落盘紧凑单行 `turn-<id>/router.json` 及按需叶子文件（`semantic.json`、`cua.json`、`env.json`），视觉路径收进 `nodes.visual`（选项 A），`CaptureIndex` 回收整目录，并支持从 `router.json` 解析视觉路径；
+- `apps/desktop/src-tauri/src/harness/transcript.rs`、`executors.rs`：新增 `context_router` 附件分流；Codex 通过 `turn/start.additionalContext` 隐身注入、Claude Code 通过 `--append-system-prompt` + `--add-dir` 隐身注入，Antigravity / DSH / ACP / Universal / `codex queue` 在用户指令后仅附 1 枚超短 `[📎 atp-context](file:///.../router.json)` 链接；
+- `apps/desktop/ui/src/inlineComposerModel.ts`、`inlineComposerModel.test.ts`、`tauriBridge.ts`、`DesktopBarApp.tsx`、`apps/desktop/src/bar-ui.html`：行内胶囊标号统一为干净 `①`、`②`，提交时构建单顶层 `router.json` 并按选项 A 仅传 `context_router` 指针（保留非 Tauri 预览降级）。
+
+### 回滚方法
+
+- 移除 `pick/context_tree.rs` 与 `lib.rs::build_turn_context_router` 注册，还原 `transcript.rs`、`executors.rs`、`captures.rs`、`native_inject.rs`、`inlineComposerModel.ts`、`tauriBridge.ts`、`DesktopBarApp.tsx` 的对应段落并重跑 `npm run build`（切勿对整个工作区执行 `git reset`）。
+
+---
+
+## v0.14.0+self-pick-tight-real-backdrop — 拾取自身全舞台透明窗体改用真实桌面背景紧致裁切 & 精简 7 列面板底栏状态文案
+
+### 症状
+
+1. 开启「拾取自身窗体」并拾取 ATP 自身浮动条或 7 列配置面板时，生成的干净图与标注图均为整块显示器尺寸（如 `2560×1440`）的大片纯黑背景，仅底部中央一小块为实际可见的 ATP 窗口；
+2. 7 列级联配置面板底栏右侧展示的冗长同步状态文案（如 `已连接 Antigravity Sidecar 实时模型目录（Connect-RPC 流式路径）`）信息冗余、挤压底栏视觉空间。
+
+### 根因
+
+- ATP 主窗口采用全屏透明 Stage 架构（`GetWindowRect` 覆盖整块显示器），`captures.rs::capture_target_window_bitblt` 在命中自身进程 HWND 时优先调用 `capture_hwnd_via_print_window`，对整个全屏 Stage 执行 `PrintWindow(PW_RENDERFULLCONTENT)` 并将全部透明像素的 `alpha` 强写为 `255`（RGB 为 `0,0,0`），且未按可见面板范围裁切；
+- `SixColumnPanel.tsx` 在底栏 `收起` 按钮旁与竖版底栏拼接渲染了 `liveStatusLine`（`syncStatusText` / `getHarnessFooterSyncHint` / `sourceNote`）。
+
+### 改动位置
+
+- `apps/desktop/src-tauri/src/window.rs`：新增纯几何计算 `compute_stage_capture_rect_phys` 与实时入口 `stage_visible_capture_rect_phys`（按 `STAGE_HIT_RECTS` DIP 并集 + DPI 缩放留白 + 点击点兜底并钳制在目标显示器内）；
+- `apps/desktop/src-tauri/src/pick/mod.rs`：将 `is_own_bar_stage` 开放为 `pub(crate)` 并补充空句柄守卫；
+- `apps/desktop/src-tauri/src/captures.rs`：新增 `capture_own_bar_stage_bitblt`（在 `capture_target_window_bitblt` 中优先捕获 ATP 全舞台窗，按可见面板并集做 `BitBlt` 保留真实桌面与液态玻璃背景；若启用 `hideFromScreenCapture` 则经 `PrintWindowAffinityGuard` 临时放行 `WDA_NONE` 并 `DwmFlush` 两帧后再截屏并自动恢复，异常时无缝回退 `capture_hwnd_via_print_window`）；
+- `apps/desktop/ui/src/components/SixColumnPanel.tsx` & `apps/desktop/src/bar-ui.html`：移除横版 7 列与竖版面板底栏中的 `liveStatusLine` 冗余状态提示，仅保留左侧面包屑与右侧「收起」按钮，并同步重建单文件 UI 产物。
+
+### 回滚方法
+
+- 还原 `window.rs`、`pick/mod.rs`、`captures.rs`、`SixColumnPanel.tsx` 中上述改动段落并重跑 `npm run build`（切勿对整个工作区执行 `git reset`）。
+
+---
+
+## v0.14.0+ag239-permissions-model-sync-and-portal-pick — 对齐 Antigravity 2.39 授权预设、修顺活跃会话模型同步与 Electron 浮层弹窗拾取
+
+### 症状
+
+1. Antigravity 2.39.0 对话授权等级实际只有 3 档（`极速 (Turbo)` / `自动 (Auto)` / `请求审查`），但 ATP 仍展示旧版 5 档（包含 `Plan` / `Accept Edits` / `Default`），且回写缺少 `AGENT_` 枚举前缀；
+2. 在 Antigravity 桌面端切换当前对话的模型后（未发下一条回复前），ATP 仍停留在 `transcript.jsonl` 上一轮历史模型；从 ATP 发消息时桌面端底部选择框也未同步刷新；
+3. 在 Antigravity 2.39.0 点开 `"This Conversation"` 权限弹窗后，ATP 拾取器会穿透浮层落到身后的 `对话记录` 背景或底部输入框。
+
+### 根因
+
+- `local_options.rs`、`transcript.rs` 与 `antigravity_bridge.rs` 沿用旧版 5 档列表，把 `REQUEST_REVIEW` 错映为 `"plan"`，且回写 `UpdateConversationAnnotations` 使用了不含 `AGENT_` 前缀的错误枚举名（服务端真实类型是 `.exa.codeium_common_pb.AgentPermissionPreset`）；
+- `transcript.rs::load_harness_session_state` 仅在 `out.model.is_none()` 时才读取 `antigravity_state.pbtxt`，未按活跃会话（最高 `last_user_view_time`）的 mtime 优先采用桌面端最新选择；`sidecar_stream_turn` 发送时未顺手同步 `JetboxWriteState`；
+- `pick/uia_fast.rs` 在 `ElementFromPointBuildCache` 穿透非 `Menu` 浮层落到 `CT_GROUP`（如 `对话记录`）或输入控件后直接返回，且不检查 `RootWebArea` / `#root` 末尾挂载的 BaseUI/Radix Portal 与 `0x0` 锚点容器。
+
+### 改动位置
+
+- `apps/desktop/src-tauri/src/harness/local_options.rs`、`transcript.rs`、`antigravity_bridge.rs`、`mod.rs`、`executors.rs`、`apps/desktop/ui/src/commandMatrix.ts`：统一 Antigravity 授权等级为 3 档（`turbo` / `auto` / `request-review`），修正 `AGENT_PERMISSION_PRESET_*` 读写映射；
+- `apps/desktop/src-tauri/src/harness/transcript.rs`、`antigravity_bridge.rs`：新增 `parse_antigravity_last_user_view_seconds` 与 `should_prefer_antigravity_desktop_state_model`（仅活跃会话且 `antigravity_state.pbtxt` 更新于 `transcript.jsonl` 时覆盖，保留切换历史对话按各自记录跳转），并在 `sidecar_stream_turn` 发送前尽力同步 `JetboxWriteState`；
+- `apps/desktop/src-tauri/src/pick/uia_logic.rs`、`uia_fast.rs`：新增 `is_floating_portal_hint`、`pick_best_floating_portal_candidate` 与 `probe_chromium_tail_portal_light`（O(尾节点) 轻量补救 Chromium/Electron 浮层 Portal 与 `0x0` 锚点容器）。
+
+### 回滚方法
+
+- 还原上述文件中的对应修改段落（切勿对整个脏工作区执行 `git reset`）。
+
+---
+
+## v0.14.0+harness-running-status-indicator — Harness 状态灯区分「运行中 / 已安装未启动 / 未检测到」并在展开面板时实时刷新
+
+### 症状
+
+1. 级联配置面板左侧 `Harness` 列中，即使用户并未启动 `Claude Code` 或桌面端未打开 `Codex`，圆点仍一律显示为实心绿灯，与已启动运行中的 `Antigravity` / `DeepSeek Harness` 无从区分。
+
+### 根因
+
+- [SixColumnPanel.tsx](file:///d:/Agent-Studio/Antigravity-Workspace/Deepseek%20Bar/anything-to-prompt/apps/desktop/ui/src/components/SixColumnPanel.tsx) 仅读取了 `availability?.[hid]?.available`（硬盘装有可执行文件即亮绿灯），忽略了后端下发的 `running` 字段；
+- [DesktopBarApp.tsx](file:///d:/Agent-Studio/Antigravity-Workspace/Deepseek%20Bar/anything-to-prompt/apps/desktop/ui/src/DesktopBarApp.tsx) 在展开设置面板时不会重新探测 `loadHarnessAvailability()`；
+- [mod.rs](file:///d:/Agent-Studio/Antigravity-Workspace/Deepseek%20Bar/anything-to-prompt/apps/desktop/src-tauri/src/harness/mod.rs) 中 `claude_running` 未兜底无 GUI 窗口的 CLI `claude.exe` 进程，[lib.rs](file:///d:/Agent-Studio/Antigravity-Workspace/Deepseek%20Bar/anything-to-prompt/apps/desktop/src-tauri/src/lib.rs) 中 `dsh_connected` 也未即时验证缓存端口仍在监听。
+
+### 改动位置
+
+- `apps/desktop/ui/src/harnessSyncPolicy.ts` / `harnessSyncPolicy.test.ts`：新增 `resolveHarnessStatusIndicator` 与单测，明确区分 `running`（绿灯 · 运行中）、`standby`（空心灰环 · 未启动但已安装可调用）、`offline`（暗灰点 · 未安装或服务离线）与 `preview`；
+- `apps/desktop/ui/src/components/SixColumnPanel.tsx`：接入 `resolveHarnessStatusIndicator`，为 3 种状态渲染不同视觉圆点，并在悬停任意 Harness 行时始终弹出含当前运行状态的悬浮气泡（扩展 `showRowTipIfTruncated` 的 `alwaysShow` 参数）；
+- `apps/desktop/ui/src/DesktopBarApp.tsx`：新增监听 `[panelOpen, tauriMode]` 的 `useEffect`，展开设置面板时即时调用 `loadHarnessAvailability()` 刷新各端运行态；
+- `apps/desktop/src-tauri/src/harness/mod.rs`（`list_harness_availability`）：`claude_running` 补充 `is_process_name_running("claude.exe")`；
+- `apps/desktop/src-tauri/src/lib.rs`（`harness_list_available`）：`dsh_connected` 改为调用 `is_port_listening(port, 120)` 实时校验。
+
+### 回滚方法
+
+- 还原上述 6 个文件中的对应提交段落或执行局部文件还原（切勿对整个脏工作区执行 `git reset`）。
+
+---
+
+## v0.14.0+goz-open-source-search-engine — 删除自研 Tier 2 USN 扫描器，接入开源 MIT 全盘搜索引擎 `goz` (`mustafaahci/goz` v0.7.2)
+
+### 症状
+
+1. 搜索中文目录（例如 `D:\Agent-Studio\Deepseek-Harness\DSH-Data\标准.retired-20261108\🇨🇳《国家标准》(35000+ 141G)`）完全搜不到。
+
+### 根因
+
+- 原自研 `ntfs_usn.rs` + `search.rs` 全盘索引被硬上限 `MAX_TOTAL_ENTRIES = 100_000` / `per_drive_cap = 40_000` 截断（C:/D: 盘实际合计千万级 MFT 条目，前 4 万条根本扫不到目标目录），且自研 MFT 增量维护易漏父目录/未完整索引全盘。
+
+### 改动位置
+
+- 新增 `apps/desktop/src-tauri/src/goz_ipc.rs`：实现 `mustafaahci/goz` v0.7.2（MIT 协议）命名管道二进制分页协议（`\\.\pipe\goz-v1`）客户端、`gozd.exe` 后台静默托管及安全查询转义；
+- 删除 `apps/desktop/src-tauri/src/ntfs_usn.rs`，在 `apps/desktop/src-tauri/src/lib.rs` 中移除 `ntfs_usn` 并注册 `goz_ipc`；
+- 改造 `apps/desktop/src-tauri/src/search.rs`：移除全部自研 Tier 2 全盘扫描与 USN 轮询代码，保留毫秒级 Tier 1（开始菜单应用+拼音首字母），所有全盘文件/文件夹检索切至 `goz_ipc`（Everything 作为兜底）；
+- `apps/desktop/ui/src/quickSearchLogic.ts`、`apps/desktop/ui/src/quickSearchLogic.test.ts`：状态徽标展示 `goz 全盘 · X万项`；
+- `docs/CODEBASE_INDEX.md`：更新检索模块索引。
+
+### 回滚方法
+
+- `git checkout -- apps/desktop/src-tauri/src/lib.rs apps/desktop/src-tauri/src/search.rs apps/desktop/src-tauri/src/ntfs_usn.rs` 并移除 `goz_ipc.rs`（注意仓库内另有其他未提交改动，切勿盲目整库 reset）。
+
+---
+
+## v0.14.0+option-row-truncated-hover-bubble — 为级联配置面板超长截断项复用悬浮全名气泡
+
+### 症状
+
+1. 在 7 列窄列（如 模型、工作区、对话、授权等级 等）或竖排二级菜单中，超长选项名称（例如 `Gemini 4 Hydrogen`、`Orchestrator (Neon)`）被 `.truncate` 截断后无法看清全名。
+
+### 根因
+
+- `SixColumnPanel.tsx` 内列表按钮仅做 `.truncate` 省略，未对溢出文本接入悬浮气泡展示完整名称与说明。
+
+### 改动位置
+
+- `apps/desktop/ui/src/components/SixColumnPanel.tsx`：复用 `capsuleFormat.ts::computeHoverCardPosition` 与 `PickPillStrip.tsx::getPickCapsuleSkinClasses`（`hoverCardCls`），新增 `showRowTipIfTruncated` / `hideRowTip` 与 Portal 悬浮气泡（仅当检测到 `.truncate` 实际溢出时显示）。
+
+### 回滚方法
+
+- 移除 `SixColumnPanel.tsx` 中 `hoveredRowTip`、`showRowTipIfTruncated`、`hideRowTip` 与对应 `createPortal` 渲染片段即可。
+
+---
+
+## v0.14.0+antigravity-session-model-dedup-and-vertical-flyout-clamp — 修复 Antigravity 切换对话不跟随更新模型/等级、Hydrogen 重复项及竖版二级菜单溢出屏幕底部问题
+
+### 症状
+
+1. 在 ATP 切换 Antigravity 已有对话时，模型与模型等级停留在全局 `last_selected_agent_model`，未随选中对话自身的真实最新轨迹自动切换；
+2. 实时模型列表中出现两个同名「Gemini 4 Hydrogen」选项；
+3. 竖排模式下展开较高的二级菜单（如模型列表）时，菜单底部超出屏幕下边缘。
+
+### 根因
+
+- `transcript.rs::load_session_state` 在 `HarnessKind::Antigravity` 下先读取全局 `antigravity_state.pbtxt` 的 `last_selected_agent_model`，导致已有对话 `transcript.jsonl` 中的真实模型字段被跳过，且 `parse_antigravity_model_and_effort` 未剥离 `-tiered` 后缀；`out.read_only_in_desktop` 与 `out.source_note` 也仍按未解锁口径输出；
+- `antigravity_bridge.rs::ingest_antigravity_model_catalog_data` 中 `display_to_slug` 覆盖逻辑会把同名 `gemini-4-hydrogen-tiered-high` 混入，且优先走了 `display_to_slug` 而非静态权威占位符表 `p2c`；
+- `SixColumnPanel.tsx` 竖版二级菜单使用硬编码 `estHeightMap.model = 176`（实际可达 `340px`）且下限限制 `Math.max(0, ...)` 不允许相对 `railRef` 上移负偏移，导致底部溢出视口。
+
+### 改动位置
+
+- `apps/desktop/src-tauri/src/harness/transcript.rs`：`parse_antigravity_model_and_effort`、`load_session_state` 与回归单测；
+- `apps/desktop/src-tauri/src/harness/antigravity_bridge.rs`：`ingest_antigravity_model_catalog_data` 与防重单测；
+- `apps/desktop/ui/src/dockStateLogic.ts`、`apps/desktop/ui/src/dockStateLogic.test.ts`：`computeVerticalFlyoutLayout` 与视口钳制单测；
+- `apps/desktop/ui/src/components/SixColumnPanel.tsx`：接入 `flyoutRef` 实测高度、`useLayoutEffect` 与 `computeVerticalFlyoutLayout`。
+
+### 回滚方法
+
+- 分别回退 `transcript.rs`、`antigravity_bridge.rs`、`dockStateLogic.ts`、`dockStateLogic.test.ts` 与 `SixColumnPanel.tsx` 的上述函数改动（切勿在工作区有其他未提交变更时整库 reset）。
+
+---
+
+## v0.14.0+antigravity-bidirectional-unlock — 解锁 Antigravity Sidecar 在线态全部 6 列双向同步
+
+### 症状
+
+1. 在 Antigravity Connect-RPC 桥接已实现并经实测确认新建对话模型/思考等级可切换生效后，前端 `harnessSyncPolicy.ts` 与 `SixColumnPanel.tsx` 仍将已有对话下的「模型 / 模型等级 / 授权等级」三列固定锁定为 `只读` 并禁用点击，无法在悬浮条直接修改。
+2. 后端 `sync_antigravity_prefs` 仅检验 `jetboxApplied == true`，若仅同步 `permission_mode`（通过 `UpdateConversationAnnotations` 写入，即 `annotationsApplied == true`），会漏走 Sidecar 成功回执文案。
+
+### 根因
+
+- 前序为避免在真实桌面端实测完成前虚标双向徽章，按红线暂时将 `antigravityBridgeActive` 下已有对话的参数三列保留为 `host_to_atp / disabled: true`；
+- `sync_antigravity_prefs` 未同时兼容 `annotationsApplied`。
+
+### 改动位置
+
+- `apps/desktop/ui/src/harnessSyncPolicy.ts`：`getColumnSyncPolicy`、`getHarnessFooterSyncHint`；
+- `apps/desktop/ui/src/components/SixColumnPanel.tsx`：Antigravity 实时桥接状态提示文案；
+- `apps/desktop/ui/src/harnessSyncPolicy.test.ts`：更新并补全 `antigravityBridgeActive: true/false` 双向解锁与离线只读回归测试；
+- `apps/desktop/src-tauri/src/harness/local_options.rs`：`sync_antigravity_prefs` 同时判定 `jetbox_ok || ann_ok`；
+- `docs/HARNESS_SYNC_MATRIX.md`：同步更新 Antigravity 模型/模型等级/授权等级同步矩阵。
+
+### 回滚方法
+
+- 将 `apps/desktop/ui/src/harnessSyncPolicy.ts` 中 `options?.antigravityBridgeActive` 的已有对话参数三列恢复返回 `host_to_atp / disabled: true`，并还原 `SixColumnPanel.tsx`、`harnessSyncPolicy.test.ts`、`local_options.rs` 与 `docs/HARNESS_SYNC_MATRIX.md` 对应文案即可（禁止盲目整库 `git reset`）。
+
+---
+
+## v0.14.0+antigravity-bridge-review-hardening — 修复 Antigravity Connect-RPC 桥接线程泄漏、历史步数错锚、审批误否决与协议回退缺陷
+
+### 症状
+
+1. `StreamAgentStateUpdates` 长连接线程无读超时与套接字关闭句柄，提前退出或中断时线程长期滞留泄漏，且客户端 `read_line` 在模型长静默期无法及时响应取消标记；
+2. 已有长历史对话中仅做 `35ms` 排空可能错失晚到首帧快照，导致旧 `USER_INPUT`/`IDLE` 被误判为本轮结束并回吐旧回复；缺失 `indices` 时退化为数组下标 `pos`；
+3. 用户点击停止触发 `cancel_turn_approvals_in_medium` 时发送 `"decline"`，导致 `atp-ag-apr-waiter` 误向桌面端发送否定审批；`_ => runCommand` 默认兜底会掩盖未知交互类型；
+4. 内部协议返回 HTTP `401/403/404/415/501` 或握手失败时直接中断报错，未能优雅回退至传统 Sidecar / `agentapi` 路径；
+5. 动态占位符刷新缺少 20s 失败冷却、进程内防自连接保护及跨模型族 `desk_effort` 串联拦截；`local_options.rs` 与 `source_note` 在未验证真实桌面写回前提前宣称同步生效。
+
+### 根因
+
+- `antigravity_bridge.rs` 首版流式客户端使用无读超时 `ureq` 响应体、未实现 `Connect-Accept-Encoding: identity` 与 `flags & 0x01` 校验，未结合数据库 `step_count` 与完整初始快照确立本轮游标下界，且每轮发送前额外调用全局写回；
+- `harness/mod.rs` 在清理等待器时向通道塞入 `"decline"` 字符串；`executors.rs` 与 `harness_sync.rs` 仅识别 `LEGACY_SIDECAR:` 而未处理 `PROTOCOL_UNSUPPORTED:` 与 `heartbeat` 帧。
+
+### 改动位置
+
+- `apps/desktop/src-tauri/src/harness/antigravity_bridge.rs`：`open_connect_stream_reader`、`StreamShutdownGuard`、`ChunkedBodyReader`、`sidecar_stream_turn`、`fetch_live_antigravity_options_via_sidecar`、`resolve_placeholder_dynamic`、`resolve_model_effort_to_placeholder_with_desktop`、`sidecar_respond_interaction`、`extract_waiting_interaction_from_step`、`ingest_antigravity_model_catalog_data` 及 4 条回归单测；
+- `apps/desktop/src-tauri/src/harness/mod.rs`：`resolve_approval_in_medium`、`cancel_turn_approvals_in_medium`；
+- `apps/desktop/src-tauri/src/harness/local_options.rs`：`sync_antigravity_prefs`；
+- `apps/desktop/src-tauri/src/harness_sync.rs`：`stream_antigravity_sidecar`；
+- `apps/desktop/src-tauri/src/harness/executors.rs`：`process_antigravity_stream_frame`、`try_run_antigravity_via_desktop_sidecar`；
+- `docs/CODEBASE_INDEX.md`：补全 `antigravity_bridge.rs` 索引项。
+
+### 回滚方法
+
+- `git checkout -- apps/desktop/src-tauri/src/harness/antigravity_bridge.rs apps/desktop/src-tauri/src/harness/mod.rs apps/desktop/src-tauri/src/harness/local_options.rs apps/desktop/src-tauri/src/harness_sync.rs apps/desktop/src-tauri/src/harness/executors.rs`（注意仓库内可能同时存在前序未提交工作区改动，切勿在未确认 `git diff` 前整库 reset）。
+
+---
+
+## v0.14.0+liquid-glass-drawer-position-fix — 修复液态玻璃皮肤下横版消息记录抽屉与未读预览条错位向下弹出的问题
+
+### 症状
+
+1. 在「B·液态玻璃」皮肤下，悬浮条即使位于屏幕底部或自由悬浮态（`panelDirection === "up"`），展开「消息记录抽屉」或触发「新回复预览条」时仍错位向下弹出到输入框下方，且抽屉顶部同时显示向下箭头 `∨ 收起`。
+
+### 根因
+
+1. [`index.css`](apps/desktop/ui/src/index.css) 中未分层的 `.liquid-panel-light` / `.liquid-panel-dark` 声明了 `position: relative;`，层叠优先级高于 Tailwind `@layer utilities` 的 `absolute`。
+2. [`FourSchemes.tsx`](apps/desktop/ui/src/components/FourSchemes.tsx) 将 `absolute bottom-full` 与 `liquid-panel-*` 直接写在横版消息记录抽屉及新消息预览条的同一个 `<div>` 上，导致在液态玻璃皮肤下退化为 `position: relative` 并按 `flex-col` 文档流排在输入框下方。
+
+### 改动位置
+
+- [`apps/desktop/ui/src/components/FourSchemes.tsx`](apps/desktop/ui/src/components/FourSchemes.tsx)：为横版消息记录抽屉（`drawerOpen`）与新回复预览条拆出独立外层 `absolute bottom-full` / `top-full` 定位容器，与 7 列设置面板及秒搜弹窗结构保持一致。
+- [`apps/desktop/ui/src/index.css`](apps/desktop/ui/src/index.css)：补充 `.liquid-panel-*` 须搭配外层 `absolute` 容器的约束注释。
+
+### 回滚方法
+
+回退 [`apps/desktop/ui/src/components/FourSchemes.tsx`](apps/desktop/ui/src/components/FourSchemes.tsx) 与 [`apps/desktop/ui/src/index.css`](apps/desktop/ui/src/index.css) 的上述改动并重跑 `cmd /c npm run build && cmd /c npm run gate` 即可。
+
+---
+
+## v0.14.0+inline-search-reopen-after-clear-fix — 修复秒搜打开文件并清空输入框后再次输入不再弹出搜索框的缺陷
+
+### 症状
+
+1. 在主输入框搜索文件（如 `ANTIGRAVITY_BIDIRECTIONAL_SYNC_HANDOFF.md`）并点击「打开」后，清空输入框再重新输入新关键词，内联秒搜弹窗不再出现。
+
+### 根因
+
+1. **Chromium `contentEditable` 尾随哨兵 `<br>` 污染换行符（主因）**：[`InlineCapsuleComposer.tsx::readSegmentsFromContainer`](apps/desktop/ui/src/components/InlineCapsuleComposer.tsx) 对 `<br>` 判断了 `el.nextSibling !== null || !isBlockStart`；清空 `contentEditable` 后 Chromium 会留下尾随哨兵 `<br>`，再次输入文本后 DOM 变为 `[Text("xxx"), <br>]`，此时 `<br>` 的 `isBlockStart` 为 `false`，被误解析成尾随 `"\n"`（`"xxx\n"`）；而 [`quickSearchLogic.ts::normalizeInlineSearchQuery`](apps/desktop/ui/src/quickSearchLogic.ts) 在 `.trim()` 前拦截 `rawText.includes("\n")`，导致所有后续输入一律返回 `null` 彻底静默。
+2. **点击「打开」未复用内联清理通道**：[`useInlineQuickSearch.ts`](apps/desktop/ui/src/useInlineQuickSearch.ts) 已实现自动清空输入框与重置状态的 `handleOpenHit`，但未导出传给 [`QuickSearchPanel.tsx`](apps/desktop/ui/src/components/QuickSearchPanel.tsx)，导致鼠标点击「打开」走了 `onClose()`（`dismiss()`）留下残留搜索词与 `dismissedQuery`。
+3. **失焦后 IME 组合态残留恢复门控不可达**：[`useInlineQuickSearch.ts::onComposerKeyDown`](apps/desktop/ui/src/useInlineQuickSearch.ts) 原先先 `if (!visible) return;` 再做 `isComposingRef` 自愈，若打开外部文件抢走焦点导致 `compositionend` 丢失，`visible === false` 时后续按键无法解除 `isComposingRef`。
+
+### 改动位置
+
+- [`apps/desktop/ui/src/components/InlineCapsuleComposer.tsx`](apps/desktop/ui/src/components/InlineCapsuleComposer.tsx)：`readSegmentsFromContainer` 仅对 `el.nextSibling !== null` 的 `<br>` 输出 `"\n"`；`handleEditorInput` 在清空文本且无胶囊时立即清理空哨兵节点；`onBlur` 复位 `isComposingRef`。
+- [`apps/desktop/ui/src/quickSearchLogic.ts`](apps/desktop/ui/src/quickSearchLogic.ts) & [`quickSearchLogic.test.ts`](apps/desktop/ui/src/quickSearchLogic.test.ts)：`normalizeInlineSearchQuery` 先 `.trim()` 再检查多行换行并补充回归单测。
+- [`apps/desktop/ui/src/useInlineQuickSearch.ts`](apps/desktop/ui/src/useInlineQuickSearch.ts)、[`QuickSearchPanel.tsx`](apps/desktop/ui/src/components/QuickSearchPanel.tsx) & [`FourSchemes.tsx`](apps/desktop/ui/src/components/FourSchemes.tsx)：导出并接入 `onExternalOpen={inlineSearch.handleOpenHit}`（点击「打开」后自动清空输入框并重置状态）、同步维护 `dismissedQueryRef` 并纳入查询依赖、将 `isComposingRef` 恢复逻辑前移至 `if (!visible) return;` 之前。
+
+### 回滚方法
+
+回退上述 6 个前端文件及本条修复日志，重跑 `cmd /c npm run build && cmd /c npm run gate` 即可。
+
+---
+
+## v0.14.0+ntfs-usn-phantom-drive-root-fix — 修复秒搜 NTFS USN 增量索引将新建文件误报在盘符根目录（如 `D:\xxx.md`）的缺陷
+
+### 症状
+
+1. 在深层子目录（如 `D:\Agent-Studio\Antigravity-Workspace\Deepseek Bar\anything-to-prompt\docs\ANTIGRAVITY_BIDIRECTIONAL_SYNC_HANDOFF.md`）新建文件后，通过 ATP 秒搜搜索该文件并引用/复制路径，返回的路径错变成了盘符根目录 `D:\ANTIGRAVITY_BIDIRECTIONAL_SYNC_HANDOFF.md`（实际 `D:\` 根目录下并不存在该文件）。
+
+### 根因
+
+1. [`ntfs_usn.rs::scan_ntfs_volume`](apps/desktop/src-tauri/src/ntfs_usn.rs) 在目录枚举循环达到单盘上限 `max_items`（`40_000`）时提前 `break`，导致其余尚未遍历到的正常目录未写入 `dir_cache`；随后的 `dirs.retain(|k, _| matches!(dir_cache.get(k), Some(Some(_))))` 将这些未访问但完全合法的目录（如 `docs`）从 `state.dirs` 中误删。
+2. [`ntfs_usn.rs::resolve_dir_path`](apps/desktop/src-tauri/src/ntfs_usn.rs) 在 `dirs.get(&cur)` 未命中时，未校验 `cur` 是否为 NTFS 卷根目录（MFT 记录号 `5`，即 `(frn & 0x0000_FFFF_FFFF_FFFF) == 5`），而是盲目将所有缺失/已裁剪的父目录 FRN 一律当成盘符根目录 `D:`，从而在 USN 增量监听捕获 `USN_REASON_FILE_CREATE` 时伪造出 `D:\<filename>` 幽灵路径。
+
+### 改动位置
+
+- [`apps/desktop/src-tauri/src/ntfs_usn.rs`](apps/desktop/src-tauri/src/ntfs_usn.rs)：
+  - 新增 `is_ntfs_volume_root(frn)` 严格判定 NTFS MFT 记录号 `5`，`resolve_dir_path` 对非根目录的缺失/已裁剪 FRN 统一返回 `None` 而不再拼成 `{drive}:\\`；
+  - 拆分 `build_ntfs_items_and_prune_dirs`，在执行 `dirs.retain` 裁剪系统/缓存目录前先对 `dirs` 全量目录完成内存级路径分类缓存，彻底避免达到 `max_items` 时丢失有效父目录；
+  - `poll_ntfs_volume_changes` 仅在父目录有效且非跳过目录时才将新建子目录加入 `state.dirs`；
+  - 补充回归单测 `missing_or_pruned_parent_frn_returns_none_instead_of_drive_root` 与 `scan_pruning_retains_unemitted_clean_dirs_when_max_items_reached`。
+
+### 回滚方法
+
+回退 [`apps/desktop/src-tauri/src/ntfs_usn.rs`](apps/desktop/src-tauri/src/ntfs_usn.rs) 中的 `is_ntfs_volume_root`、`build_ntfs_items_and_prune_dirs` 与 `poll_ntfs_volume_changes` 修改即可。
+
+---
+
+## v0.14.0+antigravity-honest-readonly-and-empty-efforts-fix — 修复 Antigravity 已有对话模型/等级误标「双向」与无等级模型残留旧等级的缺陷
+
+### 症状
+
+1. 在 ATP 面板为已有 Antigravity 桌面对话切换「模型」或「模型等级」（如从 `Orchestrator (Neon) / High` 改为 `Gemini 4 Neon / Low`）后，Antigravity 客户端并未跟着切换，按两下 `Ctrl` 重新打开 ATP 时「模型」会跳回真实的 `Orchestrator (Neon)`，之前 UI 上的「双向」徽标极具误导性。
+2. 当 Antigravity 桌面端实际使用不带独立等级档位的模型（如 `Orchestrator (Neon)`，`efforts: []`）时，ATP 仍会保留先前选中的 `Low` 等级无法随真实状态清除。
+
+### 根因
+
+1. Antigravity 官方授权通道（`agentapi send-message --as-user`、`product.v1.ConversationService`、`agy acp`）未提供修改已打开桌面对话前端下拉框选型的公开接口；`sync_antigravity_prefs` 仅写入 `~/.gemini/antigravity-cli/settings.json`，桌面端并不监听该文件。此前 UI 将已有桌面对话的「模型」「模型等级」标记为 `双向` 与实际能力不符。
+2. [`tauriBridge.ts`](apps/desktop/ui/src/tauriBridge.ts) 在合并 `options.modelMeta` 时误用了 `if (meta?.efforts && meta.efforts.length > 0)`，当后端显式下发 `efforts: []`（如 `Orchestrator` 系列）时错误回落到全局 `allEfforts`（`low/medium/high/xhigh`），导致 [`matchSessionModelAndEffort`](apps/desktop/ui/src/dockStateLogic.ts) 无法清空残留的 `fallbackEffort`。
+
+### 改动位置
+
+- **空等级数组严格识别与诚实同步策略**：[`tauriBridge.ts`](apps/desktop/ui/src/tauriBridge.ts)（改为 `Array.isArray(meta?.efforts)` 并在空数组时置 `defaultEffort = ""`）、[`tauriBridge.test.ts`](apps/desktop/ui/src/tauriBridge.test.ts)、[`harnessSyncPolicy.ts`](apps/desktop/ui/src/harnessSyncPolicy.ts)（已有 Antigravity 桌面对话「模型 / 模型等级 / 授权等级」统一标为诚实 `只读` 并禁用点击，仅「工作区 / 对话」及 `+ 新建对话` 为可写）、[`harnessSyncPolicy.test.ts`](apps/desktop/ui/src/harnessSyncPolicy.test.ts)、[`SixColumnPanel.tsx`](apps/desktop/ui/src/components/SixColumnPanel.tsx)、[`DesktopBarApp.tsx`](apps/desktop/ui/src/DesktopBarApp.tsx)。
+- **后端状态、提示文案与 Send 透传对齐**：[`local_options.rs`](apps/desktop/src-tauri/src/harness/local_options.rs)（`gemini-pro-orchestrator*` 默认等级置 `None`，文案改为「工作区/对话双向（已有对话参数桌面只读）」）、[`transcript.rs`](apps/desktop/src-tauri/src/harness/transcript.rs)（`read_only_in_desktop` 对已有桌面对话诚实置 `true`）、[`executors.rs`](apps/desktop/src-tauri/src/harness/executors.rs)（已有桌面对话 `send_message` 传 `model: None` 沿用桌面当前活动模型）。
+- **活文档同步**：[`ADR.md`](docs/ADR.md)（`ADR-019`）、[`HARNESS_SYNC_MATRIX.md`](docs/HARNESS_SYNC_MATRIX.md)。
+
+### 回滚方法
+
+回退上述前端 `tauriBridge.ts` / `harnessSyncPolicy.ts` / `DesktopBarApp.tsx`、后端 `local_options.rs` / `transcript.rs` / `executors.rs` 与文档条目并重跑 `cmd /c npm run build && cmd /c npm run gate` 即可。
+
+---
+
+## v0.14.0+antigravity-catalog-sql-starvation — 修复 Antigravity 工作区有列表但所有对话计数为 0 的 SQL 饥饿缺陷
+
+### 症状
+
+1. 在 ATP 6 列设置面板选择 `Antigravity` 后，各个工作区（如 `DoneGate`、`Deepseek Bar`、`Maintain` 等）均可列出，但所有工作区的对话计数均显示 `0`（提示「当前工作区暂无历史对话」）。
+2. 因没有加载出任何历史会话，`selection.session` 退回 `__new__`，连带导致「模型」「模型等级」「授权等级」三列全部显示「新对话」标签，无法同步选中或展示已连接 Sidecar 的 `双向`/`只读` 状态。
+
+### 根因
+
+1. [`catalog.rs::load_antigravity_catalog`](apps/desktop/src-tauri/src/harness/catalog.rs) 原 SQL 仅在 Rust 侧丢弃 `parent_conversation_id` 非空子代理行及 `CORTEX_TRAJECTORY_SOURCE_CLI` 无标题探针行，但 SQL 层在未过滤前就用 `ORDER BY CASE WHEN last_modified_time LIKE '0001-01-01%' THEN 1 ELSE 0 END DESC, last_modified_time DESC LIMIT 240`。
+2. 本机 `conversation_summaries.db` 累积了 `270` 条 `0001-01-01` 零时间戳无效 CLI 探针行，`LIMIT 240` 返回的前 240 行全被 Rust 层过滤丢弃，导致 `2026-*` 真实桌面对话被彻底饿死（`0` 条命中）。
+
+### 改动位置
+
+- [`apps/desktop/src-tauri/src/harness/catalog.rs`](apps/desktop/src-tauri/src/harness/catalog.rs)：
+  - `open_sqlite_readonly` 增加 `500ms` `busy_timeout`；
+  - 拆分 `load_antigravity_catalog_groups_from_dir`，将 `parent_conversation_id = ''` 与空 `CLI` 探针过滤下推至 SQL，并拆分为非 `0001-01-01`（`LIMIT 400`）与 `0001-01-01` 草稿（`LIMIT 60`）两段 `UNION ALL` 查询彻底消除饥饿；
+  - 补充 `[AG-CATALOG-DIAG]` 诊断日志与 `antigravity_catalog_not_starved_by_empty_cli_zero_timestamp_or_subagent_rows` 单测。
+
+### 回滚方法
+
+回退 [`apps/desktop/src-tauri/src/harness/catalog.rs`](apps/desktop/src-tauri/src/harness/catalog.rs) 的 SQL `UNION ALL` 拆分及 `busy_timeout` 修改即可。
+
+---
+
+## v0.14.0+antigravity-sidecar-sync — Antigravity Sidecar `--as-user --model` 直传、悬空项目自愈、独立开关与卸载清理
+
+### 症状
+
+1. 从 ATP 往已有 Antigravity 桌面对话发送消息时，Sidecar 调用 `agentapi send-message` 未携带 `--as-user` 与 `--model`，消息在宿主侧显示为跨代理通知且无法沿用面板所选模型/推理等级；即便 Sidecar 已在线，已有桌面对话的模型与等级列仍全部锁为「只读」。
+2. 若 `~/.gemini/config/config.json` 中记录的 `sidecars["anything-to-prompt-sync/desktop-bridge"].projectId` 对应项目已删除或为空，Antigravity `sidecar_manager` 会跳过启动导致桥接悬空断连；卸载 ATP 时亦未清理插件目录与 `config.json` sidecar 条目。
+3. 新建或删除 `~/.gemini/config/projects/*.json` 工作区受 `CATALOG_COOLDOWN=8000ms` 拖累，最长需等待 8 秒才刷新目录；用户也无法在面板中独立启停 Antigravity 桥接。
+
+### 根因
+
+`harness_sync.rs::execute_agentapi_request` 拼接参数遗漏 `--as-user`/`--model`，且 `enable_antigravity_sidecar_in_config` 仅检查 `projectId` 字符串非空未校验对应 `.json` 是否存在；`antigravity_watch.rs` 将低频工作区事件与高频库文件混入同一个 `8000ms` 冷却槽；前端未区分 `antigravityBridgeActive` 状态且卸载流程缺少 `config.json` 安全裁剪。
+
+### 改动位置
+
+- **Sidecar 参数与生命周期自愈**：[`harness_sync.rs`](apps/desktop/src-tauri/src/harness_sync.rs)（`build_agentapi_send_message_args`、优先读取 `ANTIGRAVITY_AGENTAPI_EXE` / 本地 `language_server.exe`、`rename_conversation` / `list_running_conversations`、`enable_antigravity_sidecar_in_config_with_fallback` 校验项目文件、独立 `set_antigravity_sidecar_enabled` 与 `apply_external_sync_plugins_with_ag`、`ping_antigravity_sidecar_quick`）、[`executors.rs`](apps/desktop/src-tauri/src/harness/executors.rs)（`send_message` 透传模型）。
+- **`ADR-017` 监听演进、状态与显式开关**：[`antigravity_watch.rs`](apps/desktop/src-tauri/src/antigravity_watch.rs)（拆分 `AgChange::Projects` 即时防抖并收敛库冷却至 `1500ms`）、[`config.rs`](apps/desktop/src-tauri/src/config.rs)（`antigravity_bridge_enabled`）、[`transcript.rs`](apps/desktop/src-tauri/src/harness/transcript.rs)、[`lib.rs`](apps/desktop/src-tauri/src/lib.rs)（`antigravity_bridge_status/enable/disable`）、[`harnessSyncPolicy.ts`](apps/desktop/ui/src/harnessSyncPolicy.ts)（`antigravityBridgeActive` 仅解锁模型/等级并保留授权只读）、[`tauriBridge.ts`](apps/desktop/ui/src/tauriBridge.ts)、[`SixColumnPanel.tsx`](apps/desktop/ui/src/components/SixColumnPanel.tsx)、[`FourSchemes.tsx`](apps/desktop/ui/src/components/FourSchemes.tsx)、[`DesktopBarApp.tsx`](apps/desktop/ui/src/DesktopBarApp.tsx)。
+- **安装器卸载闭环与活文档**：[`installer.rs`](apps/setup-wizard/src-tauri/src/installer.rs)（`remove_atp_antigravity_sidecar_from_config_json` 与 `cleanup_atp_sync_plugins_on_uninstall`）、[`installer-hooks.nsi`](apps/setup-wizard/nsis/installer-hooks.nsi)、[`ADR.md`](docs/ADR.md)（`ADR-019`）、[`HARNESS_SYNC_MATRIX.md`](docs/HARNESS_SYNC_MATRIX.md)。
+
+### 回滚方法
+
+在 ATP 设置面板关闭「Antigravity 实时桥接」（或运行 `anything-to-prompt.exe --uninstall-plugins`）即可安全停用并移除伴生插件配置；代码层面回退上述文件条目即可。
+
+---
+
+## v0.14.0+codex-ws-bridge — Codex 本地共享 WebSocket 协议桥接与双向审批/实时设置同步
+
+### 症状
+
+1. Codex 桌面端活跃打开某个线程时，ATP 启动独立 `codex app-server` 会触发 `thread-writer-locks/<threadId>.lock` 单写者冲突，只能降级为 `codex queue` 入队，无法在 ATP 悬浮条实时接收增量输出、`localImage` 附件流与审批弹窗。
+2. 全屏游戏或全屏应用遮挡 Codex 窗口时，任何 UIA 代点或焦点切换方案均存在 Chromium 渲染挂起与抢焦点打扰风险；同时 Codex 将每线程模型/推理强度/权限缓存于进程内存，独立客户端修改无法实时同步回已打开会话。
+
+### 根因
+
+Codex 桌面端默认以独占 `stdio` 子进程模式拉起 `codex.exe app-server`，导致外部进程无法接入同一活跃 `app-server` 内存会话；但 `app-server` 本身支持 `--listen ws://127.0.0.1:<port> --ws-auth capability-token` 多客户端模式，且桌面端会优先读取 `CODEX_CLI_PATH`。
+
+### 改动位置
+
+- **独立桥接二进制**：[`atp_codex_bridge.rs`](apps/desktop/src-tauri/src/bin/atp_codex_bridge.rs)（`--atp-enable-bridge` / `--force` 自定义 `CODEX_CLI_PATH` 冲突保护 / `--atp-disable-bridge` / `--atp-bridge-status`、非 `app-server` 与 `--startup-*` / `--print-startup-config` `CREATE_NO_WINDOW` 透传、父进程路径与用户态 AppModel 注册表零权限寻址、`app-server` stdio↔WS 全双工转发及 WS 失败自动回退透传、MSIX 沙箱环境参数补全与 Win32 Job 绑定）、[`Cargo.toml`](apps/desktop/src-tauri/Cargo.toml)。
+- **环回 WS 发现、安装卸载闭环与客户端**：[`codex_bridge.rs`](apps/desktop/src-tauri/src/harness/codex_bridge.rs)（`find_codex_exe_from_parent_process`、`find_codex_exe_from_appmodel_registry`、`inspect_user_codex_cli_path_conflict`、`resolve_installed_bridge_exe`、`discover_active_codex_bridge`、`connect_active_codex_bridge`、`LoopbackWsClient`）、[`harness/mod.rs`](apps/desktop/src-tauri/src/harness/mod.rs)、[`installer.rs`](apps/setup-wizard/src-tauri/src/installer.rs) 与 [`installer-hooks.nsi`](apps/setup-wizard/nsis/installer-hooks.nsi)（伴随部署 `atp-codex-bridge.exe`、卸载安全清理自属 `CODEX_CLI_PATH` 与占用重命名）。
+- **协议直连与审批/设置同步**：[`executors.rs`](apps/desktop/src-tauri/src/harness/executors.rs)（`run_codex_turn_over_bridge_ws`、`sync_codex_prefs_over_bridge_ws`、`archive_codex_thread_over_bridge_ws`、`ws_resume_or_check_loaded` 优先只读查 `thread/loaded/list`、`event_matches_thread`、`build_codex_approval_request` 与 `serverRequest/resolved` 消隐）、[`transcript.rs`](apps/desktop/src-tauri/src/harness/transcript.rs) 与 [`lib.rs`](apps/desktop/src-tauri/src/lib.rs)（动态 `read_only_in_desktop` 与 `app_settings_action` 桥接开关动作）。
+- **前端审批浮层、桥接开关与单测**：[`tauriBridge.ts`](apps/desktop/ui/src/tauriBridge.ts)、[`harnessSyncPolicy.ts`](apps/desktop/ui/src/harnessSyncPolicy.ts)、[`SixColumnPanel.tsx`](apps/desktop/ui/src/components/SixColumnPanel.tsx) / [`FourSchemes.tsx`](apps/desktop/ui/src/components/FourSchemes.tsx)（接入 `codexBridgeActive` 解锁与「Codex 实时桥接」显式开关）、[`DesktopBarApp.tsx`](apps/desktop/ui/src/DesktopBarApp.tsx)、[`tauriBridge.test.ts`](apps/desktop/ui/src/tauriBridge.test.ts) 与 [`harnessSyncPolicy.test.ts`](apps/desktop/ui/src/harnessSyncPolicy.test.ts)。
+- **启动自愈残留蓝色光标**：[`cursor.rs`](apps/desktop/src-tauri/src/cursor.rs) 新增无条件复位 `force_restore_system_cursors()`，[`lib.rs`](apps/desktop/src-tauri/src/lib.rs) 在主进程启动时无条件执行一次系统光标复位，自愈上一实例在呼吸脉冲/拾取期间被强杀留下的孤儿光标。
+- **活文档**：[`ADR.md`](docs/ADR.md)（`ADR-018`）、[`CODEBASE_INDEX.md`](docs/CODEBASE_INDEX.md)、[`CODEX_INTEGRATION_BOUNDARY.md`](docs/CODEX_INTEGRATION_BOUNDARY.md)。
+
+### 回滚方法
+
+执行 `atp-codex-bridge.exe --atp-disable-bridge`（或清除 `HKCU\Environment\CODEX_CLI_PATH`）即可瞬间退回原生 `stdio` + `codex queue` 行为；代码层面回退上述文件与文档条目即可。
+
+---
+
 ## v0.13.0+overlay-zorder-and-ag-sync — 修复下拉弹窗遮挡蓝/红标线与 Antigravity 长对话回复后发送按钮同步延迟
 
 ### 症状

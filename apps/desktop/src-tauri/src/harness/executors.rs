@@ -107,17 +107,424 @@ pub fn execute_harness_turn_in_medium(params: MediumTurnParams) {
     unregister_turn_pid(&params.turn_id);
 }
 
+fn process_antigravity_stream_frame(
+    turn_id: &str,
+    cancel_flag: &std::sync::Arc<AtomicBool>,
+    stream_active_sid: &mut Option<String>,
+    stream_terminal_emitted: &mut bool,
+    frame: AntigravitySidecarStreamFrame,
+    pipe_writer: &mut impl Write,
+) -> bool {
+    if cancel_flag.load(Ordering::Acquire) {
+        *stream_terminal_emitted = true;
+        emit_stream_event(
+            pipe_writer,
+            &HarnessStreamEvent {
+                turn_id: turn_id.to_string(),
+                harness: "antigravity".to_string(),
+                kind: "error".to_string(),
+                session_id: frame.conversation_id.or_else(|| stream_active_sid.clone()),
+                text: None,
+                tool_name: None,
+                error: Some("已取消本次发送".to_string()),
+            },
+        );
+        return false;
+    }
+    if let Some(ref cid) = frame.conversation_id {
+        if !cid.trim().is_empty() {
+            bind_sidecar_cancel_conversation(turn_id, cid);
+            *stream_active_sid = Some(cid.clone());
+        }
+    }
+    match frame.kind.as_str() {
+        "heartbeat" => true,
+        "started" => {
+            if let Some(ref sid) = *stream_active_sid {
+                emit_stream_event(
+                    pipe_writer,
+                    &HarnessStreamEvent {
+                        turn_id: turn_id.to_string(),
+                        harness: "antigravity".to_string(),
+                        kind: "session".to_string(),
+                        session_id: Some(sid.clone()),
+                        text: None,
+                        tool_name: None,
+                        error: None,
+                    },
+                );
+            }
+            emit_stream_event(
+                pipe_writer,
+                &HarnessStreamEvent {
+                    turn_id: turn_id.to_string(),
+                    harness: "antigravity".to_string(),
+                    kind: "tool".to_string(),
+                    session_id: stream_active_sid.clone(),
+                    text: None,
+                    tool_name: Some("已通过协议流投递至 Antigravity，实时接收回复…".to_string()),
+                    error: None,
+                },
+            );
+            true
+        }
+        "tool" => {
+            if frame.tool_name.is_some() {
+                emit_stream_event(
+                    pipe_writer,
+                    &HarnessStreamEvent {
+                        turn_id: turn_id.to_string(),
+                        harness: "antigravity".to_string(),
+                        kind: "tool".to_string(),
+                        session_id: stream_active_sid.clone(),
+                        text: None,
+                        tool_name: frame.tool_name,
+                        error: None,
+                    },
+                );
+            }
+            true
+        }
+        "replace" => {
+            if frame.text.is_some() {
+                emit_stream_event(
+                    pipe_writer,
+                    &HarnessStreamEvent {
+                        turn_id: turn_id.to_string(),
+                        harness: "antigravity".to_string(),
+                        kind: "replace".to_string(),
+                        session_id: stream_active_sid.clone(),
+                        text: frame.text,
+                        tool_name: None,
+                        error: None,
+                    },
+                );
+            }
+            true
+        }
+        "waiting_interaction" => {
+            if let (Some(apr), Some(meta)) = (frame.approval, frame.interaction_meta) {
+                let apr_id = apr.approval_id.clone();
+                let title = apr.title.clone();
+                let Ok(json_payload) = serde_json::to_string(&apr) else {
+                    return true;
+                };
+                let rx = register_approval_waiter(turn_id, &apr_id);
+                emit_stream_event(
+                    pipe_writer,
+                    &HarnessStreamEvent {
+                        turn_id: turn_id.to_string(),
+                        harness: "antigravity".to_string(),
+                        kind: "approval_request".to_string(),
+                        session_id: stream_active_sid.clone(),
+                        text: Some(json_payload),
+                        tool_name: Some(title),
+                        error: None,
+                    },
+                );
+                let cancel_for_waiter = cancel_flag.clone();
+                let apr_id_cleanup = apr_id.clone();
+                let _ = std::thread::Builder::new()
+                    .name("atp-ag-apr-waiter".to_string())
+                    .spawn(move || {
+                        let decision = match rx.recv_timeout(Duration::from_secs(180)) {
+                            Ok(d) => d,
+                            Err(_) => {
+                                unregister_approval_waiter(&apr_id_cleanup);
+                                return;
+                            }
+                        };
+                        if cancel_for_waiter.load(Ordering::Acquire) {
+                            unregister_approval_waiter(&apr_id_cleanup);
+                            return;
+                        }
+                        let lower = decision.trim().to_ascii_lowercase();
+                        let allow = matches!(lower.as_str(), "accept" | "acceptforsession");
+                        let reply_req = crate::harness_sync::AntigravitySidecarRequest {
+                            action: "respond_interaction".to_string(),
+                            conversation_id: Some(meta.cascade_id.clone()),
+                            interaction_meta: Some(meta),
+                            allow: Some(allow),
+                            ..Default::default()
+                        };
+                        if let Err(err) = crate::harness_sync::call_antigravity_sidecar_fast(&reply_req) {
+                            log::warn!("[AG-BRIDGE] respond_interaction failed ({apr_id_cleanup}): {err}");
+                        }
+                    });
+            }
+            true
+        }
+        "interaction_resolved" => {
+            if let Some(apr_id) = frame.approval_id {
+                unregister_approval_waiter(&apr_id);
+                emit_stream_event(
+                    pipe_writer,
+                    &HarnessStreamEvent {
+                        turn_id: turn_id.to_string(),
+                        harness: "antigravity".to_string(),
+                        kind: "approval_resolved".to_string(),
+                        session_id: stream_active_sid.clone(),
+                        text: Some(apr_id),
+                        tool_name: Some("Antigravity 审批已处理".to_string()),
+                        error: None,
+                    },
+                );
+            }
+            true
+        }
+        "completed" => {
+            *stream_terminal_emitted = true;
+            emit_stream_event(
+                pipe_writer,
+                &HarnessStreamEvent {
+                    turn_id: turn_id.to_string(),
+                    harness: "antigravity".to_string(),
+                    kind: "completed".to_string(),
+                    session_id: stream_active_sid.clone(),
+                    text: frame.text,
+                    tool_name: None,
+                    error: None,
+                },
+            );
+            false
+        }
+        "error" => {
+            *stream_terminal_emitted = true;
+            emit_stream_event(
+                pipe_writer,
+                &HarnessStreamEvent {
+                    turn_id: turn_id.to_string(),
+                    harness: "antigravity".to_string(),
+                    kind: "error".to_string(),
+                    session_id: stream_active_sid.clone(),
+                    text: None,
+                    tool_name: None,
+                    error: Some(
+                        frame
+                            .error
+                            .unwrap_or_else(|| "Antigravity 流式回合失败".to_string()),
+                    ),
+                },
+            );
+            false
+        }
+        _ => true,
+    }
+}
+
 pub(super) fn try_run_antigravity_via_desktop_sidecar(
     turn_id: &str,
     project_id: Option<&str>,
     session_id: Option<&str>,
     session_title: Option<&str>,
     model: Option<&str>,
-    prompt: &str,
+    effort: Option<&str>,
+    execution_mode: Option<&str>,
+    plan_mode: Option<bool>,
+    attachments: &[TurnAttachment],
+    raw_prompt: &str,
+    legacy_full_prompt: &str,
     pipe_writer: &mut impl Write,
 ) -> bool {
-    let cancel_flag = register_sidecar_cancel(turn_id);
-    let target_sid = session_id.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let target_sid = session_id
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != "__new__");
+    let cancel_flag = register_sidecar_cancel(turn_id, target_sid);
+    let resolved_model_clean = model
+        .map(|s| s.trim().replace('\0', ""))
+        .filter(|s| !s.is_empty());
+    let clean_project_id = project_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let clean_title = session_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    // Primary protocol path: Connect-RPC StreamAgentStateUpdates + SaveMediaAsArtifact + SendUserCascadeMessage
+    let (sidecar_prompt, image_attachments) =
+        build_antigravity_sidecar_prompt(raw_prompt, attachments);
+    let stream_req = crate::harness_sync::AntigravitySidecarRequest {
+        action: "stream_turn".to_string(),
+        conversation_id: target_sid.map(|s| s.replace('\0', "")),
+        project_id: clean_project_id.clone(),
+        prompt: Some(sidecar_prompt),
+        title: clean_title.clone(),
+        model: resolved_model_clean.clone(),
+        effort: effort.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        permission_mode: execution_mode.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        plan_mode,
+        attachments: image_attachments,
+        ..Default::default()
+    };
+
+    let mut stream_active_sid: Option<String> = target_sid.map(|s| s.to_string());
+    let mut stream_terminal_emitted = false;
+    let first_stream_res = crate::harness_sync::stream_antigravity_sidecar(
+        &stream_req,
+        &mut |frame| {
+            process_antigravity_stream_frame(
+                turn_id,
+                &cancel_flag,
+                &mut stream_active_sid,
+                &mut stream_terminal_emitted,
+                frame,
+                pipe_writer,
+            )
+        },
+    );
+    match first_stream_res {
+        Ok(()) => {
+            if !stream_terminal_emitted {
+                emit_stream_event(
+                    pipe_writer,
+                    &HarnessStreamEvent {
+                        turn_id: turn_id.to_string(),
+                        harness: "antigravity".to_string(),
+                        kind: "completed".to_string(),
+                        session_id: stream_active_sid,
+                        text: None,
+                        tool_name: None,
+                        error: None,
+                    },
+                );
+            }
+            return true;
+        }
+        Err(e) if e.starts_with("LEGACY_SIDECAR:") || e.starts_with("PROTOCOL_UNSUPPORTED:") => {}
+        Err(e) if e.starts_with("SIDE_OFFLINE:") => {
+            let mut use_legacy_fallback = false;
+            if let Some(exe) = resolve_antigravity_desktop_exe() {
+                emit_stream_event(
+                    pipe_writer,
+                    &HarnessStreamEvent {
+                        turn_id: turn_id.to_string(),
+                        harness: "antigravity".to_string(),
+                        kind: "tool".to_string(),
+                        session_id: target_sid.map(|s| s.to_string()),
+                        text: None,
+                        tool_name: Some("正在后台静默启动 Antigravity…".to_string()),
+                        error: None,
+                    },
+                );
+                if !is_process_name_running("antigravity.exe") {
+                    let _ = launch_desktop_app_silently(&exe, "antigravity.exe");
+                }
+                let deadline = Instant::now() + Duration::from_secs(25);
+                let mut woken_ok = false;
+                while Instant::now() < deadline && !cancel_flag.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(600));
+                    match crate::harness_sync::stream_antigravity_sidecar(
+                        &stream_req,
+                        &mut |frame| {
+                            process_antigravity_stream_frame(
+                                turn_id,
+                                &cancel_flag,
+                                &mut stream_active_sid,
+                                &mut stream_terminal_emitted,
+                                frame,
+                                pipe_writer,
+                            )
+                        },
+                    ) {
+                        Ok(()) => {
+                            woken_ok = true;
+                            break;
+                        }
+                        Err(err2) if err2.starts_with("SIDE_OFFLINE:") => continue,
+                        Err(err2)
+                            if err2.starts_with("LEGACY_SIDECAR:")
+                                || err2.starts_with("PROTOCOL_UNSUPPORTED:") =>
+                        {
+                            use_legacy_fallback = true;
+                            break;
+                        }
+                        Err(err2) => {
+                            emit_stream_event(
+                                pipe_writer,
+                                &HarnessStreamEvent {
+                                    turn_id: turn_id.to_string(),
+                                    harness: "antigravity".to_string(),
+                                    kind: "error".to_string(),
+                                    session_id: stream_active_sid,
+                                    text: None,
+                                    tool_name: None,
+                                    error: Some(format!("Antigravity Sidecar 通信失败: {err2}")),
+                                },
+                            );
+                            return true;
+                        }
+                    }
+                }
+                if woken_ok {
+                    if !stream_terminal_emitted {
+                        emit_stream_event(
+                            pipe_writer,
+                            &HarnessStreamEvent {
+                                turn_id: turn_id.to_string(),
+                                harness: "antigravity".to_string(),
+                                kind: "completed".to_string(),
+                                session_id: stream_active_sid,
+                                text: None,
+                                tool_name: None,
+                                error: None,
+                            },
+                        );
+                    }
+                    return true;
+                }
+            }
+            if cancel_flag.load(Ordering::Acquire) {
+                emit_stream_event(
+                    pipe_writer,
+                    &HarnessStreamEvent {
+                        turn_id: turn_id.to_string(),
+                        harness: "antigravity".to_string(),
+                        kind: "error".to_string(),
+                        session_id: target_sid.map(|s| s.to_string()),
+                        text: None,
+                        tool_name: None,
+                        error: Some("已取消本次发送".to_string()),
+                    },
+                );
+                return true;
+            }
+            if !use_legacy_fallback {
+                emit_stream_event(
+                    pipe_writer,
+                    &HarnessStreamEvent {
+                        turn_id: turn_id.to_string(),
+                        harness: "antigravity".to_string(),
+                        kind: "error".to_string(),
+                        session_id: target_sid.map(|s| s.to_string()),
+                        text: None,
+                        tool_name: None,
+                        error: Some(
+                            "Antigravity 后台启动超时，Sidecar 尚未就绪：可点击抽屉右上角按钮拉起 Antigravity 桌面端后重试。"
+                                .to_string(),
+                        ),
+                    },
+                );
+                return true;
+            }
+        }
+        Err(e) => {
+            emit_stream_event(
+                pipe_writer,
+                &HarnessStreamEvent {
+                    turn_id: turn_id.to_string(),
+                    harness: "antigravity".to_string(),
+                    kind: "error".to_string(),
+                    session_id: stream_active_sid,
+                    text: None,
+                    tool_name: None,
+                    error: Some(format!("Antigravity Sidecar 流通信失败: {e}")),
+                },
+            );
+            return true;
+        }
+    }
+    let prompt = legacy_full_prompt;
     let home = dirs::home_dir();
     let (baseline_byte_offset, baseline_reply_count) = match (&home, target_sid) {
         (Some(h), Some(sid)) => {
@@ -144,25 +551,21 @@ pub(super) fn try_run_antigravity_via_desktop_sidecar(
         crate::harness_sync::AntigravitySidecarRequest {
             action: "send_message".to_string(),
             conversation_id: Some(sid.replace('\0', "")),
-            project_id: project_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            project_id: clean_project_id,
             prompt: Some(clean_prompt),
             title: Some("Anything-to-Prompt".to_string()),
             model: None,
+            ..Default::default()
         }
     } else {
-        let resolved_title = session_title
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
         crate::harness_sync::AntigravitySidecarRequest {
             action: "new_conversation".to_string(),
             conversation_id: None,
-            project_id: project_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            project_id: clean_project_id,
             prompt: Some(clean_prompt),
-            title: resolved_title,
-            model: model
-                .map(|s| s.trim().replace('\0', ""))
-                .filter(|s| !s.is_empty()),
+            title: clean_title,
+            model: resolved_model_clean,
+            ..Default::default()
         }
     };
 
@@ -189,7 +592,7 @@ pub(super) fn try_run_antigravity_via_desktop_sidecar(
                     let _ = launch_desktop_app_silently(&exe, "antigravity.exe");
                 }
                 let deadline = Instant::now() + Duration::from_secs(25);
-                while Instant::now() < deadline {
+                while Instant::now() < deadline && !cancel_flag.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(600));
                     match crate::harness_sync::call_antigravity_sidecar(&req) {
                         Ok(r) => {
@@ -525,13 +928,20 @@ pub(super) fn run_antigravity_turn_in_medium(
         execution_mode
     };
 
+    let bridge_enabled = crate::config::AppConfig::load_or_create().antigravity_bridge_enabled;
     if !is_cli_target
+        && bridge_enabled
         && try_run_antigravity_via_desktop_sidecar(
             turn_id,
             project_id,
             session_id,
             session_title,
             resolved_model.as_deref(),
+            effort,
+            execution_mode,
+            plan_mode,
+            attachments,
+            prompt,
             &full_prompt,
             pipe_writer,
         )
@@ -596,7 +1006,10 @@ pub(super) fn run_antigravity_turn_in_medium(
             "default" | "accept-edits" => {
                 cmd.args(["--mode", "accept-edits"]);
             }
-            "request-review" | "plan" => {
+            "request-review" => {
+                cmd.args(["--mode", "default"]);
+            }
+            "plan" => {
                 cmd.args(["--mode", "plan"]);
             }
             _ => {}
@@ -1072,6 +1485,20 @@ pub fn sync_codex_prefs_via_app_server(
 
     mark_codex_writeback_now();
 
+    if let Some((mut ws, _bridge_state)) = super::codex_bridge::connect_active_codex_bridge() {
+        if let Ok(()) = sync_codex_prefs_over_bridge_ws(
+            &mut ws,
+            &edits,
+            sid,
+            thread_params.as_ref().filter(|tp| tp.len() > 1),
+        ) {
+            ws.send_close();
+            mark_codex_writeback_now();
+            return Ok(());
+        }
+        ws.send_close();
+    }
+
     let mut cmd = build_local_command(&local_exe, &["app-server".to_string()]);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1242,6 +1669,15 @@ pub fn archive_codex_thread_via_app_server(thread_id: &str) -> Result<(), String
 
     mark_codex_writeback_now();
 
+    if let Some((mut ws, _bridge_state)) = super::codex_bridge::connect_active_codex_bridge() {
+        if let Ok(()) = archive_codex_thread_over_bridge_ws(&mut ws, tid) {
+            ws.send_close();
+            mark_codex_writeback_now();
+            return Ok(());
+        }
+        ws.send_close();
+    }
+
     let mut cmd = build_local_command(&local_exe, &["app-server".to_string()]);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1357,8 +1793,10 @@ pub fn build_codex_turn_start_params(
     attachments: &[TurnAttachment],
     prompt: &str,
 ) -> serde_json::Map<String, serde_json::Value> {
+    let (router_paths, non_router_atts) =
+        super::transcript::split_context_router_attachments(attachments);
     let mut input_items: Vec<serde_json::Value> = Vec::new();
-    for att in attachments {
+    for att in &non_router_atts {
         if att.kind == "image" && !att.path.trim().is_empty() {
             input_items.push(serde_json::json!({
                 "type": "localImage",
@@ -1383,7 +1821,7 @@ pub fn build_codex_turn_start_params(
             "path": uri
         }));
     }
-    let mut final_text = build_prompt_with_file_attachments(prompt, attachments, false);
+    let mut final_text = build_prompt_with_file_attachments(prompt, &non_router_atts, false);
     if plan_mode == Some(true) && !final_text.trim_start().starts_with("/plan") {
         final_text = format!("[Plan Mode: 只读分析与制定分步执行计划，不要直接修改代码或执行写入操作]\n\n{final_text}");
     }
@@ -1396,6 +1834,20 @@ pub fn build_codex_turn_start_params(
     let mut turn_params = serde_json::Map::new();
     turn_params.insert("threadId".to_string(), serde_json::json!(tid));
     turn_params.insert("input".to_string(), serde_json::Value::Array(input_items));
+    if !router_paths.is_empty() {
+        let hidden_ctx = crate::pick::context_tree::format_hidden_router_instruction(&router_paths);
+        if !hidden_ctx.is_empty() {
+            turn_params.insert(
+                "additionalContext".to_string(),
+                serde_json::json!({
+                    "atp.context.router": {
+                        "kind": "application",
+                        "value": hidden_ctx
+                    }
+                }),
+            );
+        }
+    }
     if let Some(m) = model.map(|s| s.trim()).filter(|s| !s.is_empty() && *s != "default") {
         turn_params.insert("model".to_string(), serde_json::json!(m));
     }
@@ -1495,6 +1947,30 @@ pub(super) fn run_codex_app_server_turn_in_medium(
     pipe_writer: &mut impl Write,
 ) {
     let cleaned_cwd = resolve_effective_workspace_dir(cwd);
+
+    if let Some((ws, bridge_state)) = super::codex_bridge::connect_active_codex_bridge() {
+        log::info!(
+            "[CODEX-BRIDGE] routing turn {turn_id} over shared WS {}",
+            bridge_state.ws_url
+        );
+        run_codex_turn_over_bridge_ws(
+            ws,
+            turn_id,
+            cleaned_cwd.as_deref(),
+            session_id,
+            model,
+            effort,
+            sandbox_mode,
+            fast_speed,
+            plan_mode,
+            enabled_plugins,
+            attachments,
+            prompt,
+            pipe_writer,
+        );
+        return;
+    }
+
     let exe_path = Path::new(exe);
     if !exe_path.is_file() {
         emit_stream_event(
@@ -1621,7 +2097,9 @@ pub(super) fn run_codex_app_server_turn_in_medium(
                 // is free. Fall back to that rather than failing the turn outright.
                 if msg.contains("active writer") {
                     if let Some(ref tid) = resolved_thread_id {
-                        if queue_codex_message(exe, tid, prompt) {
+                        let queued_prompt =
+                            build_prompt_with_file_attachments(prompt, attachments, false);
+                        if queue_codex_message(exe, tid, &queued_prompt) {
                             log::info!(
                                 "[CODEX-QUEUE] thread {tid} is held by another writer; message queued via codex queue"
                             );
@@ -1818,54 +2296,9 @@ pub(super) fn run_codex_app_server_turn_in_medium(
                     let req_id_val = v.get("id").cloned().unwrap_or(serde_json::json!(0));
                     let p = v.get("params");
                     let approval_id = format!("cx-apr-{turn_id}-{id_num}");
-                    let command_str = p
-                        .and_then(|o| {
-                            o.get("command")
-                                .and_then(|c| c.as_str().map(|s| s.to_string()).or_else(|| {
-                                    c.as_array().map(|arr| {
-                                        arr.iter()
-                                            .filter_map(|x| x.as_str())
-                                            .collect::<Vec<_>>()
-                                            .join(" ")
-                                    })
-                                }))
-                                .or_else(|| o.get("parsedCmd").and_then(|c| c.as_str()).map(|s| s.to_string()))
-                        })
-                        .filter(|s| !s.trim().is_empty());
-                    let cwd_str = p
-                        .and_then(|o| o.get("cwd").and_then(|c| c.as_str()))
-                        .map(|s| s.to_string());
-                    let reason_str = p
-                        .and_then(|o| o.get("reason").and_then(|c| c.as_str()))
-                        .map(|s| s.to_string());
-                    let diff_str = p
-                        .and_then(|o| {
-                            o.get("diff")
-                                .or_else(|| o.get("patch"))
-                                .or_else(|| o.get("unifiedDiff"))
-                                .and_then(|c| c.as_str())
-                        })
-                        .map(|s| s.to_string())
-                        .filter(|s| !s.trim().is_empty());
-                    let title = if method.contains("commandExecution") {
-                        "Codex 请求执行终端命令".to_string()
-                    } else if method.contains("fileChange") {
-                        "Codex 请求修改工作区文件".to_string()
-                    } else if method.contains("permissions") {
-                        "Codex 请求扩展沙箱权限".to_string()
-                    } else {
-                        format!("Codex 权限审批 ({method})")
-                    };
-                    let req_payload = HarnessApprovalRequest {
-                        approval_id: approval_id.clone(),
-                        harness: "codex".to_string(),
-                        method: method.to_string(),
-                        title: title.clone(),
-                        command: command_str,
-                        cwd: cwd_str,
-                        reason: reason_str,
-                        diff: diff_str,
-                    };
+                    let req_payload =
+                        build_codex_approval_request(turn_id, &approval_id, method, p);
+                    let title = req_payload.title.clone();
                     let rx = register_approval_waiter(turn_id, &approval_id);
                     if let Ok(json_payload) = serde_json::to_string(&req_payload) {
                         emit_stream_event(
@@ -1885,27 +2318,8 @@ pub(super) fn run_codex_app_server_turn_in_medium(
                         .recv_timeout(Duration::from_secs(180))
                         .unwrap_or_else(|_| "decline".to_string());
                     unregister_approval_waiter(&approval_id);
-                    let clean_decision = match decision.as_str() {
-                        "accept" | "allow_once" => "accept",
-                        "acceptForSession" | "always_allow" => "acceptForSession",
-                        _ => "decline",
-                    };
-                    let result_val = if method.contains("permissions") {
-                        if clean_decision == "decline" {
-                            serde_json::json!({ "permissions": {}, "scope": "turn" })
-                        } else {
-                            let perms = p
-                                .and_then(|o| o.get("permissions"))
-                                .cloned()
-                                .unwrap_or_else(|| serde_json::json!({}));
-                            serde_json::json!({
-                                "permissions": perms,
-                                "scope": if clean_decision == "acceptForSession" { "session" } else { "turn" }
-                            })
-                        }
-                    } else {
-                        serde_json::json!({ "decision": clean_decision })
-                    };
+                    let (clean_decision, result_val) =
+                        build_codex_approval_response(method, p, &decision);
                     let reply = serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": req_id_val,
@@ -1937,117 +2351,16 @@ pub(super) fn run_codex_app_server_turn_in_medium(
         let Some(method) = v.get("method").and_then(|m| m.as_str()) else {
             continue;
         };
-        let params = v.get("params");
-
-        match method {
-            "item/agentMessage/delta" => {
-                if let Some(delta) = params.and_then(|p| p.get("delta")).and_then(|d| d.as_str()) {
-                    if !delta.is_empty() {
-                        emitted_delta = true;
-                        emit_stream_event(
-                            pipe_writer,
-                            &HarnessStreamEvent {
-                                turn_id: turn_id.to_string(),
-                                harness: "codex".to_string(),
-                                kind: "delta".to_string(),
-                                session_id: resolved_thread_id.clone(),
-                                text: Some(delta.to_string()),
-                                tool_name: None,
-                                error: None,
-                            },
-                        );
-                    }
-                }
-            }
-            "item/started" => {
-                if let Some(item_type) = params
-                    .and_then(|p| p.get("item"))
-                    .and_then(|i| i.get("type"))
-                    .and_then(|t| t.as_str())
-                {
-                    if item_type != "agentMessage" && item_type != "userMessage" {
-                        emit_stream_event(
-                            pipe_writer,
-                            &HarnessStreamEvent {
-                                turn_id: turn_id.to_string(),
-                                harness: "codex".to_string(),
-                                kind: "tool".to_string(),
-                                session_id: resolved_thread_id.clone(),
-                                text: None,
-                                tool_name: Some(item_type.to_string()),
-                                error: None,
-                            },
-                        );
-                    }
-                }
-            }
-            "item/completed" => {
-                if !emitted_delta {
-                    if let Some(item) = params.and_then(|p| p.get("item")) {
-                        let ty = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                        if ty.eq_ignore_ascii_case("agentMessage") {
-                            if let Some(txt) = item.get("text").and_then(|t| t.as_str()) {
-                                if !txt.is_empty() {
-                                    emitted_delta = true;
-                                    emit_stream_event(
-                                        pipe_writer,
-                                        &HarnessStreamEvent {
-                                            turn_id: turn_id.to_string(),
-                                            harness: "codex".to_string(),
-                                            kind: "replace".to_string(),
-                                            session_id: resolved_thread_id.clone(),
-                                            text: Some(txt.to_string()),
-                                            tool_name: None,
-                                            error: None,
-                                        },
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            "turn/completed" => {
-                let turn_err = params
-                    .and_then(|p| p.get("turn"))
-                    .and_then(|t| t.get("error"))
-                    .and_then(|e| {
-                        e.get("message")
-                            .and_then(|m| m.as_str())
-                            .or_else(|| e.as_str())
-                    })
-                    .map(|s| s.to_string());
-                if let Some(err_msg) = turn_err {
-                    emit_stream_event(
-                        pipe_writer,
-                        &HarnessStreamEvent {
-                            turn_id: turn_id.to_string(),
-                            harness: "codex".to_string(),
-                            kind: "error".to_string(),
-                            session_id: resolved_thread_id.clone(),
-                            text: None,
-                            tool_name: None,
-                            error: Some(err_msg),
-                        },
-                    );
-                } else {
-                    emit_stream_event(
-                        pipe_writer,
-                        &HarnessStreamEvent {
-                            turn_id: turn_id.to_string(),
-                            harness: "codex".to_string(),
-                            kind: "completed".to_string(),
-                            session_id: resolved_thread_id.clone(),
-                            text: None,
-                            tool_name: None,
-                            error: None,
-                        },
-                    );
-                }
-                finished = true;
-                break;
-            }
-            _ => {}
+        if emit_codex_notification(
+            turn_id,
+            method,
+            v.get("params"),
+            &resolved_thread_id,
+            &mut emitted_delta,
+            pipe_writer,
+        ) {
+            finished = true;
+            break;
         }
     }
 
@@ -2067,6 +2380,792 @@ pub(super) fn run_codex_app_server_turn_in_medium(
                 tool_name: None,
                 error: Some("Codex app-server 连接提前结束".to_string()),
             },
+        );
+    }
+}
+
+fn build_codex_approval_request(
+    _turn_id: &str,
+    approval_id: &str,
+    method: &str,
+    p: Option<&serde_json::Value>,
+) -> HarnessApprovalRequest {
+    let command_str = p
+        .and_then(|o| {
+            o.get("command")
+                .and_then(|c| {
+                    c.as_str().map(|s| s.to_string()).or_else(|| {
+                        c.as_array().map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                    })
+                })
+                .or_else(|| {
+                    o.get("parsedCmd")
+                        .and_then(|c| c.as_str())
+                        .map(|s| s.to_string())
+                })
+        })
+        .filter(|s| !s.trim().is_empty());
+    let cwd_str = p
+        .and_then(|o| o.get("cwd").and_then(|c| c.as_str()))
+        .map(|s| s.to_string());
+    let reason_str = p
+        .and_then(|o| o.get("reason").and_then(|c| c.as_str()))
+        .map(|s| s.to_string());
+    let diff_str = p
+        .and_then(|o| {
+            o.get("diff")
+                .or_else(|| o.get("patch"))
+                .or_else(|| o.get("unifiedDiff"))
+                .and_then(|c| c.as_str())
+        })
+        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty());
+    let title = if method.contains("commandExecution") {
+        "Codex 请求执行终端命令".to_string()
+    } else if method.contains("fileChange") {
+        "Codex 请求修改工作区文件".to_string()
+    } else if method.contains("permissions") {
+        "Codex 请求扩展沙箱权限".to_string()
+    } else {
+        format!("Codex 权限审批 ({method})")
+    };
+    HarnessApprovalRequest {
+        approval_id: approval_id.to_string(),
+        harness: "codex".to_string(),
+        method: method.to_string(),
+        title,
+        command: command_str,
+        cwd: cwd_str,
+        reason: reason_str,
+        diff: diff_str,
+    }
+}
+
+fn build_codex_approval_response(
+    method: &str,
+    p: Option<&serde_json::Value>,
+    decision: &str,
+) -> (&'static str, serde_json::Value) {
+    let clean_decision = match decision {
+        "accept" | "allow_once" => "accept",
+        "acceptForSession" | "always_allow" => "acceptForSession",
+        _ => "decline",
+    };
+    let result_val = if method.contains("permissions") {
+        if clean_decision == "decline" {
+            serde_json::json!({ "permissions": {}, "scope": "turn" })
+        } else {
+            let perms = p
+                .and_then(|o| o.get("permissions"))
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            serde_json::json!({
+                "permissions": perms,
+                "scope": if clean_decision == "acceptForSession" { "session" } else { "turn" }
+            })
+        }
+    } else {
+        serde_json::json!({ "decision": clean_decision })
+    };
+    (clean_decision, result_val)
+}
+
+fn emit_codex_notification(
+    turn_id: &str,
+    method: &str,
+    params: Option<&serde_json::Value>,
+    resolved_thread_id: &Option<String>,
+    emitted_delta: &mut bool,
+    pipe_writer: &mut impl Write,
+) -> bool {
+    match method {
+        "item/agentMessage/delta" => {
+            if let Some(delta) = params.and_then(|p| p.get("delta")).and_then(|d| d.as_str()) {
+                if !delta.is_empty() {
+                    *emitted_delta = true;
+                    emit_stream_event(
+                        pipe_writer,
+                        &HarnessStreamEvent {
+                            turn_id: turn_id.to_string(),
+                            harness: "codex".to_string(),
+                            kind: "delta".to_string(),
+                            session_id: resolved_thread_id.clone(),
+                            text: Some(delta.to_string()),
+                            tool_name: None,
+                            error: None,
+                        },
+                    );
+                }
+            }
+        }
+        "item/started" => {
+            if let Some(item_type) = params
+                .and_then(|p| p.get("item"))
+                .and_then(|i| i.get("type"))
+                .and_then(|t| t.as_str())
+            {
+                if item_type != "agentMessage" && item_type != "userMessage" {
+                    emit_stream_event(
+                        pipe_writer,
+                        &HarnessStreamEvent {
+                            turn_id: turn_id.to_string(),
+                            harness: "codex".to_string(),
+                            kind: "tool".to_string(),
+                            session_id: resolved_thread_id.clone(),
+                            text: None,
+                            tool_name: Some(item_type.to_string()),
+                            error: None,
+                        },
+                    );
+                }
+            }
+        }
+        "item/completed" => {
+            if !*emitted_delta {
+                if let Some(item) = params.and_then(|p| p.get("item")) {
+                    let ty = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    if ty.eq_ignore_ascii_case("agentMessage") {
+                        if let Some(txt) = item.get("text").and_then(|t| t.as_str()) {
+                            if !txt.is_empty() {
+                                *emitted_delta = true;
+                                emit_stream_event(
+                                    pipe_writer,
+                                    &HarnessStreamEvent {
+                                        turn_id: turn_id.to_string(),
+                                        harness: "codex".to_string(),
+                                        kind: "replace".to_string(),
+                                        session_id: resolved_thread_id.clone(),
+                                        text: Some(txt.to_string()),
+                                        tool_name: None,
+                                        error: None,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "turn/completed" => {
+            let turn_err = params
+                .and_then(|p| p.get("turn"))
+                .and_then(|t| t.get("error"))
+                .and_then(|e| {
+                    e.get("message")
+                        .and_then(|m| m.as_str())
+                        .or_else(|| e.as_str())
+                })
+                .map(|s| s.to_string());
+            if let Some(err_msg) = turn_err {
+                emit_stream_event(
+                    pipe_writer,
+                    &HarnessStreamEvent {
+                        turn_id: turn_id.to_string(),
+                        harness: "codex".to_string(),
+                        kind: "error".to_string(),
+                        session_id: resolved_thread_id.clone(),
+                        text: None,
+                        tool_name: None,
+                        error: Some(err_msg),
+                    },
+                );
+            } else {
+                emit_stream_event(
+                    pipe_writer,
+                    &HarnessStreamEvent {
+                        turn_id: turn_id.to_string(),
+                        harness: "codex".to_string(),
+                        kind: "completed".to_string(),
+                        session_id: resolved_thread_id.clone(),
+                        text: None,
+                        tool_name: None,
+                        error: None,
+                    },
+                );
+            }
+            return true;
+        }
+        _ => {}
+    }
+    false
+}
+
+fn ws_wait_rpc_resp(
+    ws: &mut super::codex_bridge::LoopbackWsClient,
+    want_id: i64,
+    buffered: &mut std::collections::VecDeque<String>,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!("WebSocket RPC id={want_id} 响应超时"));
+        }
+        let step = (deadline - now).min(Duration::from_millis(250));
+        let Some(raw) = ws.try_recv_text(step)? else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if v.get("id").and_then(|i| i.as_i64()) == Some(want_id) {
+            if let Some(err) = v.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("JSON-RPC error");
+                return Err(format!("RPC id={want_id} 失败: {msg}"));
+            }
+            return Ok(v);
+        }
+        buffered.push_back(raw);
+    }
+}
+
+fn ws_initialize(
+    ws: &mut super::codex_bridge::LoopbackWsClient,
+    buffered: &mut std::collections::VecDeque<String>,
+) -> Result<(), String> {
+    ws.send_json(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "clientInfo": {
+                "name": "anything-to-prompt",
+                "title": "Anything-to-Prompt",
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "capabilities": { "experimentalApi": true }
+        }
+    }))?;
+    ws_wait_rpc_resp(ws, 1, buffered, Duration::from_secs(6))?;
+    ws.send_json(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "initialized"
+    }))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codex_turn_start_puts_context_router_into_hidden_additional_context() {
+        let params = build_codex_turn_start_params(
+            "thread-1",
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &[TurnAttachment {
+                kind: "context_router".to_string(),
+                path: "C:/Users/Zegel/AppData/Local/AnythingToPrompt/captures/turn-1/router.json".to_string(),
+                name: "router.json".to_string(),
+            }],
+            "① 这个不需要，删了",
+        );
+        assert_eq!(params["input"][0]["text"], "① 这个不需要，删了");
+        assert_eq!(
+            params["additionalContext"]["atp.context.router"]["kind"],
+            "application"
+        );
+        let val = params["additionalContext"]["atp.context.router"]["value"]
+            .as_str()
+            .unwrap();
+        assert!(val.contains("router.json"));
+        assert!(val.contains("atp.ctx/1"));
+    }
+
+    #[test]
+    fn claude_context_router_cli_args_injects_system_prompt_and_captures_dir() {
+        let tmp = std::env::temp_dir().join(format!("atp-claude-ctx-{}", std::process::id()));
+        let turn_dir = tmp.join("turn-1");
+        std::fs::create_dir_all(&turn_dir).unwrap();
+        let router_file = turn_dir.join("router.json");
+        std::fs::write(&router_file, "{}").unwrap();
+
+        let args = build_claude_context_router_cli_args(&[router_file.to_string_lossy().to_string()]);
+        assert_eq!(args[0], "--append-system-prompt");
+        assert!(args[1].contains("router.json"));
+        assert_eq!(args[2], "--add-dir");
+        assert_eq!(
+            args[3],
+            crate::pick::context_tree::normalize_agent_path(&tmp.to_string_lossy())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+fn ws_resume_or_check_loaded(
+    ws: &mut super::codex_bridge::LoopbackWsClient,
+    req_id: i64,
+    tid: &str,
+    buffered: &mut std::collections::VecDeque<String>,
+) -> Result<(), String> {
+    let loaded_id = req_id + 1000;
+    ws.send_json(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": loaded_id,
+        "method": "thread/loaded/list",
+        "params": {}
+    }))?;
+    if let Ok(resp) = ws_wait_rpc_resp(ws, loaded_id, buffered, Duration::from_secs(4)) {
+        let is_loaded = resp
+            .get("result")
+            .and_then(|r| r.get("data"))
+            .and_then(|d| d.as_array())
+            .map(|arr| arr.iter().any(|x| x.as_str() == Some(tid)))
+            .unwrap_or(false);
+        if is_loaded {
+            return Ok(());
+        }
+    }
+
+    ws.send_json(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "thread/resume",
+        "params": { "threadId": tid }
+    }))?;
+    ws_wait_rpc_resp(ws, req_id, buffered, Duration::from_secs(8)).map(|_| ())
+}
+
+fn sync_codex_prefs_over_bridge_ws(
+    ws: &mut super::codex_bridge::LoopbackWsClient,
+    edits: &[serde_json::Value],
+    sid: Option<&str>,
+    thread_params: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Result<(), String> {
+    let mut buffered = std::collections::VecDeque::new();
+    ws_initialize(ws, &mut buffered)?;
+    let mut last_err: Option<String> = None;
+
+    if !edits.is_empty() {
+        ws.send_json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "config/batchWrite",
+            "params": {
+                "edits": edits,
+                "reloadUserConfig": true
+            }
+        }))?;
+        if let Err(e) = ws_wait_rpc_resp(ws, 2, &mut buffered, Duration::from_secs(6)) {
+            last_err = Some(e);
+        }
+    }
+
+    if let (Some(tid), Some(tp)) = (sid, thread_params) {
+        if ws_resume_or_check_loaded(ws, 3, tid, &mut buffered).is_ok() {
+            ws.send_json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "thread/settings/update",
+                "params": serde_json::Value::Object(tp.clone())
+            }))?;
+            if let Err(e) = ws_wait_rpc_resp(ws, 4, &mut buffered, Duration::from_secs(6)) {
+                if last_err.is_none() {
+                    last_err = Some(e);
+                }
+            }
+        }
+    }
+
+    if let Some(err) = last_err {
+        Err(err)
+    } else {
+        Ok(())
+    }
+}
+
+fn archive_codex_thread_over_bridge_ws(
+    ws: &mut super::codex_bridge::LoopbackWsClient,
+    tid: &str,
+) -> Result<(), String> {
+    let mut buffered = std::collections::VecDeque::new();
+    ws_initialize(ws, &mut buffered)?;
+    ws.send_json(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "thread/archive",
+        "params": { "threadId": tid }
+    }))?;
+    ws_wait_rpc_resp(ws, 2, &mut buffered, Duration::from_secs(6))?;
+    Ok(())
+}
+
+fn event_matches_thread(params: Option<&serde_json::Value>, target_tid: &str) -> bool {
+    match params.and_then(|p| p.get("threadId")).and_then(|t| t.as_str()) {
+        Some(ev_tid) => ev_tid == target_tid,
+        None => true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_codex_turn_over_bridge_ws(
+    mut ws: super::codex_bridge::LoopbackWsClient,
+    turn_id: &str,
+    cleaned_cwd: Option<&str>,
+    session_id: Option<&str>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    sandbox_mode: Option<&str>,
+    fast_speed: Option<bool>,
+    plan_mode: Option<bool>,
+    enabled_plugins: &[String],
+    attachments: &[TurnAttachment],
+    prompt: &str,
+    pipe_writer: &mut impl Write,
+) {
+    let cancel_flag = register_sidecar_cancel(turn_id, None);
+    let mut buffered = std::collections::VecDeque::new();
+
+    let emit_err = |pw: &mut dyn Write, sid: Option<String>, msg: String| {
+        emit_stream_event(
+            pw,
+            &HarnessStreamEvent {
+                turn_id: turn_id.to_string(),
+                harness: "codex".to_string(),
+                kind: "error".to_string(),
+                session_id: sid,
+                text: None,
+                tool_name: None,
+                error: Some(msg),
+            },
+        );
+    };
+
+    if let Err(e) = ws_initialize(&mut ws, &mut buffered) {
+        ws.send_close();
+        emit_err(pipe_writer, None, format!("Codex Bridge initialize 失败: {e}"));
+        return;
+    }
+
+    let mut resolved_thread_id = session_id
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string());
+    if let (Some(tid), Some(cwd_str)) = (resolved_thread_id.as_deref(), cleaned_cwd) {
+        super::catalog::sync_codex_thread_to_global_state(tid, cwd_str);
+    }
+
+    if let Some(ref tid) = resolved_thread_id {
+        if let Err(e) = ws_resume_or_check_loaded(&mut ws, 2, tid, &mut buffered) {
+            ws.send_close();
+            emit_err(pipe_writer, Some(tid.clone()), format!("Codex Bridge 恢复会话失败: {e}"));
+            return;
+        }
+    } else {
+        let mut start_params = serde_json::Map::new();
+        start_params.insert(
+            "cwd".to_string(),
+            serde_json::json!(cleaned_cwd.unwrap_or_default()),
+        );
+        start_params.insert("persistExtendedHistory".to_string(), serde_json::json!(true));
+        if let Some(fast) = fast_speed {
+            start_params.insert(
+                "serviceTier".to_string(),
+                serde_json::json!(if fast { "priority" } else { "default" }),
+            );
+        }
+        if let Err(e) = ws.send_json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "thread/start",
+            "params": serde_json::Value::Object(start_params)
+        })) {
+            ws.send_close();
+            emit_err(pipe_writer, None, format!("Codex Bridge 发送 thread/start 失败: {e}"));
+            return;
+        }
+        match ws_wait_rpc_resp(&mut ws, 2, &mut buffered, Duration::from_secs(8)) {
+            Ok(resp) => {
+                if let Some(tid) = resp
+                    .get("result")
+                    .and_then(|r| r.get("thread"))
+                    .and_then(|t| t.get("id"))
+                    .and_then(|s| s.as_str())
+                {
+                    resolved_thread_id = Some(tid.to_string());
+                    if let Some(cwd_str) = cleaned_cwd {
+                        super::catalog::sync_codex_thread_to_global_state(tid, cwd_str);
+                    }
+                    emit_stream_event(
+                        pipe_writer,
+                        &HarnessStreamEvent {
+                            turn_id: turn_id.to_string(),
+                            harness: "codex".to_string(),
+                            kind: "session".to_string(),
+                            session_id: Some(tid.to_string()),
+                            text: None,
+                            tool_name: None,
+                            error: None,
+                        },
+                    );
+                }
+            }
+            Err(e) => {
+                ws.send_close();
+                emit_err(pipe_writer, None, format!("Codex Bridge 创建会话失败: {e}"));
+                return;
+            }
+        }
+    }
+
+    let Some(ref tid) = resolved_thread_id else {
+        ws.send_close();
+        emit_err(pipe_writer, None, "Codex 未返回有效 threadId".to_string());
+        return;
+    };
+
+    let turn_params = build_codex_turn_start_params(
+        tid,
+        model,
+        effort,
+        sandbox_mode,
+        fast_speed,
+        plan_mode,
+        enabled_plugins,
+        attachments,
+        prompt,
+    );
+    if let Err(e) = ws.send_json(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "turn/start",
+        "params": serde_json::Value::Object(turn_params)
+    })) {
+        ws.send_close();
+        emit_err(pipe_writer, resolved_thread_id, format!("Codex Bridge 发送消息失败: {e}"));
+        return;
+    }
+
+    let mut active_turn_id: Option<String> = None;
+    let mut emitted_delta = false;
+    let mut finished = false;
+    let mut req_seq = 100i64;
+
+    loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            if let Some(ref atid) = active_turn_id {
+                let _ = ws.send_json(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "turn/interrupt",
+                    "params": { "threadId": tid, "turnId": atid }
+                }));
+            }
+            emit_stream_event(
+                pipe_writer,
+                &HarnessStreamEvent {
+                    turn_id: turn_id.to_string(),
+                    harness: "codex".to_string(),
+                    kind: "completed".to_string(),
+                    session_id: Some(tid.clone()),
+                    text: None,
+                    tool_name: None,
+                    error: None,
+                },
+            );
+            finished = true;
+            break;
+        }
+
+        let next_raw = if let Some(msg) = buffered.pop_front() {
+            msg
+        } else {
+            match ws.try_recv_text(Duration::from_millis(200)) {
+                Ok(Some(msg)) => msg,
+                Ok(None) => continue,
+                Err(e) => {
+                    log::debug!("[CODEX-BRIDGE] stream read ended: {e}");
+                    break;
+                }
+            }
+        };
+
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&next_raw) else {
+            continue;
+        };
+
+        // Handle RPC response vs Server-initiated request (both carry "id")
+        if v.get("id").is_some() && v.get("method").and_then(|m| m.as_str()).is_none() {
+            if v.get("id").and_then(|i| i.as_i64()) == Some(3) {
+                if let Some(err) = v.get("error") {
+                    let msg = err
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("Codex turn/start 返回错误")
+                        .to_string();
+                    emit_err(pipe_writer, Some(tid.clone()), msg);
+                    finished = true;
+                    break;
+                }
+                if let Some(atid) = v
+                    .get("result")
+                    .and_then(|r| r.get("turn"))
+                    .and_then(|t| t.get("id"))
+                    .and_then(|s| s.as_str())
+                {
+                    active_turn_id = Some(atid.to_string());
+                }
+            }
+            continue;
+        }
+
+        let Some(method) = v.get("method").and_then(|m| m.as_str()) else {
+            continue;
+        };
+        let params = v.get("params");
+
+        if !event_matches_thread(params, tid) {
+            continue;
+        }
+
+        if let Some(req_id_val) = v.get("id").cloned() {
+            if method.contains("requestApproval") {
+                req_seq += 1;
+                let approval_id = format!("cx-apr-{turn_id}-{req_seq}");
+                let req_payload = build_codex_approval_request(turn_id, &approval_id, method, params);
+                let title = req_payload.title.clone();
+                let rx = register_approval_waiter(turn_id, &approval_id);
+                if let Ok(json_payload) = serde_json::to_string(&req_payload) {
+                    emit_stream_event(
+                        pipe_writer,
+                        &HarnessStreamEvent {
+                            turn_id: turn_id.to_string(),
+                            harness: "codex".to_string(),
+                            kind: "approval_request".to_string(),
+                            session_id: Some(tid.clone()),
+                            text: Some(json_payload),
+                            tool_name: Some(title),
+                            error: None,
+                        },
+                    );
+                }
+
+                let wait_start = Instant::now();
+                let mut handled_by_desktop = false;
+                let mut resolved_decision: Option<String> = None;
+
+                while wait_start.elapsed() < Duration::from_secs(180) {
+                    if let Ok(d) = rx.try_recv() {
+                        resolved_decision = Some(d);
+                        break;
+                    }
+                    if cancel_flag.load(Ordering::Acquire) {
+                        resolved_decision = Some("decline".to_string());
+                        break;
+                    }
+                    match ws.try_recv_text(Duration::from_millis(200)) {
+                        Ok(Some(extra)) => {
+                            if let Ok(ev) = serde_json::from_str::<serde_json::Value>(&extra) {
+                                if ev.get("method").and_then(|m| m.as_str())
+                                    == Some("serverRequest/resolved")
+                                    && ev
+                                        .get("params")
+                                        .and_then(|p| p.get("requestId"))
+                                        == Some(&req_id_val)
+                                {
+                                    handled_by_desktop = true;
+                                    break;
+                                }
+                            }
+                            buffered.push_back(extra);
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            resolved_decision = Some("decline".to_string());
+                            break;
+                        }
+                    }
+                }
+
+                unregister_approval_waiter(&approval_id);
+
+                if handled_by_desktop {
+                    emit_stream_event(
+                        pipe_writer,
+                        &HarnessStreamEvent {
+                            turn_id: turn_id.to_string(),
+                            harness: "codex".to_string(),
+                            kind: "approval_resolved".to_string(),
+                            session_id: Some(tid.clone()),
+                            text: Some(approval_id),
+                            tool_name: Some("Codex 桌面端已处理审批".to_string()),
+                            error: None,
+                        },
+                    );
+                } else {
+                    let decision = resolved_decision.unwrap_or_else(|| "decline".to_string());
+                    let (clean_decision, result_val) =
+                        build_codex_approval_response(method, params, &decision);
+                    let _ = ws.send_json(&serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id_val,
+                        "result": result_val
+                    }));
+                    emit_stream_event(
+                        pipe_writer,
+                        &HarnessStreamEvent {
+                            turn_id: turn_id.to_string(),
+                            harness: "codex".to_string(),
+                            kind: "approval_resolved".to_string(),
+                            session_id: Some(tid.clone()),
+                            text: Some(approval_id),
+                            tool_name: Some(if clean_decision == "decline" {
+                                "已拒绝敏感操作".to_string()
+                            } else {
+                                "已放行操作，继续执行".to_string()
+                            }),
+                            error: None,
+                        },
+                    );
+                }
+            }
+            continue;
+        }
+
+        if method == "turn/started" {
+            if let Some(atid) = params
+                .and_then(|p| p.get("turn"))
+                .and_then(|t| t.get("id"))
+                .and_then(|s| s.as_str())
+            {
+                active_turn_id = Some(atid.to_string());
+            }
+            continue;
+        }
+
+        if emit_codex_notification(
+            turn_id,
+            method,
+            params,
+            &resolved_thread_id,
+            &mut emitted_delta,
+            pipe_writer,
+        ) {
+            finished = true;
+            break;
+        }
+    }
+
+    ws.send_close();
+    if !finished {
+        emit_err(
+            pipe_writer,
+            resolved_thread_id,
+            "Codex Bridge WebSocket 连接提前结束".to_string(),
         );
     }
 }
@@ -2281,6 +3380,39 @@ pub(super) fn parse_claude_stream_json_line(
     events
 }
 
+pub fn build_claude_context_router_cli_args(router_paths: &[String]) -> Vec<String> {
+    if router_paths.is_empty() {
+        return Vec::new();
+    }
+    let mut args = Vec::new();
+    let hidden_ctx = crate::pick::context_tree::format_hidden_router_instruction(router_paths);
+    if !hidden_ctx.is_empty() {
+        args.push("--append-system-prompt".to_string());
+        args.push(hidden_ctx);
+    }
+    let mut seen_dirs = std::collections::HashSet::new();
+    for rp in router_paths {
+        let p = Path::new(rp.trim());
+        // Grant Claude Code read access to the parent `captures/` folder (covers both `turn-*/`
+        // leaf JSONs and sibling `pick-*.png` screenshots) when present on disk.
+        let dir_cand = p
+            .parent()
+            .and_then(|turn_dir| {
+                let captures = turn_dir.parent();
+                captures.filter(|c| c.is_dir()).or(Some(turn_dir))
+            })
+            .filter(|d| d.is_dir());
+        if let Some(dir) = dir_cand {
+            let s = crate::pick::context_tree::normalize_agent_path(&dir.to_string_lossy());
+            if !s.is_empty() && seen_dirs.insert(s.to_ascii_lowercase()) {
+                args.push("--add-dir".to_string());
+                args.push(s);
+            }
+        }
+    }
+    args
+}
+
 pub(super) fn run_claude_code_turn_in_medium(
     turn_id: &str,
     exe: &str,
@@ -2300,7 +3432,10 @@ pub(super) fn run_claude_code_turn_in_medium(
     } else {
         sanitize_claude_permission_mode(permission_mode)
     };
-    let full_prompt = build_prompt_with_file_attachments(prompt, attachments, true).replace('\0', "");
+    let (router_paths, non_router_atts) =
+        super::transcript::split_context_router_attachments(attachments);
+    let full_prompt =
+        build_prompt_with_file_attachments(prompt, &non_router_atts, true).replace('\0', "");
     let mut cli_args: Vec<String> = vec![
         "-p".to_string(),
         "--output-format".to_string(),
@@ -2321,7 +3456,7 @@ pub(super) fn run_claude_code_turn_in_medium(
         cli_args.push("--effort".to_string());
         cli_args.push(e.to_string());
     }
-    for att in attachments {
+    for att in &non_router_atts {
         if att.kind == "folder"
             && !att.path.trim().is_empty()
             && Path::new(att.path.trim()).is_dir()
@@ -2330,6 +3465,7 @@ pub(super) fn run_claude_code_turn_in_medium(
             cli_args.push(att.path.trim().to_string());
         }
     }
+    cli_args.extend(build_claude_context_router_cli_args(&router_paths));
     if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
         cli_args.push("--resume".to_string());
         cli_args.push(sid.trim().to_string());

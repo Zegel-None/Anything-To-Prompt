@@ -773,41 +773,32 @@ pub(crate) fn antigravity_standard_modes() -> Vec<HarnessOptionItem> {
     vec![
         HarnessOptionItem {
             id: "turbo".into(),
-            label: "Turbo".into(),
-            desc: "自动执行工具与命令，无需逐步审批".into(),
+            label: "极速 (Turbo)".into(),
+            desc: "无限制运行所有命令".into(),
         },
         HarnessOptionItem {
             id: "auto".into(),
-            label: "Auto".into(),
-            desc: "自动评估并批准安全编辑与命令，高风险操作前询问".into(),
+            label: "自动 (Auto)".into(),
+            desc: "自动决定是否运行命令".into(),
         },
         HarnessOptionItem {
-            id: "accept-edits".into(),
-            label: "Accept Edits".into(),
-            desc: "自动批准工作区内文件修改，终端命令仍需确认".into(),
-        },
-        HarnessOptionItem {
-            id: "default".into(),
-            label: "Default".into(),
-            desc: "编辑文件与执行命令前按权限配置询问确认".into(),
-        },
-        HarnessOptionItem {
-            id: "plan".into(),
-            label: "Plan".into(),
-            desc: "先生成并审查执行计划，再动手修改".into(),
+            id: "request-review".into(),
+            label: "请求审查".into(),
+            desc: "在沙盒中运行命令，执行敏感操作前先询问".into(),
         },
     ]
 }
 
 fn merge_antigravity_modes(acp_modes: &[HarnessOptionItem]) -> Vec<HarnessOptionItem> {
+    // Antigravity 2.39+ desktop conversations expose exactly 3 real permission presets
+    // (Turbo / Auto / Request Review). Never append legacy ACP modes like `plan` or
+    // `accept-edits`, which do not exist in `AgentPermissionPreset`.
     let mut out = antigravity_standard_modes();
     for am in acp_modes {
         if let Some(existing) = out.iter_mut().find(|m| m.id == am.id) {
             if !am.desc.trim().is_empty() {
                 existing.desc = am.desc.clone();
             }
-        } else {
-            out.push(am.clone());
         }
     }
     out
@@ -845,12 +836,12 @@ pub(crate) fn read_antigravity_cli_defaults() -> (Option<String>, Option<String>
         .and_then(|s| s.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| {
-            if s.eq_ignore_ascii_case("request-review") {
-                "plan".to_string()
-            } else {
-                s.to_string()
-            }
+        .map(|s| match s.to_ascii_lowercase().as_str() {
+            "turbo" => "turbo".to_string(),
+            "auto" | "accept-edits" | "acceptedits" => "auto".to_string(),
+            "request-review" | "request_review" | "review" | "plan" | "default" | "manual"
+            | "ask" => "request-review".to_string(),
+            other => other.to_string(),
         });
     (parsed_model, effort, mode)
 }
@@ -921,7 +912,35 @@ pub fn sync_antigravity_prefs(
     }
 
     let sid = session_id.map(str::trim).unwrap_or("");
-    let is_cli = sid.is_empty() || super::is_antigravity_cli_conversation(sid);
+    let is_cli = sid.is_empty() || sid == "__new__" || super::is_antigravity_cli_conversation(sid);
+    let bridge_enabled = crate::config::AppConfig::load_or_create().antigravity_bridge_enabled;
+    if bridge_enabled {
+        let sidecar_req = crate::harness_sync::AntigravitySidecarRequest {
+            action: "sync_conversation_settings".to_string(),
+            conversation_id: (!is_cli).then(|| sid.to_string()),
+            model: base_model_opt.clone(),
+            effort: eff_clean.clone(),
+            permission_mode: mode.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            ..Default::default()
+        };
+        if let Ok(resp) = crate::harness_sync::call_antigravity_sidecar_fast(&sidecar_req) {
+            let jetbox_ok = resp
+                .data
+                .as_ref()
+                .and_then(|d| d.get("jetboxApplied"))
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            let ann_ok = resp
+                .data
+                .as_ref()
+                .and_then(|d| d.get("annotationsApplied"))
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false);
+            if resp.ok && (jetbox_ok || ann_ok) && !is_cli {
+                return Ok("已通过 Antigravity Sidecar 双向同步对话参数（模型/等级/授权）".to_string());
+            }
+        }
+    }
     if is_cli {
         Ok("已同步至 Antigravity（新建对话 / CLI 实时生效）".to_string())
     } else {
@@ -947,6 +966,11 @@ pub fn load_antigravity_options_local() -> HarnessComposerOptions {
     let gemini_dir = resolve_antigravity_gemini_dir();
     let (desk_model, desk_effort) = super::transcript::read_antigravity_desktop_selected_model();
     let (cli_model, cli_effort, cfg_mode) = read_antigravity_cli_defaults();
+    if crate::config::AppConfig::load_or_create().antigravity_bridge_enabled {
+        if let Some(live_opts) = super::antigravity_bridge::fetch_live_antigravity_options_via_sidecar() {
+            return live_opts;
+        }
+    }
     let (cfg_model, cfg_effort) = if desk_model.is_some() {
         (desk_model, desk_effort)
     } else {
@@ -1049,8 +1073,12 @@ pub fn load_antigravity_options_local() -> HarnessComposerOptions {
                             } else {
                                 probed.efforts.iter().map(|e| e.id.clone()).collect()
                             },
-                            default_effort: Some(probed.default_effort.clone())
-                                .filter(|s| !s.is_empty()),
+                            default_effort: if m.id.starts_with("gemini-pro-orchestrator") {
+                                None
+                            } else {
+                                Some(probed.default_effort.clone())
+                                    .filter(|s| !s.is_empty())
+                            },
                             badge: None,
                         });
                 }
@@ -1084,7 +1112,8 @@ pub fn load_antigravity_options_local() -> HarnessComposerOptions {
             if probed.default_mode.is_empty() {
                 probed.default_mode = "turbo".to_string();
             }
-            probed.source_note = "已连接本机 Antigravity · 工作区/对话/模型双向同步".to_string();
+            probed.source_note =
+                "已连接本机 Antigravity · 工作区/对话双向（已有对话参数桌面只读）".to_string();
             return probed;
         }
     }
@@ -1131,7 +1160,8 @@ pub fn load_antigravity_options_local() -> HarnessComposerOptions {
         default_mode,
         model_meta,
         connected: true,
-        source_note: "已检测本机 Antigravity · 工作区/对话/模型双向同步".to_string(),
+        source_note: "已检测本机 Antigravity · 工作区/对话双向（已有对话参数桌面只读）"
+            .to_string(),
     }
 }
 
@@ -1275,7 +1305,7 @@ base_url = "https://relay.dev/v1"
         ];
         let merged = merge_antigravity_modes(&acp_modes);
         let ids: Vec<&str> = merged.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["turbo", "auto", "accept-edits", "default", "plan"]);
+        assert_eq!(ids, vec!["turbo", "auto", "request-review"]);
         assert_eq!(merged[1].desc, "ACP auto");
     }
 }

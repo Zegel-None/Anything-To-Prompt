@@ -276,7 +276,9 @@
   transition: box-shadow 0.2s ease, background-color 0.2s ease;
 }
 
-/* Dense dropdown panels: unified 6px blur + SDF edge refraction ring with gentle readability tint */
+/* Dense dropdown panels: unified 6px blur + SDF edge refraction ring with gentle readability tint.
+ * Note: keep `position: relative` on `.liquid-panel-*` for refraction layers; any caller needing
+ * `position: absolute` (e.g. `bottom-full`) MUST place it on an outer wrapper `<div>`. */
 .liquid-panel-light {
   position: relative;
   isolation: isolate;

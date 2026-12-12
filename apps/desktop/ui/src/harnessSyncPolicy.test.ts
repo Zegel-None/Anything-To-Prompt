@@ -13,6 +13,7 @@ import {
   getColumnSyncPolicy,
   getHarnessFooterSyncHint,
   getSessionDisposePolicy,
+  resolveHarnessStatusIndicator,
   type ConfigSectionKey,
 } from "./harnessSyncPolicy";
 
@@ -260,4 +261,115 @@ test("filterDisposedSessionsFromCatalog suppresses recently deleted sessions dur
     expired.antigravity?.workspaces[0].sessions.map((s) => s.id),
     ["conv-del", "conv-keep"],
   );
+});
+
+test("codexBridgeActive unlocks existing Codex model, effort, and permission while keeping workspace and Antigravity read-only", () => {
+  for (const sec of ["model", "effort", "permission"] as const) {
+    const cxUnlocked = getColumnSyncPolicy("codex", sec, "thread-uuid-1", {
+      codexBridgeActive: true,
+    });
+    assert.equal(cxUnlocked.mode, "bidirectional");
+    assert.equal(cxUnlocked.badge, "双向");
+    assert.equal(cxUnlocked.disabled, false);
+
+    const agStillLocked = getColumnSyncPolicy("antigravity", sec, "conv-uuid-1", {
+      codexBridgeActive: true,
+    });
+    assert.equal(agStillLocked.mode, "host_to_atp");
+    assert.equal(agStillLocked.badge, "只读");
+    assert.equal(agStillLocked.disabled, true);
+  }
+
+  const cxWsStillReadOnly = getColumnSyncPolicy("codex", "workspace", "thread-uuid-1", {
+    codexBridgeActive: true,
+  });
+  assert.equal(cxWsStillReadOnly.mode, "host_to_atp");
+  assert.equal(cxWsStillReadOnly.badge, "只读");
+  assert.equal(cxWsStillReadOnly.hideAddWorkspace, true);
+
+  assert.match(
+    getHarnessFooterSyncHint("codex", "thread-uuid-1", { codexBridgeActive: true }),
+    /共享桥接.*实时双向同步/,
+  );
+});
+
+test("antigravityBridgeActive unlocks existing Antigravity model, effort, and permission to bidirectional while keeping offline read-only", () => {
+  for (const sec of ["model", "effort", "permission"] as const) {
+    const agBidirectionalParam = getColumnSyncPolicy("antigravity", sec, "conv-uuid-1", {
+      antigravityBridgeActive: true,
+    });
+    assert.equal(agBidirectionalParam.mode, "bidirectional");
+    assert.equal(agBidirectionalParam.badge, "双向");
+    assert.equal(agBidirectionalParam.disabled, false);
+
+    const agOfflineReadOnly = getColumnSyncPolicy("antigravity", sec, "conv-uuid-1", {
+      antigravityBridgeActive: false,
+    });
+    assert.equal(agOfflineReadOnly.mode, "host_to_atp");
+    assert.equal(agOfflineReadOnly.badge, "只读");
+    assert.equal(agOfflineReadOnly.disabled, true);
+  }
+
+  for (const sec of ["workspace", "session"] as const) {
+    const agBidirectional = getColumnSyncPolicy("antigravity", sec, "conv-uuid-1", {
+      antigravityBridgeActive: true,
+    });
+    assert.equal(agBidirectional.mode, "bidirectional");
+    assert.equal(agBidirectional.badge, "双向");
+    assert.equal(agBidirectional.disabled, false);
+  }
+
+  assert.match(
+    getHarnessFooterSyncHint("antigravity", "conv-uuid-1", {
+      antigravityBridgeActive: true,
+    }),
+    /Sidecar.*双向同步/,
+  );
+});
+
+test("resolveHarnessStatusIndicator separates running from installed standby across all harnesses", () => {
+  // Running processes -> green "running"
+  assert.deepEqual(
+    resolveHarnessStatusIndicator("antigravity", { available: true, running: true }),
+    { state: "running", label: "运行中" },
+  );
+  assert.deepEqual(
+    resolveHarnessStatusIndicator("deepseek", { available: true, running: true }),
+    { state: "running", label: "运行中 · 本地服务在线" },
+  );
+
+  // Installed CLI / Desktop app not running -> "standby" (NOT "running")
+  for (const hid of ["claude", "codex", "antigravity", "deepseek"] as const) {
+    const res = resolveHarnessStatusIndicator(hid, { available: true, running: false });
+    assert.equal(res.state, "standby");
+    assert.match(res.label, /未启动 · 已安装/);
+  }
+
+  // Unavailable -> "offline"
+  assert.deepEqual(
+    resolveHarnessStatusIndicator("claude", { available: false, running: false }),
+    { state: "offline", label: "未安装或未检测到" },
+  );
+  assert.deepEqual(
+    resolveHarnessStatusIndicator("deepseek", { available: false, running: false }),
+    { state: "offline", label: "未启动 · 本地服务未运行" },
+  );
+
+  // Fallback when availability DTO has not hydrated yet
+  assert.deepEqual(resolveHarnessStatusIndicator("codex", undefined, false), {
+    state: "offline",
+    label: "未连接或未检测到",
+  });
+  assert.deepEqual(resolveHarnessStatusIndicator("deepseek", undefined, false), {
+    state: "offline",
+    label: "未启动 · 本地服务未运行",
+  });
+  assert.deepEqual(resolveHarnessStatusIndicator("claude", undefined, true), {
+    state: "standby",
+    label: "已安装 · 状态检测中",
+  });
+  assert.deepEqual(resolveHarnessStatusIndicator("antigravity", undefined, undefined), {
+    state: "preview",
+    label: "预览模式",
+  });
 });

@@ -1157,6 +1157,79 @@ pub fn pick_best_out_of_flow_popup(
         .map(|p| p.index)
 }
 
+/// Identifies Chromium/Electron/BaseUI/Radix floating popovers and overlay surfaces even when they
+/// do not expose `role="menu"` (e.g., Antigravity 2.39 "This Conversation" permission popover).
+pub fn is_floating_portal_hint(
+    control_type: &str,
+    class_name: &str,
+    automation_id: &str,
+    name: &str,
+) -> bool {
+    if matches!(control_type.trim(), "Menu" | "Window" | "ToolTip" | "List") {
+        return true;
+    }
+    let hay = format!(
+        "{} {} {}",
+        class_name.to_ascii_lowercase(),
+        automation_id.to_ascii_lowercase(),
+        name.to_ascii_lowercase()
+    );
+    [
+        "popover",
+        "popup",
+        "overlay",
+        "floating",
+        "dialog",
+        "dropdown",
+        "surface-glass",
+        "base-ui",
+        "radix",
+        "portal",
+        "this conversation",
+    ]
+    .iter()
+    .any(|kw| hay.contains(kw))
+}
+
+/// Selects the tightest compact floating portal candidate containing `(x, y)` from trailing
+/// Chromium/Electron portal siblings (never matching the main app `#root` shell or >65% backdrops).
+pub fn pick_best_floating_portal_candidate(
+    candidates: &[DrillCandidateMeta],
+    x: i32,
+    y: i32,
+    win_rect: ScreenRect,
+    via_portal_wrapper: bool,
+    from_document_tail: bool,
+) -> Option<usize> {
+    let win_area = (win_rect.w.max(1) as i64) * (win_rect.h.max(1) as i64);
+    candidates
+        .iter()
+        .filter(|c| {
+            c.rect.w > 20
+                && c.rect.h > 20
+                && c.name != "Anything-to-Prompt Overlay"
+                && !c.automation_id.trim().eq_ignore_ascii_case("root")
+                && !is_dead_end_render_shell(&c.control_type, &c.class_name, &c.name, &c.automation_id)
+                && rect_contains_point(c.rect, x, y)
+                && ((c.rect.w as i64) * (c.rect.h as i64)) * 100 < win_area * 65
+                && (via_portal_wrapper
+                    || (from_document_tail && c.index > 0)
+                    || is_floating_portal_hint(
+                        &c.control_type,
+                        &c.class_name,
+                        &c.automation_id,
+                        &c.name,
+                    ))
+        })
+        .min_by_key(|c| {
+            let area = (c.rect.w as i64) * (c.rect.h as i64);
+            let is_popup_role =
+                matches!(c.control_type.as_str(), "Menu" | "Window" | "ToolTip" | "List");
+            (if is_popup_role { 0u8 } else { 1u8 }, area, usize::MAX - c.index)
+        })
+        .map(|c| c.index)
+}
+
 /* ==================== Algorithm D: Cursor Shape Interactivity Signal ==================== */
 
 /// Zero-latency pointer interactivity signal queried via `GetCursorInfo` + optional 50ms `WM_NCHITTEST`.
@@ -2352,6 +2425,55 @@ mod tests {
         ];
         assert_eq!(pick_best_out_of_flow_popup(&popups, 450, 250, win), Some(1));
         assert_eq!(pick_best_out_of_flow_popup(&popups, 50, 50, win), None);
+    }
+
+    #[test]
+    fn floating_portal_candidate_catches_non_menu_popover_and_skips_main_root() {
+        let win = ScreenRect { x: 0, y: 0, w: 2560, h: 1400 };
+        let doc_children = vec![
+            DrillCandidateMeta {
+                index: 0,
+                control_type: "Group".into(),
+                name: String::new(),
+                automation_id: "root".into(),
+                class_name: String::new(),
+                rect: ScreenRect { x: 0, y: 0, w: 2560, h: 1400 },
+                is_offscreen: false,
+            },
+            DrillCandidateMeta {
+                index: 1,
+                control_type: "Group".into(),
+                name: "This Conversation".into(),
+                automation_id: String::new(),
+                class_name: "surface-glass bg-card rounded-xl".into(),
+                rect: ScreenRect { x: 805, y: 1044, w: 594, h: 253 },
+                is_offscreen: false,
+            },
+        ];
+        // Clicking inside "This Conversation" popover hits trailing portal (index 1)
+        assert_eq!(
+            pick_best_floating_portal_candidate(&doc_children, 1053, 1217, win, false, true),
+            Some(1)
+        );
+        // Clicking outside popover NEVER matches #root (index 0)
+        assert_eq!(
+            pick_best_floating_portal_candidate(&doc_children, 500, 500, win, false, true),
+            None
+        );
+        // Inside a 0x0 portal wrapper, plain unnamed Group popover still matches
+        let wrapped = vec![DrillCandidateMeta {
+            index: 0,
+            control_type: "Group".into(),
+            name: String::new(),
+            automation_id: String::new(),
+            class_name: String::new(),
+            rect: ScreenRect { x: 805, y: 1044, w: 594, h: 253 },
+            is_offscreen: false,
+        }];
+        assert_eq!(
+            pick_best_floating_portal_candidate(&wrapped, 1053, 1217, win, true, false),
+            Some(0)
+        );
     }
 
     #[test]

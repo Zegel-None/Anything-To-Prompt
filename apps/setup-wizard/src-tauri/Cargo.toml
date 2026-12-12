@@ -1,6 +1,6 @@
 [package]
 name = "atp-setup-wizard"
-version = "0.14.0"
+version = "0.15.0"
 description = "Anything-to-Prompt Setup Wizard — Guided installer and harness configuration tool"
 authors = ["Anything-to-Prompt Contributors"]
 edition = "2021"

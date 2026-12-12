@@ -106,8 +106,11 @@ function readSegmentsFromContainer(root: HTMLElement | null): ComposerSegment[] 
       return;
     }
     if (el.tagName === "BR") {
-      // Ignore single trailing sentinel <br> that browsers insert at end of contentEditable.
-      if (el.nextSibling !== null || !isBlockStart) {
+      // Ignore single trailing sentinel <br> that Chromium/WebView2 keeps at the end of
+      // contentEditable (e.g. `[Text("foo"), <br>]` after clearing and re-typing).
+      // Real Shift+Enter line breaks either precede content (`nextSibling !== null`) or
+      // live inside a new `<div>`/`<p>` line block which already emits `\n`.
+      if (el.nextSibling !== null) {
         pushText("\n");
       }
       return;
@@ -516,6 +519,10 @@ export const InlineCapsuleComposer = forwardRef<
       }
     }
 
+    if (remainingIds.size === 0 && (editor.textContent ?? "") === "") {
+      stripEmptySentinelNodes(editor);
+    }
+
     saveSelectionIfInsideEditor();
     syncPlainTextToRuntime();
   }, [onClearPicks, onRemovePick, picks.length, saveSelectionIfInsideEditor, syncPlainTextToRuntime]);
@@ -729,7 +736,10 @@ export const InlineCapsuleComposer = forwardRef<
             onFocus?.();
             saveSelectionIfInsideEditor();
           }}
-          onBlur={saveSelectionIfInsideEditor}
+          onBlur={() => {
+            isComposingRef.current = false;
+            saveSelectionIfInsideEditor();
+          }}
           onInput={handleEditorInput}
           onKeyDown={handleEditorKeyDown}
           onKeyUp={(e) => {

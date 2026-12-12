@@ -183,9 +183,9 @@ export const HARNESS_MATRIX: Record<CompanyHarnessId, HarnessMatrixDef> = {
       },
     ],
     permissions: [
-      { id: "review", label: "Review", note: "关键操作前人工审阅" },
-      { id: "auto", label: "Auto", note: "工作区内自动推进" },
-      { id: "turbo", label: "Turbo", note: "全自动极速执行免确认", elevated: true },
+      { id: "turbo", label: "极速 (Turbo)", note: "无限制运行所有命令", elevated: true },
+      { id: "auto", label: "自动 (Auto)", note: "自动决定是否运行命令" },
+      { id: "request-review", label: "请求审查", note: "在沙盒中运行命令，执行敏感操作前先询问" },
     ],
     defaultPermission: "turbo",
   },

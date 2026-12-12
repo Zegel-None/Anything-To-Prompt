@@ -68,6 +68,7 @@ export interface QuickSearchPanelProps {
   onExternalSelectKind?: (kind: QuickSearchFilterKind) => void;
   onExternalGoPage?: (page: number, selectEdge?: "first" | "last") => void;
   onExternalRefresh?: () => void | Promise<void>;
+  onExternalOpen?: (hit: SearchHitDto, reveal: boolean) => void | Promise<void>;
   onClose: () => void;
   onCite: (
     hit: SearchHitDto,
@@ -153,6 +154,7 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
   onExternalSelectKind,
   onExternalGoPage,
   onExternalRefresh,
+  onExternalOpen,
   onClose,
   onCite,
   onNotify,
@@ -434,6 +436,10 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
 
   const handleOpenHit = useCallback(
     async (hit: SearchHitDto, reveal: boolean) => {
+      if (inlineMode && onExternalOpen) {
+        await onExternalOpen(hit, reveal);
+        return;
+      }
       if (!tauriMode) {
         showFeedback(
           reveal ? `预览：在资源管理器定位 ${hit.name}` : `预览：打开 ${hit.name}`,
@@ -450,7 +456,7 @@ export const QuickSearchPanel: FC<QuickSearchPanelProps> = ({
         showFeedback(`打开失败：${res.error || "未知错误"}`);
       }
     },
-    [onClose, showFeedback, tauriMode],
+    [inlineMode, onClose, onExternalOpen, showFeedback, tauriMode],
   );
 
   const handleCopyPath = useCallback(

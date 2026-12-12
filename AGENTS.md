@@ -5,7 +5,7 @@
 
 ## 缺陷处理流程
 
-本项目的缺陷由开发者修复，本会话只负责定位、取证、复现和验收。三个阶段按顺序走，每一阶段做完就停下等业主的指令：
+当业主明确指定「只查不改/协同排障」模式时，缺陷由开发者修复，本会话只负责定位、取证、复现和验收，三个阶段按顺序走并在每阶段停下等指令；当业主直接指派开发改造或缺陷修复时，须严格遵守下方「修复收尾」与「完工门禁」：
 
 1. **业主报出缺陷后，本会话只查不改**，产出 bug 报告并推送到 GitHub：必须包含现象、决定性观测数据、日志证据、根因分析（文件 + 行号）、复现步骤、验收标准。模板见 [`docs/archive/bug-reports/BUG_REPORT_v0.12.6_bar_blink.md`](docs/archive/bug-reports/BUG_REPORT_v0.12.6_bar_blink.md)。报告完成后另附一段可直接转发给开发者的提示词。
 2. **业主把报告与提示词交给开发者**，由开发者修改并推送。本会话在业主说「改好了」之前不拉取、不编译、不改代码。
@@ -26,8 +26,9 @@
 
 1. **修复台账（代码改动必更）**：只要改动任意源码（前端、Rust 后端、脚本或权限清单），必须在 [`docs/FIX_HISTORY.md`](docs/FIX_HISTORY.md) 顶部追加可回滚记录。
 2. **代码索引与 ADR（结构/入口/协议改动必更）**：只要增删源码文件或改动 `lib.rs`、`config.rs`、`build.rs`、`capabilities/`、`tauriBridge.ts` 等系统边界，必须同步更新 [`docs/CODEBASE_INDEX.md`](docs/CODEBASE_INDEX.md) 与 [`docs/ADR.md`](docs/ADR.md)。
-3. **UI 单文件产物（前端改动必更）**：改动 `apps/desktop/ui/src/` 非测试源码后，必须执行 `npm run build` 更新 `apps/desktop/src/bar-ui.html`。
-4. **脚本门禁放行**：在仓库根目录运行 `npm run gate` 并确认 `G1`–`G5` 全部 `PASS`（禁止以 `--skip-tests` 替代最终验收），才算完工。
+3. **UI 单文件产物（前端改动必更）**：改动 `apps/desktop/ui/src/` 非测试源码后，必须执行 `npm run build` 更新 `apps/desktop/src/bar-ui.html`；改动 `apps/setup-wizard/ui/src/` 后，必须执行 `node scripts/build-setup-wizard-ui.mjs build` 更新 `apps/setup-wizard/src/index.html`。
+4. **Codex 宿主机环境红线（`ADR-018`）**：未获业主明确确认前，严禁擅自写入 `HKCU\Environment\CODEX_CLI_PATH`、直接写入 Codex `state_5.sqlite`、调用 `SetForegroundWindow` 抢焦点或重启正在运行的 Codex 桌面端。
+5. **脚本门禁放行**：在仓库根目录运行 `npm run gate` 并确认 `G1`–`G5` 全部 `PASS`（禁止以 `--skip-tests` 替代最终验收），才算完工。
 
 ## 构建产物
 

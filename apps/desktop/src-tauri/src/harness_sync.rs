@@ -38,10 +38,10 @@ const ANTIGRAVITY_SIDECAR_PIPE_SHORT: &str = "atp-antigravity-sidecar-v1";
 const ANTIGRAVITY_SIDECAR_ID: &str = "anything-to-prompt-sync/desktop-bridge";
 const PLUGIN_DIR_NAME: &str = "anything-to-prompt-sync";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AntigravitySidecarRequest {
-    pub action: String, // "ping" | "create_conversation" | "delete_conversation" | "archive_conversation" | "send_message" | "new_conversation"
+    pub action: String,
     pub conversation_id: Option<String>,
     #[serde(default)]
     pub project_id: Option<String>,
@@ -49,15 +49,31 @@ pub struct AntigravitySidecarRequest {
     pub title: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub plan_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::harness::TurnAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction_meta: Option<crate::harness::AntigravityInteractionMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AntigravitySidecarResponse {
     pub ok: bool,
     pub conversation_id: Option<String>,
     #[serde(default)]
     pub running: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub running_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
     pub error: Option<String>,
 }
 
@@ -474,6 +490,13 @@ pub fn ensure_runtime_exe_installed() -> PathBuf {
 ///
 /// Never mutates third-party databases or `config.toml`.
 pub fn apply_external_sync_plugins(enable: bool) -> ExternalSyncPluginStatus {
+    apply_external_sync_plugins_with_ag(enable, enable)
+}
+
+pub fn apply_external_sync_plugins_with_ag(
+    enable: bool,
+    enable_ag_sidecar: bool,
+) -> ExternalSyncPluginStatus {
     let dsh_ok = crate::config::AppConfig::dsh_home_dir()
         .join("profiles")
         .join("web")
@@ -551,7 +574,11 @@ pub fn apply_external_sync_plugins(enable: bool) -> ExternalSyncPluginStatus {
                 .join("sidecar.json"),
             &sidecar_cfg,
         );
-        enable_antigravity_sidecar_in_config(&home, true);
+        enable_antigravity_sidecar_in_config_with_fallback(
+            &home,
+            enable_ag_sidecar,
+            crate::harness::latest_antigravity_desktop_project_id(),
+        );
         ag_ok = w1.is_ok() && w2.is_ok() && w3.is_ok() && w4.is_ok();
         if ag_ok {
             log::info!("Synced Antigravity companion plugin + sidecar at {}", ag_dir.display());
@@ -1081,10 +1108,7 @@ pub fn query_antigravity_conversation_running(conversation_id: &str) -> Option<b
     let req = AntigravitySidecarRequest {
         action: "get_conversation_run_state".to_string(),
         conversation_id: Some(sid.to_string()),
-        project_id: None,
-        prompt: None,
-        title: None,
-        model: None,
+        ..Default::default()
     };
     let pipe_path = antigravity_sidecar_pipe_full_path();
     let payload = serde_json::to_string(&req).ok()?;
@@ -1378,7 +1402,27 @@ pub fn antigravity_sidecar_pipe_full_path() -> String {
     format!(r"\\.\pipe\{ANTIGRAVITY_SIDECAR_PIPE_SHORT}")
 }
 
-fn enable_antigravity_sidecar_in_config(home: &Path, enable: bool) {
+fn sidecar_project_exists_in_gemini(home: &Path, project_id: &str) -> bool {
+    let clean = project_id.trim();
+    if clean.is_empty()
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return false;
+    }
+    home.join(".gemini")
+        .join("config")
+        .join("projects")
+        .join(format!("{clean}.json"))
+        .is_file()
+}
+
+pub(crate) fn enable_antigravity_sidecar_in_config_with_fallback(
+    home: &Path,
+    enable: bool,
+    fallback_project_id: Option<String>,
+) {
     let cfg_path = home.join(".gemini").join("config").join("config.json");
     let mut root: serde_json::Value = if let Ok(raw) = fs::read_to_string(&cfg_path) {
         serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}))
@@ -1407,13 +1451,13 @@ fn enable_antigravity_sidecar_in_config(home: &Path, enable: bool) {
             .or_insert_with(|| serde_json::json!({}));
         if let Some(em) = entry.as_object_mut() {
             em.insert("enabled".to_string(), serde_json::Value::Bool(true));
-            let has_pid = em
+            let has_valid_pid = em
                 .get("projectId")
                 .and_then(|v| v.as_str())
-                .map(|s| !s.trim().is_empty())
+                .map(|s| sidecar_project_exists_in_gemini(home, s))
                 .unwrap_or(false);
-            if !has_pid {
-                if let Some(pid) = crate::harness::latest_antigravity_desktop_project_id() {
+            if !has_valid_pid {
+                if let Some(pid) = fallback_project_id.filter(|p| !p.trim().is_empty()) {
                     em.insert("projectId".to_string(), serde_json::Value::String(pid));
                 }
             }
@@ -1424,10 +1468,94 @@ fn enable_antigravity_sidecar_in_config(home: &Path, enable: bool) {
     }
 }
 
+fn enable_antigravity_sidecar_in_config(home: &Path, enable: bool) {
+    enable_antigravity_sidecar_in_config_with_fallback(
+        home,
+        enable,
+        crate::harness::latest_antigravity_desktop_project_id(),
+    );
+}
+
+pub fn is_antigravity_sidecar_configured() -> bool {
+    let Some(home) = dirs::home_dir() else {
+        return false;
+    };
+    let sc_json = antigravity_plugin_dir(&home)
+        .join("sidecars")
+        .join("desktop-bridge")
+        .join("sidecar.json");
+    if !sc_json.is_file() {
+        return false;
+    }
+    let cfg_path = home.join(".gemini").join("config").join("config.json");
+    let Ok(raw) = fs::read_to_string(&cfg_path) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    v.get("sidecars")
+        .and_then(|s| s.get(ANTIGRAVITY_SIDECAR_ID))
+        .and_then(|e| e.get("enabled"))
+        .and_then(|b| b.as_bool())
+        == Some(true)
+}
+
+pub fn is_antigravity_sidecar_project_id_valid() -> bool {
+    let Some(home) = dirs::home_dir() else {
+        return false;
+    };
+    let cfg_path = home.join(".gemini").join("config").join("config.json");
+    let Ok(raw) = fs::read_to_string(&cfg_path) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    v.get("sidecars")
+        .and_then(|s| s.get(ANTIGRAVITY_SIDECAR_ID))
+        .and_then(|e| e.get("projectId"))
+        .and_then(|p| p.as_str())
+        .is_some_and(|pid| sidecar_project_exists_in_gemini(&home, pid))
+}
+
+pub fn set_antigravity_sidecar_enabled(enable: bool) -> Result<(), String> {
+    let Some(home) = dirs::home_dir() else {
+        return Err("未找到用户主目录".to_string());
+    };
+    if enable {
+        let _ = apply_external_sync_plugins_with_ag(true, true);
+    } else {
+        enable_antigravity_sidecar_in_config_with_fallback(&home, false, None);
+    }
+    Ok(())
+}
+
 /// Resolves the direct executable and leading subcommand for Antigravity's official `agentapi`.
-/// On Windows, `agentapi.bat` wraps `language_server.exe agentapi %*`. Calling the `.exe` directly
-/// avoids `cmd.exe` batch mangling of newlines, `%`, `&`, and quotes in user prompts.
+/// Checks `ANTIGRAVITY_AGENTAPI_EXE` and `%LOCALAPPDATA%\Programs\Antigravity\resources\bin\language_server.exe`
+/// first, then falls back to `PATH` and `~/.gemini/antigravity/bin`.
 fn resolve_agentapi_command() -> Option<(PathBuf, Vec<String>)> {
+    if let Ok(env_exe) = std::env::var("ANTIGRAVITY_AGENTAPI_EXE") {
+        let p = PathBuf::from(env_exe.trim());
+        if p.is_file() {
+            let is_ls = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("language_server.exe"));
+            return Some((p, if is_ls { vec!["agentapi".to_string()] } else { Vec::new() }));
+        }
+    }
+    if let Some(local_app) = dirs::data_local_dir() {
+        let ls = local_app
+            .join("Programs")
+            .join("Antigravity")
+            .join("resources")
+            .join("bin")
+            .join("language_server.exe");
+        if ls.is_file() {
+            return Some((ls, vec!["agentapi".to_string()]));
+        }
+    }
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -1679,7 +1807,7 @@ fn call_conversation_service_json_with_timeout(
     }
 }
 
-fn call_conversation_service_create(
+pub(crate) fn call_conversation_service_create(
     project_id: Option<&str>,
     title: Option<&str>,
     model: Option<&str>,
@@ -1688,7 +1816,20 @@ fn call_conversation_service_create(
     let body = build_conversation_service_create_body(project_id, title, model, prompt);
     let val = match call_conversation_service_json("CreateConversation", body)? {
         Ok(v) => v,
-        Err(e) => return Some(Err(e)),
+        Err(first_err) => {
+            let has_pid = project_id
+                .map(str::trim)
+                .is_some_and(|p| !p.is_empty() && p != "outside-of-project" && p != "default-cli-project");
+            if has_pid {
+                let fallback_body = build_conversation_service_create_body(None, title, model, prompt);
+                match call_conversation_service_json("CreateConversation", fallback_body)? {
+                    Ok(v2) => v2,
+                    Err(_) => return Some(Err(first_err)),
+                }
+            } else {
+                return Some(Err(first_err));
+            }
+        }
     };
     let cid = val
         .pointer("/conversation/id")
@@ -1703,14 +1844,108 @@ fn call_conversation_service_create(
     }
 }
 
+pub fn build_agentapi_send_message_args(
+    conversation_id: &str,
+    prompt: &str,
+    model: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec!["send-message".to_string(), "--as-user".to_string()];
+    if let Some(m) = model.map(|s| s.trim().replace('\0', "")).filter(|s| !s.is_empty()) {
+        args.push(format!("--model={m}"));
+    }
+    args.push("--".to_string());
+    args.push(conversation_id.trim().replace('\0', ""));
+    args.push(prompt.to_string());
+    args
+}
+
+pub fn parse_running_ids_from_list_conversations(val: &serde_json::Value) -> Vec<String> {
+    val.get("conversations")
+        .and_then(|c| c.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|conv| {
+                    let st = conv.pointer("/state/runState").and_then(|s| s.as_str())?;
+                    if st == "RUN_STATE_RUNNING" || st == "RUN_STATE_CANCELLING" {
+                        conv.get("id")
+                            .and_then(|s| s.as_str())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn call_conversation_service_rename(conversation_id: &str, title: &str) -> AntigravitySidecarResponse {
+    let cid = conversation_id.trim();
+    let clean_title = title.trim();
+    if cid.is_empty() || clean_title.is_empty() {
+        return AntigravitySidecarResponse {
+            ok: false,
+            error: Some("缺少 conversationId 或标题".to_string()),
+            ..Default::default()
+        };
+    }
+    match call_conversation_service_json(
+        "UpdateConversation",
+        serde_json::json!({
+            "conversationId": cid,
+            "annotations": { "title": clean_title }
+        }),
+    ) {
+        Some(Ok(_)) => AntigravitySidecarResponse {
+            ok: true,
+            conversation_id: Some(cid.to_string()),
+            ..Default::default()
+        },
+        Some(Err(e)) => AntigravitySidecarResponse {
+            ok: false,
+            error: Some(e),
+            ..Default::default()
+        },
+        None => AntigravitySidecarResponse {
+            ok: false,
+            error: Some("Sidecar 环境变量未注入 ANTIGRAVITY_LS_ADDRESS / CSRF_TOKEN".to_string()),
+            ..Default::default()
+        },
+    }
+}
+
+fn call_conversation_service_list_running() -> AntigravitySidecarResponse {
+    match call_conversation_service_json_with_timeout(
+        "ListConversations",
+        serde_json::json!({ "pageSize": 50, "includeArchived": false }),
+        Duration::from_secs(3),
+    ) {
+        Some(Ok(val)) => AntigravitySidecarResponse {
+            ok: true,
+            running_ids: parse_running_ids_from_list_conversations(&val),
+            ..Default::default()
+        },
+        Some(Err(e)) => AntigravitySidecarResponse {
+            ok: false,
+            error: Some(e),
+            ..Default::default()
+        },
+        None => AntigravitySidecarResponse {
+            ok: false,
+            error: Some("Sidecar 环境变量未注入 ANTIGRAVITY_LS_ADDRESS / CSRF_TOKEN".to_string()),
+            ..Default::default()
+        },
+    }
+}
+
 fn call_conversation_service_dispose(conversation_id: &str, archive: bool) -> AntigravitySidecarResponse {
     let cid = conversation_id.trim();
     if cid.is_empty() {
         return AntigravitySidecarResponse {
             ok: false,
-            conversation_id: None,
-            running: None,
             error: Some("缺少 conversationId".to_string()),
+            ..Default::default()
         };
     }
     let (method, body) = if archive {
@@ -1722,20 +1957,17 @@ fn call_conversation_service_dispose(conversation_id: &str, archive: bool) -> An
         Some(Ok(_)) => AntigravitySidecarResponse {
             ok: true,
             conversation_id: Some(cid.to_string()),
-            running: None,
-            error: None,
+            ..Default::default()
         },
         Some(Err(e)) => AntigravitySidecarResponse {
             ok: false,
-            conversation_id: None,
-            running: None,
             error: Some(e),
+            ..Default::default()
         },
         None => AntigravitySidecarResponse {
             ok: false,
-            conversation_id: None,
-            running: None,
             error: Some("Sidecar 环境变量未注入 ANTIGRAVITY_LS_ADDRESS / CSRF_TOKEN".to_string()),
+            ..Default::default()
         },
     }
 }
@@ -1745,9 +1977,8 @@ fn call_conversation_service_run_state(conversation_id: &str) -> AntigravitySide
     if cid.is_empty() {
         return AntigravitySidecarResponse {
             ok: false,
-            conversation_id: None,
-            running: None,
             error: Some("缺少 conversationId".to_string()),
+            ..Default::default()
         };
     }
     match call_conversation_service_json_with_timeout(
@@ -1759,19 +1990,18 @@ fn call_conversation_service_run_state(conversation_id: &str) -> AntigravitySide
             ok: true,
             conversation_id: Some(cid.to_string()),
             running: parse_antigravity_run_state_value(&val),
-            error: None,
+            ..Default::default()
         },
         Some(Err(e)) => AntigravitySidecarResponse {
             ok: false,
             conversation_id: Some(cid.to_string()),
-            running: None,
             error: Some(e),
+            ..Default::default()
         },
         None => AntigravitySidecarResponse {
             ok: false,
-            conversation_id: None,
-            running: None,
             error: Some("Sidecar 环境变量未注入 ANTIGRAVITY_LS_ADDRESS / CSRF_TOKEN".to_string()),
+            ..Default::default()
         },
     }
 }
@@ -1780,14 +2010,98 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
     if req.action == "ping" {
         return AntigravitySidecarResponse {
             ok: true,
-            conversation_id: None,
-            running: None,
-            error: None,
+            ..Default::default()
+        };
+    }
+    if req.action == "get_model_catalog" {
+        return match crate::harness::sidecar_fetch_model_catalog_data() {
+            Ok(data) => AntigravitySidecarResponse {
+                ok: true,
+                data: Some(data),
+                ..Default::default()
+            },
+            Err(e) => AntigravitySidecarResponse {
+                ok: false,
+                error: Some(e),
+                ..Default::default()
+            },
+        };
+    }
+    if req.action == "sync_conversation_settings" {
+        return match crate::harness::sidecar_sync_conversation_settings(
+            req.conversation_id.as_deref(),
+            req.model.as_deref(),
+            req.effort.as_deref(),
+            req.permission_mode.as_deref(),
+            req.plan_mode,
+        ) {
+            Ok(data) => AntigravitySidecarResponse {
+                ok: true,
+                conversation_id: req.conversation_id.clone(),
+                data: Some(data),
+                ..Default::default()
+            },
+            Err(e) => AntigravitySidecarResponse {
+                ok: false,
+                conversation_id: req.conversation_id.clone(),
+                error: Some(e),
+                ..Default::default()
+            },
+        };
+    }
+    if req.action == "cancel_conversation" {
+        return match crate::harness::sidecar_cancel_conversation(
+            req.conversation_id.as_deref().unwrap_or(""),
+        ) {
+            Ok(data) => AntigravitySidecarResponse {
+                ok: true,
+                conversation_id: req.conversation_id.clone(),
+                data: Some(data),
+                ..Default::default()
+            },
+            Err(e) => AntigravitySidecarResponse {
+                ok: false,
+                conversation_id: req.conversation_id.clone(),
+                error: Some(e),
+                ..Default::default()
+            },
+        };
+    }
+    if req.action == "respond_interaction" {
+        let Some(ref meta) = req.interaction_meta else {
+            return AntigravitySidecarResponse {
+                ok: false,
+                error: Some("缺少 interactionMeta".to_string()),
+                ..Default::default()
+            };
+        };
+        return match crate::harness::sidecar_respond_interaction(meta, req.allow.unwrap_or(false)) {
+            Ok(data) => AntigravitySidecarResponse {
+                ok: true,
+                conversation_id: Some(meta.cascade_id.clone()),
+                data: Some(data),
+                ..Default::default()
+            },
+            Err(e) => AntigravitySidecarResponse {
+                ok: false,
+                conversation_id: Some(meta.cascade_id.clone()),
+                error: Some(e),
+                ..Default::default()
+            },
         };
     }
     if req.action == "get_conversation_run_state" {
         return call_conversation_service_run_state(
             req.conversation_id.as_deref().unwrap_or(""),
+        );
+    }
+    if req.action == "list_running_conversations" {
+        return call_conversation_service_list_running();
+    }
+    if req.action == "rename_conversation" {
+        return call_conversation_service_rename(
+            req.conversation_id.as_deref().unwrap_or(""),
+            req.title.as_deref().unwrap_or(""),
         );
     }
     if req.action == "delete_conversation" {
@@ -1812,20 +2126,17 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
             Some(Ok(cid)) => AntigravitySidecarResponse {
                 ok: true,
                 conversation_id: Some(cid),
-                running: None,
-                error: None,
+                ..Default::default()
             },
             Some(Err(e)) => AntigravitySidecarResponse {
                 ok: false,
-                conversation_id: None,
-                running: None,
                 error: Some(e),
+                ..Default::default()
             },
             None => AntigravitySidecarResponse {
                 ok: false,
-                conversation_id: None,
-                running: None,
                 error: Some("Sidecar 环境变量未注入 ANTIGRAVITY_LS_ADDRESS / CSRF_TOKEN".to_string()),
+                ..Default::default()
             },
         };
     }
@@ -1834,9 +2145,8 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
         if prompt.trim().is_empty() {
             return AntigravitySidecarResponse {
                 ok: false,
-                conversation_id: None,
-                running: None,
                 error: Some("消息内容为空".to_string()),
+                ..Default::default()
             };
         }
         if let Some(Ok(cid)) = call_conversation_service_create(
@@ -1848,8 +2158,7 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
             return AntigravitySidecarResponse {
                 ok: true,
                 conversation_id: Some(cid),
-                running: None,
-                error: None,
+                ..Default::default()
             };
         }
     }
@@ -1857,9 +2166,8 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
     let Some((exe, leading)) = resolve_agentapi_command() else {
         return AntigravitySidecarResponse {
             ok: false,
-            conversation_id: None,
-            running: None,
             error: Some("未找到官方 agentapi 可执行文件".to_string()),
+            ..Default::default()
         };
     };
 
@@ -1874,31 +2182,21 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
             if cid.is_empty() || prompt.trim().is_empty() {
                 return AntigravitySidecarResponse {
                     ok: false,
-                    conversation_id: None,
-                    running: None,
                     error: Some("缺少 conversationId 或消息内容".to_string()),
+                    ..Default::default()
                 };
             }
-            let title = req
-                .title
-                .as_deref()
-                .map(|s| s.replace('\0', ""))
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "Anything-to-Prompt".to_string());
-            cmd.arg("send-message")
-                .arg(format!("--title={title}"))
-                .arg("--")
-                .arg(cid)
-                .arg(prompt);
+            for arg in build_agentapi_send_message_args(&cid, &prompt, req.model.as_deref()) {
+                cmd.arg(arg);
+            }
         }
         "new_conversation" => {
             let prompt = bound_cli_prompt_arg(&req.prompt.as_deref().unwrap_or("").replace('\0', ""));
             if prompt.trim().is_empty() {
                 return AntigravitySidecarResponse {
                     ok: false,
-                    conversation_id: None,
-                    running: None,
                     error: Some("消息内容为空".to_string()),
+                    ..Default::default()
                 };
             }
             cmd.arg("new-conversation");
@@ -1923,9 +2221,8 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
         other => {
             return AntigravitySidecarResponse {
                 ok: false,
-                conversation_id: None,
-                running: None,
                 error: Some(format!("不支持的 sidecar action: {other}")),
+                ..Default::default()
             };
         }
     }
@@ -1955,8 +2252,7 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
                 AntigravitySidecarResponse {
                     ok: true,
                     conversation_id: cid,
-                    running: None,
-                    error: None,
+                    ..Default::default()
                 }
             } else {
                 let err_msg = json_err
@@ -1966,16 +2262,16 @@ fn execute_agentapi_request(req: &AntigravitySidecarRequest) -> AntigravitySidec
                 AntigravitySidecarResponse {
                     ok: false,
                     conversation_id: req.conversation_id.clone(),
-                    running: None,
                     error: Some(err_msg),
+                    ..Default::default()
                 }
             }
         }
         Err(e) => AntigravitySidecarResponse {
             ok: false,
             conversation_id: req.conversation_id.clone(),
-            running: None,
             error: Some(format!("调用 agentapi 失败: {e}")),
+            ..Default::default()
         },
     }
 }
@@ -2075,19 +2371,37 @@ pub fn run_antigravity_sidecar_cli() {
                     let mut reader = BufReader::new(&mut file);
                     let _ = reader.read_line(&mut line);
                 }
-                let resp = match serde_json::from_str::<AntigravitySidecarRequest>(line.trim()) {
-                    Ok(req) => execute_agentapi_request(&req),
-                    Err(e) => AntigravitySidecarResponse {
-                        ok: false,
-                        conversation_id: None,
-                        running: None,
-                        error: Some(format!("无效请求: {e}")),
-                    },
-                };
-                if let Ok(resp_json) = serde_json::to_string(&resp) {
-                    let _ = file.write_all(resp_json.as_bytes());
-                    let _ = file.write_all(b"\n");
-                    let _ = file.flush();
+                match serde_json::from_str::<AntigravitySidecarRequest>(line.trim()) {
+                    Ok(req) if req.action == "stream_turn" => {
+                        crate::harness::sidecar_stream_turn(&req, &mut |frame| {
+                            let Ok(frame_json) = serde_json::to_string(frame) else {
+                                return false;
+                            };
+                            file.write_all(frame_json.as_bytes()).is_ok()
+                                && file.write_all(b"\n").is_ok()
+                                && file.flush().is_ok()
+                        });
+                    }
+                    Ok(req) => {
+                        let resp = execute_agentapi_request(&req);
+                        if let Ok(resp_json) = serde_json::to_string(&resp) {
+                            let _ = file.write_all(resp_json.as_bytes());
+                            let _ = file.write_all(b"\n");
+                            let _ = file.flush();
+                        }
+                    }
+                    Err(e) => {
+                        let resp = AntigravitySidecarResponse {
+                            ok: false,
+                            error: Some(format!("无效请求: {e}")),
+                            ..Default::default()
+                        };
+                        if let Ok(resp_json) = serde_json::to_string(&resp) {
+                            let _ = file.write_all(resp_json.as_bytes());
+                            let _ = file.write_all(b"\n");
+                            let _ = file.flush();
+                        }
+                    }
                 }
                 unsafe {
                     // CRITICAL on Win32 Named Pipes: wait until client reads all response bytes
@@ -2116,6 +2430,132 @@ fn close_pipe_handle_on_spawn_error<T>(handle: HANDLE, spawn_res: std::io::Resul
             false
         }
     }
+}
+
+/// Single-shot non-blocking ping to check whether the Antigravity Plugin Sidecar pipe is alive.
+pub fn ping_antigravity_sidecar_quick() -> bool {
+    let pipe_path = antigravity_sidecar_pipe_full_path();
+    let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&pipe_path) else {
+        return false;
+    };
+    if file.write_all(br#"{"action":"ping"}"#).is_err()
+        || file.write_all(b"\n").is_err()
+        || file.flush().is_err()
+    {
+        return false;
+    }
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return false;
+    }
+    serde_json::from_str::<AntigravitySidecarResponse>(line.trim())
+        .map(|r| r.ok)
+        .unwrap_or(false)
+}
+
+/// Single-shot non-sleeping Sidecar RPC (returns immediately if Sidecar pipe is offline).
+pub fn call_antigravity_sidecar_fast(
+    req: &AntigravitySidecarRequest,
+) -> Result<AntigravitySidecarResponse, String> {
+    let pipe_path = antigravity_sidecar_pipe_full_path();
+    let payload = serde_json::to_string(req).map_err(|e| format!("序列化失败: {e}"))?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&pipe_path)
+        .map_err(|e| format!("SIDE_OFFLINE:{e}"))?;
+    file.write_all(payload.as_bytes())
+        .and_then(|_| file.write_all(b"\n"))
+        .and_then(|_| file.flush())
+        .map_err(|e| format!("写入 Sidecar 管道失败: {e}"))?;
+    let mut reader = BufReader::new(file);
+    let mut resp_line = String::new();
+    reader
+        .read_line(&mut resp_line)
+        .map_err(|e| format!("读取 Sidecar 响应失败: {e}"))?;
+    serde_json::from_str::<AntigravitySidecarResponse>(resp_line.trim())
+        .map_err(|e| format!("解析 Sidecar 响应失败: {e}"))
+}
+
+/// Opens a duplex NDJSON stream against Sidecar (`action = "stream_turn"`).
+/// Returns `Err("LEGACY_SIDECAR:...")` if an older Sidecar binary in memory does not yet know `stream_turn`.
+pub fn stream_antigravity_sidecar(
+    req: &AntigravitySidecarRequest,
+    on_frame: &mut dyn FnMut(crate::harness::AntigravitySidecarStreamFrame) -> bool,
+) -> Result<(), String> {
+    let pipe_path = antigravity_sidecar_pipe_full_path();
+    let payload = serde_json::to_string(req).map_err(|e| format!("序列化失败: {e}"))?;
+    let mut last_err = String::new();
+    let mut opened = None;
+    for _ in 0..3 {
+        match OpenOptions::new().read(true).write(true).open(&pipe_path) {
+            Ok(f) => {
+                opened = Some(f);
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        }
+    }
+    let Some(mut file) = opened else {
+        return Err(format!("SIDE_OFFLINE:{last_err}"));
+    };
+    file.write_all(payload.as_bytes())
+        .and_then(|_| file.write_all(b"\n"))
+        .and_then(|_| file.flush())
+        .map_err(|e| format!("写入 Sidecar 流管道失败: {e}"))?;
+    let mut reader = BufReader::new(file);
+    let mut first = true;
+    let mut saw_progress = false;
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if first {
+                    first = false;
+                    if let Ok(legacy) = serde_json::from_str::<AntigravitySidecarResponse>(trimmed) {
+                        if !legacy.ok
+                            && legacy
+                                .error
+                                .as_deref()
+                                .is_some_and(|e| e.contains("不支持的 sidecar action"))
+                        {
+                            return Err(format!(
+                                "LEGACY_SIDECAR:{}",
+                                legacy.error.unwrap_or_default()
+                            ));
+                        }
+                    }
+                }
+                let frame = serde_json::from_str::<crate::harness::AntigravitySidecarStreamFrame>(trimmed)
+                    .map_err(|e| format!("解析 Sidecar 流帧失败: {e}"))?;
+                if matches!(frame.kind.as_str(), "replace" | "tool" | "waiting_interaction") {
+                    saw_progress = true;
+                }
+                if frame.kind == "error" && !saw_progress {
+                    if let Some(ref err_msg) = frame.error {
+                        if err_msg.starts_with("PROTOCOL_UNSUPPORTED:") {
+                            return Err(err_msg.clone());
+                        }
+                    }
+                }
+                let done = frame.kind == "completed" || frame.kind == "error";
+                if !on_frame(frame) || done {
+                    break;
+                }
+            }
+            Err(e) => return Err(format!("读取 Sidecar 流管道失败: {e}")),
+        }
+    }
+    Ok(())
 }
 
 /// Calls the running Antigravity Plugin Sidecar over the per-user Named Pipe.
@@ -2422,5 +2862,75 @@ mod tests {
             Some(false)
         );
         assert_eq!(parse_antigravity_run_state_value(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn build_agentapi_send_message_args_uses_as_user_and_optional_model() {
+        assert_eq!(
+            build_agentapi_send_message_args("cid-1", "hello", Some("gemini-4-neon-xhigh")),
+            vec![
+                "send-message",
+                "--as-user",
+                "--model=gemini-4-neon-xhigh",
+                "--",
+                "cid-1",
+                "hello",
+            ]
+        );
+        assert_eq!(
+            build_agentapi_send_message_args("cid-2", "hi", None),
+            vec!["send-message", "--as-user", "--", "cid-2", "hi"]
+        );
+    }
+
+    #[test]
+    fn enable_antigravity_sidecar_rebinds_dangling_project_id() {
+        let tmp = std::env::temp_dir().join(format!("atp_ag_pid_rebind_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let cfg_dir = tmp.join(".gemini").join("config");
+        let projects_dir = cfg_dir.join("projects");
+        fs::create_dir_all(&projects_dir).unwrap();
+        fs::write(projects_dir.join("valid-proj.json"), "{}").unwrap();
+        fs::write(
+            cfg_dir.join("config.json"),
+            serde_json::json!({
+                "sidecars": {
+                    "anything-to-prompt-sync/desktop-bridge": {
+                        "enabled": false,
+                        "projectId": "deleted-stale-proj"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        enable_antigravity_sidecar_in_config_with_fallback(
+            &tmp,
+            true,
+            Some("valid-proj".to_string()),
+        );
+
+        let updated: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(cfg_dir.join("config.json")).unwrap()).unwrap();
+        let sc = &updated["sidecars"]["anything-to-prompt-sync/desktop-bridge"];
+        assert_eq!(sc["enabled"], serde_json::json!(true));
+        assert_eq!(sc["projectId"], serde_json::json!("valid-proj"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_running_ids_from_list_conversations_filters_active_states() {
+        let payload = serde_json::json!({
+            "conversations": [
+                { "id": "c-run", "state": { "runState": "RUN_STATE_RUNNING" } },
+                { "id": "c-idle", "state": { "runState": "RUN_STATE_IDLE" } },
+                { "id": "c-cancelling", "state": { "runState": "RUN_STATE_CANCELLING" } }
+            ]
+        });
+        assert_eq!(
+            parse_running_ids_from_list_conversations(&payload),
+            vec!["c-run".to_string(), "c-cancelling".to_string()]
+        );
     }
 }

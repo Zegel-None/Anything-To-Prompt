@@ -330,6 +330,24 @@ test("formatEngineStatusLabel and preview pagination helpers work across modes",
     formatEngineStatusLabel({
       ready: true,
       indexing: false,
+      entryCount: 4850000,
+      lastBuildMs: 420,
+      engineMode: "goz_hybrid",
+      drives: ["C:", "D:"],
+    }),
+    "goz 全盘 · 485万项",
+  );
+  assert.equal(
+    formatEngineStatusLabel(null, {
+      engineMode: "goz_ipc",
+      indexing: false,
+    }),
+    "goz 全盘实时",
+  );
+  assert.equal(
+    formatEngineStatusLabel({
+      ready: true,
+      indexing: false,
       entryCount: 128000,
       lastBuildMs: 420,
       engineMode: "everything",
@@ -465,6 +483,10 @@ test("inline auto-search normalization, monotonic dead-prefix pruning, and visib
   assert.equal(normalizeInlineSearchQuery("   "), null);
   assert.equal(normalizeInlineSearchQuery("wx"), "wx");
   assert.equal(normalizeInlineSearchQuery("  Cargo.toml "), "Cargo.toml");
+  // Trailing sentinel newline from Chromium contentEditable `<br>` must NOT disable search,
+  // while genuine multi-line drafts remain suppressed.
+  assert.equal(normalizeInlineSearchQuery("Cargo.toml\n"), "Cargo.toml");
+  assert.equal(normalizeInlineSearchQuery("  ANTIGRAVITY_HANDOFF.md\r\n"), "ANTIGRAVITY_HANDOFF.md");
   assert.equal(normalizeInlineSearchQuery("line1\nline2"), null);
   assert.equal(normalizeInlineSearchQuery("帮我看看这个文件，有问题"), null);
   assert.equal(normalizeInlineSearchQuery("a".repeat(65)), null);

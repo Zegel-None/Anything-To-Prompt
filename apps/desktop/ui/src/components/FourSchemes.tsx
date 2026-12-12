@@ -61,6 +61,12 @@ export interface SchemeComponentProps {
   availability?: Partial<Record<CompanyHarnessId, HarnessAvailabilityDto>>;
   syncStatusText?: string;
   syncing?: boolean;
+  codexBridgeActive?: boolean;
+  codexBridgeConfigured?: boolean;
+  onCodexBridgeToggle?: (next: boolean) => void;
+  antigravityBridgeActive?: boolean;
+  antigravityBridgeConfigured?: boolean;
+  onAntigravityBridgeToggle?: (next: boolean) => void;
   onRefreshCatalog?: () => void;
   onAddWorkspace?: () => void;
   onCreateSession?: () => void;
@@ -152,6 +158,12 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
   availability,
   syncStatusText,
   syncing,
+  codexBridgeActive,
+  codexBridgeConfigured,
+  onCodexBridgeToggle,
+  antigravityBridgeActive,
+  antigravityBridgeConfigured,
+  onAntigravityBridgeToggle,
   onRefreshCatalog,
   onAddWorkspace,
   onCreateSession,
@@ -638,101 +650,108 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
       {/* New Message Peek Banner (appears gently when unread reply arrives & drawer is collapsed) */}
       {unreadCount > 0 && !drawerOpen && !panelOpen && !inlineSearch.visible && !peekDismissed && (
         <div
-          data-atp-hit="popup"
-          role="status"
-          style={scheme === "liquid" ? undefined : tokens.shellStyle}
-          className={`animate-panel absolute z-45 flex w-full items-center gap-2.5 px-3 py-2 text-xs ${
+          className={`absolute z-45 w-full ${
             panelDirection === "up" ? "bottom-full mb-2" : "top-full mt-2"
-          } ${
-            scheme === "liquid"
-              ? isLight
-                ? "liquid-panel-light rounded-2xl text-[#0F172A]"
-                : "liquid-panel-dark rounded-2xl text-[#F1F5F9]"
-              : scheme === "terminal"
-                ? isLight
-                  ? "terminal-panel-light rounded-[4px]"
-                  : "terminal-panel-dark rounded-[4px]"
-                : scheme === "neumorphism"
-                  ? isLight
-                    ? "neumorph-panel-light rounded-2xl"
-                    : "neumorph-panel-dark rounded-2xl"
-                  : scheme === "linear"
-                    ? isLight
-                      ? "rounded-xl border border-[#CDD3DE] bg-white text-[#0F172A] shadow-lg"
-                      : "rounded-xl border border-[#2A2F3B] bg-[#0D0F14] text-[#F3F4F6] shadow-xl"
-                    : isLight
-                      ? "rounded-2xl border border-[#DDE4F0] bg-white text-[#1F1F1F] shadow-lg"
-                      : "rounded-2xl border border-white/12 bg-[#1D2027] text-[#EEF1F6] shadow-xl"
           }`}
         >
-          <span
-            style={{ backgroundColor: tokens.accentColor }}
-            className="size-2 shrink-0 animate-pulse rounded-full"
-          />
-          <CompanyLogo id={selection.harness} className="size-3.5 shrink-0" />
-          <span
-            style={tokens.softBadgeStyle}
-            className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+          <div
+            data-atp-hit="popup"
+            role="status"
+            style={scheme === "liquid" ? undefined : tokens.shellStyle}
+            className={`animate-panel flex w-full items-center gap-2.5 px-3 py-2 text-xs ${
+              scheme === "liquid"
+                ? isLight
+                  ? "liquid-panel-light rounded-2xl text-[#0F172A]"
+                  : "liquid-panel-dark rounded-2xl text-[#F1F5F9]"
+                : scheme === "terminal"
+                  ? isLight
+                    ? "terminal-panel-light rounded-[4px]"
+                    : "terminal-panel-dark rounded-[4px]"
+                  : scheme === "neumorphism"
+                    ? isLight
+                      ? "neumorph-panel-light rounded-2xl"
+                      : "neumorph-panel-dark rounded-2xl"
+                    : scheme === "linear"
+                      ? isLight
+                        ? "rounded-xl border border-[#CDD3DE] bg-white text-[#0F172A] shadow-lg"
+                        : "rounded-xl border border-[#2A2F3B] bg-[#0D0F14] text-[#F3F4F6] shadow-xl"
+                      : isLight
+                        ? "rounded-2xl border border-[#DDE4F0] bg-white text-[#1F1F1F] shadow-lg"
+                        : "rounded-2xl border border-white/12 bg-[#1D2027] text-[#EEF1F6] shadow-xl"
+            }`}
           >
-            新回复 {unreadCount > 1 ? `×${unreadCount}` : ""}
-          </span>
-          <button
-            type="button"
-            onClick={toggleMessageDrawer}
-            className="min-w-0 flex-1 truncate text-left opacity-90 hover:opacity-100"
-          >
-            {latestAssistantText || "AI 已完成本轮回复，点击展开查看详细 Markdown 内容…"}
-          </button>
-          <button
-            type="button"
-            onClick={toggleMessageDrawer}
-            style={{ color: tokens.accentColor }}
-            className="shrink-0 font-semibold whitespace-nowrap hover:underline"
-          >
-            展开详情
-          </button>
-          <button
-            type="button"
-            onClick={() => setPeekDismissed(true)}
-            aria-label="关闭提示"
-            className="flex size-5 shrink-0 items-center justify-center rounded-md opacity-55 transition-opacity hover:opacity-100"
-          >
-            <X className="size-3" />
-          </button>
+            <span
+              style={{ backgroundColor: tokens.accentColor }}
+              className="size-2 shrink-0 animate-pulse rounded-full"
+            />
+            <CompanyLogo id={selection.harness} className="size-3.5 shrink-0" />
+            <span
+              style={tokens.softBadgeStyle}
+              className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+            >
+              新回复 {unreadCount > 1 ? `×${unreadCount}` : ""}
+            </span>
+            <button
+              type="button"
+              onClick={toggleMessageDrawer}
+              className="min-w-0 flex-1 truncate text-left opacity-90 hover:opacity-100"
+            >
+              {latestAssistantText || "AI 已完成本轮回复，点击展开查看详细 Markdown 内容…"}
+            </button>
+            <button
+              type="button"
+              onClick={toggleMessageDrawer}
+              style={{ color: tokens.accentColor }}
+              className="shrink-0 font-semibold whitespace-nowrap hover:underline"
+            >
+              展开详情
+            </button>
+            <button
+              type="button"
+              onClick={() => setPeekDismissed(true)}
+              aria-label="关闭提示"
+              className="flex size-5 shrink-0 items-center justify-center rounded-md opacity-55 transition-opacity hover:opacity-100"
+            >
+              <X className="size-3" />
+            </button>
+          </div>
         </div>
       )}
 
       {/* Horizontal Detailed Message Drawer (Markdown + GFM history attached to Horizontal Bar) */}
       {drawerOpen && (
         <div
-          data-atp-hit="popup"
-          role="dialog"
-          aria-label="横版详细消息记录抽屉"
-          style={scheme === "liquid" ? undefined : tokens.shellStyle}
-          className={`animate-panel absolute z-50 flex w-full flex-col overflow-hidden ${
+          className={`absolute z-50 w-full ${
             panelDirection === "up" ? "bottom-full mb-2.5" : "top-full mt-2.5"
-          } ${
-            scheme === "liquid"
-              ? isLight
-                ? "liquid-panel-light rounded-[22px] text-[#0F172A]"
-                : "liquid-panel-dark rounded-[22px] text-[#F8FAFC]"
-              : scheme === "terminal"
-                ? isLight
-                  ? "terminal-panel-light rounded-[4px]"
-                  : "terminal-panel-dark rounded-[4px]"
-                : scheme === "neumorphism"
-                  ? isLight
-                    ? "neumorph-panel-light rounded-[22px]"
-                    : "neumorph-panel-dark rounded-[22px]"
-                  : scheme === "linear"
-                    ? isLight
-                      ? "rounded-xl border border-[#CDD3DE] bg-[#FAFBFD] text-[#111827] shadow-[0_22px_54px_-12px_rgba(15,23,42,0.20)]"
-                      : "rounded-xl border border-[#2A2F3B] bg-[#0D0F14] text-[#F3F4F6] shadow-[0_26px_64px_rgba(0,0,0,0.88)]"
-                    : isLight
-                      ? "rounded-[22px] border border-[#DDE4F0] bg-white text-[#1F1F1F] shadow-[0_22px_54px_-14px_rgba(15,23,42,0.20)]"
-                      : "rounded-[22px] border border-white/10 bg-[#1D2027] text-[#EEF1F6] shadow-[0_26px_64px_-12px_rgba(0,0,0,0.82)]"
           }`}
         >
+          <div
+            data-atp-hit="popup"
+            role="dialog"
+            aria-label="横版详细消息记录抽屉"
+            style={scheme === "liquid" ? undefined : tokens.shellStyle}
+            className={`animate-panel flex w-full flex-col overflow-hidden ${
+              scheme === "liquid"
+                ? isLight
+                  ? "liquid-panel-light rounded-[22px] text-[#0F172A]"
+                  : "liquid-panel-dark rounded-[22px] text-[#F8FAFC]"
+                : scheme === "terminal"
+                  ? isLight
+                    ? "terminal-panel-light rounded-[4px]"
+                    : "terminal-panel-dark rounded-[4px]"
+                  : scheme === "neumorphism"
+                    ? isLight
+                      ? "neumorph-panel-light rounded-[22px]"
+                      : "neumorph-panel-dark rounded-[22px]"
+                    : scheme === "linear"
+                      ? isLight
+                        ? "rounded-xl border border-[#CDD3DE] bg-[#FAFBFD] text-[#111827] shadow-[0_22px_54px_-12px_rgba(15,23,42,0.20)]"
+                        : "rounded-xl border border-[#2A2F3B] bg-[#0D0F14] text-[#F3F4F6] shadow-[0_26px_64px_rgba(0,0,0,0.88)]"
+                      : isLight
+                        ? "rounded-[22px] border border-[#DDE4F0] bg-white text-[#1F1F1F] shadow-[0_22px_54px_-14px_rgba(15,23,42,0.20)]"
+                        : "rounded-[22px] border border-white/10 bg-[#1D2027] text-[#EEF1F6] shadow-[0_26px_64px_-12px_rgba(0,0,0,0.82)]"
+            }`}
+          >
           {scheme !== "neumorphism" && (
             <div className="h-[2.5px] w-full shrink-0" style={tokens.topStripStyle} />
           )}
@@ -825,6 +844,7 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
               </AuiIf>
             </ThreadPrimitive.Viewport>
           </ThreadPrimitive.Root>
+          </div>
         </div>
       )}
 
@@ -856,6 +876,7 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
             onExternalSelectKind={inlineSearch.handleSelectKind}
             onExternalGoPage={inlineSearch.handleGoPage}
             onExternalRefresh={inlineSearch.handleRefreshIndex}
+            onExternalOpen={inlineSearch.handleOpenHit}
             onClose={inlineSearch.dismiss}
             onCite={inlineSearch.handleCite}
             onNotify={onQuickSearchNotify}
@@ -885,6 +906,12 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
             availability={availability}
             syncStatusText={syncStatusText}
             syncing={syncing}
+            codexBridgeActive={codexBridgeActive}
+            codexBridgeConfigured={codexBridgeConfigured}
+            onCodexBridgeToggle={onCodexBridgeToggle}
+            antigravityBridgeActive={antigravityBridgeActive}
+            antigravityBridgeConfigured={antigravityBridgeConfigured}
+            onAntigravityBridgeToggle={onAntigravityBridgeToggle}
             onRefreshCatalog={onRefreshCatalog}
             onAddWorkspace={onAddWorkspace}
             onCreateSession={onCreateSession}
@@ -1095,6 +1122,12 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
   availability,
   syncStatusText,
   syncing,
+  codexBridgeActive,
+  codexBridgeConfigured,
+  onCodexBridgeToggle,
+  antigravityBridgeActive,
+  antigravityBridgeConfigured,
+  onAntigravityBridgeToggle,
   onRefreshCatalog,
   onAddWorkspace,
   onCreateSession,
@@ -1314,6 +1347,12 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
         availability={availability}
         syncStatusText={syncStatusText}
         syncing={syncing}
+        codexBridgeActive={codexBridgeActive}
+        codexBridgeConfigured={codexBridgeConfigured}
+        onCodexBridgeToggle={onCodexBridgeToggle}
+        antigravityBridgeActive={antigravityBridgeActive}
+        antigravityBridgeConfigured={antigravityBridgeConfigured}
+        onAntigravityBridgeToggle={onAntigravityBridgeToggle}
         onRefreshCatalog={onRefreshCatalog}
         onAddWorkspace={onAddWorkspace}
         onCreateSession={onCreateSession}
@@ -1363,6 +1402,7 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
         onExternalSelectKind={inlineSearch.handleSelectKind}
         onExternalGoPage={inlineSearch.handleGoPage}
         onExternalRefresh={inlineSearch.handleRefreshIndex}
+        onExternalOpen={inlineSearch.handleOpenHit}
         onClose={inlineSearch.dismiss}
         onCite={inlineSearch.handleCite}
         onNotify={onQuickSearchNotify}

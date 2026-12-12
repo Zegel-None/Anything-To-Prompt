@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useRef, useState, type FC } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FC,
+} from "react";
+import { createPortal } from "react-dom";
 import {
   Archive,
   Check,
@@ -32,11 +40,17 @@ import {
   type ThemePreference,
 } from "../commandMatrix";
 import type { DockEdge } from "../motionConfig";
+import { computeVerticalFlyoutLayout } from "../dockStateLogic";
 import { getBrandTokens } from "../brandThemes";
 import {
+  computeHoverCardPosition,
+  type HoverCardPlacement,
+} from "../capsuleFormat";
+import { getPickCapsuleSkinClasses } from "./PickPillStrip";
+import {
   getColumnSyncPolicy,
-  getHarnessFooterSyncHint,
   getSessionDisposePolicy,
+  resolveHarnessStatusIndicator,
   type ColumnSyncPolicy,
   type ConfigSectionKey,
   type SessionDisposeAction,
@@ -53,6 +67,12 @@ interface SixColumnPanelProps {
   availability?: Partial<Record<CompanyHarnessId, HarnessAvailabilityDto>>;
   syncStatusText?: string;
   syncing?: boolean;
+  codexBridgeActive?: boolean;
+  codexBridgeConfigured?: boolean;
+  onCodexBridgeToggle?: (next: boolean) => void;
+  antigravityBridgeActive?: boolean;
+  antigravityBridgeConfigured?: boolean;
+  onAntigravityBridgeToggle?: (next: boolean) => void;
   onRefreshCatalog?: () => void;
   onAddWorkspace?: () => void;
   onCreateSession?: () => void;
@@ -118,6 +138,12 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
   availability,
   syncStatusText,
   syncing,
+  codexBridgeActive = false,
+  codexBridgeConfigured = false,
+  onCodexBridgeToggle,
+  antigravityBridgeActive = false,
+  antigravityBridgeConfigured = false,
+  onAntigravityBridgeToggle,
   onRefreshCatalog,
   onAddWorkspace,
   onCreateSession,
@@ -144,7 +170,18 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
 }) => {
   const [hoveredSection, setHoveredSection] = useState<SectionKey | null>(null);
   const [hoveredRowTop, setHoveredRowTop] = useState<number>(42);
+  const [measuredFlyoutHeight, setMeasuredFlyoutHeight] = useState<
+    number | null
+  >(null);
+  const [hoveredRowTip, setHoveredRowTip] = useState<{
+    title: string;
+    subtitle?: string;
+    placement: HoverCardPlacement;
+    anchorTop: number;
+    anchorBottom: number;
+  } | null>(null);
   const railRef = useRef<HTMLDivElement>(null);
+  const flyoutRef = useRef<HTMLDivElement>(null);
   const closeTimerRef = useRef<number | undefined>(undefined);
 
   const cancelScheduledClose = useCallback(() => {
@@ -181,8 +218,86 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
     catalogOverride,
   );
   const tokens = getBrandTokens(selection.harness, scheme, polarity);
+  const { hoverCardCls } = getPickCapsuleSkinClasses(scheme, polarity);
+
+  const hideRowTip = useCallback(() => {
+    setHoveredRowTip(null);
+  }, []);
+
+  const showRowTipIfTruncated = useCallback(
+    (el: HTMLElement, title: string, subtitle?: string, alwaysShow = false) => {
+      if (typeof window === "undefined") return;
+      const nodes = el.querySelectorAll<HTMLElement>(".truncate");
+      let truncated = false;
+      for (const node of nodes) {
+        if (node.scrollWidth > node.clientWidth + 1) {
+          truncated = true;
+          break;
+        }
+      }
+      if (!truncated && el.scrollWidth > el.clientWidth + 1) {
+        truncated = true;
+      }
+      if (!alwaysShow && !truncated) {
+        setHoveredRowTip(null);
+        return;
+      }
+      const rect = el.getBoundingClientRect();
+      const longestLen = Math.max(title.length, subtitle?.length ?? 0);
+      const cardW = Math.min(
+        312,
+        Math.max(rect.width + 24, Math.min(window.innerWidth - 24, longestLen * 9 + 40)),
+      );
+      const estH = subtitle ? 54 : 34;
+      const placement = computeHoverCardPosition(
+        rect,
+        window.innerWidth,
+        window.innerHeight,
+        cardW,
+        estH,
+        6,
+        12,
+      );
+      setHoveredRowTip({
+        title,
+        subtitle,
+        placement,
+        anchorTop: rect.top,
+        anchorBottom: rect.bottom,
+      });
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!hoveredSection) setHoveredRowTip(null);
+  }, [hoveredSection]);
+
   const activeSchemeMeta =
     SCHEMES.find((s) => s.id === scheme) ?? SCHEMES[0];
+
+  useLayoutEffect(() => {
+    if (orientation !== "vertical" || !hoveredSection) {
+      setMeasuredFlyoutHeight(null);
+      return;
+    }
+    const el = flyoutRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.height > 0) {
+      const hRounded = Math.ceil(rect.height);
+      setMeasuredFlyoutHeight((prev) => (prev === hRounded ? prev : hRounded));
+    }
+  }, [
+    orientation,
+    hoveredSection,
+    hoveredRowTop,
+    selection.harness,
+    selection.workspace,
+    h.models.length,
+    h.workspaces.length,
+    ws.sessions.length,
+  ]);
 
   const handleSelectThemePref = (pref: ThemePreference) => {
     if (onThemePreferenceChange) {
@@ -324,6 +439,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
       selection.harness,
       key as ConfigSectionKey,
       selection.session,
+      { codexBridgeActive, antigravityBridgeActive },
     );
   };
   const wsPolicy = syncPolicyFor("workspace");
@@ -377,7 +493,16 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
         type="button"
         disabled={disabled}
         title={disabled ? modelPolicy?.tooltip : undefined}
+        onMouseEnter={(e) =>
+          showRowTipIfTruncated(
+            e.currentTarget,
+            m.badge ? `${m.label} (${m.badge})` : m.label,
+            m.note && m.note !== m.label ? m.note : undefined,
+          )
+        }
+        onMouseLeave={hideRowTip}
         onClick={() => {
+          hideRowTip();
           if (!disabled) selectModel(m.id);
         }}
         style={active ? tokens.panelActiveRowStyle : undefined}
@@ -422,14 +547,35 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
             {HARNESS_LIST.map((hid) => {
               const item = HARNESS_MATRIX[hid];
               const active = hid === selection.harness;
-              const avail =
-                availability?.[hid]?.available ??
-                catalogOverride?.[hid]?.connected;
+              const status = resolveHarnessStatusIndicator(
+                hid,
+                availability?.[hid],
+                catalogOverride?.[hid]?.connected,
+              );
+              const dotCls =
+                status.state === "running"
+                  ? "size-1.5 shrink-0 rounded-full bg-emerald-500 shadow-[0_0_5px_rgba(16,185,129,0.55)]"
+                  : status.state === "standby"
+                    ? `size-[7px] shrink-0 rounded-full border-[1.5px] bg-transparent ${
+                        isLight ? "border-slate-500/75" : "border-slate-400/80"
+                      }`
+                    : status.state === "offline"
+                      ? `size-1.5 shrink-0 rounded-full ${
+                          isLight ? "bg-slate-300" : "bg-slate-600/50"
+                        }`
+                      : "size-1.5 shrink-0 rounded-full bg-emerald-500/70";
               return (
                 <button
                   key={hid}
                   type="button"
-                  onClick={() => selectHarness(hid)}
+                  onMouseEnter={(e) =>
+                    showRowTipIfTruncated(e.currentTarget, item.name, status.label, true)
+                  }
+                  onMouseLeave={hideRowTip}
+                  onClick={() => {
+                    hideRowTip();
+                    selectHarness(hid);
+                  }}
                   style={active ? tokens.panelActiveRowStyle : undefined}
                   className={`flex w-full items-center justify-between gap-1.5 ${itemBase} ${
                     active ? activeItemCls : idleItemCls
@@ -437,22 +583,9 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                 >
                   <span className="flex min-w-0 items-center gap-1.5">
                     <span
-                      title={
-                        avail === true
-                          ? "已连接 / 可用"
-                          : avail === false
-                            ? "未连接或未检测到"
-                            : "预览模式"
-                      }
-                      className={`size-1.5 shrink-0 rounded-full ${
-                        avail === true
-                          ? "bg-emerald-500"
-                          : avail === false
-                            ? isLight
-                              ? "bg-slate-300"
-                              : "bg-slate-600"
-                            : "bg-emerald-500/70"
-                      }`}
+                      title={status.label}
+                      data-harness-status={status.state}
+                      className={dotCls}
                     />
                     <CompanyLogo
                       id={hid}
@@ -523,7 +656,18 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                   <button
                     key={w.id}
                     type="button"
-                    onClick={() => selectWorkspace(w.id)}
+                    onMouseEnter={(e) =>
+                      showRowTipIfTruncated(
+                        e.currentTarget,
+                        w.label,
+                        `工作区 · ${w.sessions.length} 条对话`,
+                      )
+                    }
+                    onMouseLeave={hideRowTip}
+                    onClick={() => {
+                      hideRowTip();
+                      selectWorkspace(w.id);
+                    }}
                     style={active ? tokens.panelActiveRowStyle : undefined}
                     className={`flex w-full items-center justify-between gap-2 ${itemBase} ${
                       active ? activeItemCls : idleItemCls
@@ -663,7 +807,14 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                   >
                     <button
                       type="button"
-                      onClick={() => onChange({ ...selection, session: s.id })}
+                      onMouseEnter={(e) =>
+                        showRowTipIfTruncated(e.currentTarget, s.label, s.time || undefined)
+                      }
+                      onMouseLeave={hideRowTip}
+                      onClick={() => {
+                        hideRowTip();
+                        onChange({ ...selection, session: s.id });
+                      }}
                       onDoubleClick={(e) => {
                         if (s.id === "__new__" && onStartRenameSession) {
                           e.stopPropagation();
@@ -806,7 +957,16 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                   type="button"
                   disabled={effDisabled}
                   title={effDisabled ? effortPolicy?.tooltip : undefined}
+                  onMouseEnter={(e) =>
+                    showRowTipIfTruncated(
+                      e.currentTarget,
+                      ef.label,
+                      ef.note && ef.note !== ef.label ? ef.note : undefined,
+                    )
+                  }
+                  onMouseLeave={hideRowTip}
                   onClick={() => {
+                    hideRowTip();
                     if (!effDisabled) {
                       onChange({ ...selection, effort: ef.id });
                     }
@@ -857,7 +1017,16 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                   type="button"
                   disabled={permDisabled}
                   title={permDisabled ? permPolicy?.tooltip : undefined}
+                  onMouseEnter={(e) =>
+                    showRowTipIfTruncated(
+                      e.currentTarget,
+                      p.label,
+                      p.note && p.note !== p.label ? p.note : undefined,
+                    )
+                  }
+                  onMouseLeave={hideRowTip}
                   onClick={() => {
+                    hideRowTip();
                     if (!permDisabled) {
                       onChange({ ...selection, permission: p.id });
                     }
@@ -894,7 +1063,26 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                   <button
                     key={s.id}
                     type="button"
-                    onClick={() => onSchemeChange?.(s.id)}
+                    onMouseEnter={(e) =>
+                      showRowTipIfTruncated(
+                        e.currentTarget,
+                        `${s.code.replace("方案 ", "")} · ${s.name}`,
+                        s.id === "daylight"
+                          ? "温润瓷感表面"
+                          : s.id === "liquid"
+                            ? "光学液态玻璃折射"
+                            : s.id === "linear"
+                              ? "Linear 锐利工程"
+                              : s.id === "terminal"
+                                ? "荧光绿等宽终端"
+                                : "同色双阴影浮雕",
+                      )
+                    }
+                    onMouseLeave={hideRowTip}
+                    onClick={() => {
+                      hideRowTip();
+                      onSchemeChange?.(s.id);
+                    }}
                     style={active ? tokens.panelActiveRowStyle : undefined}
                     className={`flex w-full flex-col ${itemBase} ${
                       active ? activeItemCls : idleItemCls
@@ -1005,6 +1193,92 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
               </div>
             )}
 
+            {selection.harness === "codex" && onCodexBridgeToggle && (
+              <div
+                className={`mt-1 flex items-center justify-between gap-2 border-t px-0.5 pt-1.5 ${dividerCls}`}
+              >
+                <div className="flex flex-col leading-tight">
+                  <span className="text-[10.5px] font-medium">Codex 实时桥接</span>
+                  <span className={`text-[9.5px] ${subTextCls}`}>
+                    {codexBridgeActive
+                      ? "已在线 · 双向同步"
+                      : codexBridgeConfigured
+                        ? "已开启 · 重启 Codex 生效"
+                        : "默认关闭 · 开启后零焦点双向同步"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={codexBridgeConfigured}
+                  aria-label="启用 Codex 共享 WebSocket 桥接"
+                  data-testid="codex-bridge-toggle"
+                  onClick={() => onCodexBridgeToggle(!codexBridgeConfigured)}
+                  style={
+                    codexBridgeConfigured
+                      ? { backgroundColor: tokens.accentColor }
+                      : undefined
+                  }
+                  className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                    codexBridgeConfigured
+                      ? ""
+                      : isLight
+                        ? "bg-black/15"
+                        : "bg-white/20"
+                  }`}
+                >
+                  <span
+                    className={`inline-block size-3 rounded-full bg-white shadow-sm transition-transform ${
+                      codexBridgeConfigured ? "translate-x-3.5" : "translate-x-0.5"
+                    }`}
+                  />
+                </button>
+              </div>
+            )}
+
+            {selection.harness === "antigravity" && onAntigravityBridgeToggle && (
+              <div
+                className={`mt-1 flex items-center justify-between gap-2 border-t px-0.5 pt-1.5 ${dividerCls}`}
+              >
+                <div className="flex flex-col leading-tight">
+                  <span className="text-[10.5px] font-medium">Antigravity 实时桥接</span>
+                  <span className={`text-[9.5px] ${subTextCls}`}>
+                    {antigravityBridgeActive
+                      ? "已在线 · 全部 6 列双向同步与流式直达"
+                      : antigravityBridgeConfigured
+                        ? "已开启 · 等待 Sidecar 上线"
+                        : "默认关闭 · 启用后免焦直达桌面对话"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={antigravityBridgeConfigured}
+                  aria-label="启用 Antigravity Plugin Sidecar 桥接"
+                  data-testid="antigravity-bridge-toggle"
+                  onClick={() => onAntigravityBridgeToggle(!antigravityBridgeConfigured)}
+                  style={
+                    antigravityBridgeConfigured
+                      ? { backgroundColor: tokens.accentColor }
+                      : undefined
+                  }
+                  className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                    antigravityBridgeConfigured
+                      ? ""
+                      : isLight
+                        ? "bg-black/15"
+                        : "bg-white/20"
+                  }`}
+                >
+                  <span
+                    className={`inline-block size-3 rounded-full bg-white shadow-sm transition-transform ${
+                      antigravityBridgeConfigured ? "translate-x-3.5" : "translate-x-0.5"
+                    }`}
+                  />
+                </button>
+              </div>
+            )}
+
             {(onThemePreferenceChange || onPolarityChange) && (
               <div
                 className={`mt-1 flex items-center gap-1 border-t pt-1.5 ${dividerCls}`}
@@ -1093,10 +1367,38 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
     }
   };
 
-  const policyHint = getHarnessFooterSyncHint(selection.harness, selection.session);
-  const liveStatusLine = syncing
-    ? "正在同步至 Harness…"
-    : syncStatusText || policyHint || h.sourceNote || "";
+  const renderHoverTipPortal = () => {
+    if (!hoveredRowTip || typeof document === "undefined") return null;
+    return createPortal(
+      <div
+        role="tooltip"
+        data-testid="option-hover-full-tip"
+        style={{
+          left: hoveredRowTip.placement.left,
+          ...(hoveredRowTip.placement.placement === "above"
+            ? {
+                bottom: Math.max(
+                  12,
+                  Math.round(window.innerHeight - hoveredRowTip.anchorTop + 6),
+                ),
+              }
+            : {
+                top: Math.max(12, Math.round(hoveredRowTip.anchorBottom + 6)),
+              }),
+          maxWidth: 320,
+        }}
+        className={`pointer-events-none fixed z-[95] flex flex-col gap-0.5 px-2.5 py-1.5 text-xs leading-snug ${hoverCardCls}`}
+      >
+        <span className="font-medium break-words">{hoveredRowTip.title}</span>
+        {hoveredRowTip.subtitle && (
+          <span className={`text-[10.5px] break-words ${subTextCls}`}>
+            {hoveredRowTip.subtitle}
+          </span>
+        )}
+      </div>,
+      document.body,
+    );
+  };
 
   /* ===== VERTICAL ORIENTATION: 2-Level Compact Header Rail + On-Hover Flyout Sub-Panel ===== */
   if (orientation === "vertical") {
@@ -1132,24 +1434,28 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
     // Align Level-2's FIRST option row horizontally with the hovered Level-1 header row (shortest cursor path!)
     // Level-2 has 2.5px accent strip + 6px top padding = 8.5px above Option #1, so top = hoveredRowTop - 8px puts Option #1 dead-level.
     const estHeightMap: Record<SectionKey, number> = {
-      harness: 168,
-      workspace: 145,
-      session: 248,
-      model: 176,
-      effort: 196,
-      permission: 158,
-      skin: onDockEdgeChange ? 356 : 300,
+      harness: 180,
+      workspace: 240,
+      session: 300,
+      model: 340,
+      effort: 220,
+      permission: 240,
+      skin: 340,
     };
-    const estH = hoveredSection ? estHeightMap[hoveredSection] : 180;
-    const rawAlignedTop = Math.max(0, hoveredRowTop - 8);
-    let alignedTop = rawAlignedTop;
-    if (railRef.current && typeof window !== "undefined") {
-      const railTop = railRef.current.getBoundingClientRect().top;
-      const overflowBottom = railTop + rawAlignedTop + estH - (window.innerHeight - 12);
-      if (overflowBottom > 0) {
-        alignedTop = Math.max(0, rawAlignedTop - overflowBottom);
-      }
-    }
+    const estH =
+      measuredFlyoutHeight ?? (hoveredSection ? estHeightMap[hoveredSection] : 220);
+    const railTop =
+      railRef.current && typeof window !== "undefined"
+        ? railRef.current.getBoundingClientRect().top
+        : 0;
+    const viewportH =
+      typeof window !== "undefined" ? window.innerHeight : 900;
+    const flyoutLayout = computeVerticalFlyoutLayout({
+      hoveredRowTop,
+      railTop,
+      viewportHeight: viewportH,
+      flyoutHeight: estH,
+    });
 
     const activateHeader = (
       key: SectionKey,
@@ -1179,7 +1485,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
             data-flyout-section={hoveredSection}
             onMouseEnter={cancelScheduledClose}
             onMouseLeave={scheduleClose}
-            style={{ top: `${alignedTop}px` }}
+            style={{ top: `${flyoutLayout.top}px` }}
             className={`animate-panel absolute z-50 ${flyoutPosCls}`}
             role="menu"
             aria-label={`${SECTION_TITLES[hoveredSection]} 二级选项面板`}
@@ -1192,8 +1498,12 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
               className={`absolute -top-2 -bottom-2 ${bridgePosCls}`}
             />
             <div
-              style={scheme === "liquid" ? {} : tokens.shellStyle}
-              className={`flex max-h-[340px] w-[252px] flex-col overflow-hidden ${shellCls}`}
+              ref={flyoutRef}
+              style={{
+                ...(scheme === "liquid" ? {} : tokens.shellStyle),
+                maxHeight: `${flyoutLayout.maxHeight}px`,
+              }}
+              className={`flex w-[252px] flex-col overflow-hidden ${shellCls}`}
             >
               <div
                 className="h-[2.5px] w-full shrink-0"
@@ -1201,6 +1511,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
               />
               {/* Option #1 begins immediately at the top so it sits on the exact same row as the hovered header */}
               <div
+                onScroll={hideRowTip}
                 className={`flex-1 overflow-y-auto p-1.5 ${
                   isLight ? "atp-scroll-light" : "atp-scroll-dark"
                 }`}
@@ -1341,11 +1652,11 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
             className={`flex items-center justify-between gap-1.5 border-t px-2.5 py-1.5 text-[10px] ${dividerCls} ${subTextCls}`}
           >
             <span className="truncate">
-              {liveStatusLine ||
-                `悬停任意表头向${dockSide === "right" ? "左" : "右"}展开选项`}
+              {`悬停任意表头向${dockSide === "right" ? "左" : "右"}展开选项`}
             </span>
           </div>
         </div>
+        {renderHoverTipPortal()}
       </div>
     );
   }
@@ -1385,6 +1696,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                 {renderSyncBadge(key, syncPolicyFor(key))}
               </div>
               <div
+                onScroll={hideRowTip}
                 className={`max-h-[288px] overflow-y-auto ${
                   isLight ? "atp-scroll-light" : "atp-scroll-dark"
                 }`}
@@ -1396,7 +1708,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
         </div>
       </div>
 
-      {/* Footer breadcrumb + live sync status + fold button */}
+      {/* Footer breadcrumb + fold button */}
       <div
         className={`flex items-center justify-between gap-2 border-t px-3 py-1.5 text-[11px] ${dividerCls}`}
       >
@@ -1417,29 +1729,20 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
           <span className="opacity-80">{activeSchemeMeta.name}</span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          {liveStatusLine && (
-            <span
-              title={liveStatusLine}
-              className={`max-w-[210px] truncate text-[10px] ${subTextCls}`}
-            >
-              {liveStatusLine}
-            </span>
-          )}
-          <button
-            type="button"
-            onClick={onClose}
-            className={`flex h-6 shrink-0 items-center gap-1 rounded-lg px-2 text-[11px] font-medium whitespace-nowrap transition-colors ${
-              isLight
-                ? "text-[#475569] hover:bg-black/[0.06] hover:text-[#0F172A]"
-                : "text-[#9CA3B2] hover:bg-white/[0.10] hover:text-white"
-            }`}
-          >
-            <ChevronUp className="size-3.5" />
-            <span>收起</span>
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className={`flex h-6 shrink-0 items-center gap-1 rounded-lg px-2 text-[11px] font-medium whitespace-nowrap transition-colors ${
+            isLight
+              ? "text-[#475569] hover:bg-black/[0.06] hover:text-[#0F172A]"
+              : "text-[#9CA3B2] hover:bg-white/[0.10] hover:text-white"
+          }`}
+        >
+          <ChevronUp className="size-3.5" />
+          <span>收起</span>
+        </button>
       </div>
+      {renderHoverTipPortal()}
     </div>
   );
 };

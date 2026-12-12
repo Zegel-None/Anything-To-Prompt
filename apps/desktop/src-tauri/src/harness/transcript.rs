@@ -362,7 +362,7 @@ pub(super) fn load_claude_code_transcript(session_id: &str) -> Vec<ExternalChatM
     Vec::new()
 }
 
-pub(super) fn emit_stream_event(writer: &mut impl Write, evt: &HarnessStreamEvent) {
+pub(super) fn emit_stream_event(writer: &mut (impl Write + ?Sized), evt: &HarnessStreamEvent) {
     if let Ok(line) = serde_json::to_string(evt) {
         let _ = writeln!(writer, "{line}");
         let _ = writer.flush();
@@ -580,16 +580,21 @@ pub fn parse_antigravity_model_and_effort(raw_model: &str) -> (Option<String>, O
         return (Some(trimmed.to_string()), effort);
     }
 
-    let (base, effort) = if let Some(b) = lower.strip_suffix("-xhigh") {
+    let tiered_stripped = lower.replace("-tiered-", "-");
+    let normalized = tiered_stripped
+        .strip_suffix("-tiered")
+        .unwrap_or(&tiered_stripped);
+
+    let (base, effort) = if let Some(b) = normalized.strip_suffix("-xhigh") {
         (b, Some("xhigh".to_string()))
-    } else if let Some(b) = lower.strip_suffix("-high") {
+    } else if let Some(b) = normalized.strip_suffix("-high") {
         (b, Some("high".to_string()))
-    } else if let Some(b) = lower.strip_suffix("-medium") {
+    } else if let Some(b) = normalized.strip_suffix("-medium") {
         (b, Some("medium".to_string()))
-    } else if let Some(b) = lower.strip_suffix("-low") {
+    } else if let Some(b) = normalized.strip_suffix("-low") {
         (b, Some("low".to_string()))
     } else {
-        (lower.as_str(), None)
+        (normalized, None)
     };
 
     (Some(base.to_string()), effort)
@@ -601,6 +606,11 @@ pub fn map_antigravity_model_placeholder(raw: &str) -> (Option<String>, Option<S
         return (None, None);
     }
     let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("MODEL_PLACEHOLDER_") {
+        if let Some((m, eff)) = super::antigravity_bridge::resolve_placeholder_dynamic(&upper) {
+            return (Some(m), eff);
+        }
+    }
     match upper.as_str() {
         "MODEL_PLACEHOLDER_M532" => (Some("gemini-4-neon".to_string()), Some("high".to_string())),
         "MODEL_PLACEHOLDER_M533" => (Some("gemini-4-neon".to_string()), Some("medium".to_string())),
@@ -651,17 +661,88 @@ pub fn parse_antigravity_state_last_model(pbtxt: &str) -> (Option<String>, Optio
     map_antigravity_model_placeholder(&token)
 }
 
-pub(crate) fn read_antigravity_desktop_selected_model() -> (Option<String>, Option<String>) {
-    let Some(gemini_dir) = resolve_antigravity_gemini_dir() else {
-        return (None, None);
-    };
+pub(crate) fn read_antigravity_desktop_selected_model_with_mtime(
+) -> Option<(String, Option<String>, std::time::SystemTime)> {
+    let gemini_dir = resolve_antigravity_gemini_dir()?;
     let state_path = gemini_dir
         .join("antigravity")
         .join("antigravity_state.pbtxt");
-    let Ok(pbtxt) = fs::read_to_string(&state_path) else {
-        return (None, None);
+    let mtime = fs::metadata(&state_path).ok()?.modified().ok()?;
+    let pbtxt = fs::read_to_string(&state_path).ok()?;
+    let (model_opt, effort_opt) = parse_antigravity_state_last_model(&pbtxt);
+    let model = model_opt?;
+    Some((model, effort_opt, mtime))
+}
+
+pub(crate) fn read_antigravity_desktop_selected_model() -> (Option<String>, Option<String>) {
+    match read_antigravity_desktop_selected_model_with_mtime() {
+        Some((m, e, _)) => (Some(m), e),
+        None => (None, None),
+    }
+}
+
+pub fn parse_antigravity_last_user_view_seconds(pbtxt: &str) -> Option<i64> {
+    let pos = pbtxt.find("last_user_view_time:")?;
+    let rest = &pbtxt[pos + "last_user_view_time:".len()..];
+    let sec_pos = rest.find("seconds:")?;
+    let num_rest = rest[sec_pos + "seconds:".len()..].trim_start();
+    let digits: String = num_rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    digits.parse::<i64>().ok()
+}
+
+pub(crate) fn should_prefer_antigravity_desktop_state_model(
+    has_transcript_model: bool,
+    is_most_recently_viewed: bool,
+    state_mtime: std::time::SystemTime,
+    transcript_mtime: Option<std::time::SystemTime>,
+) -> bool {
+    if !has_transcript_model {
+        return true;
+    }
+    if !is_most_recently_viewed {
+        return false;
+    }
+    transcript_mtime.map_or(true, |tm| state_mtime > tm)
+}
+
+fn is_antigravity_most_recently_viewed_session(gemini_dir: &Path, safe_sid: &str) -> bool {
+    let anno_dir = gemini_dir.join("antigravity").join("annotations");
+    let Ok(entries) = fs::read_dir(&anno_dir) else {
+        return false;
     };
-    parse_antigravity_state_last_model(&pbtxt)
+    let mut target_ts: Option<i64> = None;
+    let mut max_ts: Option<i64> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !ext.eq_ignore_ascii_case("pbtxt") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(pbtxt) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(ts) = parse_antigravity_last_user_view_seconds(&pbtxt) else {
+            continue;
+        };
+        if max_ts.map_or(true, |m| ts > m) {
+            max_ts = Some(ts);
+        }
+        if stem == safe_sid {
+            target_ts = Some(ts);
+        }
+    }
+    match (target_ts, max_ts) {
+        (Some(t), Some(m)) => t >= m,
+        _ => false,
+    }
 }
 
 pub fn parse_antigravity_permission_preset(pbtxt: &str) -> Option<String> {
@@ -677,14 +758,15 @@ pub fn parse_antigravity_permission_preset(pbtxt: &str) -> Option<String> {
     }
     if upper.contains("TURBO") {
         Some("turbo".to_string())
-    } else if upper.contains("AUTO") {
+    } else if upper.contains("AUTO") || upper.contains("ACCEPT_EDIT") {
         Some("auto".to_string())
-    } else if upper.contains("ACCEPT_EDIT") {
-        Some("accept-edits".to_string())
-    } else if upper.contains("REVIEW") || upper.contains("PLAN") {
-        Some("plan".to_string())
-    } else if upper.contains("DEFAULT") || upper.contains("ASK") {
-        Some("default".to_string())
+    } else if upper.contains("REVIEW")
+        || upper.contains("DEFAULT")
+        || upper.contains("ASK")
+        || upper.contains("PLAN")
+        || upper.contains("VETTED")
+    {
+        Some("request-review".to_string())
     } else {
         None
     }
@@ -1299,6 +1381,8 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
             } else {
                 thread_mode.or(gs_mode).or(cfg_mode)
             };
+            let bridge_active = super::codex_bridge::discover_active_codex_bridge().is_some();
+            out.read_only_in_desktop = !bridge_active;
             out.fast_speed = Some(
                 parse_codex_service_tier_fast(cfg.service_tier.as_deref()).unwrap_or(false),
             );
@@ -1306,6 +1390,8 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
             if out.model.is_some() || out.effort.is_some() || out.mode.is_some() {
                 out.source_note = if sid.is_empty() {
                     "Codex 新对话参数写回 config.toml；工作区由 Codex 客户端管理".to_string()
+                } else if bridge_active {
+                    "已连接 Codex 共享桥接：当前对话模型/等级/授权实时双向同步".to_string()
                 } else {
                     "已有 Codex 对话：桌面→ATP 单向同步（模型/等级/授权只读）；切「+ 新建对话」可写默认".to_string()
                 };
@@ -1364,15 +1450,15 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
             }
         }
         HarnessKind::Antigravity => {
-            out.read_only_in_desktop = false;
             let is_cli_session = !sid.is_empty() && super::is_antigravity_cli_conversation(sid);
-            if !is_cli_session {
-                let (desk_model, desk_effort) = read_antigravity_desktop_selected_model();
-                if desk_model.is_some() {
-                    out.model = desk_model;
-                    out.effort = desk_effort;
-                }
-            }
+            let sidecar_active = if is_cli_session || sid.is_empty() {
+                false
+            } else {
+                crate::harness_sync::ping_antigravity_sidecar_quick()
+            };
+            out.read_only_in_desktop = !is_cli_session && !sid.is_empty() && !sidecar_active;
+            let mut transcript_mtime: Option<std::time::SystemTime> = None;
+            let mut is_active_desktop_session = false;
             if let Some(safe_sid) = sanitize_safe_session_id(sid) {
                 if let Some(gemini_dir) = resolve_antigravity_gemini_dir() {
                     let anno_path = gemini_dir
@@ -1383,36 +1469,52 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
                         out.mode = parse_antigravity_permission_preset(&pbtxt);
                         out.plan_mode = parse_antigravity_plan_execute(&pbtxt);
                     }
-                    if out.model.is_none() {
-                        let transcript_candidates = [
-                            gemini_dir
-                                .join("antigravity")
-                                .join("brain")
-                                .join(safe_sid)
-                                .join(".system_generated")
-                                .join("logs")
-                                .join("transcript.jsonl"),
-                            gemini_dir
-                                .join("antigravity-cli")
-                                .join("brain")
-                                .join(safe_sid)
-                                .join(".system_generated")
-                                .join("logs")
-                                .join("transcript.jsonl"),
-                        ];
-                        for tp in transcript_candidates {
-                            if let Some(raw_tail) = read_file_tail_utf8(&tp, 131_072) {
-                                if let Some(raw_model) =
-                                    parse_antigravity_latest_model_from_transcript(&raw_tail)
-                                {
-                                    let (canon_model, eff) =
-                                        parse_antigravity_model_and_effort(&raw_model);
-                                    out.model = canon_model;
-                                    out.effort = eff;
-                                    break;
-                                }
+                    is_active_desktop_session =
+                        is_antigravity_most_recently_viewed_session(&gemini_dir, safe_sid);
+                    let transcript_candidates = [
+                        gemini_dir
+                            .join("antigravity")
+                            .join("brain")
+                            .join(safe_sid)
+                            .join(".system_generated")
+                            .join("logs")
+                            .join("transcript.jsonl"),
+                        gemini_dir
+                            .join("antigravity-cli")
+                            .join("brain")
+                            .join(safe_sid)
+                            .join(".system_generated")
+                            .join("logs")
+                            .join("transcript.jsonl"),
+                    ];
+                    for tp in transcript_candidates {
+                        if let Some(raw_tail) = read_file_tail_utf8(&tp, 262_144) {
+                            if let Some(raw_model) =
+                                parse_antigravity_latest_model_from_transcript(&raw_tail)
+                            {
+                                let (canon_model, eff) =
+                                    parse_antigravity_model_and_effort(&raw_model);
+                                out.model = canon_model;
+                                out.effort = eff;
+                                transcript_mtime = fs::metadata(&tp).ok().and_then(|m| m.modified().ok());
+                                break;
                             }
                         }
+                    }
+                }
+            }
+            if !is_cli_session {
+                if let Some((desk_model, desk_effort, state_mtime)) =
+                    read_antigravity_desktop_selected_model_with_mtime()
+                {
+                    if should_prefer_antigravity_desktop_state_model(
+                        out.model.is_some(),
+                        is_active_desktop_session,
+                        state_mtime,
+                        transcript_mtime,
+                    ) {
+                        out.model = Some(desk_model);
+                        out.effort = desk_effort;
                     }
                 }
             }
@@ -1431,6 +1533,9 @@ pub fn load_session_state(kind: HarnessKind, session_id: &str) -> HarnessSession
             }
             out.source_note = if is_cli_session || sid.is_empty() {
                 "Antigravity 新对话与工作区支持配置写入（CLI / ConversationService）".to_string()
+            } else if sidecar_active {
+                "已连接 Antigravity Sidecar：全部 6 列实时双向同步（流式收发与审批镜像）"
+                    .to_string()
             } else {
                 "已有 Antigravity 对话：桌面→ATP 实时单向同步（模型/等级/授权只读）；切「+ 新建对话」可写默认"
                     .to_string()
@@ -1465,13 +1570,33 @@ pub struct MediumTurnParams {
     pub out_pipe: String,
 }
 
+/// Splits `context_router` attachments out from regular file/folder/image attachments.
+pub(crate) fn split_context_router_attachments(
+    attachments: &[TurnAttachment],
+) -> (Vec<String>, Vec<TurnAttachment>) {
+    let mut router_paths = Vec::new();
+    let mut regular = Vec::with_capacity(attachments.len());
+    for att in attachments {
+        if att.kind == "context_router" {
+            let trimmed = att.path.trim();
+            if !trimmed.is_empty() {
+                router_paths.push(trimmed.to_string());
+            }
+        } else {
+            regular.push(att.clone());
+        }
+    }
+    (router_paths, regular)
+}
+
 pub(crate) fn build_prompt_with_file_attachments(
     prompt: &str,
     attachments: &[TurnAttachment],
     include_images_as_paths: bool,
 ) -> String {
+    let (router_paths, regular_atts) = split_context_router_attachments(attachments);
     let mut lines = Vec::new();
-    for att in attachments {
+    for att in &regular_atts {
         if att.path.trim().is_empty() {
             continue;
         }
@@ -1485,13 +1610,24 @@ pub(crate) fn build_prompt_with_file_attachments(
         };
         lines.push(format!("[{label}: {}]", att.path.trim()));
     }
-    if lines.is_empty() {
+    let mut base = if lines.is_empty() {
         prompt.to_string()
     } else if prompt.trim().is_empty() {
         lines.join("\n")
     } else {
         format!("{}\n\n{}", lines.join("\n"), prompt)
+    };
+    if !router_paths.is_empty() {
+        let link = crate::pick::context_tree::format_compact_router_link(&router_paths);
+        if !link.is_empty() {
+            if base.trim().is_empty() {
+                base = link;
+            } else {
+                base = format!("{base}\n\n{link}");
+            }
+        }
     }
+    base
 }
 
 #[cfg(test)]
@@ -1628,6 +1764,34 @@ mod tests {
         assert_eq!(after_reply.latest_step_index, Some(71));
         assert_eq!(after_reply.latest_reply_text, "answer 35");
         assert!(after_reply.latest_reply_done);
+    }
+
+    #[test]
+    fn parse_antigravity_model_and_effort_strips_tiered_suffix() {
+        assert_eq!(
+            parse_antigravity_model_and_effort("gemini-4-hydrogen-tiered-high"),
+            (Some("gemini-4-hydrogen".to_string()), Some("high".to_string()))
+        );
+        assert_eq!(
+            parse_antigravity_model_and_effort("gemini-4-hydrogen-tiered-xhigh"),
+            (Some("gemini-4-hydrogen".to_string()), Some("xhigh".to_string()))
+        );
+        assert_eq!(
+            parse_antigravity_model_and_effort("gemini-4-neon-low"),
+            (Some("gemini-4-neon".to_string()), Some("low".to_string()))
+        );
+    }
+
+    #[test]
+    fn build_prompt_with_file_attachments_places_compact_router_link_after_user_prompt() {
+        let atts = vec![TurnAttachment {
+            kind: "context_router".to_string(),
+            path: r"C:\Users\Zegel\AppData\Local\AnythingToPrompt\captures\turn-1\router.json".to_string(),
+            name: "router.json".to_string(),
+        }];
+        let out = build_prompt_with_file_attachments("① 这个不需要，删了", &atts, true);
+        assert!(out.starts_with("① 这个不需要，删了\n\n"));
+        assert!(out.contains("[📎 atp-context](file:///C:/Users/Zegel/AppData/Local/AnythingToPrompt/captures/turn-1/router.json)"));
     }
 }
 

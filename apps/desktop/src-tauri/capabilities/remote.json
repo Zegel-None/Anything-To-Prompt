@@ -52,6 +52,7 @@
     "allow-harness-list-options",
     "allow-harness-load-catalog",
     "allow-harness-load-messages",
+    "allow-build-turn-context-router",
     "allow-harness-send-message",
     "allow-harness-cancel-turn",
     "allow-harness-respond-approval",

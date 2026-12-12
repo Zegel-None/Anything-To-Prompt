@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-build-turn-context-router"
+description = "Enables the build_turn_context_router command without any pre-configured scope."
+commands.allow = ["build_turn_context_router"]
+
+[[permission]]
+identifier = "deny-build-turn-context-router"
+description = "Denies the build_turn_context_router command without any pre-configured scope."
+commands.deny = ["build_turn_context_router"]

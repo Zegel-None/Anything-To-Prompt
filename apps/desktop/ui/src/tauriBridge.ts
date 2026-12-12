@@ -99,12 +99,53 @@ export interface HarnessStreamEventPayload {
     | "replace"
     | "tool"
     | "approval_request"
+    | "approval_resolved"
     | "completed"
     | "error";
   sessionId?: string | null;
   text?: string | null;
   toolName?: string | null;
   error?: string | null;
+}
+
+export interface HarnessApprovalRequestPayload {
+  approvalId: string;
+  harness: string;
+  method: string;
+  title: string;
+  command?: string | null;
+  cwd?: string | null;
+  reason?: string | null;
+  diff?: string | null;
+}
+
+export function parseApprovalRequestPayload(
+  raw?: string | null,
+): HarnessApprovalRequestPayload | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (
+      typeof parsed.approvalId !== "string" ||
+      !parsed.approvalId ||
+      typeof parsed.harness !== "string" ||
+      typeof parsed.title !== "string"
+    ) {
+      return null;
+    }
+    return {
+      approvalId: parsed.approvalId,
+      harness: parsed.harness,
+      method: typeof parsed.method === "string" ? parsed.method : "requestApproval",
+      title: parsed.title,
+      command: typeof parsed.command === "string" ? parsed.command : null,
+      cwd: typeof parsed.cwd === "string" ? parsed.cwd : null,
+      reason: typeof parsed.reason === "string" ? parsed.reason : null,
+      diff: typeof parsed.diff === "string" ? parsed.diff : null,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export interface PickCapturedPayload {
@@ -381,8 +422,8 @@ export async function loadHarnessLiveMatrix(
       ? options.models.map((m) => {
           const meta = metaMap[m.id];
           let modelEfforts: EffortOption[] = allEfforts;
-          if (meta?.efforts && meta.efforts.length > 0) {
-            const matched = meta.efforts.map((eid) => {
+          if (Array.isArray(meta?.efforts)) {
+            modelEfforts = meta.efforts.map((eid) => {
               const found = effortById.get(eid.toLowerCase());
               return (
                 found ?? {
@@ -392,13 +433,14 @@ export async function loadHarnessLiveMatrix(
                 }
               );
             });
-            if (matched.length > 0) modelEfforts = matched;
           }
           const defEffort =
-            meta?.defaultEffort ||
-            options.defaultEffort ||
-            modelEfforts[0]?.id ||
-            "";
+            modelEfforts.length === 0
+              ? ""
+              : meta?.defaultEffort ||
+                options.defaultEffort ||
+                modelEfforts[0]?.id ||
+                "";
           return {
             id: m.id,
             label: m.label,
@@ -609,6 +651,40 @@ export async function loadHarnessMessages(
   }));
 }
 
+export interface TurnContextPickInput {
+  seq: number;
+  badge: string;
+  title: string;
+  displayName: string;
+  kind: string;
+  promptText: string;
+  imagePaths: string[];
+}
+
+export interface TurnContextRouterOutput {
+  turnDir: string;
+  routerPath: string;
+  pickCount: number;
+}
+
+export async function buildTurnContextRouter(
+  turnId: string,
+  picks: TurnContextPickInput[],
+): Promise<TurnContextRouterOutput | null> {
+  const fn = getTauriInvoke();
+  if (!fn || picks.length === 0) {
+    return null;
+  }
+  try {
+    return await fn<TurnContextRouterOutput>("build_turn_context_router", {
+      turnId,
+      picks,
+    });
+  } catch {
+    return null;
+  }
+}
+
 export async function sendHarnessPrompt(params: {
   harness: CompanyHarnessId;
   turnId: string;
@@ -655,6 +731,18 @@ export async function sendHarnessPrompt(params: {
 
 export async function cancelHarnessTurn(turnId: string): Promise<void> {
   await invokeTauri("harness_cancel_turn", { turnId });
+}
+
+export async function respondHarnessApproval(
+  approvalId: string,
+  decision: "accept" | "acceptForSession" | "decline" | "cancel",
+): Promise<boolean> {
+  return Boolean(
+    await invokeTauri<boolean>("harness_respond_approval", {
+      approvalId,
+      decision,
+    }),
+  );
 }
 
 export async function setBarHitRects(rects: HitRectDip[]): Promise<void> {
@@ -766,6 +854,79 @@ export async function updateAppSettings(patch: {
   return invokeTauri<AppSettingsSnapshotDto>("app_update_settings", {
     patch,
   });
+}
+
+export interface CodexBridgeStatusDto {
+  configured: boolean;
+  active: boolean;
+  bridgeExe?: string | null;
+  conflictPath?: string | null;
+}
+
+export async function getCodexBridgeStatus(): Promise<CodexBridgeStatusDto | null> {
+  const raw = await invokeTauri<string>("app_settings_action", {
+    action: "codex_bridge_status",
+  });
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as CodexBridgeStatusDto;
+  } catch {
+    return null;
+  }
+}
+
+export async function setCodexBridgeEnabled(
+  enabled: boolean,
+): Promise<{ ok: boolean; status: CodexBridgeStatusDto | null; error?: string }> {
+  try {
+    const raw = await invokeTauri<string>("app_settings_action", {
+      action: enabled ? "codex_bridge_enable" : "codex_bridge_disable",
+    });
+    const status = raw ? (JSON.parse(raw) as CodexBridgeStatusDto) : null;
+    return { ok: Boolean(status), status };
+  } catch (err) {
+    return {
+      ok: false,
+      status: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export interface AntigravityBridgeStatusDto {
+  configured: boolean;
+  active: boolean;
+  projectIdValid?: boolean;
+}
+
+export async function getAntigravityBridgeStatus(): Promise<AntigravityBridgeStatusDto | null> {
+  const raw = await invokeTauri<string>("app_settings_action", {
+    action: "antigravity_bridge_status",
+  });
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as AntigravityBridgeStatusDto;
+  } catch {
+    return null;
+  }
+}
+
+export async function setAntigravityBridgeEnabled(
+  enabled: boolean,
+): Promise<{ ok: boolean; status: AntigravityBridgeStatusDto | null; error?: string }> {
+  try {
+    const raw = await invokeTauri<string>("app_settings_action", {
+      action: enabled ? "antigravity_bridge_enable" : "antigravity_bridge_disable",
+    });
+    const status = raw ? (JSON.parse(raw) as AntigravityBridgeStatusDto) : null;
+    return { ok: Boolean(status), status };
+  } catch (err) {
+    return {
+      ok: false,
+      status: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 export async function getMonitorMetrics(): Promise<MonitorMetricsDip | null> {

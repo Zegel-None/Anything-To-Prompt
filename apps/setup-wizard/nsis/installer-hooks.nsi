@@ -27,6 +27,8 @@
   DetailPrint "正在准备 Anything-to-Prompt 安装引导工作目录..."
   IfFileExists "$LOCALAPPDATA\AnythingToPrompt\bin\anything-to-prompt.exe.old.*" 0 +2
     Delete "$LOCALAPPDATA\AnythingToPrompt\bin\anything-to-prompt.exe.old.*"
+  IfFileExists "$LOCALAPPDATA\AnythingToPrompt\bin\atp-codex-bridge.exe.old.*" 0 +2
+    Delete "$LOCALAPPDATA\AnythingToPrompt\bin\atp-codex-bridge.exe.old.*"
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
@@ -36,10 +38,18 @@
 
 !macro NSIS_HOOK_PREUNINSTALL
   DetailPrint "正在准备卸载 ATP Setup Wizard 引导器（保留您的个人 AI 客户端配置与独立 DSH 扩展包）..."
+  ReadRegStr $0 HKCU "Environment" "CODEX_CLI_PATH"
+  StrCmp $0 "$LOCALAPPDATA\AnythingToPrompt\bin\atp-codex-bridge.exe" 0 +3
+    DeleteRegValue HKCU "Environment" "CODEX_CLI_PATH"
+    SendMessage 0xffff 0x001A 0 "STR:Environment" /TIMEOUT=2000
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
   IfFileExists "$LOCALAPPDATA\AnythingToPrompt\bin\anything-to-prompt.exe.old.*" 0 +2
     Delete "$LOCALAPPDATA\AnythingToPrompt\bin\anything-to-prompt.exe.old.*"
+  IfFileExists "$LOCALAPPDATA\AnythingToPrompt\bin\atp-codex-bridge.exe.old.*" 0 +2
+    Delete "$LOCALAPPDATA\AnythingToPrompt\bin\atp-codex-bridge.exe.old.*"
+  IfFileExists "$PROFILE\.gemini\config\plugins\anything-to-prompt-sync\plugin.json" 0 +2
+    RMDir /r "$PROFILE\.gemini\config\plugins\anything-to-prompt-sync"
   DetailPrint "ATP Setup Wizard 外壳已移除。如需同时清理核心二进制，可执行向导内置一键卸载。"
 !macroend

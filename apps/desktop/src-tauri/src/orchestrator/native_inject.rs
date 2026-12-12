@@ -2,7 +2,7 @@ use crate::hooks::DUMMY_EXTRA_INFO;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use uiautomation::types::{ControlType, Handle as UiaHandle};
 use uiautomation::UIAutomation;
@@ -32,7 +32,8 @@ pub struct NativePickItem {
     pub prompt_text: String,
 }
 
-/// Pure parser extracting annotated + clean screenshot paths from a structured `[DSB-PICK]` capsule.
+/// Pure parser extracting annotated + clean screenshot paths from a structured `[DSB-PICK]` capsule
+/// or an `atp.ctx/1` `router.json` file link.
 pub fn parse_screenshot_paths_from_text(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -51,6 +52,31 @@ pub fn parse_screenshot_paths_from_text(text: &str) -> Vec<String> {
             }
         }
     }
+
+    // Also parse `[📎 atp-context](file:///.../router.json)` or raw `router.json` paths
+    let mut rest = text;
+    while let Some(idx) = rest.find("file:///") {
+        let after = &rest[idx + 8..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || c == ')' || c == ']' || c == '"')
+            .unwrap_or(after.len());
+        let encoded = &after[..end];
+        if encoded.to_ascii_lowercase().ends_with("router.json") {
+            let decoded = encoded
+                .replace("%20", " ")
+                .replace("%23", "#")
+                .replace("%28", "(")
+                .replace("%29", ")")
+                .replace("%25", "%");
+            for img in crate::pick::context_tree::extract_visual_paths_from_router_file(Path::new(&decoded)) {
+                if seen.insert(img.to_ascii_lowercase()) {
+                    out.push(img);
+                }
+            }
+        }
+        rest = &after[end..];
+    }
+
     out
 }
 

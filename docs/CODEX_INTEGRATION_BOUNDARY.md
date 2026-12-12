@@ -53,7 +53,7 @@ Codex 侧边栏只显示 `Codex` 一个，说明它读的是 SQLite。
 | 诉求 | 为什么做不到 | 实验 |
 |---|---|---|
 | 让 Codex 界面实时反映外部写入的设置 | 每线程设置缓存在 Codex 进程内存，不监听数据库变更 | 改库后切换会话再切回，值不变；Codex 下次写入会覆盖 |
-| 与 Codex 共用一个 app-server | 桌面端自己 spawn stdio 子进程，外部接不进去 | 进程列表可见 `codex.exe app-server ...`（父进程为桌面端） |
+| 与 Codex 共用一个 app-server | **未开桥接**：桌面端独占 stdio；**已启用 `atp-codex-bridge`（ADR-018）**：可共享 | 默认 stdio 子进程外部无法接入；启用 `ADR-018` `CODEX_CLI_PATH` → `atp-codex-bridge.exe` 转为 `--listen ws://127.0.0.1:0 --ws-auth capability-token` 多客户端共享后，实测双客户端并发读写同线程无单写者锁报错 |
 | 走 managed daemon 共享 writer | 拒绝在提权环境启动 | `codex app-server daemon start` 返回 `start the Windows daemon from a non-elevated terminal` |
 | **直接写 SQLite 建工作区** | 缺少 project ↔ host 关联，Codex 启动即崩 | 见第三节 |
 
@@ -113,4 +113,4 @@ Error: Connection for host ID local not found
 
 1. project ↔ host 关联到底存在哪里？如果找到，才可能安全地注册外部创建的工作区
 2. Codex 是否存在官方用于"外部创建项目"的 app-server 方法？本次只验证了 `thread/*`、`config/*`、`thread/queue/add`
-3. Codex 界面在什么条件下会重新加载项目列表与每线程设置？目前只观察到"重启"有效
+3. **补充（2026-12-07 · `ADR-018` 已验证）**：针对「共用一个 `app-server` / 避开单写者锁 / 实时审批与每线程设置双向同步」已找到无需改 Codex 源码、零焦点零 UIA 的正式协议方案——通过 `CODEX_CLI_PATH` 将 Codex 桌面端拉起的 `app-server` 经 `atp-codex-bridge.exe` 托管为带 Capability Token 的环回 WebSocket 服务；未启用桥接时仍受上表默认 stdio 边界约束。

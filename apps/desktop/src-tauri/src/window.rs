@@ -464,6 +464,93 @@ pub fn is_point_in_stage_hit_rects(hwnd: HWND, pt: POINT) -> bool {
     sample_stage_hit_rects(hwnd, pt, 0).hit_any
 }
 
+/// Pure geometry helper converting the stage's visible DIP `hit_rects` union into a physical
+/// screen-space capture rectangle expanded by `padding_px` (for shadows, rounded corners, and
+/// outer badges) and clamped to `clamp_rc`.
+///
+/// When `ensure_point` falls inside `clamp_rc` (e.g. a click on a transient tooltip just outside
+/// reported hit rects), the capture box is also expanded to cover `ensure_point ± padding_px`.
+pub fn compute_stage_capture_rect_phys(
+    win_rc: RECT,
+    union_dip: HitRectDip,
+    scale: f64,
+    padding_px: i32,
+    clamp_rc: RECT,
+    ensure_point: Option<(i32, i32)>,
+) -> Option<crate::captures::ScreenRect> {
+    if union_dip.w <= 0 || union_dip.h <= 0 {
+        return None;
+    }
+    let safe_scale = scale.max(0.5);
+    let pad = padding_px.max(0);
+
+    let mut left = win_rc
+        .left
+        .saturating_add(((union_dip.x as f64) * safe_scale).floor() as i32)
+        .saturating_sub(pad);
+    let mut top = win_rc
+        .top
+        .saturating_add(((union_dip.y as f64) * safe_scale).floor() as i32)
+        .saturating_sub(pad);
+    let mut right = win_rc
+        .left
+        .saturating_add((((union_dip.x.saturating_add(union_dip.w)) as f64) * safe_scale).ceil() as i32)
+        .saturating_add(pad);
+    let mut bottom = win_rc
+        .top
+        .saturating_add((((union_dip.y.saturating_add(union_dip.h)) as f64) * safe_scale).ceil() as i32)
+        .saturating_add(pad);
+
+    if let Some((px, py)) = ensure_point {
+        if px >= clamp_rc.left && px < clamp_rc.right && py >= clamp_rc.top && py < clamp_rc.bottom {
+            left = left.min(px.saturating_sub(pad));
+            top = top.min(py.saturating_sub(pad));
+            right = right.max(px.saturating_add(pad));
+            bottom = bottom.max(py.saturating_add(pad));
+        }
+    }
+
+    let clamped_l = left.max(clamp_rc.left);
+    let clamped_t = top.max(clamp_rc.top);
+    let clamped_r = right.min(clamp_rc.right);
+    let clamped_b = bottom.min(clamp_rc.bottom);
+    let w = clamped_r.saturating_sub(clamped_l);
+    let h = clamped_b.saturating_sub(clamped_t);
+    if w < 32 || h < 32 {
+        return None;
+    }
+    Some(crate::captures::ScreenRect {
+        x: clamped_l,
+        y: clamped_t,
+        w,
+        h,
+    })
+}
+
+/// Computes the tight physical capture bounds of the visible UI on ATP's full-stage bar window,
+/// based on the frontend-reported `STAGE_HIT_RECTS` union plus DPI-scaled shadow padding.
+pub fn stage_visible_capture_rect_phys(
+    hwnd: HWND,
+    padding_dip: i32,
+    clamp_rc: RECT,
+    ensure_point: Option<(i32, i32)>,
+) -> Option<crate::captures::ScreenRect> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let union = {
+        let guard = STAGE_HIT_RECTS.try_lock().ok()?;
+        compute_hit_rects_union_dip(&guard)?
+    };
+    let mut win_rc = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut win_rc).is_err() } {
+        return None;
+    }
+    let scale = dpi_scale_for_hwnd(hwnd).max(0.5);
+    let pad_px = ((padding_dip.max(0) as f64) * scale).round() as i32;
+    compute_stage_capture_rect_phys(win_rc, union, scale, pad_px, clamp_rc, ensure_point)
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MonitorGeometry {
     pub monitor_left: i32,
@@ -4431,5 +4518,84 @@ mod tests {
         assert_eq!(payload["monitorIndex"], 1);
         assert_eq!(payload["cursor"]["x"], -1920);
         assert_eq!(payload["cursor"]["y"], 960);
+    }
+
+    #[test]
+    fn compute_stage_capture_rect_phys_crops_tightly_with_dpi_padding_and_clamping() {
+        let win_rc = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        // Bottom-center 7-column panel + floating bar in DIP on 2560x1440 @ 1.25x (2048x1152 DIP)
+        let union = HitRectDip {
+            x: 564,
+            y: 650,
+            w: 920,
+            h: 460,
+        };
+        let crop = compute_stage_capture_rect_phys(
+            win_rc,
+            union,
+            1.25,
+            35,
+            win_rc,
+            Some((980, 841)),
+        )
+        .expect("visible stage union must produce tight physical crop");
+
+        // 564*1.25 - 35 = 670, 650*1.25 - 35 = 777
+        // (564+920)*1.25 + 35 = 1890, (650+460)*1.25 + 35 = 1423
+        assert_eq!(crop.x, 670);
+        assert_eq!(crop.y, 777);
+        assert_eq!(crop.w, 1220);
+        assert_eq!(crop.h, 646);
+        assert!(crop.w < 2560 && crop.h < 1440);
+
+        // Secondary left monitor with negative origin + edge clamping
+        let left_mon = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let edge_union = HitRectDip {
+            x: 0,
+            y: 1000,
+            w: 400,
+            h: 80,
+        };
+        let clamped = compute_stage_capture_rect_phys(
+            left_mon,
+            edge_union,
+            1.0,
+            32,
+            left_mon,
+            Some((-1450, 1020)),
+        )
+        .expect("edge union should clamp cleanly inside monitor bounds");
+        assert_eq!(clamped.x, -1920);
+        assert_eq!(clamped.y, 968);
+        assert_eq!(clamped.x + clamped.w, -1418); // expanded to cover ensure_point (-1450 + 32)
+        assert_eq!(clamped.y + clamped.h, 1080);
+
+        // Empty hit union must return None so caller falls back safely
+        assert_eq!(
+            compute_stage_capture_rect_phys(
+                win_rc,
+                HitRectDip {
+                    x: 100,
+                    y: 100,
+                    w: 0,
+                    h: 50,
+                },
+                1.25,
+                28,
+                win_rc,
+                None,
+            ),
+            None
+        );
     }
 }

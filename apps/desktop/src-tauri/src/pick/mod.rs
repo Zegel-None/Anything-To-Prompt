@@ -32,6 +32,7 @@ pub mod fusion;
 pub mod win32_controls;
 pub mod winrt_ocr;
 pub mod canvas_nodes;
+pub mod context_tree;
 pub mod cua_bridge;
 
 pub use types::*;
@@ -486,7 +487,10 @@ fn is_own_overlay_window(hwnd: HWND) -> bool {
     false
 }
 
-fn is_own_bar_stage(hwnd: HWND) -> bool {
+pub(crate) fn is_own_bar_stage(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
     let raw = BAR_HWND_RAW.load(Ordering::Acquire);
     if raw != 0 && hwnd.0 as usize as u64 == raw {
         return true;

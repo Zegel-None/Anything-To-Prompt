@@ -153,6 +153,7 @@ export function useInlineQuickSearch({
         setKindSwitching(false);
       }
       if (dismissedQueryRef.current !== null && normalizedQuery !== dismissedQueryRef.current) {
+        dismissedQueryRef.current = null;
         setDismissedQuery(null);
       }
     }
@@ -315,7 +316,7 @@ export function useInlineQuickSearch({
     const delayMs = tauriMode ? INLINE_QUICK_SEARCH_DEBOUNCE_MS : 16;
     const timer = window.setTimeout(executeQuery, delayMs);
     return () => window.clearTimeout(timer);
-  }, [composeTick, kind, normalizedQuery, page, refreshTick, suppressed, tauriMode]);
+  }, [composeTick, dismissedQuery, kind, normalizedQuery, page, refreshTick, suppressed, tauriMode]);
 
   const visible = shouldShowInlineQuickSearch({
     normalizedQuery,
@@ -335,6 +336,7 @@ export function useInlineQuickSearch({
     isComposingRef.current = false;
     deadPrefixRef.current = null;
     if (normalizedQuery !== null) {
+      dismissedQueryRef.current = normalizedQuery;
       setDismissedQuery(normalizedQuery);
     }
     setKind("all");
@@ -385,6 +387,7 @@ export function useInlineQuickSearch({
         setKind("all");
         setKindPinnedQuery(null);
         setKindSwitching(false);
+        dismissedQueryRef.current = null;
         setDismissedQuery(null);
         setSelectedIndex(-1);
         setPageData(EMPTY_SEARCH_PAGE);
@@ -448,7 +451,6 @@ export function useInlineQuickSearch({
 
   const onComposerKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLElement>) => {
-      if (!visible) return;
       const nativeEvt = e.nativeEvent as KeyboardEvent;
       if (
         !nativeEvt?.isComposing &&
@@ -457,7 +459,9 @@ export function useInlineQuickSearch({
         isComposingRef.current
       ) {
         isComposingRef.current = false;
+        setComposeTick((n) => n + 1);
       }
+      if (!visible) return;
       const cmd = resolveInlineQuickSearchKeyCommand({
         key: e.key,
         shiftKey: e.shiftKey,
@@ -545,6 +549,7 @@ export function useInlineQuickSearch({
     handleGoPage,
     handleRefreshIndex,
     handleCite,
+    handleOpenHit,
     dismiss,
     onComposerKeyDown,
     onComposerCompositionStart,

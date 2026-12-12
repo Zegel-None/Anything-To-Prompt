@@ -756,3 +756,32 @@ export function isPointerInTopHandleProximity(
     clientY <= winRect.top + 8
   );
 }
+
+/**
+ * Computes vertical-mode Level-2 flyout `top` (relative to `railRef`) and `maxHeight`
+ * so even tall menus (Model / Session / Skin) stay strictly inside `[margin, viewportHeight - margin]`.
+ */
+export function computeVerticalFlyoutLayout(params: {
+  hoveredRowTop: number;
+  railTop: number;
+  viewportHeight: number;
+  flyoutHeight: number;
+  margin?: number;
+  maxCap?: number;
+}): { top: number; maxHeight: number } {
+  const margin = params.margin ?? 12;
+  const maxCap = params.maxCap ?? 340;
+  const maxHeight = Math.max(
+    180,
+    Math.min(maxCap, params.viewportHeight - margin * 2),
+  );
+  const clampedH = Math.min(Math.max(1, params.flyoutHeight), maxHeight);
+  const rawTop = params.hoveredRowTop - 8;
+  const minTop = margin - params.railTop;
+  const maxTop = params.viewportHeight - margin - clampedH - params.railTop;
+  const top =
+    maxTop < minTop
+      ? minTop
+      : Math.max(minTop, Math.min(rawTop, maxTop));
+  return { top: Math.round(top), maxHeight: Math.round(maxHeight) };
+}

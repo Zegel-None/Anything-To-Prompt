@@ -1339,6 +1339,8 @@ impl FastUiaSession {
         }
         let is_own_bar = target_pid == std::process::id();
         let win_rc = get_window_screen_rect_pub(root_hwnd);
+        let root_cls_cached = crate::window::get_hwnd_class_name(root_hwnd);
+        let is_chromium_window = !is_own_bar && is_chromium_render_class(&root_cls_cached);
         let mut allowed_pids_cache: Option<Vec<u32>> = None;
         let mut belongs = |s: &CachedUiaSnapshot| -> bool {
             let in_tree = hwnd_belongs_to_root(root_hwnd, s.native_window_handle);
@@ -1438,6 +1440,23 @@ impl FastUiaSession {
                     if !Self::snapshots_same_element(&drilled.snap, &snap)
                         || !matches!(drilled.snap.control_type_id, CT_WINDOW | CT_DOCUMENT | CT_PANE)
                     {
+                        if is_chromium_window
+                            && !matches!(
+                                drilled.snap.control_type_id,
+                                CT_MENU | CT_MENU_ITEM | CT_TOOL_TIP
+                            )
+                            && !budget_expired(deadline)
+                        {
+                            if let Some(portal_hit) = self.probe_chromium_tail_portal_light(
+                                root_hwnd,
+                                x,
+                                y,
+                                win_rc,
+                                deadline,
+                            ) {
+                                return Some(portal_hit);
+                            }
+                        }
                         return Some(drilled);
                     }
                     if !budget_expired(deadline) {
@@ -1456,6 +1475,16 @@ impl FastUiaSession {
                     // root_hwnd top-down drill so sibling `[1] Document` trees can be searched!
                     direct_window_fallback = Some(drilled);
                 } else {
+                    if is_chromium_window
+                        && !matches!(snap.control_type_id, CT_MENU | CT_MENU_ITEM | CT_TOOL_TIP)
+                        && !budget_expired(deadline)
+                    {
+                        if let Some(portal_hit) =
+                            self.probe_chromium_tail_portal_light(root_hwnd, x, y, win_rc, deadline)
+                        {
+                            return Some(portal_hit);
+                        }
+                    }
                     return Some(LightDrillHit::leaf(cur_el, snap, false));
                 }
             }
@@ -1574,7 +1603,9 @@ impl FastUiaSession {
                 break;
             }
             let is_shell_pane = cs.control_type_id == CT_PANE && uia_logic::rect_contains_point(cs.rect, x, y);
-            if is_shell_pane {
+            let is_zero_portal_anchor = matches!(cs.control_type_id, CT_GROUP | CT_PANE)
+                && (cs.rect.w <= 1 || cs.rect.h <= 1);
+            if is_shell_pane || is_zero_portal_anchor {
                 for (sub_el, sub_cs) in self.fetch_children_light(&el) {
                     push_if_portal(sub_el, sub_cs);
                 }
@@ -1622,6 +1653,182 @@ impl FastUiaSession {
         let chosen_idx = uia_logic::pick_best_out_of_flow_popup(&metas, x, y, win_rect)?;
         let (pop_el, pop_snap) = items.swap_remove(chosen_idx);
         Some(self.drill_from_root_light(pop_el, pop_snap, x, y, deadline))
+    }
+
+    /// Lightweight O(tail-children) rescue for Chromium/Electron React/BaseUI/Radix floating
+    /// portals (such as Antigravity 2.39's "This Conversation" popover) when `ElementFromPoint`
+    /// penetrates to the background chat log or composer underneath.
+    fn probe_chromium_tail_portal_light(
+        &self,
+        root_hwnd: HWND,
+        x: i32,
+        y: i32,
+        win_rect: ScreenRect,
+        deadline: Option<Instant>,
+    ) -> Option<LightDrillHit> {
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return None;
+        }
+        let root_el = unsafe {
+            self.automation
+                .ElementFromHandleBuildCache(root_hwnd, &self.drill_light_cache_req)
+                .ok()?
+        };
+        let mut cur = root_el;
+        let mut cur_snap = Self::read_light_snapshot(&cur);
+        // Walk down at most 6 shallow container hops to reach the active Chromium `Document`.
+        for _ in 0..6 {
+            if cur_snap.control_type_id == CT_DOCUMENT
+                || deadline.is_some_and(|dl| Instant::now() >= dl)
+            {
+                break;
+            }
+            let children = self.fetch_children_light(&cur);
+            let next_doc = children.iter().position(|(_, cs)| {
+                cs.control_type_id == CT_DOCUMENT && uia_logic::rect_contains_point(cs.rect, x, y)
+            });
+            let next_idx = next_doc.or_else(|| {
+                children.iter().position(|(_, cs)| {
+                    matches!(cs.control_type_id, CT_PANE | CT_WINDOW | CT_GROUP)
+                        && !uia_logic::is_dead_end_render_shell(
+                            &cs.control_type,
+                            &cs.class_name,
+                            &cs.name,
+                            &cs.automation_id,
+                        )
+                        && uia_logic::rect_contains_point(cs.rect, x, y)
+                })
+            });
+            let Some(idx) = next_idx else {
+                break;
+            };
+            let (next_el, next_snap) = children.into_iter().nth(idx)?;
+            cur = next_el;
+            cur_snap = next_snap;
+        }
+        if cur_snap.control_type_id != CT_DOCUMENT || deadline.is_some_and(|dl| Instant::now() >= dl)
+        {
+            return None;
+        }
+
+        let win_area = (win_rect.w.max(1) as i64) * (win_rect.h.max(1) as i64);
+        let to_meta = |index: usize, cs: &CachedUiaSnapshot| uia_logic::DrillCandidateMeta {
+            index,
+            control_type: cs.control_type.clone(),
+            name: cs.name.clone(),
+            automation_id: cs.automation_id.clone(),
+            class_name: cs.class_name.clone(),
+            rect: cs.rect,
+            is_offscreen: cs.is_offscreen,
+        };
+
+        let scan_tail_portals = |parent: &IUIAutomationElement,
+                                 from_document_tail: bool|
+         -> Option<LightDrillHit> {
+            let children = self.fetch_children_light(parent);
+            if children.len() <= 1 {
+                return None;
+            }
+            let start = children.len().saturating_sub(8);
+            let mut direct_items: Vec<(IUIAutomationElement, CachedUiaSnapshot)> = Vec::new();
+            let mut direct_metas: Vec<uia_logic::DrillCandidateMeta> = Vec::new();
+            let mut wrapped_items: Vec<(IUIAutomationElement, CachedUiaSnapshot)> = Vec::new();
+            let mut wrapped_metas: Vec<uia_logic::DrillCandidateMeta> = Vec::new();
+
+            for (orig_idx, (el, cs)) in children.into_iter().enumerate().skip(start) {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    break;
+                }
+                if orig_idx == 0 && from_document_tail {
+                    continue;
+                }
+                if cs.automation_id.trim().eq_ignore_ascii_case("root") {
+                    continue;
+                }
+                let area = (cs.rect.w.max(0) as i64) * (cs.rect.h.max(0) as i64);
+                let is_zero_rect = cs.rect.w <= 1 || cs.rect.h <= 1;
+                let is_backdrop_wrapper =
+                    area * 100 >= win_area * 65 && uia_logic::rect_contains_point(cs.rect, x, y);
+                if is_zero_rect || is_backdrop_wrapper {
+                    let sub_children = self.fetch_children_light(&el);
+                    for (sub_el, sub_cs) in sub_children.into_iter().take(16) {
+                        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                            break;
+                        }
+                        let sub_area =
+                            (sub_cs.rect.w.max(0) as i64) * (sub_cs.rect.h.max(0) as i64);
+                        if (sub_cs.rect.w <= 1 || sub_cs.rect.h <= 1)
+                            || (sub_area * 100 >= win_area * 65
+                                && uia_logic::rect_contains_point(sub_cs.rect, x, y))
+                        {
+                            for (g_el, g_cs) in self.fetch_children_light(&sub_el).into_iter().take(16) {
+                                let widx = wrapped_items.len();
+                                wrapped_metas.push(to_meta(widx, &g_cs));
+                                wrapped_items.push((g_el, g_cs));
+                            }
+                        } else {
+                            let widx = wrapped_items.len();
+                            wrapped_metas.push(to_meta(widx, &sub_cs));
+                            wrapped_items.push((sub_el, sub_cs));
+                        }
+                    }
+                } else {
+                    let mut meta = to_meta(orig_idx, &cs);
+                    // Preserve original sibling index (unique per child; >0 for document-tail portals).
+                    meta.index = orig_idx;
+                    direct_metas.push(meta);
+                    direct_items.push((el, cs));
+                }
+            }
+
+            if !wrapped_metas.is_empty() {
+                if let Some(chosen) = uia_logic::pick_best_floating_portal_candidate(
+                    &wrapped_metas,
+                    x,
+                    y,
+                    win_rect,
+                    true,
+                    from_document_tail,
+                ) {
+                    let (pop_el, pop_snap) = wrapped_items.swap_remove(chosen);
+                    return Some(self.drill_from_root_light(pop_el, pop_snap, x, y, deadline));
+                }
+            }
+            if !direct_metas.is_empty() {
+                if let Some(chosen_orig) = uia_logic::pick_best_floating_portal_candidate(
+                    &direct_metas,
+                    x,
+                    y,
+                    win_rect,
+                    false,
+                    from_document_tail,
+                ) {
+                    if let Some(pos) = direct_metas.iter().position(|m| m.index == chosen_orig) {
+                        let (pop_el, pop_snap) = direct_items.swap_remove(pos);
+                        return Some(self.drill_from_root_light(pop_el, pop_snap, x, y, deadline));
+                    }
+                }
+            }
+            None
+        };
+
+        // 1. Check trailing portals mounted directly under `RootWebArea` (standard createPortal).
+        if let Some(hit) = scan_tail_portals(&cur, true) {
+            return Some(hit);
+        }
+        // 2. Fallback: check trailing portals mounted at the end of `#root` container.
+        if !deadline.is_some_and(|dl| Instant::now() >= dl) {
+            let doc_children = self.fetch_children_light(&cur);
+            if let Some((root_div, _)) = doc_children
+                .into_iter()
+                .find(|(_, cs)| cs.automation_id.trim().eq_ignore_ascii_case("root"))
+            {
+                if let Some(hit) = scan_tail_portals(&root_div, false) {
+                    return Some(hit);
+                }
+            }
+        }
+        None
     }
 
     fn walk_root_by_pid_light(

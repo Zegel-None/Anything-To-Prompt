@@ -5,6 +5,7 @@ import {
   collectActiveHitRectsFromSpecs,
   computeEffectiveVerticalHeight,
   computeUnionHitRect,
+  computeVerticalFlyoutLayout,
   computeVerticalHeightResize,
   computeWidthResize,
   detectFloatingSnapCandidate,
@@ -563,5 +564,28 @@ test("computeEffectiveVerticalHeight preserves 860px on 1080p@100% and clamps cl
   });
   assert.equal(shrunk.height, 688);
   assert.equal(shrunk.offsetY, -40);
+});
+
+test("computeVerticalFlyoutLayout shifts flyout upward past railTop=0 to stay inside viewport", () => {
+  // Lower vertical rail (e.g., railTop=480 on 864px viewport) opening a 340px Model flyout at rowTop=180
+  const layout = computeVerticalFlyoutLayout({
+    hoveredRowTop: 180,
+    railTop: 480,
+    viewportHeight: 864,
+    flyoutHeight: 340,
+  });
+  // Max allowed bottom = 864 - 12 = 852; 480 + top + 340 <= 852 => top <= 32
+  assert.ok(480 + layout.top + 340 <= 864 - 12);
+  assert.ok(480 + layout.top >= 12);
+
+  // Even when the rail sits very close to the bottom (railTop=540, rowTop=200), top goes negative instead of overflowing bottom
+  const lowRail = computeVerticalFlyoutLayout({
+    hoveredRowTop: 200,
+    railTop: 540,
+    viewportHeight: 864,
+    flyoutHeight: 340,
+  });
+  assert.ok(lowRail.top < 0);
+  assert.ok(540 + lowRail.top + 340 <= 864 - 12);
 });
 

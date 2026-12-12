@@ -14,7 +14,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dwm::{
+    DwmFlush, DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER,
@@ -34,6 +36,7 @@ extern "system" {
 }
 
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+const SELF_BAR_CAPTURE_PADDING_DIP: i32 = 28;
 static CAPTURE_INDEX_LOCK: Mutex<()> = Mutex::new(());
 static PRINT_WINDOW_AFFINITY_LOCK: Mutex<()> = Mutex::new(());
 
@@ -222,7 +225,12 @@ pub fn register_saved_capture(path: &Path, cfg: &AppConfig) {
         )
     });
     for old in evicted {
-        let _ = fs::remove_file(old);
+        let p = Path::new(&old);
+        if p.is_dir() {
+            let _ = fs::remove_dir_all(p);
+        } else {
+            let _ = fs::remove_file(p);
+        }
     }
 }
 
@@ -236,7 +244,12 @@ pub fn rotate_captures_on_send(cfg: &AppConfig) {
         )
     });
     for old in evicted {
-        let _ = fs::remove_file(old);
+        let p = Path::new(&old);
+        if p.is_dir() {
+            let _ = fs::remove_dir_all(p);
+        } else {
+            let _ = fs::remove_file(p);
+        }
     }
 }
 
@@ -284,6 +297,10 @@ impl PrintWindowAffinityGuard {
             None
         };
         Some(Self { _lock: lock, hwnd: target_hwnd, restore })
+    }
+
+    fn did_relax(&self) -> bool {
+        self.restore.is_some()
     }
 }
 
@@ -432,20 +449,7 @@ pub fn is_print_window_unsafe_hwnd(target_hwnd: HWND) -> bool {
     is_print_window_unsafe_process(pid, own_pid, &exe)
 }
 
-pub fn capture_target_window_bitblt(
-    target_hwnd: HWND,
-    cursor_x: i32,
-    cursor_y: i32,
-) -> Result<RawScreenCapture> {
-    // 1. Default to lock-free, read-only DWM screen BitBlt for all external applications (overlay
-    // already carries WDA_EXCLUDEFROMCAPTURE). Only permit synchronous PrintWindow for explicitly
-    // allowlisted / own-process self-pick windows.
-    if !is_print_window_unsafe_hwnd(target_hwnd) {
-        if let Ok(cap) = capture_hwnd_via_print_window(target_hwnd) {
-            return Ok(cap);
-        }
-    }
-
+fn resolve_monitor_rect_at(cursor_x: i32, cursor_y: i32) -> RECT {
     unsafe {
         let pt = windows::Win32::Foundation::POINT {
             x: cursor_x,
@@ -456,7 +460,7 @@ pub fn capture_target_window_bitblt(
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let mon_rc = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
             mi.rcMonitor
         } else {
             RECT {
@@ -465,7 +469,66 @@ pub fn capture_target_window_bitblt(
                 right: 1920,
                 bottom: 1080,
             }
-        };
+        }
+    }
+}
+
+/// Captures ATP's own full-stage transparent Bar window via live DWM desktop `BitBlt`, tightly
+/// cropped to the visible UI `hit_rects` union (+ shadow padding), preserving the real desktop /
+/// liquid-glass backdrop instead of full-monitor black-backed `PrintWindow`.
+fn capture_own_bar_stage_bitblt(
+    target_hwnd: HWND,
+    cursor_x: i32,
+    cursor_y: i32,
+) -> Result<RawScreenCapture> {
+    let mon_rc = resolve_monitor_rect_at(cursor_x, cursor_y);
+    let crop = crate::window::stage_visible_capture_rect_phys(
+        target_hwnd,
+        SELF_BAR_CAPTURE_PADDING_DIP,
+        mon_rc,
+        Some((cursor_x, cursor_y)),
+    )
+    .ok_or_else(|| anyhow!("stage visible hit_rects union unavailable"))?;
+
+    // If `hideFromScreenCapture` is enabled on the bar window, temporarily relax affinity to
+    // `WDA_NONE` and flush two DWM composition frames so the bar composites into the screen DC
+    // before BitBlt; the pick overlay keeps `WDA_EXCLUDEFROMCAPTURE` and stays invisible.
+    let affinity_guard = unsafe { PrintWindowAffinityGuard::relax_if_own_excluded(target_hwnd) };
+    if affinity_guard.as_ref().is_some_and(|g| g.did_relax()) {
+        unsafe {
+            let _ = DwmFlush();
+            let _ = DwmFlush();
+        }
+    }
+    let res = capture_screen_rect_rgba(crop.x, crop.y, crop.w, crop.h);
+    drop(affinity_guard);
+    res
+}
+
+pub fn capture_target_window_bitblt(
+    target_hwnd: HWND,
+    cursor_x: i32,
+    cursor_y: i32,
+) -> Result<RawScreenCapture> {
+    // 0. For ATP's own full-stage transparent Bar window (self-pick), capture the live DWM desktop
+    // composite tightly cropped to the visible UI bounds (real backdrop, zero black stage waste).
+    if crate::window::is_full_stage_bar_active() && crate::pick::is_own_bar_stage(target_hwnd) {
+        if let Ok(cap) = capture_own_bar_stage_bitblt(target_hwnd, cursor_x, cursor_y) {
+            return Ok(cap);
+        }
+    }
+
+    // 1. Default to lock-free, read-only DWM screen BitBlt for all external applications (overlay
+    // already carries WDA_EXCLUDEFROMCAPTURE). Only permit synchronous PrintWindow for explicitly
+    // allowlisted / own-process self-pick windows.
+    if !is_print_window_unsafe_hwnd(target_hwnd) {
+        if let Ok(cap) = capture_hwnd_via_print_window(target_hwnd) {
+            return Ok(cap);
+        }
+    }
+
+    unsafe {
+        let mon_rc = resolve_monitor_rect_at(cursor_x, cursor_y);
 
         let mut win_rc = RECT::default();
         let got_dwm = !target_hwnd.0.is_null()
@@ -2180,5 +2243,33 @@ mod tests {
         // Micro badges are drawn onto `out` near item corners while `raw.image` remains untouched
         assert_ne!(out, raw.image);
         assert_eq!(*raw.image.get_pixel(95, 45), bg);
+    }
+
+    #[test]
+    fn cropped_self_bar_capture_origin_aligns_blue_box_1_to_1() {
+        let bg = Rgba([28, 32, 44, 255]);
+        let raw = RawScreenCapture {
+            image: RgbaImage::from_pixel(1220, 646, bg),
+            origin_x: 670,
+            origin_y: 777,
+        };
+        let picked = ScreenRect {
+            x: 967,
+            y: 831,
+            w: 24,
+            h: 15,
+        };
+        let annotated = annotate_rgba_in_rust_with_color(
+            &raw,
+            Some(picked),
+            &[],
+            &[],
+            1,
+            CaptureAnnotationColor::Blue,
+        );
+        // Screen (967..991, 831) maps to cropped image (297..321, 54)
+        let blue = CaptureAnnotationColor::Blue.rgba();
+        assert_eq!(*annotated.get_pixel(305, 54), blue);
+        assert_eq!(*raw.image.get_pixel(305, 54), bg);
     }
 }

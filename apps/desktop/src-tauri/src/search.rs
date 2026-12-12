@@ -1,9 +1,8 @@
 use crate::broker::{BrokerClient, BrokerRequest};
 use crate::config::AppConfig;
-use crate::elevation;
 use crate::everything_ipc;
+use crate::goz_ipc;
 use crate::harness;
-use crate::ntfs_usn::{self, NtfsVolumeState};
 use crate::pick::fs_meta;
 use ignore::WalkBuilder;
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
@@ -18,7 +17,6 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const MAX_TIER1_ENTRIES: usize = 20_000;
-const MAX_TOTAL_ENTRIES: usize = 100_000;
 
 const SKIP_DIR_NAMES: &[&str] = &[
     "node_modules",
@@ -114,7 +112,7 @@ pub struct SearchIndexStatus {
     pub indexing: bool,
     pub entry_count: usize,
     pub last_build_ms: u64,
-    pub engine_mode: String, // "everything_ipc" | "ntfs_hybrid" | "high_value"
+    pub engine_mode: String, // "goz_ipc" | "goz_hybrid" | "everything_ipc" | "high_value"
     pub drives: Vec<String>,
 }
 
@@ -128,20 +126,7 @@ pub struct QuickSearchCapsule {
     pub text: String,
 }
 
-const USN_POLL_ACTIVE_SECS: u64 = 2;
-const USN_POLL_IDLE_SECS: u64 = 10;
-const USN_ACTIVE_WINDOW_MS: u64 = 30_000;
 const SEARCH_MAX_QUERY_CHARS: usize = 64;
-
-/// Adaptive USN incremental polling cadence: fast 2s polling during active search/typing,
-/// backing off to 10s when idle for >= 30s to cut volume handle opens by 5x.
-pub fn compute_usn_poll_interval_secs(idle_ms: u64) -> u64 {
-    if idle_ms < USN_ACTIVE_WINDOW_MS {
-        USN_POLL_ACTIVE_SECS
-    } else {
-        USN_POLL_IDLE_SECS
-    }
-}
 
 /// Returns `true` when `q` looks like a natural-language sentence/multi-line prompt rather than
 /// a file/folder/app search query.
@@ -196,10 +181,9 @@ pub struct SearchEngine {
     frecency: RwLock<HashMap<String, u32>>,
     status: Mutex<SearchIndexStatus>,
     extra_roots: Mutex<Vec<String>>,
-    ntfs_volumes: Mutex<Vec<NtfsVolumeState>>,
     started: AtomicBool,
     last_query_ms: AtomicU64,
-    use_everything_ipc: bool,
+    use_external_ipc: bool,
 }
 
 impl Default for SearchEngine {
@@ -223,10 +207,9 @@ impl SearchEngine {
                 drives: Vec::new(),
             }),
             extra_roots: Mutex::new(extra_roots),
-            ntfs_volumes: Mutex::new(Vec::new()),
             started: AtomicBool::new(false),
             last_query_ms: AtomicU64::new(0),
-            use_everything_ipc: true,
+            use_external_ipc: true,
         }
     }
 
@@ -275,46 +258,46 @@ impl SearchEngine {
                 }
 
                 // Phase 1 (<0.2s): Tier 1 high-value curated roots + Start Menu apps live immediately
-                let seen_t1 = engine.rebuild_tier1_index();
+                let _ = engine.rebuild_tier1_index();
 
-                // Phase 2: Everything IPC check OR native NTFS USN/MFT full-drive merge
-                if everything_ipc::is_everything_running() {
+                // Phase 2: Open-source `goz` daemon (`\\.\pipe\goz-v1`) OR Everything IPC bridge
+                let mut goz_active = false;
+                if goz_ipc::ensure_gozd_running() {
+                    goz_active = engine.sync_status_from_goz();
+                    log::info!("[SEARCH] Connected open-source `goz` NTFS daemon (\\\\.\\pipe\\goz-v1)");
+                } else if everything_ipc::is_everything_running() {
                     if let Ok(mut st) = engine.status.lock() {
                         st.engine_mode = "everything_ipc".to_string();
                     }
                     log::info!("[SEARCH] Detected live Everything IPC; enabled zero-RAM Everything hybrid bridge");
-                } else if elevation::is_elevated() {
-                    engine.merge_tier2_ntfs_volumes(seen_t1);
                 }
 
-                // Phase 3: Adaptive incremental USN watcher (2s active / 10s idle) + 5min Tier 1 non-NTFS fallback
+                // Phase 3: Keep `goz` volume status synced (5s while bootstrapping, 30s once settled)
+                // or periodically refresh Tier 1 curated roots when no external full-disk daemon is online.
                 let mut tick = 0u64;
                 loop {
-                    std::thread::sleep(Duration::from_secs(USN_POLL_ACTIVE_SECS));
+                    std::thread::sleep(Duration::from_secs(5));
                     tick += 1;
 
-                    let has_ntfs = engine
-                        .ntfs_volumes
+                    let still_indexing = engine
+                        .status
                         .lock()
-                        .map(|v| !v.is_empty())
+                        .map(|s| s.indexing)
                         .unwrap_or(false);
-                    if has_ntfs {
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0);
-                        let last_q = engine.last_query_ms.load(Ordering::Relaxed);
-                        let idle_ms = now_ms.saturating_sub(last_q);
-                        let poll_every_ticks =
-                            (compute_usn_poll_interval_secs(idle_ms) / USN_POLL_ACTIVE_SECS).max(1);
-                        if tick.is_multiple_of(poll_every_ticks) {
-                            engine.apply_ntfs_incremental_updates();
+                    if goz_active {
+                        if still_indexing || tick.is_multiple_of(6) {
+                            goz_active = engine.sync_status_from_goz();
                         }
-                    }
-
-                    // Every 5 minutes (150 * 2s), quietly refresh Tier 1 curated roots when USN is unavailable
-                    if tick.is_multiple_of(150) && !has_ntfs {
-                        let _ = engine.rebuild_tier1_index();
+                    } else if tick.is_multiple_of(12) {
+                        if goz_ipc::ensure_gozd_running() {
+                            goz_active = engine.sync_status_from_goz();
+                        } else if everything_ipc::is_everything_running() {
+                            if let Ok(mut st) = engine.status.lock() {
+                                st.engine_mode = "everything_ipc".to_string();
+                            }
+                        } else if tick.is_multiple_of(60) {
+                            let _ = engine.rebuild_tier1_index();
+                        }
                     }
                 }
             });
@@ -325,15 +308,31 @@ impl SearchEngine {
         let _ = std::thread::Builder::new()
             .name("atp-quick-search-refresh".to_string())
             .spawn(move || {
-                let seen_t1 = engine.rebuild_tier1_index();
+                let _ = engine.rebuild_tier1_index();
+                if goz_ipc::ensure_gozd_running() && engine.sync_status_from_goz() {
+                    return;
+                }
                 if everything_ipc::is_everything_running() {
                     if let Ok(mut st) = engine.status.lock() {
                         st.engine_mode = "everything_ipc".to_string();
                     }
-                } else if elevation::is_elevated() {
-                    engine.merge_tier2_ntfs_volumes(seen_t1);
                 }
             });
+    }
+
+    fn sync_status_from_goz(&self) -> bool {
+        let Some(gs) = goz_ipc::query_goz_status() else {
+            return false;
+        };
+        if let Ok(mut st) = self.status.lock() {
+            let tier1_count = self.entries.read().map(|e| e.len()).unwrap_or(0);
+            st.ready = true;
+            st.indexing = gs.indexing;
+            st.entry_count = gs.entry_count.max(tier1_count);
+            st.drives = gs.drives;
+            st.engine_mode = "goz_ipc".to_string();
+        }
+        true
     }
 
     pub fn status(&self) -> SearchIndexStatus {
@@ -415,183 +414,6 @@ impl SearchEngine {
         seen_paths
     }
 
-    fn merge_tier2_ntfs_volumes(&self, mut seen_paths: HashSet<String>) {
-        let started = Instant::now();
-        let drives = ntfs_usn::list_fixed_ntfs_drives();
-        if drives.is_empty() {
-            return;
-        }
-
-        let remaining_budget = MAX_TOTAL_ENTRIES.saturating_sub(seen_paths.len());
-        let per_drive_cap = (remaining_budget / drives.len().max(1)).max(40_000);
-        let mut merged_extra: Vec<SearchEntry> = Vec::with_capacity(65_536);
-        let mut vol_states: Vec<NtfsVolumeState> = Vec::new();
-        let mut indexed_drive_labels: Vec<String> = Vec::new();
-
-        // Scan all NTFS volumes and build SearchEntry items in parallel across fixed drives
-        type PreparedItem = (String, SearchEntry);
-        type DriveScanResult = (char, Option<(Vec<PreparedItem>, NtfsVolumeState)>);
-        let scanned: Vec<DriveScanResult> = std::thread::scope(|s| {
-            let handles: Vec<_> = drives
-                .iter()
-                .copied()
-                .map(|drive| {
-                    s.spawn(move || {
-                        let res = ntfs_usn::scan_ntfs_volume(drive, per_drive_cap).map(
-                            |(items, vol_state)| {
-                                let prepared = items
-                                    .into_iter()
-                                    .map(|item| {
-                                        let key = item.path.to_string_lossy().to_ascii_lowercase();
-                                        let kind = if item.is_dir {
-                                            SearchEntryKind::Dir
-                                        } else {
-                                            SearchEntryKind::File
-                                        };
-                                        let entry = make_search_entry(
-                                            kind,
-                                            item.name,
-                                            &item.path,
-                                            0,
-                                            item.priority,
-                                        );
-                                        (key, entry)
-                                    })
-                                    .collect();
-                                (prepared, vol_state)
-                            },
-                        );
-                        (drive, res)
-                    })
-                })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
-        });
-
-        for (drive, maybe_res) in scanned {
-            if seen_paths.len() + merged_extra.len() >= MAX_TOTAL_ENTRIES {
-                break;
-            }
-            if let Some((items, vol_state)) = maybe_res {
-                indexed_drive_labels.push(format!("{drive}:"));
-                vol_states.push(vol_state);
-                for (key, entry) in items {
-                    if seen_paths.len() + merged_extra.len() >= MAX_TOTAL_ENTRIES {
-                        break;
-                    }
-                    if !seen_paths.insert(key) {
-                        continue;
-                    }
-                    merged_extra.push(entry);
-                }
-            }
-        }
-
-        if vol_states.is_empty() {
-            return;
-        }
-
-        let added_count = merged_extra.len();
-        let total_count = if let Ok(mut guard) = self.entries.write() {
-            guard.extend(merged_extra);
-            guard.shrink_to_fit();
-            guard.len()
-        } else {
-            added_count
-        };
-        if let Ok(mut vguard) = self.ntfs_volumes.lock() {
-            *vguard = vol_states;
-        }
-        let elapsed_ms = started.elapsed().as_millis() as u64;
-        if let Ok(mut st) = self.status.lock() {
-            st.entry_count = total_count;
-            st.last_build_ms = elapsed_ms;
-            st.engine_mode = "ntfs_hybrid".to_string();
-            st.drives = indexed_drive_labels.clone();
-        }
-        log::info!(
-            "[SEARCH] Tier 2 NTFS full-drive merged: +{} entries (total={}) across {:?} in {}ms",
-            added_count,
-            total_count,
-            indexed_drive_labels,
-            elapsed_ms
-        );
-    }
-
-    fn apply_ntfs_incremental_updates(&self) {
-        let mut all_added = Vec::new();
-        let mut all_removed = HashSet::new();
-
-        if let Ok(mut vols) = self.ntfs_volumes.lock() {
-            for vol in vols.iter_mut() {
-                let delta = ntfs_usn::poll_ntfs_volume_changes(vol);
-                all_added.extend(delta.added);
-                for r in delta.removed_lower {
-                    all_removed.insert(r);
-                }
-            }
-        }
-
-        if all_added.is_empty() && all_removed.is_empty() {
-            return;
-        }
-
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-
-        if let Ok(mut guard) = self.entries.write() {
-            if !all_removed.is_empty() {
-                guard.retain(|e| !all_removed.contains(&e.path_lower));
-            }
-            if !all_added.is_empty() {
-                // Zero-clone dedup against existing 100k index: track only pending delta keys.
-                let mut pending_added: Vec<(String, ntfs_usn::NtfsItem)> =
-                    Vec::with_capacity(all_added.len());
-                let mut pending_keys: HashSet<String> = HashSet::with_capacity(all_added.len());
-                for item in all_added {
-                    let key = item.path.to_string_lossy().to_ascii_lowercase();
-                    if pending_keys.insert(key.clone()) {
-                        pending_added.push((key, item));
-                    }
-                }
-                for e in guard.iter() {
-                    pending_keys.remove(&e.path_lower);
-                    if pending_keys.is_empty() {
-                        break;
-                    }
-                }
-                if !pending_keys.is_empty() {
-                    for (key, item) in pending_added {
-                        if guard.len() >= MAX_TOTAL_ENTRIES {
-                            break;
-                        }
-                        if !pending_keys.contains(&key) {
-                            continue;
-                        }
-                        let kind = if item.is_dir {
-                            SearchEntryKind::Dir
-                        } else {
-                            SearchEntryKind::File
-                        };
-                        guard.push(make_search_entry(
-                            kind,
-                            item.name,
-                            &item.path,
-                            now_secs,
-                            item.priority,
-                        ));
-                    }
-                }
-            }
-            let total = guard.len();
-            if let Ok(mut st) = self.status.lock() {
-                st.entry_count = total;
-            }
-        }
-    }
-
     pub fn record_use(&self, path: &str) {
         let key = path.trim().to_ascii_lowercase();
         if key.is_empty() {
@@ -625,7 +447,7 @@ impl SearchEngine {
         let st = self.status();
         let max_n = limit.clamp(1, 100);
         let mut engine_mode = st.engine_mode;
-        let indexing = st.indexing;
+        let mut indexing = st.indexing;
 
         let q = raw_query.trim();
         if is_natural_sentence_query(q) {
@@ -656,11 +478,107 @@ impl SearchEngine {
             (Vec::new(), 0)
         };
 
-        // Optional Layer 0: if voidtools Everything is running, enrich with live paged Everything IPC hits
-        if self.use_everything_ipc
-            && q.chars().count() >= 2
+        // Layer 0A (primary full-disk index): open-source MIT `goz` daemon (`\\.\pipe\goz-v1`)
+        let can_query_external = self.use_external_ipc
+            && self.is_started()
             && kind_filter != Some(SearchEntryKind::App)
-        {
+            && (q.chars().count() >= 2 || (!q.is_ascii() && !q.is_empty()));
+        let mut handled_by_goz = false;
+
+        if can_query_external {
+            let kind_prefix = match kind_filter {
+                Some(SearchEntryKind::Dir) => Some("folder:"),
+                Some(SearchEntryKind::File) => Some("file:"),
+                _ => None,
+            };
+            let goz_query = goz_ipc::sanitize_goz_query(q, kind_prefix);
+            let req_offset = if offset == 0 {
+                0u32
+            } else {
+                offset.min(u32::MAX as usize) as u32
+            };
+            let req_limit = if offset == 0 { 64u32 } else { max_n as u32 };
+
+            if let Some(goz_page) = goz_ipc::query_goz_ipc_paged(&goz_query, req_offset, req_limit)
+            {
+                handled_by_goz = true;
+                engine_mode = "goz_hybrid".to_string();
+                indexing = indexing || goz_page.indexing;
+                total = total.max(goz_page.total_items as usize);
+                let mut combined_hits = goz_page.hits;
+                if offset == 0 && kind_filter.is_none() {
+                    let folder_query = goz_ipc::sanitize_goz_query(q, Some("folder:"));
+                    if let Some(folder_page) = goz_ipc::query_goz_ipc_paged(&folder_query, 0, 32) {
+                        indexing = indexing || folder_page.indexing;
+                        combined_hits.extend(folder_page.hits);
+                    }
+                }
+                let q_lower = q.to_lowercase();
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+
+                let mut seen: HashSet<String> =
+                    items.iter().map(|h| h.path.to_ascii_lowercase()).collect();
+                for gh in combined_hits {
+                    let kind = if gh.is_dir {
+                        SearchEntryKind::Dir
+                    } else {
+                        SearchEntryKind::File
+                    };
+                    if let Some(kf) = kind_filter {
+                        if kind != kf {
+                            continue;
+                        }
+                    }
+                    let path_str = gh.path.to_string_lossy().to_string();
+                    let lower = path_str.to_ascii_lowercase();
+                    if !seen.insert(lower.clone()) {
+                        continue;
+                    }
+                    let ext = if gh.is_dir {
+                        String::new()
+                    } else {
+                        gh.path
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_default()
+                    };
+                    let score = score_external_hit(
+                        &gh.name,
+                        &lower,
+                        gh.is_dir,
+                        gh.modified_secs,
+                        now_secs,
+                        &q_lower,
+                        frec,
+                    );
+                    items.push(SearchHit {
+                        kind,
+                        name: gh.name,
+                        parent_display: compact_parent_display(&gh.path),
+                        path: path_str,
+                        ext,
+                        score,
+                    });
+                }
+                if offset == 0 {
+                    items.sort_by(|a, b| {
+                        b.score
+                            .cmp(&a.score)
+                            .then_with(|| a.name.len().cmp(&b.name.len()))
+                            .then_with(|| a.path.cmp(&b.path))
+                    });
+                }
+                items.truncate(max_n);
+                total = total.max(offset.saturating_add(items.len()));
+            }
+        }
+
+        // Layer 0B (fallback): if `goz` is unavailable and voidtools Everything is running, use Everything IPC
+        if !handled_by_goz && can_query_external {
             let ev_query = match kind_filter {
                 Some(SearchEntryKind::Dir) => format!("folder: {q}"),
                 Some(SearchEntryKind::File) => format!("file: {q}"),
@@ -751,12 +669,58 @@ impl SearchEngine {
                 drives: Vec::new(),
             }),
             extra_roots: Mutex::new(Vec::new()),
-            ntfs_volumes: Mutex::new(Vec::new()),
             started: AtomicBool::new(true),
             last_query_ms: AtomicU64::new(0),
-            use_everything_ipc: false,
+            use_external_ipc: false,
         }
     }
+}
+
+fn score_external_hit(
+    name: &str,
+    path_lower: &str,
+    is_dir: bool,
+    modified_secs: i64,
+    now_secs: i64,
+    q_lower: &str,
+    frecency: &HashMap<String, u32>,
+) -> i64 {
+    let name_lower = name.to_lowercase();
+    let tok = q_lower.split_whitespace().next().unwrap_or(q_lower);
+    let base = if name_lower == q_lower || name_lower == tok {
+        2550
+    } else if name_lower.starts_with(tok) {
+        2100 - (name_lower.len() as i64).min(120)
+    } else if name_lower.contains(tok) {
+        1600 - (name_lower.len() as i64).min(120)
+    } else {
+        1000
+    };
+    let kind_boost = if is_dir { 120 } else { 0 };
+    let age_secs = now_secs.saturating_sub(modified_secs);
+    let recency_boost = if modified_secs <= 0 {
+        0
+    } else if age_secs < 86_400 {
+        110
+    } else if age_secs < 86_400 * 7 {
+        55
+    } else if age_secs < 86_400 * 30 {
+        20
+    } else {
+        0
+    };
+    let path_priority = if path_lower.contains("\\windows\\") || path_lower.contains("\\appdata\\") {
+        -120
+    } else if path_lower.contains("\\.") {
+        -90
+    } else {
+        80
+    };
+    let freq_boost = frecency
+        .get(path_lower)
+        .map(|&c| (c as i64).min(50) * 160)
+        .unwrap_or(0);
+    base + kind_boost + recency_boost + path_priority + freq_boost
 }
 
 pub fn build_pinyin_fields(text: &str) -> (String, String) {
@@ -1573,16 +1537,18 @@ mod tests {
             sw_t0.elapsed().as_millis()
         );
 
-        // 3. Full Tier 1 + Tier 2 NTFS build & query latency benchmark
+        // 3. Tier 1 + open-source `goz` daemon status check & query latency benchmark
         let engine = SearchEngine::new(Vec::new());
-        let seen = engine.rebuild_tier1_index();
-        engine.merge_tier2_ntfs_volumes(seen);
+        engine.started.store(true, Ordering::Release);
+        let _ = engine.rebuild_tier1_index();
+        let _ = goz_ipc::ensure_gozd_running();
+        let _ = engine.sync_status_from_goz();
         let st = engine.status();
         eprintln!(
             "[LIVE] Hybrid engine ready: mode={} entries={} drives={:?}",
             st.engine_mode, st.entry_count, st.drives
         );
-        assert!(st.entry_count > 50_000);
+        assert!(st.entry_count > 1_000);
 
         for q in [
             "wx",
@@ -1775,12 +1741,7 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_usn_poll_and_sentence_fuzzy_cutoff_work_as_designed() {
-        assert_eq!(compute_usn_poll_interval_secs(0), 2);
-        assert_eq!(compute_usn_poll_interval_secs(29_999), 2);
-        assert_eq!(compute_usn_poll_interval_secs(30_000), 10);
-        assert_eq!(compute_usn_poll_interval_secs(120_000), 10);
-
+    fn sentence_and_fuzzy_cutoff_work_as_designed() {
         assert!(is_natural_sentence_query("帮我改一下这个文件，然后跑测试"));
         assert!(is_natural_sentence_query("第一行\n第二行"));
         assert!(!is_natural_sentence_query("支架"));

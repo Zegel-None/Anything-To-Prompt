@@ -46,6 +46,7 @@ import {
 import { HarnessRuntime } from "./components/HarnessRuntime";
 import { LiquidGlassSvgDefs } from "./components/LiquidGlassSvgDefs";
 import {
+  buildTurnContextRouter,
   cancelHarnessTurn,
   captureDesktopBackdrop,
   setBackdropStreamActive,
@@ -53,7 +54,9 @@ import {
   focusBarWindow,
   fromBackendHarness,
   getActiveHarness,
+  getAntigravityBridgeStatus,
   getAppSettings,
+  getCodexBridgeStatus,
   getMonitorMetrics,
   isTauriRuntime,
   listenTauriEvent,
@@ -61,19 +64,24 @@ import {
   loadHarnessLiveMatrix,
   loadHarnessMessages,
   loadHarnessSessionState,
+  parseApprovalRequestPayload,
   pickWorkspaceFolder,
   queryHarnessSessionRunning,
   quickSearchBuildCapsule,
   registerHarnessWorkspace,
   reportBarDiagnostic,
   reportCapsulesCount,
+  respondHarnessApproval,
   sendHarnessPrompt,
   setActiveHarness,
   setBarHitRects,
   setBarVisibilityState,
+  setAntigravityBridgeEnabled,
+  setCodexBridgeEnabled,
   syncHarnessPrefs,
   toBackendHarness,
   updateAppSettings,
+  type HarnessApprovalRequestPayload,
   type HarnessAvailabilityDto,
   type HarnessStreamEventPayload,
   type HarnessSyncPushPayload,
@@ -851,6 +859,13 @@ export function DesktopBarApp() {
   >({});
   const [syncStatusText, setSyncStatusText] = useState<string>("");
   const [syncing, setSyncing] = useState<boolean>(false);
+  const [codexBridgeActive, setCodexBridgeActive] = useState<boolean>(false);
+  const [codexBridgeConfigured, setCodexBridgeConfigured] =
+    useState<boolean>(false);
+  const [antigravityBridgeActive, setAntigravityBridgeActive] =
+    useState<boolean>(false);
+  const [antigravityBridgeConfigured, setAntigravityBridgeConfigured] =
+    useState<boolean>(false);
   const workspacePathsRef = useRef<
     Record<CompanyHarnessId, Record<string, string>>
   >({
@@ -905,6 +920,28 @@ export function DesktopBarApp() {
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [externalRunning, setExternalRunning] = useState<boolean>(false);
   const [unreadCount, setUnreadCount] = useState<number>(0);
+  const [pendingApproval, setPendingApproval] =
+    useState<HarnessApprovalRequestPayload | null>(null);
+  const [approvalBusy, setApprovalBusy] = useState<boolean>(false);
+
+  const handleApprovalDecision = useCallback(
+    async (decision: "accept" | "acceptForSession" | "decline") => {
+      if (!pendingApproval || approvalBusy) return;
+      setApprovalBusy(true);
+      try {
+        const ok = await respondHarnessApproval(
+          pendingApproval.approvalId,
+          decision,
+        );
+        if (ok) {
+          setPendingApproval(null);
+        }
+      } finally {
+        setApprovalBusy(false);
+      }
+    },
+    [pendingApproval, approvalBusy],
+  );
 
   const stageRef = useRef<HTMLDivElement>(null);
   const activeTurnIdRef = useRef<string | null>(null);
@@ -1224,9 +1261,19 @@ export function DesktopBarApp() {
       getActiveHarness(),
       loadHarnessAvailability(),
       getAppSettings(),
-    ]).then(([hid, avail, settings]) => {
+      getCodexBridgeStatus(),
+      getAntigravityBridgeStatus(),
+    ]).then(([hid, avail, settings, bridgeStatus, agBridgeStatus]) => {
       if (!alive) return;
       setAvailability(avail);
+      if (bridgeStatus) {
+        setCodexBridgeConfigured(bridgeStatus.configured);
+        setCodexBridgeActive(bridgeStatus.active);
+      }
+      if (agBridgeStatus) {
+        setAntigravityBridgeConfigured(agBridgeStatus.configured);
+        setAntigravityBridgeActive(agBridgeStatus.active);
+      }
       if (settings?.config) {
         if (typeof settings.config.hideBarDuringPick === "boolean") {
           setHideBarDuringPick(settings.config.hideBarDuringPick);
@@ -1330,6 +1377,9 @@ export function DesktopBarApp() {
           setExternalRunning(Boolean(st.running));
         }
         if (st.sourceNote) setSyncStatusText(st.sourceNote);
+        if (hid === "codex" && typeof st.readOnlyInDesktop === "boolean") {
+          setCodexBridgeActive(!st.readOnlyInDesktop);
+        }
         const catalogModels = liveCatalogRef.current[hid]?.models ?? [];
         const diagMsg = `[DSH-SESSION-UI] harness=${hid} session=${sid} incoming_model=${st.model ?? "none"} incoming_effort=${st.effort ?? "none"} incoming_mode=${st.mode ?? "none"} catalog_models=${catalogModels.length}`;
         if (shouldReportSessionDiagnostic(lastSessionDiagRef.current, diagMsg)) {
@@ -1410,6 +1460,16 @@ export function DesktopBarApp() {
     const hid = selectionRef.current.harness;
     const sid = selectionRef.current.session;
     refreshSessionState(hid, sid);
+    void getCodexBridgeStatus().then((st) => {
+      if (!st) return;
+      setCodexBridgeConfigured(st.configured);
+      setCodexBridgeActive(st.active);
+    });
+    void getAntigravityBridgeStatus().then((st) => {
+      if (!st) return;
+      setAntigravityBridgeConfigured(st.configured);
+      setAntigravityBridgeActive(st.active);
+    });
     if (hid === "antigravity" || catalogDirtyRef.current) {
       catalogDirtyRef.current = false;
       void refreshActiveHarness(hid);
@@ -1524,7 +1584,21 @@ export function DesktopBarApp() {
         });
         return;
       }
+      if (evt.kind === "approval_request") {
+        const req = parseApprovalRequestPayload(evt.text);
+        if (req) {
+          setPendingApproval(req);
+        }
+        return;
+      }
+      if (evt.kind === "approval_resolved") {
+        setPendingApproval((prev) =>
+          !prev || !evt.text || prev.approvalId === evt.text ? null : prev,
+        );
+        return;
+      }
       if (evt.kind === "completed") {
+        setPendingApproval(null);
         if (evt.text) {
           const targetId = activeAssistantMsgIdRef.current ?? `a-${evt.turnId}`;
           setMessages((prev) => {
@@ -1544,6 +1618,7 @@ export function DesktopBarApp() {
         }
         activeTurnIdRef.current = null;
         activeAssistantMsgIdRef.current = null;
+        setPendingApproval(null);
         setIsRunning(false);
         setExternalRunning(false);
         if (!expandedRef.current || !interactingRef.current) {
@@ -1560,6 +1635,7 @@ export function DesktopBarApp() {
         ]);
         activeTurnIdRef.current = null;
         activeAssistantMsgIdRef.current = null;
+        setPendingApproval(null);
         setIsRunning(false);
         setExternalRunning(false);
       }
@@ -2294,6 +2370,74 @@ export function DesktopBarApp() {
     [tauriMode],
   );
 
+  const handleToggleAntigravityBridge = useCallback(
+    (next: boolean) => {
+      if (!tauriMode) {
+        setAntigravityBridgeConfigured(next);
+        setSyncStatusText(
+          next
+            ? "预览：已开启 Antigravity 实时桥接（Sidecar 托管生效）"
+            : "预览：已关闭 Antigravity 实时桥接",
+        );
+        return;
+      }
+      void setAntigravityBridgeEnabled(next).then((res) => {
+        if (!res.ok || !res.status) {
+          setSyncStatusText(`Antigravity 桥接切换失败: ${res.error || "未知错误"}`);
+          return;
+        }
+        setAntigravityBridgeConfigured(res.status.configured);
+        setAntigravityBridgeActive(res.status.active);
+        if (next) {
+          setSyncStatusText(
+            res.status.active
+              ? "Antigravity Sidecar 桥接已开启且在线"
+              : "已开启 Antigravity Sidecar 桥接，请重启一次 Antigravity 生效",
+          );
+        } else {
+          setSyncStatusText("已关闭 Antigravity Sidecar 桥接，回退只读监听与 CLI");
+        }
+      });
+    },
+    [tauriMode],
+  );
+
+  const handleToggleCodexBridge = useCallback(
+    (next: boolean) => {
+      if (!tauriMode) {
+        setCodexBridgeConfigured(next);
+        setSyncStatusText(
+          next
+            ? "预览：已开启 Codex 实时桥接（正式环境需重启 Codex 生效）"
+            : "预览：已关闭 Codex 实时桥接",
+        );
+        return;
+      }
+      void setCodexBridgeEnabled(next).then((res) => {
+        if (!res.ok || !res.status) {
+          setSyncStatusText(`Codex 桥接切换失败: ${res.error || "未知错误"}`);
+          return;
+        }
+        setCodexBridgeConfigured(res.status.configured);
+        setCodexBridgeActive(res.status.active);
+        if (next) {
+          setSyncStatusText(
+            res.status.active
+              ? "Codex 共享桥接已开启且在线"
+              : "已开启 Codex 共享桥接，请重启一次 Codex 桌面端生效",
+          );
+        } else {
+          setSyncStatusText(
+            res.status.active
+              ? "已关闭桥接注册表入口，当前会话将在 Codex 重启后恢复默认"
+              : "已关闭 Codex 共享桥接",
+          );
+        }
+      });
+    },
+    [tauriMode],
+  );
+
   // Scheme B (Liquid Glass) transparent-window desktop backdrop lifecycle (Fix A):
   // Captures the live desktop behind the full-stage window on show / scheme switch / resync,
   // and releases it immediately when collapsed or switched away from Liquid Glass.
@@ -2378,6 +2522,20 @@ export function DesktopBarApp() {
       setSearchOpen(false);
     }
   }, []);
+
+  // Re-probe live Harness running state whenever the settings panel opens
+  useEffect(() => {
+    if (!tauriMode || !panelOpen) return;
+    let alive = true;
+    void loadHarnessAvailability().then((avail) => {
+      if (alive && Object.keys(avail).length > 0) {
+        setAvailability(avail);
+      }
+    });
+    return () => {
+      alive = false;
+    };
+  }, [panelOpen, tauriMode]);
 
   const handleSearchOpenChange = useCallback((open: boolean) => {
     setSearchOpen(open);
@@ -2535,6 +2693,12 @@ export function DesktopBarApp() {
             mode: next.permission,
           }).then((res) => {
             setSyncing(false);
+            if (
+              next.harness === "codex" &&
+              typeof res.state?.readOnlyInDesktop === "boolean"
+            ) {
+              setCodexBridgeActive(!res.state.readOnlyInDesktop);
+            }
             if (res.ok) {
               setSyncStatusText(
                 res.state?.sourceNote || "已同步至 Harness 配置",
@@ -2703,6 +2867,7 @@ export function DesktopBarApp() {
         void cancelHarnessTurn(activeTurnIdRef.current);
         activeTurnIdRef.current = null;
         activeAssistantMsgIdRef.current = null;
+        setPendingApproval(null);
         setIsRunning(false);
         setExternalRunning(false);
       }
@@ -2928,23 +3093,52 @@ export function DesktopBarApp() {
       activeAssistantMsgIdRef.current = `a-${turnId}`;
 
       const attachments: { kind: string; path: string; name: string }[] = [];
-      const extraContextBlocks: string[] = [];
-      for (const p of capturedPicks) {
-        if (p.promptText) extraContextBlocks.push(p.promptText);
-        for (const imgPath of p.imagePaths ?? []) {
+      let composedPrompt = agentInlineText;
+      if (capturedPicks.length > 0) {
+        const routerOut = await buildTurnContextRouter(
+          turnId,
+          capturedPicks.map((p, idx) => ({
+            seq: idx + 1,
+            badge: formatCircledSeq(idx + 1),
+            title: p.title,
+            displayName: p.displayName || "",
+            kind: p.kind,
+            promptText: p.promptText || "",
+            imagePaths: p.imagePaths ?? [],
+          })),
+        );
+        if (routerOut?.routerPath) {
+          // Option A: screenshots and all domain leaves live inside `router.json` (`atp.ctx/1`).
+          // Keep user message clean and send only the top-level router pointer attachment.
           attachments.push({
-            kind: "image",
-            path: imgPath,
-            name: p.displayName || p.title,
+            kind: "context_router",
+            path: routerOut.routerPath,
+            name: "router.json",
           });
+          composedPrompt =
+            agentInlineText ||
+            capturedPicks.map((_, idx) => formatCircledSeq(idx + 1)).join(" ");
+        } else {
+          // Non-Tauri static preview fallback
+          const extraContextBlocks: string[] = [];
+          for (const p of capturedPicks) {
+            if (p.promptText) extraContextBlocks.push(p.promptText);
+            for (const imgPath of p.imagePaths ?? []) {
+              attachments.push({
+                kind: "image",
+                path: imgPath,
+                name: p.displayName || p.title,
+              });
+            }
+          }
+          composedPrompt =
+            extraContextBlocks.length > 0
+              ? agentInlineText
+                ? `${extraContextBlocks.join("\n\n")}\n\n${agentInlineText}`
+                : extraContextBlocks.join("\n\n")
+              : agentInlineText;
         }
       }
-      const composedPrompt =
-        extraContextBlocks.length > 0
-          ? agentInlineText
-            ? `${extraContextBlocks.join("\n\n")}\n\n${agentInlineText}`
-            : extraContextBlocks.join("\n\n")
-          : agentInlineText;
 
       const cwd =
         workspacePathsRef.current[selection.harness]?.[selection.workspace];
@@ -2990,6 +3184,7 @@ export function DesktopBarApp() {
       if (!res.ok) {
         activeTurnIdRef.current = null;
         activeAssistantMsgIdRef.current = null;
+        setPendingApproval(null);
         setIsRunning(false);
         setExternalRunning(false);
         setMessages((prev) => [
@@ -3126,6 +3321,12 @@ export function DesktopBarApp() {
               availability={availability}
               syncStatusText={syncStatusText}
               syncing={syncing}
+              codexBridgeActive={codexBridgeActive}
+              codexBridgeConfigured={codexBridgeConfigured}
+              onCodexBridgeToggle={handleToggleCodexBridge}
+              antigravityBridgeActive={antigravityBridgeActive}
+              antigravityBridgeConfigured={antigravityBridgeConfigured}
+              onAntigravityBridgeToggle={handleToggleAntigravityBridge}
               onRefreshCatalog={() => void refreshActiveHarness(selection.harness)}
               onAddWorkspace={() => void handleAddWorkspace()}
               onCreateSession={() => void handleCreateSession({ inlineRename: true })}
@@ -3184,6 +3385,12 @@ export function DesktopBarApp() {
               availability={availability}
               syncStatusText={syncStatusText}
               syncing={syncing}
+              codexBridgeActive={codexBridgeActive}
+              codexBridgeConfigured={codexBridgeConfigured}
+              onCodexBridgeToggle={handleToggleCodexBridge}
+              antigravityBridgeActive={antigravityBridgeActive}
+              antigravityBridgeConfigured={antigravityBridgeConfigured}
+              onAntigravityBridgeToggle={handleToggleAntigravityBridge}
               onRefreshCatalog={() => void refreshActiveHarness(selection.harness)}
               onAddWorkspace={() => void handleAddWorkspace()}
               onCreateSession={() => void handleCreateSession({ inlineRename: true })}
@@ -3241,6 +3448,85 @@ export function DesktopBarApp() {
             />
           )}
         </DockMotionShell>
+
+        {pendingApproval && (
+          <div
+            role="alertdialog"
+            aria-label={pendingApproval.title}
+            data-atp-hit="popup"
+            className={`fixed bottom-4 right-4 z-[90] w-[360px] max-w-[calc(100vw-32px)] rounded-xl border p-3 shadow-2xl backdrop-blur-md ${
+              effectivePolarity === "light"
+                ? "border-black/15 bg-white/95 text-slate-900"
+                : "border-white/15 bg-slate-900/95 text-slate-100"
+            }`}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium uppercase tracking-wide text-amber-500">
+                  {pendingApproval.harness} · 需要审批
+                </div>
+                <div className="truncate text-[13px] font-semibold">
+                  {pendingApproval.title}
+                </div>
+              </div>
+            </div>
+            {(pendingApproval.command || pendingApproval.cwd) && (
+              <div
+                className={`mt-2 max-h-24 overflow-auto rounded-lg px-2 py-1.5 font-mono text-[11px] leading-snug ${
+                  effectivePolarity === "light"
+                    ? "bg-slate-100 text-slate-800"
+                    : "bg-black/40 text-slate-200"
+                }`}
+              >
+                {pendingApproval.command && (
+                  <div className="break-all whitespace-pre-wrap">
+                    {pendingApproval.command}
+                  </div>
+                )}
+                {pendingApproval.cwd && (
+                  <div className="mt-0.5 truncate text-[10px] opacity-70">
+                    目录：{pendingApproval.cwd}
+                  </div>
+                )}
+              </div>
+            )}
+            {pendingApproval.reason && (
+              <div className="mt-1.5 line-clamp-2 text-[11px] opacity-80">
+                {pendingApproval.reason}
+              </div>
+            )}
+            <div className="mt-2.5 flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                disabled={approvalBusy}
+                onClick={() => void handleApprovalDecision("decline")}
+                className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                  effectivePolarity === "light"
+                    ? "bg-slate-200 text-slate-800 hover:bg-slate-300"
+                    : "bg-white/10 text-slate-200 hover:bg-white/20"
+                }`}
+              >
+                拒绝
+              </button>
+              <button
+                type="button"
+                disabled={approvalBusy}
+                onClick={() => void handleApprovalDecision("acceptForSession")}
+                className="rounded-md bg-sky-600/90 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-sky-500 disabled:opacity-50"
+              >
+                始终允许
+              </button>
+              <button
+                type="button"
+                disabled={approvalBusy}
+                onClick={() => void handleApprovalDecision("accept")}
+                className="rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white transition-colors hover:bg-emerald-500 disabled:opacity-50"
+              >
+                允许一次
+              </button>
+            </div>
+          </div>
+        )}
 
         {workspaceModalOpen && (
           <div

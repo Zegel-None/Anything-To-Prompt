@@ -149,6 +149,7 @@ test("loadHarnessLiveMatrix maps backend catalog/options DTOs without mock fallb
           models: [
             { id: "prov::m1", label: "Model One", desc: "Fast" },
             { id: "prov::m2", label: "Model Two", desc: "" },
+            { id: "gemini-pro-orchestrator-neon", label: "Orchestrator (Neon)", desc: "Google Gemini" },
           ],
           efforts: [
             { id: "low", label: "Low", desc: "Quick" },
@@ -168,6 +169,11 @@ test("loadHarnessLiveMatrix maps backend catalog/options DTOs without mock fallb
               efforts: ["low", "custom"],
               defaultEffort: "low",
               badge: "NEW",
+            },
+            "gemini-pro-orchestrator-neon": {
+              providerId: "google",
+              providerName: "Google Gemini",
+              efforts: [],
             },
           },
           connected: true,
@@ -194,7 +200,7 @@ test("loadHarnessLiveMatrix maps backend catalog/options DTOs without mock fallb
       assert.equal(res.def.workspaces[1].label, "默认工作区");
       assert.equal(res.workspacePaths["ws-1"], "D:\\FallbackDir");
 
-      assert.equal(res.def.models.length, 2);
+      assert.equal(res.def.models.length, 3);
       assert.equal(res.def.models[0].providerId, "prov");
       assert.equal(res.def.models[0].badge, "NEW");
       assert.equal(res.def.models[0].defaultEffort, "low");
@@ -208,6 +214,8 @@ test("loadHarnessLiveMatrix maps backend catalog/options DTOs without mock fallb
         res.def.models[1].efforts.map((e) => e.id),
         ["low", "high"],
       );
+      assert.deepEqual(res.def.models[2].efforts, []);
+      assert.equal(res.def.models[2].defaultEffort, "");
 
       assert.equal(res.def.permissions.length, 2);
       assert.equal(res.def.permissions[0].elevated, false);
@@ -493,4 +501,106 @@ test("reportCapsulesCount sends camelCase BarReportPayload keys matching Rust se
   const fourthPayload = (recorded[3].args as { payload: Record<string, unknown> }).payload;
   assert.equal(fourthPayload.kind, "capsules_cleared");
   assert.equal(fourthPayload.clearAllPicks, true);
+});
+
+test("parseApprovalRequestPayload parses valid HarnessApprovalRequest JSON and rejects malformed input", async () => {
+  const { parseApprovalRequestPayload } = await import("./tauriBridge");
+  assert.equal(parseApprovalRequestPayload(null), null);
+  assert.equal(parseApprovalRequestPayload("not json"), null);
+  assert.equal(parseApprovalRequestPayload(JSON.stringify({ harness: "codex" })), null);
+
+  const parsed = parseApprovalRequestPayload(
+    JSON.stringify({
+      approvalId: "cx-apr-1-2",
+      harness: "codex",
+      method: "item/commandExecution/requestApproval",
+      title: "Codex 请求执行命令",
+      command: "cargo test",
+      cwd: "D:\\repo",
+      reason: "run unit tests",
+      diff: null,
+    }),
+  );
+  assert.deepEqual(parsed, {
+    approvalId: "cx-apr-1-2",
+    harness: "codex",
+    method: "item/commandExecution/requestApproval",
+    title: "Codex 请求执行命令",
+    command: "cargo test",
+    cwd: "D:\\repo",
+    reason: "run unit tests",
+    diff: null,
+  });
+});
+
+test("respondHarnessApproval sends camelCase approvalId and decision", async () => {
+  const { respondHarnessApproval } = await import("./tauriBridge");
+  const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+  await withMockWindow(
+    makeTauriWindow(async (cmd, args) => {
+      recorded.push({ cmd, args });
+      return true;
+    }),
+    async () => {
+      const ok = await respondHarnessApproval("cx-apr-1-2", "accept");
+      assert.equal(ok, true);
+    },
+  );
+  assert.deepEqual(recorded, [
+    {
+      cmd: "harness_respond_approval",
+      args: { approvalId: "cx-apr-1-2", decision: "accept" },
+    },
+  ]);
+});
+
+test("getCodexBridgeStatus and setCodexBridgeEnabled invoke app_settings_action cleanly", async () => {
+  const { getCodexBridgeStatus, setCodexBridgeEnabled } = await import("./tauriBridge");
+  const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+  await withMockWindow(
+    makeTauriWindow(async (cmd, args) => {
+      recorded.push({ cmd, args });
+      if (args?.action === "codex_bridge_enable") {
+        return JSON.stringify({ configured: true, active: false, bridgeExe: "C:\\bin\\atp-codex-bridge.exe" });
+      }
+      return JSON.stringify({ configured: false, active: false, bridgeExe: "C:\\bin\\atp-codex-bridge.exe" });
+    }),
+    async () => {
+      const st = await getCodexBridgeStatus();
+      assert.equal(st?.configured, false);
+      const res = await setCodexBridgeEnabled(true);
+      assert.equal(res.ok, true);
+      assert.equal(res.status?.configured, true);
+    },
+  );
+  assert.deepEqual(recorded, [
+    { cmd: "app_settings_action", args: { action: "codex_bridge_status" } },
+    { cmd: "app_settings_action", args: { action: "codex_bridge_enable" } },
+  ]);
+});
+
+test("getAntigravityBridgeStatus and setAntigravityBridgeEnabled invoke app_settings_action cleanly", async () => {
+  const { getAntigravityBridgeStatus, setAntigravityBridgeEnabled } = await import("./tauriBridge");
+  const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+  await withMockWindow(
+    makeTauriWindow(async (cmd, args) => {
+      recorded.push({ cmd, args });
+      if (args?.action === "antigravity_bridge_enable") {
+        return JSON.stringify({ configured: true, active: true, projectIdValid: true });
+      }
+      return JSON.stringify({ configured: false, active: false, projectIdValid: true });
+    }),
+    async () => {
+      const st = await getAntigravityBridgeStatus();
+      assert.equal(st?.configured, false);
+      const res = await setAntigravityBridgeEnabled(true);
+      assert.equal(res.ok, true);
+      assert.equal(res.status?.configured, true);
+      assert.equal(res.status?.active, true);
+    },
+  );
+  assert.deepEqual(recorded, [
+    { cmd: "app_settings_action", args: { action: "antigravity_bridge_status" } },
+    { cmd: "app_settings_action", args: { action: "antigravity_bridge_enable" } },
+  ]);
 });

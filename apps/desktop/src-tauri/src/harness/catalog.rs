@@ -4,11 +4,13 @@ pub(super) fn open_sqlite_readonly(path: &Path) -> Option<Connection> {
     if !path.is_file() {
         return None;
     }
-    Connection::open_with_flags(
+    let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .ok()
+    .ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
+    Some(conn)
 }
 
 pub(super) fn parse_first_workspace_uri(raw: &str) -> String {
@@ -234,8 +236,24 @@ pub fn load_antigravity_catalog() -> ExternalHarnessCatalog {
         );
     };
 
-    let (user_projects, sidecar_ids) = load_antigravity_project_defs(&gemini_dir);
     let projects_order = load_antigravity_projects_order();
+    let groups = load_antigravity_catalog_groups_from_dir(&gemini_dir, projects_order);
+
+    let cat = ExternalHarnessCatalog {
+        harness: "antigravity".to_string(),
+        available: exe.is_some() || resolve_antigravity_desktop_exe().is_some(),
+        exe_path: exe.map(|p| p.to_string_lossy().to_string()),
+        groups,
+        error: None,
+    };
+    merge_custom_workspaces("antigravity", cat)
+}
+
+pub(super) fn load_antigravity_catalog_groups_from_dir(
+    gemini_dir: &Path,
+    projects_order: Vec<String>,
+) -> Vec<ExternalWorkspaceGroup> {
+    let (user_projects, sidecar_ids) = load_antigravity_project_defs(gemini_dir);
 
     // Use Antigravity Desktop's authoritative DB + ~/.gemini/config/projects/*.json
     let db_path = gemini_dir
@@ -255,15 +273,37 @@ pub fn load_antigravity_catalog() -> ExternalHarnessCatalog {
 
     if let Some(conn) = open_sqlite_readonly(&db_path) {
         if let Ok(mut stmt) = conn.prepare(
-            "SELECT conversation_id, COALESCE(title, ''), COALESCE(preview, ''), \
-             COALESCE(CAST(strftime('%s', substr(last_modified_time, 1, 19)) AS INTEGER) * 1000, \
-                      CAST(last_modified_time AS INTEGER), 0), \
-             COALESCE(workspace_uris, ''), COALESCE(source, ''), \
-             COALESCE(project_id, ''), COALESCE(parent_conversation_id, ''), \
-             COALESCE(step_count, 0) \
-             FROM conversation_summaries \
-             WHERE COALESCE(killed, 0) = 0 \
-             ORDER BY CASE WHEN last_modified_time LIKE '0001-01-01%' THEN 1 ELSE 0 END DESC, last_modified_time DESC LIMIT 240",
+            "SELECT conversation_id, title, preview, updated_at, workspace_uris, source, project_id, parent_conversation_id, step_count \
+             FROM ( \
+                 SELECT conversation_id, COALESCE(title, '') AS title, COALESCE(preview, '') AS preview, \
+                        COALESCE(CAST(strftime('%s', substr(last_modified_time, 1, 19)) AS INTEGER) * 1000, \
+                                 CAST(last_modified_time AS INTEGER), 0) AS updated_at, \
+                        COALESCE(workspace_uris, '') AS workspace_uris, COALESCE(source, '') AS source, \
+                        COALESCE(project_id, '') AS project_id, COALESCE(parent_conversation_id, '') AS parent_conversation_id, \
+                        COALESCE(step_count, 0) AS step_count \
+                 FROM conversation_summaries \
+                 WHERE COALESCE(killed, 0) = 0 \
+                   AND TRIM(COALESCE(parent_conversation_id, '')) = '' \
+                   AND NOT (UPPER(COALESCE(source, '')) = 'CORTEX_TRAJECTORY_SOURCE_CLI' AND TRIM(COALESCE(title, '')) = '') \
+                   AND COALESCE(last_modified_time, '') NOT LIKE '0001-01-01%' \
+                 ORDER BY last_modified_time DESC \
+                 LIMIT 400 \
+             ) \
+             UNION ALL \
+             SELECT conversation_id, title, preview, updated_at, workspace_uris, source, project_id, parent_conversation_id, step_count \
+             FROM ( \
+                 SELECT conversation_id, COALESCE(title, '') AS title, COALESCE(preview, '') AS preview, \
+                        0 AS updated_at, \
+                        COALESCE(workspace_uris, '') AS workspace_uris, COALESCE(source, '') AS source, \
+                        COALESCE(project_id, '') AS project_id, COALESCE(parent_conversation_id, '') AS parent_conversation_id, \
+                        COALESCE(step_count, 0) AS step_count \
+                 FROM conversation_summaries \
+                 WHERE COALESCE(killed, 0) = 0 \
+                   AND TRIM(COALESCE(parent_conversation_id, '')) = '' \
+                   AND NOT (UPPER(COALESCE(source, '')) = 'CORTEX_TRAJECTORY_SOURCE_CLI' AND TRIM(COALESCE(title, '')) = '') \
+                   AND COALESCE(last_modified_time, '') LIKE '0001-01-01%' \
+                 LIMIT 60 \
+             )",
         ) {
             if let Ok(rows) = stmt.query_map([], |row| {
                 Ok((
@@ -299,7 +339,7 @@ pub fn load_antigravity_catalog() -> ExternalHarnessCatalog {
                     seen_conv_ids.insert(conv_id.clone(), 1);
 
                     // Match Antigravity Desktop sidebar: exclude archived conversations (stored in annotations/*.pbtxt)
-                    if is_antigravity_archived_in_gemini_dir(&gemini_dir, &conv_id) {
+                    if is_antigravity_archived_in_gemini_dir(gemini_dir, &conv_id) {
                         continue;
                     }
 
@@ -425,14 +465,15 @@ pub fn load_antigravity_catalog() -> ExternalHarnessCatalog {
             .then_with(|| a.label.cmp(&b.label))
     });
 
-    let cat = ExternalHarnessCatalog {
-        harness: "antigravity".to_string(),
-        available: exe.is_some() || resolve_antigravity_desktop_exe().is_some(),
-        exe_path: exe.map(|p| p.to_string_lossy().to_string()),
-        groups,
-        error: None,
-    };
-    merge_custom_workspaces("antigravity", cat)
+    let total_convs: usize = groups.iter().map(|g| g.convs.len()).sum();
+    log::info!(
+        "[AG-CATALOG-DIAG] db_exists={} projects={} total_convs={}",
+        db_path.is_file(),
+        groups.len(),
+        total_convs
+    );
+
+    groups
 }
 
 /// Read-only lookup of an Antigravity conversation's authoritative metadata
@@ -1513,5 +1554,87 @@ mod codex_workspace_tests {
         assert_eq!(real.0, "Deepseek Bar");
         assert_eq!(real.1, r"d:\Agent-Studio\Deepseek Bar");
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn antigravity_catalog_not_starved_by_empty_cli_zero_timestamp_or_subagent_rows() {
+        let tmp = std::env::temp_dir().join(format!(
+            "atp-ag-cat-starve-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let proj_dir = tmp.join("config").join("projects");
+        let ag_dir = tmp.join("antigravity");
+        let ann_dir = ag_dir.join("annotations");
+        fs::create_dir_all(&proj_dir).expect("create projects dir");
+        fs::create_dir_all(&ann_dir).expect("create annotations dir");
+
+        fs::write(
+            proj_dir.join("p-real.json"),
+            r#"{"id":"p-real","name":"Deepseek Bar","projectResources":{"resources":[{"folderUri":"file:///d%3A/Agent-Studio/Antigravity-Workspace/Deepseek%20Bar"}]}}"#,
+        )
+        .expect("write project json");
+        fs::write(ann_dir.join("conv-archived.pbtxt"), "archived: true\n")
+            .expect("write archived annotation");
+
+        let db_path = ag_dir.join("conversation_summaries.db");
+        let conn = Connection::open(&db_path).expect("create sqlite db");
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                preview TEXT,
+                last_modified_time TEXT,
+                workspace_uris TEXT,
+                source TEXT,
+                project_id TEXT,
+                parent_conversation_id TEXT,
+                step_count INTEGER,
+                killed INTEGER
+            );",
+        )
+        .expect("create table");
+
+        for i in 0..270 {
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, '', '', '0001-01-01 00:00:00+00:00', '', 'CORTEX_TRAJECTORY_SOURCE_CLI', 'default-cli-project', '', 0, 0)",
+                [format!("cli-probe-{i:03}")],
+            )
+            .expect("insert cli probe");
+        }
+        for i in 0..120 {
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'Subagent Worker', '', '2026-12-07 18:00:00+00:00', '', '', 'p-real', 'conv-real-1', 12, 0)",
+                [format!("subagent-{i:03}")],
+            )
+            .expect("insert subagent");
+        }
+        conn.execute_batch(
+            "INSERT INTO conversation_summaries VALUES
+             ('conv-archived', 'Old Archived', '', '2026-12-06 02:20:43+00:00', '', '', 'p-real', '', 787, 0),
+             ('conv-real-1', 'Debug V0.13.0 Issue', '', '2026-12-07 16:54:30+00:00', '[\"file:///d%3A/Agent-Studio/Antigravity-Workspace/Deepseek%20Bar\"]', '', 'p-real', '', 4563, 0),
+             ('conv-draft-1', '', '', '0001-01-01 00:00:00+00:00', '', '', 'p-real', '', 0, 0);",
+        )
+        .expect("insert target rows");
+        drop(conn);
+
+        let groups = load_antigravity_catalog_groups_from_dir(&tmp, vec![]);
+        let _ = fs::remove_dir_all(&tmp);
+
+        let p_real = groups
+            .iter()
+            .find(|g| g.workspace_id == "p-real")
+            .expect("p-real workspace group must exist");
+        let conv_ids: Vec<&str> = p_real.convs.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(conv_ids, vec!["conv-real-1", "conv-draft-1"]);
+        assert!(
+            !groups
+                .iter()
+                .any(|g| g.workspace_id == "default-cli-project"),
+            "empty CLI probes must not create default-cli-project"
+        );
     }
 }

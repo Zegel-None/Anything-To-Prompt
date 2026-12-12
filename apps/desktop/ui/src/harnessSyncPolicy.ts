@@ -36,6 +36,7 @@ export function getColumnSyncPolicy(
   harness: CompanyHarnessId,
   section: ConfigSectionKey,
   sessionId: string,
+  options?: { codexBridgeActive?: boolean; antigravityBridgeActive?: boolean },
 ): ColumnSyncPolicy {
   const hasExistingSession =
     Boolean(sessionId?.trim()) && sessionId.trim() !== "__new__";
@@ -76,6 +77,15 @@ export function getColumnSyncPolicy(
     }
     if (SESSION_SCOPED_SECTIONS.has(section)) {
       if (hasExistingSession) {
+        if (options?.codexBridgeActive) {
+          return {
+            mode: "bidirectional",
+            badge: "双向",
+            disabled: false,
+            tooltip:
+              "已连接 Codex 共享 WebSocket 桥接，修改将实时同步到当前会话",
+          };
+        }
         return {
           mode: "host_to_atp",
           badge: "只读",
@@ -102,6 +112,15 @@ export function getColumnSyncPolicy(
   // harness === "antigravity"
   if (SESSION_SCOPED_SECTIONS.has(section)) {
     if (hasExistingSession) {
+      if (options?.antigravityBridgeActive) {
+        return {
+          mode: "bidirectional",
+          badge: "双向",
+          disabled: false,
+          tooltip:
+            "已连接 Antigravity Sidecar 实时桥接，修改将同步至当前对话与桌面端（JetboxWriteState / UpdateConversationAnnotations）",
+        };
+      }
       return {
         mode: "host_to_atp",
         badge: "只读",
@@ -132,6 +151,7 @@ export function getColumnSyncPolicy(
 export function getHarnessFooterSyncHint(
   harness: CompanyHarnessId,
   sessionId: string,
+  options?: { codexBridgeActive?: boolean; antigravityBridgeActive?: boolean },
 ): string {
   const hasExistingSession =
     Boolean(sessionId?.trim()) && sessionId.trim() !== "__new__";
@@ -143,11 +163,15 @@ export function getHarnessFooterSyncHint(
       return "Claude Code 配置（settings.json）实时双向同步";
     case "codex":
       return hasExistingSession
-        ? "已有 Codex 对话：桌面→ATP 单向同步（模型/等级/授权只读）；切「+ 新建对话」可写默认"
+        ? options?.codexBridgeActive
+          ? "已连接 Codex 共享桥接：当前对话模型/等级/授权实时双向同步"
+          : "已有 Codex 对话：桌面→ATP 单向同步（模型/等级/授权只读）；切「+ 新建对话」可写默认"
         : "Codex 新对话参数写回 config.toml；工作区由 Codex 客户端管理";
     case "antigravity":
       return hasExistingSession
-        ? "已有 Antigravity 对话：桌面→ATP 实时单向同步（模型/等级/授权只读）；切「+ 新建对话」可写默认"
+        ? options?.antigravityBridgeActive
+          ? "已连接 Antigravity Sidecar：全部 6 列实时双向同步（流式收发与审批镜像）"
+          : "已有 Antigravity 对话：桌面→ATP 实时单向同步（模型/等级/授权只读）；切「+ 新建对话」可写默认"
         : "Antigravity 新对话与工作区支持配置写入（CLI / ConversationService）";
   }
 }
@@ -210,5 +234,60 @@ export function getSessionDisposePolicy(
     action: "archive",
     label: "归档",
     tooltip: "归档 Antigravity 对话",
+  };
+}
+
+export type HarnessStatusState = "running" | "standby" | "offline" | "preview";
+
+export interface HarnessStatusIndicator {
+  state: HarnessStatusState;
+  label: string;
+}
+
+/**
+ * Resolves the intuitive 3-state status light for a Harness row:
+ * - `running`: active window/service process detected (`running === true`) -> solid green glow
+ * - `standby`: installed/CLI-ready on disk (`available === true`, `running === false`) -> hollow neutral ring
+ * - `offline`: not installed or local daemon offline -> dim solid gray dot
+ * - `preview`: non-Tauri static preview -> soft green dot
+ */
+export function resolveHarnessStatusIndicator(
+  harness: CompanyHarnessId,
+  availDto?: { available: boolean; running: boolean },
+  catalogConnected?: boolean,
+): HarnessStatusIndicator {
+  if (availDto !== undefined) {
+    if (availDto.running) {
+      return {
+        state: "running",
+        label: harness === "deepseek" ? "运行中 · 本地服务在线" : "运行中",
+      };
+    }
+    if (availDto.available) {
+      return {
+        state: "standby",
+        label: "未启动 · 已安装（可按需调用）",
+      };
+    }
+    return {
+      state: "offline",
+      label: harness === "deepseek" ? "未启动 · 本地服务未运行" : "未安装或未检测到",
+    };
+  }
+  if (catalogConnected === false) {
+    return {
+      state: "offline",
+      label: harness === "deepseek" ? "未启动 · 本地服务未运行" : "未连接或未检测到",
+    };
+  }
+  if (catalogConnected === true) {
+    return {
+      state: "standby",
+      label: "已安装 · 状态检测中",
+    };
+  }
+  return {
+    state: "preview",
+    label: "预览模式",
   };
 }

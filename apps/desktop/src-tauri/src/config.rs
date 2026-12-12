@@ -176,6 +176,9 @@ pub struct AppConfig {
     pub show_tray_icon: bool,
     /// Register lightweight sync/sidecar plugins for Antigravity, Claude Code, and Codex and stream live workspace conversations.
     pub sync_external_plugins: bool,
+    /// Independently enable or disable the Antigravity Desktop Sidecar entry in `~/.gemini/config/config.json`.
+    #[serde(default = "default_antigravity_bridge_enabled")]
+    pub antigravity_bridge_enabled: bool,
     pub accept_injected_input: bool,
     pub output_target: OutputTarget,
     pub active_harness: String,
@@ -246,6 +249,10 @@ fn default_vertical_height() -> i32 {
     540
 }
 
+fn default_antigravity_bridge_enabled() -> bool {
+    true
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
@@ -262,6 +269,7 @@ impl Default for AppConfig {
             startup_breath_pulse: true,
             show_tray_icon: true,
             sync_external_plugins: true,
+            antigravity_bridge_enabled: true,
             accept_injected_input: false,
             output_target: OutputTarget::Dsh,
             active_harness: "dsh".to_string(),

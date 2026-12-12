@@ -1,11 +1,15 @@
+pub mod antigravity_bridge;
 mod catalog;
+pub mod codex_bridge;
 pub mod dsh_api;
 mod executors;
 mod focus;
 pub mod local_options;
 mod transcript;
 
+pub use antigravity_bridge::*;
 pub use catalog::*;
+pub use codex_bridge::*;
 pub use dsh_api::*;
 pub use executors::*;
 pub use focus::*;
@@ -276,7 +280,8 @@ pub fn last_antigravity_writeback_ms() -> u64 {
 }
 
 static ACTIVE_TURN_PIDS: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
-static ACTIVE_SIDECAR_CANCELS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+type SidecarCancelEntry = (Arc<AtomicBool>, Arc<Mutex<Option<String>>>);
+static ACTIVE_SIDECAR_CANCELS: OnceLock<Mutex<HashMap<String, SidecarCancelEntry>>> = OnceLock::new();
 static PENDING_HARNESS_APPROVALS: OnceLock<
     Mutex<HashMap<String, (String, std::sync::mpsc::Sender<String>)>>,
 > = OnceLock::new();
@@ -285,7 +290,7 @@ fn active_turn_pids() -> &'static Mutex<HashMap<String, u32>> {
     ACTIVE_TURN_PIDS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn active_sidecar_cancels() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+fn active_sidecar_cancels() -> &'static Mutex<HashMap<String, SidecarCancelEntry>> {
     ACTIVE_SIDECAR_CANCELS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -318,8 +323,7 @@ pub fn resolve_approval_in_medium(approval_id: &str, decision: &str) -> bool {
         .and_then(|mut map| map.remove(approval_id))
         .map(|(_, tx)| tx);
     if let Some(tx) = tx {
-        let _ = tx.send(decision.to_string());
-        true
+        tx.send(decision.to_string()).is_ok()
     } else {
         false
     }
@@ -333,9 +337,8 @@ pub fn cancel_turn_approvals_in_medium(turn_id: &str) {
             .map(|(k, _)| k.clone())
             .collect();
         for k in keys {
-            if let Some((_, tx)) = map.remove(&k) {
-                let _ = tx.send("decline".to_string());
-            }
+            // 仅移除并丢弃发送端，避免向审批等待线程发送虚假的 "decline" 导致反向否决桌面端正在处理的操作。
+            let _ = map.remove(&k);
         }
     }
 }
@@ -356,22 +359,54 @@ pub fn unregister_turn_pid(turn_id: &str) {
     }
 }
 
-fn register_sidecar_cancel(turn_id: &str) -> Arc<AtomicBool> {
+fn register_sidecar_cancel(turn_id: &str, initial_cid: Option<&str>) -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(false));
+    let cid_slot = Arc::new(Mutex::new(
+        initial_cid
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "__new__")
+            .map(|s| s.to_string()),
+    ));
     if let Ok(mut cmap) = active_sidecar_cancels().lock() {
-        cmap.insert(turn_id.to_string(), flag.clone());
+        cmap.insert(turn_id.to_string(), (flag.clone(), cid_slot));
     }
     flag
+}
+
+pub(crate) fn bind_sidecar_cancel_conversation(turn_id: &str, conversation_id: &str) {
+    let cid = conversation_id.trim();
+    if cid.is_empty() || cid == "__new__" {
+        return;
+    }
+    if let Ok(cmap) = active_sidecar_cancels().lock() {
+        if let Some((_, slot)) = cmap.get(turn_id) {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(cid.to_string());
+            }
+        }
+    }
 }
 
 pub fn kill_turn_pid_in_medium(turn_id: &str) -> bool {
     cancel_turn_approvals_in_medium(turn_id);
     let mut cancelled = false;
+    let mut sidecar_cid_to_cancel: Option<String> = None;
     if let Ok(mut cmap) = active_sidecar_cancels().lock() {
-        if let Some(flag) = cmap.remove(turn_id) {
+        if let Some((flag, slot)) = cmap.remove(turn_id) {
             flag.store(true, Ordering::Release);
+            if let Ok(guard) = slot.lock() {
+                sidecar_cid_to_cancel = guard.clone();
+            }
             cancelled = true;
         }
+    }
+    if let Some(cid) = sidecar_cid_to_cancel {
+        let req = crate::harness_sync::AntigravitySidecarRequest {
+            action: "cancel_conversation".to_string(),
+            conversation_id: Some(cid),
+            ..Default::default()
+        };
+        let _ = crate::harness_sync::call_antigravity_sidecar_fast(&req);
     }
     let pid = active_turn_pids()
         .lock()
@@ -404,7 +439,11 @@ pub fn resolve_agy_exe() -> Option<PathBuf> {
 }
 
 pub fn resolve_codex_exe() -> Option<PathBuf> {
-    // 1. Official Codex Desktop MSIX bundled codex.exe under Program Files\WindowsApps
+    // 1. Official Codex Desktop MSIX bundled codex.exe via user-readable AppModel registry
+    if let Some(exe) = codex_bridge::find_codex_exe_from_appmodel_registry() {
+        return Some(exe);
+    }
+    // 2. Fallback: Program Files\WindowsApps directory scan (when ACL permits)
     if let Ok(entries) = fs::read_dir(r"C:\Program Files\WindowsApps") {
         let mut matches: Vec<PathBuf> = entries
             .flatten()
@@ -1076,7 +1115,8 @@ pub fn list_harness_availability(
     let agy_running = find_main_window_for_exe("antigravity.exe").is_some()
         || is_process_name_running("antigravity.exe");
     let codex_running = find_codex_desktop_window().is_some();
-    let claude_running = find_main_window_for_exe("claude.exe").is_some();
+    let claude_running =
+        find_main_window_for_exe("claude.exe").is_some() || is_process_name_running("claude.exe");
     let (codex_model, codex_effort, codex_access) = read_codex_config_display();
     let (claude_model, claude_effort, claude_access) = read_claude_code_config_display();
     let (agy_m_opt, agy_e_opt, agy_mode_opt) = local_options::read_antigravity_cli_defaults();
@@ -1098,13 +1138,13 @@ pub fn list_harness_availability(
         None => "High".to_string(),
     };
     let agy_access_label = match agy_mode_opt.as_deref() {
-        Some("turbo") => "Turbo".to_string(),
-        Some("auto") => "Auto".to_string(),
-        Some("accept-edits") => "Accept Edits".to_string(),
-        Some("plan") => "Plan".to_string(),
-        Some("default") => "Default".to_string(),
+        Some("turbo") => "极速 (Turbo)".to_string(),
+        Some("auto") => "自动 (Auto)".to_string(),
+        Some("request-review") | Some("review") | Some("plan") | Some("default") => {
+            "请求审查".to_string()
+        }
         Some(other) => other.to_string(),
-        None => "Turbo".to_string(),
+        None => "极速 (Turbo)".to_string(),
     };
 
     let mut list = vec![
@@ -1623,6 +1663,44 @@ mod tests {
             parse_antigravity_permission_preset("permission_preset:AGENT_PERMISSION_PRESET_AUTO"),
             Some("auto".to_string())
         );
+        assert_eq!(
+            parse_antigravity_permission_preset(
+                "permission_preset:AGENT_PERMISSION_PRESET_REQUEST_REVIEW"
+            ),
+            Some("request-review".to_string())
+        );
+        assert_eq!(
+            transcript::parse_antigravity_last_user_view_seconds(
+                r#"title:"Debug" last_user_view_time:{seconds:1796809707 nanos:603000000}"#
+            ),
+            Some(1_796_809_707)
+        );
+        let t_old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        let t_new = std::time::UNIX_EPOCH + std::time::Duration::from_secs(2000);
+        assert!(transcript::should_prefer_antigravity_desktop_state_model(
+            true,
+            true,
+            t_new,
+            Some(t_old),
+        ));
+        assert!(!transcript::should_prefer_antigravity_desktop_state_model(
+            true,
+            false,
+            t_new,
+            Some(t_old),
+        ));
+        assert!(!transcript::should_prefer_antigravity_desktop_state_model(
+            true,
+            true,
+            t_old,
+            Some(t_new),
+        ));
+        assert!(transcript::should_prefer_antigravity_desktop_state_model(
+            false,
+            false,
+            t_old,
+            None,
+        ));
         assert_eq!(
             parse_antigravity_plan_execute("permission_preset:AGENT_PERMISSION_PRESET_TURBO plan_execute:true"),
             Some(true)

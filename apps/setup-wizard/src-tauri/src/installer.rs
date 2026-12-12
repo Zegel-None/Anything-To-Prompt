@@ -386,14 +386,161 @@ fn clean_stale_old_binaries(bin_dir: &Path) {
     if let Ok(entries) = fs::read_dir(bin_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if name
-                .to_string_lossy()
-                .starts_with("anything-to-prompt.exe.old.")
+            let lossy = name.to_string_lossy();
+            if lossy.starts_with("anything-to-prompt.exe.old.")
+                || lossy.starts_with("atp-codex-bridge.exe.old.")
             {
                 let _ = fs::remove_file(entry.path());
             }
         }
     }
+}
+
+/// Returns `true` iff `HKCU\Environment\CODEX_CLI_PATH` points to `atp-codex-bridge`.
+pub fn should_clear_codex_cli_path(val: &str) -> bool {
+    val.trim().to_ascii_lowercase().contains("atp-codex-bridge")
+}
+
+#[cfg(windows)]
+fn clear_codex_bridge_env_if_ours(bin_dir: &Path) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let Ok(default_paths) = InstallerPaths::resolve_default() else {
+        return None;
+    };
+    let same_real_bin = bin_dir
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&default_paths.atp_bin_dir.to_string_lossy());
+    if !same_real_bin {
+        return None;
+    }
+
+    let query = Command::new("reg.exe")
+        .args(["query", r"HKCU\Environment", "/v", "CODEX_CLI_PATH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let Ok(out) = query else {
+        return None;
+    };
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let val = stdout
+        .lines()
+        .find(|l| l.contains("CODEX_CLI_PATH"))
+        .and_then(|l| {
+            let parts: Vec<&str> = l.splitn(3, "REG_").collect();
+            parts.get(1).and_then(|rest| rest.split_once(char::is_whitespace)).map(|(_, v)| v.trim())
+        });
+    let Some(cur_val) = val else {
+        return None;
+    };
+    if !should_clear_codex_cli_path(cur_val) {
+        return None;
+    }
+
+    match Command::new("reg.exe")
+        .args(["delete", r"HKCU\Environment", "/v", "CODEX_CLI_PATH", "/f"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(del_out) if del_out.status.success() => {
+            let _ = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Add-Type -Namespace Win32 -Name Native -MemberDefinition '[DllImport(\"user32.dll\",SetLastError=true,CharSet=CharSet::Auto)]public static extern IntPtr SendMessageTimeout(IntPtr hWnd,uint Msg,UIntPtr wParam,string lParam,uint fuFlags,uint uTimeout,out UIntPtr lpdwResult);'; $r=[UIntPtr]::Zero; [void][Win32.Native]::SendMessageTimeout([IntPtr]0xffff,0x001A,[UIntPtr]::Zero,'Environment',2,400,[ref]$r)",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            None
+        }
+        Ok(del_out) => Some(format!(
+            "清理 HKCU\\Environment\\CODEX_CLI_PATH 提示: {}",
+            String::from_utf8_lossy(&del_out.stderr).trim()
+        )),
+        Err(err) => Some(format!("清理 HKCU\\Environment\\CODEX_CLI_PATH 失败: {err}")),
+    }
+}
+
+#[cfg(not(windows))]
+fn clear_codex_bridge_env_if_ours(_bin_dir: &Path) -> Option<String> {
+    None
+}
+
+/// Removes only `sidecars["anything-to-prompt-sync/desktop-bridge"]` from `~/.gemini/config/config.json`,
+/// preserving all unrelated keys, plugins, and sibling sidecars using UTF-8 without BOM atomic write.
+pub fn remove_atp_antigravity_sidecar_from_config_json(config_path: &Path) -> Result<bool> {
+    if !config_path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(config_path)
+        .with_context(|| format!("读取 Antigravity config.json 失败: {}", config_path.display()))?;
+    let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+    let mut root: serde_json::Value = serde_json::from_str(trimmed)
+        .with_context(|| format!("解析 Antigravity config.json 失败: {}", config_path.display()))?;
+    let Some(sidecars) = root.get_mut("sidecars").and_then(|v| v.as_object_mut()) else {
+        return Ok(false);
+    };
+    if sidecars.remove("anything-to-prompt-sync/desktop-bridge").is_none() {
+        return Ok(false);
+    }
+    let serialized = serde_json::to_string_pretty(&root)?;
+    let tmp = config_path.with_extension(format!("tmp.{}", std::process::id()));
+    fs::write(&tmp, format!("{serialized}\n").as_bytes())
+        .with_context(|| format!("写入临时 config.json 失败: {}", tmp.display()))?;
+    if let Err(err) = fs::rename(&tmp, config_path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| {
+            format!("替换 Antigravity config.json 失败: {}", config_path.display())
+        });
+    }
+    Ok(true)
+}
+
+fn cleanup_atp_sync_plugins_on_uninstall(bin_dir: &Path) -> Vec<String> {
+    let mut notes = Vec::new();
+    let Ok(default_paths) = InstallerPaths::resolve_default() else {
+        return notes;
+    };
+    if !bin_dir
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&default_paths.atp_bin_dir.to_string_lossy())
+    {
+        return notes;
+    }
+    let Some(home) = dirs::home_dir() else {
+        return notes;
+    };
+    let ag_cfg = home.join(".gemini").join("config").join("config.json");
+    if let Err(err) = remove_atp_antigravity_sidecar_from_config_json(&ag_cfg) {
+        notes.push(format!("清理 Antigravity sidecar 条目提示: {err}"));
+    }
+    for plugin_dir in [
+        home.join(".gemini")
+            .join("config")
+            .join("plugins")
+            .join("anything-to-prompt-sync"),
+        home.join(".claude")
+            .join("plugins")
+            .join("anything-to-prompt-sync"),
+        home.join(".codex")
+            .join("plugins")
+            .join("anything-to-prompt-sync"),
+    ] {
+        if plugin_dir.is_dir() {
+            if let Err(err) = fs::remove_dir_all(&plugin_dir) {
+                notes.push(format!(
+                    "清理同步插件目录失败 ({}): {err}",
+                    plugin_dir.display()
+                ));
+            }
+        }
+    }
+    notes
 }
 
 /// Default production component installer supporting bundled binaries, verified offline bundles,
@@ -456,13 +603,59 @@ impl SystemComponentBackend {
             })?;
         }
 
+        let mut warnings = Vec::new();
+        if let Some(src_dir) = source_exe.parent() {
+            let bridge_candidates = [
+                src_dir.join("atp-codex-bridge.exe"),
+                src_dir.join("resources").join("atp-codex-bridge.exe"),
+            ];
+            if let Some(src_bridge) = bridge_candidates.into_iter().find(|p| p.is_file()) {
+                if let Some(sidecar_hash) = read_sidecar_sha256(&src_bridge)? {
+                    verify_file_sha256(&src_bridge, &sidecar_hash)?;
+                }
+                let dest_bridge = ctx.paths.atp_bin_dir.join("atp-codex-bridge.exe");
+                let same_bridge = dest_bridge.is_file()
+                    && dest_bridge
+                        .canonicalize()
+                        .ok()
+                        .zip(src_bridge.canonicalize().ok())
+                        .is_some_and(|(a, b)| a == b);
+                if !same_bridge {
+                    let existed = dest_bridge.exists();
+                    if let Err(copy_err) = fs::copy(&src_bridge, &dest_bridge) {
+                        if existed {
+                            let stale_bridge = ctx.paths.atp_bin_dir.join(format!(
+                                "atp-codex-bridge.exe.old.{}",
+                                std::process::id()
+                            ));
+                            if fs::rename(&dest_bridge, &stale_bridge).is_ok() {
+                                if let Err(retry_err) = fs::copy(&src_bridge, &dest_bridge) {
+                                    warnings.push(format!(
+                                        "更新 atp-codex-bridge.exe 提示: {retry_err}"
+                                    ));
+                                }
+                            } else {
+                                warnings.push(format!(
+                                    "更新 atp-codex-bridge.exe 被占用，已保留旧版本: {copy_err}"
+                                ));
+                            }
+                        } else {
+                            warnings.push(format!("复制 atp-codex-bridge.exe 提示: {copy_err}"));
+                        }
+                    } else if !existed {
+                        created_paths.push(dest_bridge);
+                    }
+                }
+            }
+        }
+
         Ok(ComponentInstallOutput {
             installed_exe: Some(dest_exe.clone()),
             created_paths,
             replaced_backup,
             used_offline_bundle: used_offline,
             detail: format!("已安装核心程序至 {}", dest_exe.display()),
-            warnings: Vec::new(),
+            warnings,
         })
     }
 
@@ -1252,11 +1445,35 @@ pub fn uninstall_atp(
         }
     }
 
+    if let Some(w) = clear_codex_bridge_env_if_ours(&paths.atp_bin_dir) {
+        warnings.push(w);
+    }
+    warnings.extend(cleanup_atp_sync_plugins_on_uninstall(&paths.atp_bin_dir));
+
     let atp_exe = paths.atp_bin_dir.join("anything-to-prompt.exe");
     if atp_exe.is_file() {
         fs::remove_file(&atp_exe)
             .with_context(|| format!("卸载核心程序失败: {}", atp_exe.display()))?;
         removed_paths.push(atp_exe.to_string_lossy().into_owned());
+    }
+    let bridge_exe = paths.atp_bin_dir.join("atp-codex-bridge.exe");
+    if bridge_exe.is_file() {
+        match fs::remove_file(&bridge_exe) {
+            Ok(()) => removed_paths.push(bridge_exe.to_string_lossy().into_owned()),
+            Err(err) => {
+                let stale = paths
+                    .atp_bin_dir
+                    .join(format!("atp-codex-bridge.exe.old.{}", std::process::id()));
+                if fs::rename(&bridge_exe, &stale).is_ok() {
+                    warnings.push(format!(
+                        "Codex 桌面端正在占用 atp-codex-bridge.exe，已重命名为待清理文件: {}",
+                        stale.display()
+                    ));
+                } else {
+                    warnings.push(format!("清理 atp-codex-bridge.exe 提示: {err}"));
+                }
+            }
+        }
     }
     clean_stale_old_binaries(&paths.atp_bin_dir);
 
@@ -1939,5 +2156,77 @@ Write-Output "AST_OK:$($files.Count)"
                 "PowerShell AST check failed: stdout={stdout}, stderr={stderr}"
             );
         }
+    }
+
+    #[test]
+    fn codex_bridge_companion_install_and_uninstall_cleanup_work() {
+        assert!(should_clear_codex_cli_path(
+            r"C:\Users\Alice\AppData\Local\AnythingToPrompt\bin\atp-codex-bridge.exe"
+        ));
+        assert!(!should_clear_codex_cli_path(""));
+        assert!(!should_clear_codex_cli_path(r"D:\custom\my-codex.exe"));
+
+        let sandbox = Sandbox::new("bridge-companion");
+        let paths = sandbox.paths();
+        let stage_dir = sandbox.root.join("stage");
+        fs::create_dir_all(&stage_dir).expect("create stage");
+        let src_atp = stage_dir.join("anything-to-prompt.exe");
+        let src_bridge = stage_dir.join("atp-codex-bridge.exe");
+        fs::write(&src_atp, b"atp-exe").expect("write atp");
+        fs::write(&src_bridge, b"bridge-exe").expect("write bridge");
+
+        let ctx = ComponentInstallContext {
+            component: ComponentId::AtpCore,
+            paths: &paths,
+            offline_bundle_dir: None,
+            expected_sha256: None,
+        };
+        let out = SystemComponentBackend::install_atp_core_from_file(&src_atp, &ctx, false)
+            .expect("install with companion bridge");
+        assert!(out.warnings.is_empty());
+        assert!(paths.atp_bin_dir.join("anything-to-prompt.exe").is_file());
+        assert_eq!(
+            fs::read(paths.atp_bin_dir.join("atp-codex-bridge.exe")).expect("read bridge"),
+            b"bridge-exe"
+        );
+
+        let uninst = uninstall_atp(&paths, false, None).expect("uninstall succeeds");
+        assert!(uninst.ok);
+        assert!(!paths.atp_bin_dir.join("anything-to-prompt.exe").exists());
+        assert!(!paths.atp_bin_dir.join("atp-codex-bridge.exe").exists());
+    }
+
+    #[test]
+    fn remove_atp_antigravity_sidecar_preserves_siblings_and_has_no_bom() {
+        let sandbox = Sandbox::new("ag-sidecar-clean");
+        let cfg = sandbox.root.join("config.json");
+        fs::write(
+            &cfg,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "theme": "dark",
+                "sidecars": {
+                    "anything-to-prompt-sync/desktop-bridge": {
+                        "enabled": true,
+                        "projectId": "proj-1"
+                    },
+                    "daily-rules-reflect": {
+                        "enabled": true
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert!(remove_atp_antigravity_sidecar_from_config_json(&cfg).expect("remove succeeds"));
+        let bytes = fs::read(&cfg).unwrap();
+        assert!(!bytes.starts_with(&[0xEF, 0xBB, 0xBF]), "must not write UTF-8 BOM");
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(parsed["sidecars"]["anything-to-prompt-sync/desktop-bridge"].is_null());
+        assert_eq!(parsed["sidecars"]["daily-rules-reflect"]["enabled"], serde_json::json!(true));
+        assert_eq!(parsed["theme"], serde_json::json!("dark"));
+
+        // Second call is idempotent
+        assert!(!remove_atp_antigravity_sidecar_from_config_json(&cfg).expect("idempotent"));
     }
 }

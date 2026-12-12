@@ -174,6 +174,7 @@ fn main() {
             "harness_list_options",
             "harness_load_catalog",
             "harness_load_messages",
+            "build_turn_context_router",
             "harness_send_message",
             "harness_cancel_turn",
             "harness_respond_approval",
