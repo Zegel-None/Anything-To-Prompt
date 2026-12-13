@@ -5,12 +5,16 @@
 
 ---
 
-## 快捷对话与并发验证（ADR-024）
+## 快捷对话与并发验证（ADR-024、ADR-025）
+
+- `releaseTurn` 只释放对应的发送任务。活动状态由 `updateActivity` 和 `observeActivity` 合并，后台回复淘汰由 SessionTurns 单独处理。
+- [设置面板](../apps/desktop/ui/src/components/SixColumnPanel.tsx) 每批展示 50 条，保留深层选中项和编辑项。快捷搜索对各客户端独立容错，按标签缓存拼音并以 256 条为一批查询。关闭或不需要拼音时收缩缓存至 8192 条以内。
+- [管道](../apps/desktop/src-tauri/src/goz_ipc.rs) 的 DeadlinePipe::transfer 统一处理短写、暂时无数据、超时和断开。Windows 本地测试使用独立管道名。
 
 - [入口与键盘](../apps/desktop/ui/src/components/QuickSessionPicker.tsx) 由 FourSchemes 横竖布局共用，七列中的星标复用 FavoriteButton。品牌入口仍打开全量配置。
 - [状态与持久化](../apps/desktop/ui/src/useQuickSessions.ts) 调用 [列表规则](../apps/desktop/ui/src/quickSessions.ts)。[Rust 存储](../apps/desktop/src-tauri/src/quick_sessions.rs) 的 quick_sessions 读写引用，quick_session_spell 只计算搜索拼音。
 - [切换与提交](../apps/desktop/ui/src/DesktopBarApp.tsx) 通过 selectQuick、handleSendMessage 与 [SessionTurns](../apps/desktop/ui/src/sessionTurns.ts) 完成目标校验、任务隔离和确认。客户端目录、会话状态及消息读取在线程池中进行。
-- Windows 安装 Edge 后，从项目根运行 `npm ci --prefix apps/desktop/ui`、`npm run build`、`npm run test:quick-sessions`。该[浏览器回归脚本](../scripts/test-quick-sessions.mjs) 使用独立浏览器上下文模拟 Tauri 命令，覆盖横竖版切换、同名目标、快捷发送、回复交错和两阶段取消，不向实际客户端提交。
+- Windows 安装 Edge 后，从项目根运行 `npm ci --prefix apps/desktop/ui`、`npm run build`、`npm run test:quick-sessions`。该[浏览器回归脚本](../scripts/test-quick-sessions.mjs) 使用独立浏览器上下文模拟 Tauri 命令，覆盖横竖版切换、同名目标、快捷发送、回复交错、两阶段取消、别名取消、提前报错、千条目录和小视口布局，不向实际客户端提交。
 - 本机已有 gozd 时可运行 `cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --lib bounded_pipe_can_read -- --ignored` 做只读管道验证。
 
 ## 搜索、提交和待机验证（ADR-023）

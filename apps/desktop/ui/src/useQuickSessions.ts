@@ -2,6 +2,8 @@ import { createContext, useCallback, useEffect, useMemo, useRef, useState } from
 import type { CommandSelection, ThemePolarity, SchemeId } from "./commandMatrix";
 import {
   changeRows,
+  updateActivity,
+  observeActivity,
   describe,
   isReal,
   sameTarget,
@@ -21,14 +23,10 @@ export function useQuickSessions(native: boolean, selection: CommandSelection, c
   const [problem, setProblem] = useState("");
   const readFailed = useRef(false);
   const [activity, setActivity] = useState<Record<string, SessionActivity>>({});
-  const [local, setLocal] = useState<Record<string, SessionActivity>>({});
   const markLocal = useCallback((row: import("./quickSessions").Target, state?: SessionActivity) => {
-    setLocal((old) => {
-      const next = { ...old };
-      if (state) next[targetKey(row)] = state;
-      else delete next[targetKey(row)];
-      return next;
-    });
+    setActivity((old) =>
+      updateActivity(old, targetKey(row), state?.running ? { ...state, local: true } : state),
+    );
   }, []);
   const [previous, setPrevious] = useState<Shortcut>();
   const current = useMemo(() => describe(selection, catalog[selection.harness]), [catalog, selection]);
@@ -87,7 +85,7 @@ export function useQuickSessions(native: boolean, selection: CommandSelection, c
     if (!sameTarget(prior.current, current) && isReal(prior.current)) setPrevious(prior.current);
     prior.current = current;
     const key = targetKey(current);
-    setActivity((old) => (old[key]?.unread ? { ...old, [key]: { ...old[key], unread: false } } : old));
+    setActivity((old) => (old[key]?.unread ? updateActivity(old, key, { ...old[key], unread: false }) : old));
   }, [current]);
 
   const observe = useCallback((p: HarnessSyncPushPayload, selected: CommandSelection) => {
@@ -95,19 +93,18 @@ export function useQuickSessions(native: boolean, selection: CommandSelection, c
       (r) => toBackendHarness(r.harness) === p.harness && r.session === p.sessionId,
     );
     const target =
-      matches.find((r) => r.workspace === p.workspaceId) ||
-      (matches.length === 1 ? matches[0] : undefined);
+      matches.find((r) => r.workspace === p.workspaceId) || (matches.length === 1 ? matches[0] : undefined);
     if (!target) return;
     const key = targetKey(target);
-    setActivity((old) => {
-      const running = !!p.running;
-      const unread =
-        !sameTarget(selected, target) &&
-        (!!old[key]?.unread ||
-          (!!old[key]?.running && !running && p.messages?.at(-1)?.role === "assistant"));
-      if (old[key]?.running === running && old[key]?.unread === unread) return old;
-      return { ...old, [key]: { running, unread } };
-    });
+    setActivity((old) =>
+      observeActivity(
+        old,
+        key,
+        sameTarget(selected, target),
+        !!p.running,
+        p.messages?.at(-1)?.role === "assistant",
+      ),
+    );
   }, []);
 
   const saved = useMemo(() => {
@@ -127,7 +124,7 @@ export function useQuickSessions(native: boolean, selection: CommandSelection, c
     rows: saved,
     ready,
     problem,
-    activity: { ...activity, ...local },
+    activity,
     markLocal,
     previous,
     current,

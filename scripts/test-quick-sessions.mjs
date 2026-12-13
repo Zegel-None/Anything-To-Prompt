@@ -13,98 +13,169 @@ async function scenario(vertical, exercise) {
   p.on("console", (msg) => {
     if (msg.type() === "error") console.log(msg.text().slice(0, 150));
   });
-  await p.addInitScript((vertical) => {
-    localStorage.setItem(
-      "atp.desktop.bar.prefs.v1",
-      JSON.stringify({
-        scheme: vertical ? "liquid" : "linear",
-        pinned: true,
-        harness: "codex",
-        orientation: vertical ? "vertical" : "horizontal",
-        edge: vertical ? "right" : "bottom",
-      }),
-    );
-    window.sends = [];
-    window.saved = [
-      {
-        workspace: "w",
-        session: "claude_code-1",
-        harness: "claude",
-        space: "Design",
-        title: "机械设计",
-        starred: true,
-        lastUsed: 0,
-      },
-    ];
-    window.__TAURI__ = {
-      core: {
-        invoke: async (cmd, a = {}) => {
-          const h = a.harness || "codex";
-          switch (cmd) {
-            case "quick_sessions":
-              if (a.rows) window.saved = a.rows;
-              return window.saved;
-            case "build_turn_context_router":
-              if (window.delayRouter) await new Promise((r) => setTimeout(r, 400));
-              return { routerPath: "C:/mock/router.json", pickCount: a.picks.length };
-            case "harness_get_active":
-              return "codex";
-            case "harness_load_catalog":
-              if (window.missing) return { available: true, groups: [] };
-              return {
-                available: true,
-                groups: [
-                  {
-                    workspaceId: "w",
-                    label: "Design",
-                    path: "C:/mock/" + h,
-                    convs: [
-                      { id: h + "-1", title: h === "codex" ? "ATP 开发" : "机械设计" },
-                      { id: h + "-2", title: "同名对话" },
-                    ],
-                  },
-                ],
-              };
-            case "harness_list_options":
-              return {
-                connected: true,
-                models: [{ id: "model-" + h, label: h }],
-                modes: [{ id: "mode-" + h, label: h }],
-              };
-            case "harness_session_state":
-              return {
-                sessionId: a.sessionId,
-                harness: h,
-                model: "model-" + h,
-                mode: "mode-" + h,
-                running: false,
-              };
-            case "harness_load_messages":
-            case "harness_list_available":
-              return [];
-            case "harness_send_message":
-              window.sends.push(a.payload);
-              if (window.delay) await new Promise((r) => setTimeout(r, 350));
-              if (window.fail) throw Error("mock fail");
-              return true;
-            case "quick_session_spell":
-              return a.labels.map(() => ["", ""]);
-            case "bar_get_monitor_metrics":
-              return null;
-            default:
-              return null;
-          }
+  await p.addInitScript(
+    ({ vertical, exercise }) => {
+      window.spell = [];
+      window.keyListeners = 0;
+      const listen = window.addEventListener;
+      window.addEventListener = function (type, ...args) {
+        if (type === "keydown") window.keyListeners++;
+        return listen.call(this, type, ...args);
+      };
+      localStorage.setItem(
+        "atp.desktop.bar.prefs.v1",
+        JSON.stringify({
+          scheme: vertical ? "liquid" : "linear",
+          pinned: true,
+          harness: "codex",
+          orientation: vertical ? "vertical" : "horizontal",
+          edge: vertical ? "right" : "bottom",
+        }),
+      );
+      window.sends = [];
+      window.saved = [
+        {
+          workspace: "w",
+          session: "claude_code-1",
+          harness: "claude",
+          space: "Design",
+          title: "机械设计",
+          starred: true,
+          lastUsed: 0,
         },
-      },
-    };
-  }, vertical);
+      ];
+      window.__TAURI__ = {
+        core: {
+          invoke: async (cmd, a = {}) => {
+            const h = a.harness || "codex";
+            switch (cmd) {
+              case "quick_sessions":
+                if (a.rows) window.saved = a.rows;
+                return window.saved;
+              case "build_turn_context_router":
+                if (window.badRouter) return null;
+                if (window.delayRouter) await new Promise((r) => setTimeout(r, 400));
+                return { routerPath: "C:/mock/router.json", pickCount: a.picks.length };
+              case "harness_get_active":
+                return "codex";
+              case "harness_load_catalog":
+                window.catalogs = (window.catalogs || 0) + 1;
+                if (exercise === "scale" && h === "antigravity") throw Error("offline");
+                if (window.missing) return { available: true, groups: [] };
+                return {
+                  available: true,
+                  groups: [
+                    {
+                      workspaceId: "w",
+                      label: "Design",
+                      path: "C:/mock/" + h,
+                      convs: [
+                        { id: h + "-1", title: h === "codex" ? "ATP 开发" : "机械设计" },
+                        { id: h + "-2", title: "同名对话" },
+                        ...(exercise === "scale" && h === "codex"
+                          ? Array.from({ length: 998 }, (_, i) => ({
+                              id: "deep-" + i,
+                              title: "历史项目" + (i + 3),
+                            }))
+                          : []),
+                      ],
+                    },
+                  ],
+                };
+              case "harness_list_options":
+                return {
+                  connected: true,
+                  models: [{ id: "model-" + h, label: h }],
+                  modes: [{ id: "mode-" + h, label: h }],
+                };
+              case "harness_session_state":
+                return {
+                  sessionId: a.sessionId,
+                  harness: h,
+                  model: "model-" + h,
+                  mode: "mode-" + h,
+                  running: false,
+                };
+              case "harness_load_messages":
+              case "harness_list_available":
+                return [];
+              case "harness_send_message":
+                window.sends.push(a.payload);
+                if (window.earlyError) {
+                  window.__DSB_HARNESS_EVENT__({ ...a.payload, kind: "error", error: "EARLY_FAIL" });
+                  await new Promise((r) => setTimeout(r, 80));
+                }
+                if (window.delay) await new Promise((r) => setTimeout(r, 350));
+                if (window.fail) throw Error("mock fail");
+                return true;
+              case "quick_session_spell":
+                window.spell.push(a.labels);
+                return a.labels.map((label) =>
+                  label.includes("历史项目1000") ? ["lishixiangmu", "lsxm"] : ["", ""],
+                );
+              case "bar_get_monitor_metrics":
+                return null;
+              default:
+                return null;
+            }
+          },
+        },
+      };
+    },
+    { vertical, exercise },
+  );
   await p.goto(new URL("../apps/desktop/src/bar-ui.html", import.meta.url).href + "?mode=desktop");
   const choose = p.locator('[aria-label^="切换对话"]'),
     draft = p.getByTestId("inline-capsule-composer"),
     panel = p.locator("[data-quick-sessions]");
   await p.waitForTimeout(500);
 
-  if (exercise === "routing") {
+  if (exercise === "scale") {
+    const wait = (ms) => p.waitForTimeout(ms);
+    await choose.click();
+    const search = panel.locator("input").first();
+    await search.fill("历史项目");
+    await wait(320);
+    assert.equal(await p.evaluate(() => window.spell.length), 0);
+    await search.fill("lsxm");
+    await panel.getByText("历史项目1000", { exact: true }).waitFor();
+    await wait(350);
+    const count = await p.evaluate(() => window.spell.flat().length);
+    assert.ok(count >= 998);
+    assert.ok(await p.evaluate(() => window.spell.every((batch) => batch.length <= 256)));
+    const listens = await p.evaluate(() => window.keyListeners);
+    await search.fill("历史项目");
+    await search.press("ArrowDown");
+    await search.press("ArrowDown");
+    await wait(70);
+    assert.equal(await p.evaluate(() => window.keyListeners), listens);
+    await search.fill("");
+    await wait(80);
+    await search.fill("lsxm");
+    await panel.getByText("历史项目1000", { exact: true }).waitFor();
+    await wait(400);
+    assert.equal(await p.evaluate(() => window.spell.flat().length), count);
+    await p.setViewportSize({ width: 360, height: 200 });
+    await wait(150);
+    const box = await panel.boundingBox();
+    assert.ok(
+      box.height > 60 && box.y >= 0 && box.y + box.height <= 200 && box.x >= 0 && box.x + box.width <= 360,
+      JSON.stringify(box),
+    );
+    await p.keyboard.press("Escape");
+    await p.setViewportSize({ width: 1440, height: 800 });
+    await wait(200);
+    await p.getByTitle(/点击展开 7 列/).click();
+    await p.getByText(/加载更多对话/).waitFor();
+    const rows = p.getByTestId("session-dispose-btn");
+    assert.equal(await rows.count(), 50);
+    await p.getByText(/加载更多对话/).evaluate((el) => (el.parentElement.parentElement.scrollTop = 100000));
+    await wait(180);
+    assert.equal(await rows.count(), 100);
+    console.log(
+      "1000 sessions, 50+50 DOM rows, cached pinyin, isolated failure, stable keys, small screen OK",
+    );
+  } else if (exercise === "routing") {
     const wait = (ms) => p.waitForTimeout(ms);
     await draft.fill("跨端草稿");
     await draft.press("Alt+ArrowDown");
@@ -114,9 +185,27 @@ async function scenario(vertical, exercise) {
     assert.equal((await p.evaluate(() => window.saved)).length, 2);
     await p.keyboard.press("Escape");
     await wait(100);
+    await choose.click();
+    const pencil = panel.getByTitle("设置快捷名称").first();
+    await pencil.locator("..").hover();
+    await pencil.click();
+    const alias = panel.locator('input[maxlength="40"]');
+    await alias.fill("CANCEL_ALIAS");
+    await alias.press("Escape");
+    await alias.waitFor({ state: "hidden" });
+    await pencil.locator("..").hover();
+    await pencil.click();
+    assert.equal(await alias.inputValue(), "");
+    await alias.fill("SAVED_ALIAS");
+    await alias.press("Enter");
+    await p.waitForFunction(() => window.saved.some((s) => s.alias === "SAVED_ALIAS"));
+    await p.keyboard.press("Escape");
+    await wait(100);
+    await p.evaluate(() => (window.catalogs = 0));
     await draft.press("Alt+1");
     await wait(150);
-    assert.match(await choose.innerText(), /机械设计/);
+    assert.equal(await p.evaluate(() => window.catalogs), 1);
+    assert.match(await choose.innerText(), /机械设计|SAVED_ALIAS/);
     await draft.press("Alt+0");
     await wait(120);
     assert.match(await choose.innerText(), /ATP/);
@@ -126,10 +215,7 @@ async function scenario(vertical, exercise) {
     await draft.press("Enter");
     await wait(180);
     assert.equal(await draft.textContent(), "跨端草稿");
-    assert.equal(
-      await p.evaluate(() => document.activeElement.dataset.testid),
-      "inline-capsule-composer",
-    );
+    assert.equal(await p.evaluate(() => document.activeElement.dataset.testid), "inline-capsule-composer");
     console.log("failed submit retained draft and focus");
     await p.evaluate(() => (window.fail = false));
     await choose.click();
@@ -163,10 +249,23 @@ async function scenario(vertical, exercise) {
     console.log("cancel OK");
   } else if (exercise === "background") {
     const wait = (ms) => p.waitForTimeout(ms);
+    await p.evaluate(() => (window.earlyError = true));
+    await draft.fill("early message");
+    await draft.press("Enter");
+    await wait(250);
+    assert.equal(await draft.textContent(), "");
+    assert.match(await p.locator("body").innerText(), /early message/);
+    assert.match(await p.locator("body").innerText(), /EARLY_FAIL/);
+    await p.evaluate(() => {
+      window.sends = [];
+      window.earlyError = false;
+    });
     await draft.fill("coding");
     await draft.press("Enter");
     await wait(150);
     await choose.click();
+    await panel.getByTitle("运行中").first().waitFor();
+    assert.ok(await panel.locator(".animate-pulse").count());
     await panel.getByText("机械设计", { exact: true }).first().click();
     await wait(150);
     assert.match(await choose.innerText(), /机械设计/);
@@ -214,6 +313,15 @@ async function scenario(vertical, exercise) {
     await p.keyboard.press("Escape");
     await p.evaluate(() => {
       window.missing = false;
+      window.badRouter = true;
+    });
+    await draft.press("Enter");
+    await p.waitForTimeout(150);
+    assert.equal(await p.evaluate(() => window.sends.length), 0);
+    assert.match(await draft.textContent(), /retain me/);
+    await p.getByTestId("pick-capsule-remove-1").waitFor();
+    await p.evaluate(() => {
+      window.badRouter = false;
       window.delayRouter = true;
     });
     await draft.press("Enter");
@@ -229,6 +337,7 @@ async function scenario(vertical, exercise) {
 }
 try {
   await Promise.all([
+    scenario(false, "scale"),
     scenario(false, "routing"),
     scenario(true, "routing"),
     scenario(true, "background"),

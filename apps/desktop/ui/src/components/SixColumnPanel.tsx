@@ -1,5 +1,4 @@
 import { FavoriteButton } from "./QuickSessionPicker";
-import { describe } from "../quickSessions";
 import {
   useCallback,
   useEffect,
@@ -233,6 +232,14 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
     setHoveredRowTip(null);
   }, []);
 
+  const [sessionLimit, setSessionLimit] = useState(50);
+  useLayoutEffect(() => setSessionLimit(50), [h.id, ws.id]);
+  const showMore = () => setSessionLimit(n => Math.min(ws.sessions.length, n + 50));
+  const scrollSessions = (e: React.UIEvent<HTMLDivElement>) => {
+    hideRowTip();
+    const el = e.currentTarget;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 72) showMore();
+  };
   const showRowTipIfTruncated = useCallback(
     (el: HTMLElement, title: string, subtitle?: string, alwaysShow = false) => {
       if (typeof window === "undefined") return;
@@ -721,7 +728,14 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
           </div>
         );
 
-      case "session":
+      case "session": {
+        const visible = ws.sessions.slice(0, sessionLimit);
+        // Keep a deep-linked active or renamed session reachable on the first page.
+        for (const id of [sess.id, editingSessionId]) {
+          if (!id || visible.some(s => s.id === id)) continue;
+          const row = ws.sessions.find(s => s.id === id);
+          if (row) visible.unshift(row);
+        }
         return (
           <div className="flex flex-col gap-0.5">
             {onCreateSession && (
@@ -742,7 +756,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                 当前工作区暂无历史对话，点上方新建或直接发送首条消息。
               </div>
             ) : (
-              ws.sessions.map((s) => {
+              visible.map((s) => {
                 const active = s.id === sess.id;
                 const disposePolicy = getSessionDisposePolicy(selection.harness, s);
                 if (editingSessionId === s.id) {
@@ -866,7 +880,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                         </span>
                       )}
                     </button>
-                    {s.id !== "__new__" && <FavoriteButton row={describe({harness:h.id, workspace:ws.id, session:s.id},h)}/>}
+                    {s.id !== "__new__" && <FavoriteButton row={{ harness: h.id, workspace: ws.id, space: ws.label, session: s.id, title: s.label, starred: false, lastUsed: 0 }} />}
                     {s.id === "__new__" && onStartRenameSession && (
                       <button
                         type="button"
@@ -924,8 +938,14 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                 );
               })
             )}
+            {visible.length < ws.sessions.length && (
+              <button type="button" className="py-2 text-xs" onClick={showMore}>
+                加载更多对话（剩余 {ws.sessions.length - visible.length}）
+              </button>
+            )}
           </div>
         );
+      }
 
       case "model": {
         if (h.models.length === 0) {
@@ -1542,7 +1562,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
               />
               {/* Option #1 begins immediately at the top so it sits on the exact same row as the hovered header */}
               <div
-                onScroll={hideRowTip}
+                onScroll={hoveredSection === "session" ? scrollSessions : hideRowTip}
                 className={`flex-1 overflow-y-auto p-1.5 ${
                   isLight ? "atp-scroll-light" : "atp-scroll-dark"
                 }`}
@@ -1731,7 +1751,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                 {renderSyncBadge(key, syncPolicyFor(key))}
               </div>
               <div
-                onScroll={hideRowTip}
+                onScroll={key === "session" ? scrollSessions : hideRowTip}
                 className={`max-h-[288px] overflow-y-auto ${
                   isLight ? "atp-scroll-light" : "atp-scroll-dark"
                 }`}

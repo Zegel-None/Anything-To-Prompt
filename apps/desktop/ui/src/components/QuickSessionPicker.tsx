@@ -2,6 +2,7 @@ import {
   useContext,
   useState,
   useEffect,
+  useEffectEvent,
   useRef,
   useMemo,
   useLayoutEffect,
@@ -85,17 +86,21 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
   const drag = useRef<Shortcut | null>(null);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
+  const aliasInput = useRef<HTMLInputElement>(null);
   const [editing, setEditing] = useState<Shortcut>();
   const [error, setError] = useState("");
   const [remote, setRemote] = useState<Shortcut[]>([]);
   const [loading, setLoading] = useState(false);
-  const [spell, setSpell] = useState(new Map<string, string>());
+  const spell = useRef(new Map<string, string>());
+  const [spellVersion, setSpellVersion] = useState(0);
+  const spellQueue = useRef(Promise.resolve());
   const [pos, setPos] = useState<CSSProperties>({});
   const [narrow, setNarrow] = useState(false);
   const current = q.rows.find((r) => sameTarget(r, q.current)) || q.current;
   const stars = q.rows.filter((r) => r.starred);
   const recent = q.rows.filter((r) => !r.starred).slice(0, 6);
   const searching = !!query.trim();
+  const needsSpell = /[a-z]/i.test(query);
   const pool = useMemo(() => {
     const seen = new Set<string>();
     if (!searching) return [];
@@ -103,8 +108,8 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
     return all.filter((r) => !seen.has(targetKey(r)) && seen.add(targetKey(r)));
   }, [searching, q.catalog, q.rows, remote]);
   const results = useMemo(
-    () => (searching ? matchRows(pool, query, spell) : []),
-    [searching, pool, query, spell],
+    () => (searching ? matchRows(pool, query, spell.current) : []),
+    [searching, pool, query, spellVersion],
   );
   const list = searching ? results : [...stars, ...recent];
   const [visible, setVisible] = useState(50);
@@ -156,14 +161,13 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
     setLoading(true);
     const timer = window.setTimeout(() => {
       const ids = Object.keys(HARNESS_MATRIX) as CompanyHarnessId[];
-      void Promise.all(ids.map(async (id) => targets((await loadHarnessLiveMatrix(id, true)).def))).then(
-        (rows) => {
-          if (live) {
-            setRemote(rows.flat());
-            setLoading(false);
-          }
-        },
-      );
+      void Promise.allSettled(
+        ids.map(async (id) => targets((await loadHarnessLiveMatrix(id, true)).def)),
+      ).then((results) => {
+        if (!live) return;
+        setRemote(results.flatMap((result) => (result.status === "fulfilled" ? result.value : [])));
+        setLoading(false);
+      });
     }, 160);
     return () => {
       live = false;
@@ -172,38 +176,59 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
   }, [q.open, searching]);
 
   useEffect(() => {
-    if (!q.open || !searching || !isTauriRuntime()) return;
+    if (!q.open || !needsSpell || !isTauriRuntime()) {
+      // Never evict a searchable title while its results are visible.
+      const cache = spell.current;
+      while (cache.size > 8192) cache.delete(cache.keys().next().value!);
+      return;
+    }
     const labels = Array.from(new Set(pool.map(labelText).filter((s) => /[^\x00-\x7f]/.test(s))));
     let live = true;
-    void spellSessionLabels(labels).then((pairs) => {
-      if (live && pairs) setSpell(new Map(labels.map((s, i) => [s, pairs[i]?.join(" ") || ""])));
-    });
+    // Serialize overlapping catalog updates and recheck misses after the previous batch.
+    spellQueue.current = spellQueue.current
+      .then(async () => {
+        if (!live) return;
+        const cache = spell.current;
+        const missing = labels.filter((label) => !cache.has(label));
+        for (let i = 0; live && i < missing.length; i += 256) {
+          const batch = missing.slice(i, i + 256);
+          const pairs = await spellSessionLabels(batch);
+          if (!pairs) break;
+          pairs.forEach((pair, index) => cache.set(batch[index], pair.join(" ")));
+        }
+        if (live) setSpellVersion((v) => v + 1);
+      })
+      .catch(() => {
+        /* Plain title and workspace search stay available. */
+      });
     return () => {
       live = false;
     };
-  }, [q.open, searching, pool]);
+  }, [q.open, needsSpell, pool]);
 
   useLayoutEffect(() => {
     if (!q.open) return;
     const position = () => {
       const b = anchor.current?.getBoundingClientRect();
       if (!b) return;
-      const width = Math.min(332, innerWidth - 16);
-      const up = b.top > innerHeight - b.bottom;
+      const width = Math.max(1, Math.min(332, innerWidth - 16));
       const shell = anchor.current?.closest('[data-atp-hit="window"]')?.getBoundingClientRect() || b;
       const side = vertical && Math.max(shell.left, innerWidth - shell.right) > width + 12;
       const x = side ? (shell.left > innerWidth / 2 ? shell.left - width - 8 : shell.right + 8) : b.left;
       const edge = vertical ? b : shell;
+      const up = edge.top > innerHeight - edge.bottom;
       const available = side ? innerHeight - 20 : (up ? edge.top : innerHeight - edge.bottom) - 16;
       setPos({
         width,
         left: Math.min(Math.max(8, x), innerWidth - width - 8),
-        maxHeight: Math.min(432, available),
-        ...(side
-          ? { top: Math.max(8, Math.min(b.top, innerHeight - 442)) }
-          : up
-            ? { bottom: innerHeight - edge.top + 5 }
-            : { top: edge.bottom + 5 }),
+        maxHeight: Math.min(432, Math.max(1, available < 160 ? innerHeight - 16 : available)),
+        ...(available < 160
+          ? { top: 8, overflowY: "auto" as const }
+          : side
+            ? { top: Math.max(8, Math.min(b.top, innerHeight - 442)) }
+            : up
+              ? { bottom: innerHeight - edge.top + 5 }
+              : { top: edge.bottom + 5 }),
       });
     };
     position();
@@ -220,42 +245,44 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
     };
   }, [q.open, vertical]);
 
+  const handleKey = useEffectEvent((e: KeyboardEvent) => {
+    if (e.isComposing || e.repeat || e.ctrlKey || e.metaKey) return;
+    const target = e.target as HTMLElement;
+    if (q.open && e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (editing) {
+        if (aliasInput.current) aliasInput.current.dataset.cancelled = "true";
+        setEditing(undefined);
+        input.current?.focus();
+      } else close(true);
+      return;
+    }
+    if (
+      !e.altKey ||
+      editing ||
+      !target?.closest?.('[data-testid="inline-capsule-composer"],[data-quick-sessions]')
+    )
+      return;
+    if (!q.open && e.key === "ArrowDown") {
+      e.preventDefault();
+      e.stopPropagation();
+      open();
+      return;
+    }
+    if (!/^[0-9]$/.test(e.key)) return;
+    const row = e.key === "0" ? q.previous : stars[Number(e.key) - 1];
+    if (row) {
+      e.preventDefault();
+      e.stopPropagation();
+      void pick(row);
+    }
+  });
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.repeat || e.ctrlKey || e.metaKey) return;
-      const target = e.target as HTMLElement;
-      if (q.open && e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        if (editing) {
-          setEditing(undefined);
-          input.current?.focus();
-        } else close(true);
-        return;
-      }
-      if (
-        !e.altKey ||
-        editing ||
-        !target?.closest?.('[data-testid="inline-capsule-composer"],[data-quick-sessions]')
-      )
-        return;
-      if (!q.open && e.key === "ArrowDown") {
-        e.preventDefault();
-        e.stopPropagation();
-        open();
-        return;
-      }
-      if (!/^[0-9]$/.test(e.key)) return;
-      const row = e.key === "0" ? q.previous : stars[Number(e.key) - 1];
-      if (row) {
-        e.preventDefault();
-        e.stopPropagation();
-        void pick(row);
-      }
-    };
+    const onKey = (e: KeyboardEvent) => handleKey(e);
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  });
+  }, []);
   useEffect(() => {
     popup.current?.querySelector('[data-selected="true"]')?.scrollIntoView({ block: "nearest" });
   }, [active, q.open]);
@@ -269,7 +296,8 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
   const renderRow = (r: Shortcut, index: number) => {
     const key = targetKey(r),
       selected = sameTarget(r, current),
-      status = q.activity[key];
+      status = q.activity[key],
+      running = (selected && q.running) || status?.running;
     const title = r.alias || r.title;
     const hint =
       (status?.approval ? "待审批 · " : status?.unread ? "未读 · " : "") +
@@ -281,8 +309,7 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
         data-selected={index === active}
         className="group flex min-h-12 shrink-0 items-center rounded-lg px-1"
         style={{
-          background:
-            index === active ? "color-mix(in srgb, " + color + " 12%, transparent)" : undefined,
+          background: index === active ? "color-mix(in srgb, " + color + " 12%, transparent)" : undefined,
         }}
         onPointerMove={() => setActive(index)}
         onDragOver={(e) => {
@@ -316,6 +343,7 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
             className="min-w-0 flex-1 rounded border border-current/20 p-1 text-xs"
             autoFocus
             aria-label="快捷名称"
+            ref={aliasInput}
             defaultValue={r.alias || ""}
             placeholder="快捷名称，留空恢复原名"
             maxLength={40}
@@ -326,6 +354,7 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
               }
             }}
             onBlur={(e) => {
+              if (e.currentTarget.dataset.cancelled) return;
               q.change({ type: "alias", row: r, text: e.currentTarget.value });
               setEditing(undefined);
             }}
@@ -350,12 +379,10 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
               <span className="block truncate text-[10px] opacity-60">{hint}</span>
             </span>
             {selected && <Check size={13} color={color} />}
-            {((selected && q.running) || status?.running || status?.unread) && (
+            {(running || status?.unread) && (
               <span
                 title={status?.unread ? "未读回复" : "运行中"}
-                className={
-                  "size-1.5 rounded-full bg-blue-500 " + (status?.running ? "animate-pulse" : "")
-                }
+                className={"size-1.5 rounded-full bg-blue-500 " + (running ? "animate-pulse" : "")}
               />
             )}
           </button>
@@ -378,17 +405,12 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
         )}
         <FavoriteButton row={r} />
         {r.unavailable ? (
-          <button
-            type="button"
-            title="从快捷列表移除"
-            onClick={() => q.change({ type: "forget", row: r })}
-          >
+          <button type="button" title="从快捷列表移除" onClick={() => q.change({ type: "forget", row: r })}>
             <X size={14} />
           </button>
         ) : (
           canSend &&
-          !status?.running &&
-          !(selected && q.running) && (
+          !running && (
             <button
               type="button"
               aria-label={"发送到 " + title}
@@ -412,13 +434,7 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
         ref={anchor}
         aria-expanded={q.open}
         aria-label={"切换对话，当前" + (current.alias || current.title)}
-        title={[
-          current.alias,
-          current.title,
-          HARNESS_MATRIX[current.harness].name,
-          current.space,
-          "Alt + ↓",
-        ]
+        title={[current.alias, current.title, HARNESS_MATRIX[current.harness].name, current.space, "Alt + ↓"]
           .filter(Boolean)
           .join(" · ")}
         className="flex min-w-0 shrink items-center gap-1 rounded-lg px-1 py-1.5 text-xs hover:bg-current/10"
@@ -452,13 +468,7 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
               borderColor: light ? "#0002" : "#fff2",
               color: light ? "#1e293b" : "#e2e8f0",
               background:
-                q.scheme === "liquid"
-                  ? light
-                    ? "#ffffffed"
-                    : "#151923ed"
-                  : light
-                    ? "#fcfcfd"
-                    : "#191c22",
+                q.scheme === "liquid" ? (light ? "#ffffffed" : "#151923ed") : light ? "#fcfcfd" : "#191c22",
               backdropFilter: q.scheme === "liquid" ? "blur(26px)" : undefined,
               fontFamily: q.scheme === "terminal" ? "monospace" : undefined,
               borderRadius: q.scheme === "terminal" ? 4 : 16,

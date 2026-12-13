@@ -969,6 +969,7 @@ export function DesktopBarApp() {
   const quickEpoch = useRef(0);
   const switchingRef = useRef(false);
   const [switching, setSwitching] = useState(false);
+  const validatedCatalog = useRef<CommandSelection | null>(null);
   const quickBound = useRef<CommandSelection | null>(null);
   const receipt = useRef<Receipt | null>(null);
   const [parked] = useState(() => new SessionTurns());
@@ -982,6 +983,18 @@ export function DesktopBarApp() {
   const activeTurnIdRef = useRef<string | null>(null);
   const activeTurnHarnessRef = useRef<string | null>(null);
   const activeAssistantMsgIdRef = useRef<string | null>(null);
+  // A delayed IPC result must never release the next turn's lock.
+  const releaseTurn = useCallback((id: string) => {
+    if (activeTurnIdRef.current !== id) return;
+    activeTurnIdRef.current = null;
+    activeTurnHarnessRef.current = null;
+    activeAssistantMsgIdRef.current = null;
+    setPendingApproval(null);
+    setIsRunning(false);
+    setExternalRunning(false);
+    // Keep the accepted receipt for an in-flight history merge only.
+    if (receipt.current?.id === id && !receipt.current.accepted) receipt.current = null;
+  }, []);
   const harnessRefreshSeqRef = useRef<number>(0);
   const sessionRefreshSeqRef = useRef<number>(0);
   const picksRef = useRef<PickAttachment[]>(picks);
@@ -1429,7 +1442,9 @@ export function DesktopBarApp() {
     if (!tauriMode || !startupHydrated) return;
     const hid = selection.harness;
     void setActiveHarness(hid);
-    void refreshActiveHarness(hid);
+    const validated = validatedCatalog.current;
+    validatedCatalog.current = null;
+    if (!validated || !sameTarget(validated, selection)) void refreshActiveHarness(hid);
   }, [selection.harness, startupHydrated, refreshActiveHarness, tauriMode]);
 
   // Re-read the live per-session model/effort/mode.
@@ -1497,7 +1512,7 @@ export function DesktopBarApp() {
     if (!prior) return;
     ++historyVersion.current;
     restoredConversation.current = selection;
-    markLocal(selection);
+    if (!prior.done) markLocal(selection);
     setMessages(prior.messages);
     setPendingApproval(prior.approval);
     setIsRunning(!prior.done);
@@ -1658,13 +1673,11 @@ export function DesktopBarApp() {
       const tx = receipt.current;
       if (
         !tx ||
+        tx.completed ||
         tx.id !== evt.turnId ||
         !acceptedTarget(tx.origin, selectionRef.current, tx.assigned)
       )
         return;
-      if (activeTurnIdRef.current && evt.turnId && evt.turnId !== activeTurnIdRef.current) {
-        return;
-      }
       if (
         activeTurnHarnessRef.current &&
         evt.harness &&
@@ -1721,28 +1734,14 @@ export function DesktopBarApp() {
         );
         return;
       }
-      if (evt.kind === "completed") {
+      if (evt.kind === "completed" || evt.kind === "error") {
         tx.completed = true;
         setMessages((prev) => reduceReply(prev, evt));
-        activeTurnIdRef.current = null;
-        activeTurnHarnessRef.current = null;
-        activeAssistantMsgIdRef.current = null;
-        setPendingApproval(null);
-        setIsRunning(false);
-        setExternalRunning(false);
-        if (!expandedRef.current || !interactingRef.current) {
+        // A terminal event can precede the native acknowledgement.
+        if (tx.accepted) releaseTurn(tx.id);
+        if (evt.kind === "completed" && (!expandedRef.current || !interactingRef.current)) {
           setUnreadCount((c) => c + 1);
         }
-        return;
-      }
-      if (evt.kind === "error") {
-        setMessages((prev) => reduceReply(prev, evt));
-        activeTurnIdRef.current = null;
-        activeTurnHarnessRef.current = null;
-        activeAssistantMsgIdRef.current = null;
-        setPendingApproval(null);
-        setIsRunning(false);
-        setExternalRunning(false);
       }
     };
 
@@ -1752,7 +1751,7 @@ export function DesktopBarApp() {
         delete window.__DSB_HARNESS_EVENT__;
       }
     };
-  }, [refreshActiveHarness]);
+  }, [refreshActiveHarness, releaseTurn]);
 
   // Listen to real-time hook & transcript-tail pushes from `harness_sync.rs`
   useEffect(() => {
@@ -3305,6 +3304,7 @@ export function DesktopBarApp() {
       workspacePathsRef.current[row.harness] = live.workspacePaths;
       sessionChosenRef.current = true;
       quickBound.current = next;
+      validatedCatalog.current = origin.harness !== next.harness ? next : null;
       switchingRef.current = false;
       flushSync(() => {
         if (!sameTarget(origin, next)) {
@@ -3334,18 +3334,14 @@ export function DesktopBarApp() {
   };
 
   const handleCancelReply = useCallback(() => {
+    const id = activeTurnIdRef.current;
+    if (!id) return;
     const tx = receipt.current;
     if (tx && !tx.accepted) setMessages((prev) => prev.filter((m) => m.id !== tx.userId));
     receipt.current = null;
-    if (activeTurnIdRef.current) {
-      void cancelHarnessTurn(activeTurnIdRef.current);
-      activeTurnIdRef.current = null;
-    }
-    activeTurnHarnessRef.current = null;
-    activeAssistantMsgIdRef.current = null;
-    setPendingApproval(null);
-    setIsRunning(false);
-  }, []);
+    releaseTurn(id);
+    void cancelHarnessTurn(id);
+  }, [releaseTurn]);
 
   const handleSendMessage = useCallback(
     async (text: string, inlinePayload?: InlineSubmissionPayload) => {
@@ -3445,10 +3441,7 @@ export function DesktopBarApp() {
           current.workspace !== selection.workspace ||
           current.session !== selection.session
         ) {
-          activeTurnIdRef.current = null;
-          activeTurnHarnessRef.current = null;
-          activeAssistantMsgIdRef.current = null;
-          setIsRunning(false);
+          releaseTurn(turnId);
           setMessages((prev) => prev.filter((m) => m.id !== userTurn.id));
           setSyncStatusText("上下文构建失败或对话已切换，草稿已保留，请重试");
           return false;
@@ -3487,8 +3480,10 @@ export function DesktopBarApp() {
         setPendingSessions(pendingSessionsRef.current);
       }
 
-      if (activeTurnIdRef.current !== turnId || !sameTarget(selectionRef.current, selection))
+      if (activeTurnIdRef.current !== turnId || !sameTarget(selectionRef.current, selection)) {
+        releaseTurn(turnId);
         return false;
+      }
       setMessages((prev) => [...prev, userTurn]);
       const res = await sendHarnessPrompt({
         harness: selection.harness,
@@ -3508,19 +3503,15 @@ export function DesktopBarApp() {
       if (
         !tx ||
         tx.id !== turnId ||
-        (!tx.completed && activeTurnIdRef.current !== turnId) ||
+        activeTurnIdRef.current !== turnId ||
         !acceptedTarget(selection, selectionRef.current, tx.assigned)
       ) {
+        releaseTurn(turnId);
         setMessages((prev) => prev.filter((m) => m.id !== userTurn.id));
         return false;
       }
       if (!res.ok) {
-        activeTurnIdRef.current = null;
-        activeTurnHarnessRef.current = null;
-        activeAssistantMsgIdRef.current = null;
-        setPendingApproval(null);
-        setIsRunning(false);
-        setExternalRunning(false);
+        releaseTurn(turnId);
         setMessages((prev) => [
           ...prev.filter((m) => m.id !== userTurn.id),
           {
@@ -3532,6 +3523,7 @@ export function DesktopBarApp() {
         return false;
       }
       tx.accepted = true;
+      if (tx.completed) releaseTurn(turnId);
       const target = selectionRef.current;
       if (isReal(target))
         changeShortcut({
@@ -3541,7 +3533,7 @@ export function DesktopBarApp() {
         });
       return acknowledge();
     },
-    [changeShortcut, liveCatalog, picks, selection, tauriMode],
+    [changeShortcut, liveCatalog, picks, selection, tauriMode, releaseTurn],
   );
 
   const motionParams: DockMotionParams = useMemo(

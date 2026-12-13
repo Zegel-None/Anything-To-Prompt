@@ -91,7 +91,9 @@ pub fn filetime_to_unix_secs(ft: i64) -> i64 {
     if ft <= 0 {
         return 0;
     }
-    (ft / 10_000_000).saturating_sub(FILETIME_UNIX_DIFF_SECS).max(0)
+    (ft / 10_000_000)
+        .saturating_sub(FILETIME_UNIX_DIFF_SECS)
+        .max(0)
 }
 
 /// Encodes one `goz` length-prefixed wire frame (`u32 LE` + payload).
@@ -297,26 +299,67 @@ pub fn sanitize_goz_query(raw: &str, kind_prefix: Option<&str>) -> String {
 struct DeadlinePipe(std::fs::File, Instant);
 
 #[cfg(windows)]
-impl Read for DeadlinePipe {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+impl DeadlinePipe {
+    fn new(pipe: std::fs::File) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{
+            Foundation::HANDLE,
+            System::Pipes::{SetNamedPipeHandleState, PIPE_NOWAIT},
+        };
+        unsafe {
+            SetNamedPipeHandleState(HANDLE(pipe.as_raw_handle()), Some(&PIPE_NOWAIT), None, None)?;
+        }
+        Ok(Self(pipe, Instant::now() + Duration::from_millis(550)))
+    }
+
+    // Rust can report both an idle PIPE_NOWAIT reader and EOF as Ok(0).
+    // Probe on stalls only. Reads and partial writes share one deadline.
+    fn transfer(
+        &mut self,
+        mut op: impl FnMut(&mut std::fs::File) -> std::io::Result<usize>,
+    ) -> std::io::Result<usize> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{Foundation::HANDLE, System::Pipes::PeekNamedPipe};
         while Instant::now() < self.1 {
-            match self.0.read(buf) {
-                Ok(0) if !buf.is_empty() => std::thread::sleep(Duration::from_millis(2)),
-                Err(e) if e.raw_os_error() == Some(232) => std::thread::sleep(Duration::from_millis(2)),
+            match op(&mut self.0) {
+                Ok(0) => {}
+                Err(e)
+                    if e.raw_os_error() == Some(232)
+                        || e.kind() == std::io::ErrorKind::WouldBlock => {}
                 result => return result,
             }
+            unsafe {
+                PeekNamedPipe(HANDLE(self.0.as_raw_handle()), None, 0, None, None, None)?;
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
         Err(std::io::ErrorKind::TimedOut.into())
+    }
+
+    fn send_frame(&mut self, payload: &[u8]) -> std::io::Result<()> {
+        let frame = encode_goz_frame(payload);
+        let mut rest = frame.as_slice();
+        while !rest.is_empty() {
+            let sent = self.transfer(|file| file.write(rest))?;
+            rest = &rest[sent..];
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Read for DeadlinePipe {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.transfer(|file| file.read(buf))
     }
 }
 
 #[cfg(windows)]
 fn bounded_pipe() -> Option<DeadlinePipe> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::{Foundation::HANDLE,System::Pipes::{SetNamedPipeHandleState,PIPE_NOWAIT}};
-    let pipe = open_goz_pipe().ok()?;
-    unsafe { SetNamedPipeHandleState(HANDLE(pipe.as_raw_handle()), Some(&PIPE_NOWAIT), None, None).ok()?; }
-    Some(DeadlinePipe(pipe,Instant::now()+Duration::from_millis(550)))
+    DeadlinePipe::new(open_goz_pipe().ok()?).ok()
 }
 
 #[cfg(windows)]
@@ -428,7 +471,7 @@ pub fn ensure_gozd_running() -> bool {
 pub fn query_goz_status() -> Option<GozStatusSummary> {
     let mut pipe = bounded_pipe()?;
     let req_bytes = serde_json::to_vec(&serde_json::json!({ "t": "Status" })).ok()?;
-    pipe.0.write_all(&encode_goz_frame(&req_bytes)).ok()?;
+    pipe.send_frame(&req_bytes).ok()?;
 
     let mut reader = BufReader::new(pipe);
     let payload = read_goz_frame(&mut reader).ok()?;
@@ -469,11 +512,7 @@ pub fn query_goz_status() -> Option<GozStatusSummary> {
 }
 
 #[cfg(windows)]
-pub fn query_goz_ipc_paged(
-    sanitized_query: &str,
-    offset: u32,
-    limit: u32,
-) -> Option<GozQueryPage> {
+pub fn query_goz_ipc_paged(sanitized_query: &str, offset: u32, limit: u32) -> Option<GozQueryPage> {
     let q = sanitized_query.trim();
     if q.is_empty() {
         return None;
@@ -495,7 +534,7 @@ pub fn query_goz_ipc_paged(
     if req_bytes.len() > MAX_GOZ_CLIENT_FRAME {
         return None;
     }
-    pipe.0.write_all(&encode_goz_frame(&req_bytes)).ok()?;
+    pipe.send_frame(&req_bytes).ok()?;
 
     let mut reader = BufReader::new(pipe);
     let mut all_hits: Vec<GozHit> = Vec::new();
@@ -561,8 +600,83 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    #[cfg(windows)]
+    fn pipe_pair(tag: &str) -> (std::fs::File, DeadlinePipe) {
+        use std::os::windows::io::FromRawHandle;
+        use windows::{
+            core::PCWSTR,
+            Win32::{
+                Foundation::INVALID_HANDLE_VALUE, Storage::FileSystem::PIPE_ACCESS_DUPLEX,
+                System::Pipes::*,
+            },
+        };
+        let path = format!(r"\\.\pipe\atp-test-{}-{}", std::process::id(), tag);
+        let wide: Vec<_> = path.encode_utf16().chain([0]).collect();
+        let handle = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide.as_ptr()),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                4096,
+                4096,
+                0,
+                None,
+            )
+        };
+        assert_ne!(handle, INVALID_HANDLE_VALUE);
+        let server = unsafe { std::fs::File::from_raw_handle(handle.0) };
+        let client = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        (server, DeadlinePipe::new(client).unwrap())
+    }
+
+    #[cfg(windows)]
     #[test]
-    #[ignore="requires a running local goz daemon"]
+    fn pipe_waits_for_data_but_detects_disconnect() {
+        let (mut server, mut client) = pipe_pair("read");
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            server.write_all(b"ok").unwrap();
+            server
+        });
+        let mut buf = [0; 2];
+        client.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ok");
+        drop(writer.join().unwrap());
+        assert_ne!(
+            client.read(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pipe_resumes_partial_writes_and_bounds_backpressure() {
+        let (mut server, mut client) = pipe_pair("write");
+        let data = vec![42; 65536];
+        let expected = encode_goz_frame(&data);
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let mut actual = vec![0; expected.len()];
+            server.read_exact(&mut actual).unwrap();
+            assert_eq!(actual, expected);
+            server
+        });
+        client.send_frame(&data).unwrap();
+        let _server = reader.join().unwrap();
+        client.1 = Instant::now() + Duration::from_millis(40);
+        assert_eq!(
+            client.send_frame(&data).unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a running local goz daemon"]
     fn bounded_pipe_can_read_a_live_response() {
         assert!(query_goz_status().is_some());
         for _ in 0..10 {
@@ -611,7 +725,10 @@ mod tests {
     #[test]
     fn sanitize_goz_query_quotes_plain_terms_and_preserves_wildcards() {
         assert_eq!(sanitize_goz_query("国家", None), "\"国家\"");
-        assert_eq!(sanitize_goz_query("国家", Some("folder:")), "folder:\"国家\"");
+        assert_eq!(
+            sanitize_goz_query("国家", Some("folder:")),
+            "folder:\"国家\""
+        );
         assert_eq!(
             sanitize_goz_query("国家 标准", Some("file:")),
             "file:<\"国家\" \"标准\">"

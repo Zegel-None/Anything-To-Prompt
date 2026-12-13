@@ -2,6 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   acceptedTarget,
+  updateActivity,
+  observeActivity,
+  type ActivityMap,
   changeRows,
   labelText,
   matchRows,
@@ -73,6 +76,31 @@ test("quick search ranks aliases and matches workspace, pinyin and initials", ()
   assert.equal(matchRows([a, alias], "studio", spell)[0].harness, "claude");
   assert.equal(matchRows([a, alias], "工程 Codex", spell).length, 1);
   for (const word of ["jxsj", "jixie", "jxshj"]) assert.equal(matchRows([a], word, spell).length, 1);
+});
+
+test("activity outlives eight cached replies without masking external restarts", () => {
+  const ledger = new SessionTurns();
+  let state: ActivityMap = {};
+  for (let i = 0; i < 9; i++) {
+    const id = String(i);
+    const target = { ...a, session: id };
+    ledger.park(
+      target,
+      { origin: { ...target, model: "", permission: "", effort: "" }, accepted: true, id, userId: id },
+      [],
+    );
+    state = updateActivity(state, id, { running: true, local: true, unread: false });
+    assert.equal(observeActivity(state, id, false, false, true), state);
+    ledger.receive({ turnId: id, harness: "codex", kind: "completed" });
+    state = updateActivity(state, id, { running: false, unread: true });
+  }
+  assert.equal(ledger.resume({ ...a, session: "0" }), undefined);
+  state = observeActivity(state, "0", false, true, false);
+  assert.equal(state["0"].running, true);
+  state = updateActivity(state, "0", { ...state["0"], unread: false });
+  assert.equal(state["0"].running, true);
+  state = updateActivity(state, "1", { ...state["1"], unread: false });
+  assert.equal(state["1"], undefined);
 });
 
 test("background turns isolate deltas, approvals, replacement and late events", () => {

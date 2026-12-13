@@ -125,5 +125,38 @@ export interface SessionActivity {
   running: boolean;
   unread: boolean;
   approval?: boolean;
+  local?: boolean;
 }
+export type ActivityMap = Record<string, SessionActivity>;
+export function updateActivity(old: ActivityMap, key: string, next?: SessionActivity): ActivityMap {
+  const prev = old[key];
+  if (!next?.running && !next?.unread) {
+    if (!prev) return old;
+    const copy = { ...old };
+    delete copy[key];
+    return copy;
+  }
+  if (
+    prev?.running === next.running &&
+    prev.unread === next.unread &&
+    prev.local === next.local &&
+    prev.approval === next.approval
+  )
+    return old;
+  return { ...old, [key]: next };
+}
+
+export function observeActivity(
+  old: ActivityMap,
+  key: string,
+  selected: boolean,
+  running: boolean,
+  replied: boolean,
+) {
+  const prev = old[key];
+  if (prev?.local && prev.running) return old;
+  const unread = !selected && (!!prev?.unread || (!!prev?.running && !running && replied));
+  return updateActivity(old, key, { running, unread });
+}
+
 export type Catalog = Record<CompanyHarnessId, HarnessMatrixDef>;

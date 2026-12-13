@@ -21,10 +21,10 @@ impl Default for DispatchState {
 
 impl DispatchState {
     fn pin_local(&self, query: &str, kind: Option<SearchEntryKind>) {
-        *self.local_first.lock().unwrap() = Some((query.trim().into(), kind));
+        *self.local_first.lock().unwrap_or_else(|e| e.into_inner()) = Some((query.trim().into(), kind));
     }
     fn local_only(&self, query: &str, kind: Option<SearchEntryKind>, offset: usize) -> bool {
-        let mut pinned = self.local_first.lock().unwrap();
+        let mut pinned = self.local_first.lock().unwrap_or_else(|e| e.into_inner());
         if offset == 0 {
             *pinned = None;
         }
