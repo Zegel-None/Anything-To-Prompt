@@ -1,6 +1,6 @@
 use crate::window::{self, HitRectDip};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{OnceLock, Mutex};
 
 pub const BACKDROP_FRAME_MAGIC: [u8; 4] = *b"ATPB";
 pub const BACKDROP_FRAME_VERSION: u16 = 1;
@@ -283,6 +283,10 @@ pub fn downsample_bgra_strided_to_rgba(
 }
 
 #[inline]
+fn refresh_after_pause(previous: Option<u64>, current:u64) -> bool {
+    previous != Some(current)
+}
+
 pub fn should_stream_run(active: bool, bar_visible: bool, overlay_visible: bool, modal_suppress: bool) -> bool {
     active && bar_visible && !overlay_visible && !modal_suppress
 }
@@ -377,7 +381,7 @@ pub fn select_capture_privacy_mode(user_hide_from_capture: bool) -> BackdropCapt
 
 struct BackdropFrameStore {
     seq: AtomicU64,
-    latest_packet: RwLock<Option<Vec<u8>>>,
+    latest_packet: Mutex<Option<Vec<u8>>>,
 }
 
 static FRAME_STORE: OnceLock<BackdropFrameStore> = OnceLock::new();
@@ -386,7 +390,7 @@ static STREAM_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
 fn frame_store() -> &'static BackdropFrameStore {
     FRAME_STORE.get_or_init(|| BackdropFrameStore {
         seq: AtomicU64::new(0),
-        latest_packet: RwLock::new(None),
+        latest_packet: Mutex::new(None),
     })
 }
 
@@ -395,18 +399,18 @@ pub fn next_frame_seq() -> u64 {
 }
 
 pub fn store_latest_packet(packet: Vec<u8>) {
-    if let Ok(mut guard) = frame_store().latest_packet.write() {
+    if let Ok(mut guard) = frame_store().latest_packet.lock() {
         *guard = Some(packet);
     }
 }
 
 /// Single bar consumer. Move the newest frame into the HTTP response.
 pub fn take_latest_packet() -> Option<Vec<u8>> {
-    frame_store().latest_packet.write().ok().and_then(|mut g| g.take())
+    frame_store().latest_packet.lock().ok().and_then(|mut g| g.take())
 }
 
 pub fn clear_latest_packet() {
-    if let Ok(mut guard) = frame_store().latest_packet.write() {
+    if let Ok(mut guard) = frame_store().latest_packet.lock() {
         *guard = None;
     }
 }
@@ -1241,7 +1245,7 @@ pub fn start_realtime_backdrop_stream(app: AppHandle) {
             let mut gdi = GdiRoiFallbackEngine::new();
             let mut excl_guard: Option<window::TemporaryExcludeFromCaptureGuard> = None;
             let mut last_privacy_mode = select_capture_privacy_mode(window::is_user_hide_from_capture());
-            let mut seen_epoch = window::stage_backdrop_epoch();
+            let mut seen_epoch = None;
             let mut last_roi_dip: Option<HitRectDip> = None;
             let mut last_valid_union: Option<HitRectDip> = None;
             let mut last_hmon_raw: isize = 0;
@@ -1269,6 +1273,7 @@ pub fn start_realtime_backdrop_stream(app: AppHandle) {
                 let overlay_visible = window::is_pick_overlay_visible();
                 let modal_suppress = window::is_native_modal_suppress_topmost();
                 if !should_stream_run(active, bar_visible, overlay_visible, modal_suppress) {
+                    seen_epoch = None;
                     drop(excl_guard.take());
                     mag = None;
                     if !active || !bar_visible {
@@ -1286,8 +1291,8 @@ pub fn start_realtime_backdrop_stream(app: AppHandle) {
 
                 let cur_epoch = window::stage_backdrop_epoch();
                 let mut force_emit = false;
-                if cur_epoch != seen_epoch {
-                    seen_epoch = cur_epoch;
+                if refresh_after_pause(seen_epoch,cur_epoch) {
+                    seen_epoch = Some(cur_epoch);
                     force_emit = true;
                     if let Some(ref mut d) = dxgi {
                         d.invalidate_hash();
@@ -1563,6 +1568,13 @@ pub fn start_realtime_backdrop_stream(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_same_epoch_forces_static_desktop_refresh() {
+        assert!(!refresh_after_pause(Some(4),4));
+        assert!(refresh_after_pause(None,4));
+        assert!(refresh_after_pause(Some(4),5));
+    }
 
     #[test]
     fn latest_frame_is_moved_once_and_supersedes_pending_frames() {

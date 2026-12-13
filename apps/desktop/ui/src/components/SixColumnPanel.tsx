@@ -1,3 +1,5 @@
+import { FavoriteButton } from "./QuickSessionPicker";
+import { describe } from "../quickSessions";
 import {
   useCallback,
   useEffect,
@@ -864,6 +866,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                         </span>
                       )}
                     </button>
+                    {s.id !== "__new__" && <FavoriteButton row={describe({harness:h.id, workspace:ws.id, session:s.id},h)}/>}
                     {s.id === "__new__" && onStartRenameSession && (
                       <button
                         type="button"

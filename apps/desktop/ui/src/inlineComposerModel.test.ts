@@ -162,5 +162,7 @@ test("route known requests locally and leave ambiguous tasks open", () => {
   assert.equal(contextIntent("修改这个布局"), "visual");
   assert.equal(contextIntent("explain this error"), "semantic");
   assert.equal(contextIntent("点击右边的按钮"), "cua");
+  assert.equal(contextIntent("点击按钮后报错，帮我分析"), undefined);
+  assert.equal(contextIntent("读取文件里的配色"), undefined);
   assert.equal(contextIntent("看一下"), undefined);
 });

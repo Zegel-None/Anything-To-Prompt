@@ -11,6 +11,12 @@ Built with **Tauri v2 + Rust + React 19** (Win32 / UI Automation / NTFS USN MFT 
 
 ---
 
+## Quick sessions (development branch)
+
+Click the conversation title beside the composer or at the top of the vertical bar. Select a row to switch while keeping your draft and picks. The row's arrow explicitly sends the draft to that destination. Click the brand logo for the full settings panel.
+
+Star conversations across clients, drag the grip to reorder, and use the pencil to give a favorite a local alias. Search by title, alias, workspace, client or Pinyin. With the composer focused, use `Alt + Down` to browse, `Alt + 1…9` to select favorites, or `Alt + 0` to return to the previous conversation. An accepted turn can continue in the background. Resolve pending approvals before switching.
+
 ## Key Features (v0.15.0)
 
 ### 1. Unified Local-Only Multi-Harness Workbench & 6-Column Sync Matrix

@@ -12,6 +12,7 @@ pub mod everything_ipc;
 pub mod goz_ipc;
 pub mod harness;
 pub mod harness_sync;
+mod quick_sessions;
 pub mod hooks;
 pub mod mcp_sidecar;
 pub mod pick;
@@ -924,7 +925,11 @@ fn harness_list_available(app: AppHandle) -> Vec<harness::HarnessAvailability> {
 }
 
 #[tauri::command]
-fn harness_load_catalog(app: AppHandle, harness: String) -> harness::ExternalHarnessCatalog {
+async fn harness_load_catalog(app: AppHandle, harness: String) -> Result<harness::ExternalHarnessCatalog,String> {
+    tauri::async_runtime::spawn_blocking(move || read_catalog(app,harness)).await.map_err(|e|e.to_string())
+}
+
+fn read_catalog(app: AppHandle, harness: String) -> harness::ExternalHarnessCatalog {
     let norm = normalize_harness_route(&harness);
     if norm == "universal" {
         let target = universal_get_target(&app);
@@ -979,7 +984,12 @@ fn harness_load_catalog(app: AppHandle, harness: String) -> harness::ExternalHar
 }
 
 #[tauri::command]
-fn harness_load_messages(harness: String, session_id: String) -> Vec<harness::ExternalChatMessage> {
+async fn harness_load_messages(harness: String, session_id: String) -> Result<Vec<harness::ExternalChatMessage>, String> {
+    tauri::async_runtime::spawn_blocking(move || read_messages(harness, session_id))
+        .await.map_err(|e| e.to_string())
+}
+
+fn read_messages(harness: String, session_id: String) -> Vec<harness::ExternalChatMessage> {
     let norm = normalize_harness_route(&harness);
     if norm == "universal" {
         return Vec::new();
@@ -992,7 +1002,11 @@ fn harness_load_messages(harness: String, session_id: String) -> Vec<harness::Ex
 }
 
 #[tauri::command]
-fn harness_list_options(app: AppHandle, harness: String) -> harness::HarnessComposerOptions {
+async fn harness_list_options(app: AppHandle, harness: String) -> Result<harness::HarnessComposerOptions,String> {
+    tauri::async_runtime::spawn_blocking(move || read_options(app,harness)).await.map_err(|e|e.to_string())
+}
+
+fn read_options(app: AppHandle, harness: String) -> harness::HarnessComposerOptions {
     let norm = normalize_harness_route(&harness);
     if norm == "universal" {
         return harness::HarnessComposerOptions {
@@ -1191,7 +1205,12 @@ fn harness_send_message(app: AppHandle, payload: HarnessSendPayload) -> Result<(
 }
 
 #[tauri::command]
-fn harness_session_state(harness: String, session_id: String) -> harness::HarnessSessionState {
+async fn harness_session_state(harness: String, session_id: String) -> Result<harness::HarnessSessionState, String> {
+    tauri::async_runtime::spawn_blocking(move || read_session_state(harness, session_id))
+        .await.map_err(|e| e.to_string())
+}
+
+fn read_session_state(harness: String, session_id: String) -> harness::HarnessSessionState {
     let norm = normalize_harness_route(&harness);
     if norm == "universal" {
         return harness::HarnessSessionState {
@@ -1387,7 +1406,7 @@ async fn harness_register_workspace(
             }
         } else if norm_clone == "antigravity" {
             match harness::register_antigravity_workspace(&cleaned_clone) {
-                Ok(_) => return Ok(harness_load_catalog(app_clone, norm_clone)),
+                Ok(_) => return Ok(read_catalog(app_clone, norm_clone)),
                 Err(e) => log::warn!("[ANTIGRAVITY-WRITE] register_antigravity_workspace failed: {e}"),
             }
         }
@@ -1409,7 +1428,7 @@ async fn harness_register_workspace(
                 cfg.save().map_err(|e| format!("保存配置失败: {e}"))?;
             }
         }
-        Ok(harness_load_catalog(app_clone, norm_clone))
+        Ok(read_catalog(app_clone, norm_clone))
     })
     .await
     .map_err(|e| format!("注册工作区失败: {e}"))?
@@ -3806,6 +3825,8 @@ pub fn run() {
             harness_list_available,
             harness_list_options,
             harness_load_catalog,
+            quick_sessions::quick_sessions,
+            quick_sessions::quick_session_spell,
             harness_load_messages,
             build_turn_context_router,
             harness_send_message,
@@ -4178,6 +4199,8 @@ mod tests {
             "allow-harness-list-available",
             "allow-harness-list-options",
             "allow-harness-load-catalog",
+            "allow-quick-sessions",
+            "allow-quick-session-spell",
             "allow-harness-load-messages",
             "allow-build-turn-context-router",
             "allow-harness-send-message",
@@ -4232,7 +4255,9 @@ mod tests {
         let mut handler_cmds = BTreeSet::new();
         for raw_line in block.lines().skip(1) {
             let line = raw_line.split("//").next().unwrap_or("").trim();
-            let cmd = line.trim_end_matches(',').trim();
+            // Tauri exposes the function name even for module-qualified handlers.
+            let path = line.trim_end_matches(',').trim();
+            let cmd = path.rsplit("::").next().unwrap_or(path);
             if !cmd.is_empty() {
                 assert!(
                     handler_cmds.insert(cmd.to_string()),

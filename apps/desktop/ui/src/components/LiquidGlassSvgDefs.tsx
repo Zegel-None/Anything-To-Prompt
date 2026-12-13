@@ -854,9 +854,11 @@ export const LiquidGlassSvgDefs: React.FC = () => {
             return;
           }
           let applied = false;
+          let received = seq;
           if (buf && sharedCtx) {
             const pkt = parseBackdropFramePacket(buf);
             if (pkt) {
+              received = pkt.header.seq;
               const { pixelW, pixelH } = pkt.header;
               if (sharedCanvas.width !== pixelW || sharedCanvas.height !== pixelH) {
                 sharedCanvas.width = pixelW;
@@ -875,7 +877,7 @@ export const LiquidGlassSvgDefs: React.FC = () => {
               applied = true;
             }
           }
-          const nextSeq = backpressure.onFetchComplete(seq, applied);
+          const nextSeq = backpressure.onFetchComplete(received, applied);
           if (nextSeq !== null) {
             fetchBackdropFrame(nextSeq);
           }

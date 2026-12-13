@@ -207,12 +207,13 @@ export function serializeInlineSubmission(
 
 /** Classify locally. Only a fixed hint, never the user's question, goes into router metadata. */
 export function contextIntent(text: string) {
-  if (/截图|样式|布局|外观|配色|界面设计|\b(screenshot|layout|appearance|color)\b/i.test(text)) return "visual";
-  if (/进程|启动参数|安装路径|\b(process|command line|dpi)\b/i.test(text)) return "env";
-  if (/点击|拖动|滚动|勾选|\b(click|drag|scroll)\b/i.test(text)) return "cua";
-  if (/文件内容|读取文件|工作簿|\b(read file|workbook)\b/i.test(text)) return "file";
-  if (/报错|代码|文字|分析|解释|\b(error|code|explain)\b/i.test(text)) return "semantic";
-  return undefined;
+  const hints: ("visual" | "env" | "cua" | "file" | "semantic")[] = [];
+  if (/截图|样式|布局|外观|配色|界面设计|\b(screenshot|layout|appearance|color)\b/i.test(text)) hints.push("visual");
+  if (/进程|启动参数|安装路径|\b(process|command line|dpi)\b/i.test(text)) hints.push("env");
+  if (/点击|拖动|滚动|勾选|\b(click|drag|scroll)\b/i.test(text)) hints.push("cua");
+  if (/文件内容|读取文件|工作簿|\b(read file|workbook)\b/i.test(text)) hints.push("file");
+  if (/报错|代码|文字|分析|解释|\b(error|code|explain)\b/i.test(text)) hints.push("semantic");
+  return hints.length === 1 ? hints[0] : undefined;
 }
 
 export function remainingDraftPicks(current: PickAttachment[], sent: PickAttachment[]) {

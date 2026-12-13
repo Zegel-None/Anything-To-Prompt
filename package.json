@@ -10,6 +10,7 @@
     "build:release": "node scripts/build-single-exe.mjs",
     "lint": "node apps/desktop/ui/node_modules/typescript/bin/tsc -p apps/desktop/ui/tsconfig.json --noEmit && node apps/desktop/ui/node_modules/typescript/bin/tsc -p apps/desktop/ui/tsconfig.test.json --noEmit",
     "test": "node scripts/run-ui-tests.mjs",
+    "test:quick-sessions": "node scripts/test-quick-sessions.mjs",
     "verify:bundle": "node scripts/verify-ui-bundle.mjs",
     "check": "npm run lint && npm run test && npm run verify:bundle",
     "gate": "node scripts/verify-completion-gate.mjs",

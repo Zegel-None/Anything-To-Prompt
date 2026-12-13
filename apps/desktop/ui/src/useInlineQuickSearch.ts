@@ -179,13 +179,13 @@ export function useInlineQuickSearch({
   // While background Tier 2 NTFS indexing is running and user has an active query, poll once to pick up new hits
   useEffect(() => {
     if (!tauriMode || suppressed || normalizedQuery === null) return;
-    if (!pageData.indexing && !indexStatus?.indexing) return;
+    if (page !== 0 || (!pageData.indexing && !indexStatus?.indexing)) return;
     const timer = window.setTimeout(() => {
       deadPrefixRef.current = null;
       setRefreshTick((n) => n + 1);
     }, 800);
     return () => window.clearTimeout(timer);
-  }, [indexStatus?.indexing, normalizedQuery, pageData.indexing, suppressed, tauriMode]);
+  }, [page, indexStatus?.indexing, normalizedQuery, pageData.indexing, suppressed, tauriMode]);
 
   // Auto-query when composer text matches quick-search criteria; vanish immediately when 0 hits
   useEffect(() => {

@@ -358,8 +358,17 @@ export async function setActiveHarness(id: CompanyHarnessId): Promise<void> {
   await invokeTauri("harness_set_active", { harness: toBackendHarness(id) });
 }
 
+export async function quickSessionStore(rows?: import("./quickSessions").Shortcut[]) {
+  return invokeTauri<import("./quickSessions").Shortcut[]>("quick_sessions", { rows: rows ?? null });
+}
+
+export async function spellSessionLabels(labels: string[]) {
+  return invokeTauri<[string,string][]>("quick_session_spell", {labels});
+}
+
 export async function loadHarnessLiveMatrix(
   id: CompanyHarnessId,
+  catalogOnly = false,
 ): Promise<{
   def: HarnessMatrixDef;
   workspacePaths: Record<string, string>;
@@ -378,7 +387,7 @@ export async function loadHarnessLiveMatrix(
     invokeTauri<ExternalHarnessCatalogDto>("harness_load_catalog", {
       harness: backendId,
     }),
-    invokeTauri<HarnessComposerOptionsDto>("harness_list_options", {
+    catalogOnly ? null : invokeTauri<HarnessComposerOptionsDto>("harness_list_options", {
       harness: backendId,
     }),
   ]);
@@ -390,7 +399,7 @@ export async function loadHarnessLiveMatrix(
       ? catalog.groups.map((g, idx) => {
           const wsId = g.workspaceId || g.path || `ws-${idx}`;
           if (g.path) workspacePaths[wsId] = g.path;
-          const sessions = (g.convs ?? []).slice(0, 40).map((c) => {
+          const sessions = (g.convs ?? []).map((c) => {
             if (c.cwd && !workspacePaths[wsId]) workspacePaths[wsId] = c.cwd;
             return {
               id: c.id,
@@ -810,6 +819,7 @@ export async function reportCapsulesCount(
 export interface AppSettingsSnapshotDto {
   version: string;
   config: {
+    syncExternalPlugins?: boolean;
     hideBarDuringPick?: boolean;
     allowSelfPick?: boolean;
     verticalHeight?: number;

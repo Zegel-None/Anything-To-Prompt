@@ -294,6 +294,32 @@ pub fn sanitize_goz_query(raw: &str, kind_prefix: Option<&str>) -> String {
 }
 
 #[cfg(windows)]
+struct DeadlinePipe(std::fs::File, Instant);
+
+#[cfg(windows)]
+impl Read for DeadlinePipe {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while Instant::now() < self.1 {
+            match self.0.read(buf) {
+                Ok(0) if !buf.is_empty() => std::thread::sleep(Duration::from_millis(2)),
+                Err(e) if e.raw_os_error() == Some(232) => std::thread::sleep(Duration::from_millis(2)),
+                result => return result,
+            }
+        }
+        Err(std::io::ErrorKind::TimedOut.into())
+    }
+}
+
+#[cfg(windows)]
+fn bounded_pipe() -> Option<DeadlinePipe> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{Foundation::HANDLE,System::Pipes::{SetNamedPipeHandleState,PIPE_NOWAIT}};
+    let pipe = open_goz_pipe().ok()?;
+    unsafe { SetNamedPipeHandleState(HANDLE(pipe.as_raw_handle()), Some(&PIPE_NOWAIT), None, None).ok()?; }
+    Some(DeadlinePipe(pipe,Instant::now()+Duration::from_millis(550)))
+}
+
+#[cfg(windows)]
 fn open_goz_pipe() -> Result<std::fs::File, std::io::Error> {
     for attempt in 0..4 {
         match std::fs::OpenOptions::new()
@@ -400,10 +426,9 @@ pub fn ensure_gozd_running() -> bool {
 
 #[cfg(windows)]
 pub fn query_goz_status() -> Option<GozStatusSummary> {
-    let mut pipe = open_goz_pipe().ok()?;
+    let mut pipe = bounded_pipe()?;
     let req_bytes = serde_json::to_vec(&serde_json::json!({ "t": "Status" })).ok()?;
-    pipe.write_all(&encode_goz_frame(&req_bytes)).ok()?;
-    pipe.flush().ok()?;
+    pipe.0.write_all(&encode_goz_frame(&req_bytes)).ok()?;
 
     let mut reader = BufReader::new(pipe);
     let payload = read_goz_frame(&mut reader).ok()?;
@@ -454,7 +479,7 @@ pub fn query_goz_ipc_paged(
         return None;
     }
     let want = limit.clamp(1, 250);
-    let mut pipe = open_goz_pipe().ok()?;
+    let mut pipe = bounded_pipe()?;
     let req = serde_json::json!({
         "t": "Query",
         "query": q,
@@ -470,8 +495,7 @@ pub fn query_goz_ipc_paged(
     if req_bytes.len() > MAX_GOZ_CLIENT_FRAME {
         return None;
     }
-    pipe.write_all(&encode_goz_frame(&req_bytes)).ok()?;
-    pipe.flush().ok()?;
+    pipe.0.write_all(&encode_goz_frame(&req_bytes)).ok()?;
 
     let mut reader = BufReader::new(pipe);
     let mut all_hits: Vec<GozHit> = Vec::new();
@@ -483,7 +507,7 @@ pub fn query_goz_ipc_paged(
             Ok(p) => p,
             Err(e) => {
                 log::warn!("[GOZ-IPC] {e}");
-                break;
+                return None;
             }
         };
         let Some(&tag) = payload.first() else {
@@ -536,6 +560,15 @@ pub fn query_goz_ipc_paged(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    #[ignore="requires a running local goz daemon"]
+    fn bounded_pipe_can_read_a_live_response() {
+        assert!(query_goz_status().is_some());
+        for _ in 0..10 {
+            assert!(query_goz_ipc_paged("notepad.exe", 0, 8).is_some());
+        }
+    }
 
     #[test]
     fn goz_frame_and_binary_results_roundtrip_cjk_emoji_folder() {

@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useRef, useState, type FC } from "react";
+import { QuickSessionPicker } from "./QuickSessionPicker";
+import { QuickContext } from "../useQuickSessions";
+import { useContext, useCallback, useEffect, useRef, useState, type FC } from "react";
 import {
   ActionBarPrimitive,
   AuiIf,
@@ -233,6 +235,7 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
   const [peekDismissed, setPeekDismissed] = useState(false);
   const [focused, setFocused] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const quickOpen = useContext(QuickContext)?.open ?? false;
   const inlineComposerRef = useRef<InlineCapsuleComposerHandle>(null);
   const aui = useAui();
   const composerText = useAuiState((s) => s.composer.text ?? "");
@@ -256,7 +259,7 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
   const prevUnreadRef = useRef(unreadCount);
 
   const inlineSearch = useInlineQuickSearch({
-    suppressed: panelOpen || drawerOpen,
+    suppressed: quickOpen || panelOpen || drawerOpen,
     onVisibleChange: onSearchOpenChange,
     onCite: onQuickSearchCite,
     onNotify: onQuickSearchNotify,
@@ -285,8 +288,8 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
   }, [unreadCount]);
 
   useEffect(() => {
-    onInteractChange?.(panelOpen || drawerOpen || inlineSearch.visible || focused);
-  }, [panelOpen, drawerOpen, inlineSearch.visible, focused, onInteractChange]);
+    onInteractChange?.(quickOpen || panelOpen || drawerOpen || inlineSearch.visible || focused);
+  }, [quickOpen, panelOpen, drawerOpen, inlineSearch.visible, focused, onInteractChange]);
 
   const inlineSearchVisible = inlineSearch.visible;
   const inlineSearchDismiss = inlineSearch.dismiss;
@@ -460,6 +463,9 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
                 }`}
               />
             </button>
+            <QuickSessionPicker editor={inlineComposerRef} canSend={canSend}
+              prepare={()=>{setPanelOpen(false);setDrawerOpen(false);inlineSearch.dismiss();}}
+              showAll={()=>setPanelOpen(true)}/>
 
             <div
               className={`flex min-w-0 flex-1 items-center gap-1.5 ${
@@ -1197,6 +1203,7 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
 
   const [focused, setFocused] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const quickOpen = useContext(QuickContext)?.open ?? false;
   const inlineComposerRef = useRef<InlineCapsuleComposerHandle>(null);
   const aui = useAui();
   const composerText = useAuiState((s) => s.composer.text ?? "");
@@ -1225,7 +1232,7 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
   const tokens = getBrandTokens(selection.harness, scheme, polarity);
 
   const inlineSearch = useInlineQuickSearch({
-    suppressed: panelOpen,
+    suppressed: quickOpen || panelOpen,
     onVisibleChange: onSearchOpenChange,
     onCite: onQuickSearchCite,
     onNotify: onQuickSearchNotify,
@@ -1242,8 +1249,8 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
   }, [defaultPanelOpen, isControlledPanel]);
 
   useEffect(() => {
-    onInteractChange?.(panelOpen || inlineSearch.visible || focused);
-  }, [panelOpen, inlineSearch.visible, focused, onInteractChange]);
+    onInteractChange?.(quickOpen || panelOpen || inlineSearch.visible || focused);
+  }, [quickOpen, panelOpen, inlineSearch.visible, focused, onInteractChange]);
 
   const verticalInlineSearchVisible = inlineSearch.visible;
   const verticalInlineSearchDismiss = inlineSearch.dismiss;
@@ -1448,7 +1455,9 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
         <div className={`flex h-10 shrink-0 items-center justify-between gap-2 px-3 ${headerCls}`}>
           <div className="flex min-w-0 items-center gap-2">
             <CompanyLogo id={selection.harness} className="size-4 shrink-0" />
-            <span className="truncate text-xs font-semibold">{h.name}</span>
+            <QuickSessionPicker vertical editor={inlineComposerRef} canSend={canSend}
+              prepare={()=>{setPanelOpen(false);inlineSearch.dismiss();}}
+              showAll={()=>setPanelOpen(true)}/>
             <span
               style={tokens.softBadgeStyle}
               className="hidden shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium sm:inline"

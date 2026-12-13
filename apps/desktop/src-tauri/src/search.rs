@@ -179,6 +179,7 @@ pub fn should_allow_fuzzy_fallback(q_lower: &str) -> bool {
 }
 
 pub struct SearchEngine {
+    dispatch_state: paging::DispatchState,
     snapshot: Mutex<Option<paging::Snapshot>>,
     revision: AtomicU64,
     entries: RwLock<Vec<SearchEntry>>,
@@ -200,6 +201,7 @@ impl SearchEngine {
     pub fn new(extra_roots: Vec<String>) -> Self {
         let frecency = load_frecency_map();
         Self {
+            dispatch_state: paging::DispatchState::default(),
             snapshot: Mutex::new(None),
             revision: AtomicU64::new(0),
             entries: RwLock::new(Vec::new()),
@@ -445,6 +447,8 @@ impl SearchEngine {
     }
 
     pub fn local_page(&self, query: &str, offset: usize, limit: usize, kind: Option<SearchEntryKind>) -> QuickSearchPage {
+        let query = query.trim();
+        let limit = limit.clamp(1, 100);
         let (items, total) = if is_natural_sentence_query(query) {
             (vec![], 0)
         } else {
@@ -453,7 +457,7 @@ impl SearchEngine {
             score_entries_against_query_paged(&entries, &frec, query, offset, limit, kind)
         };
         QuickSearchPage {
-            has_more: offset.saturating_add(items.len()) < total,
+            has_more: !items.is_empty() && offset.saturating_add(items.len()) < total,
             items, total, offset, limit, engine_mode: "high_value".into(),
             indexing: self.status().indexing,
         }
@@ -503,6 +507,7 @@ impl SearchEngine {
     pub fn from_entries_for_test(entries: Vec<SearchEntry>) -> Self {
         let count = entries.len();
         Self {
+            dispatch_state: paging::DispatchState::default(),
             snapshot: Mutex::new(None),
             revision: AtomicU64::new(0),
             entries: RwLock::new(entries),

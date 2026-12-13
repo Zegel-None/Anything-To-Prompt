@@ -195,11 +195,13 @@ static STAGE_HIT_RECTS: Mutex<Vec<HitRectDip>> = Mutex::new(Vec::new());
 static LAST_HIT_RECTS_LOG_SUMMARY: Mutex<(usize, Option<HitRectDip>)> =
     Mutex::new((usize::MAX, None));
 static STAGE_POLLER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
-static STAGE_PARKED: AtomicBool = AtomicBool::new(false);
+static STAGE_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Called from WH_MOUSE_LL. Coalesce bursts without locks or window calls.
 pub fn wake_stage_poller() {
-    if STAGE_PARKED.swap(false, Ordering::AcqRel) {
+    if !STAGE_WAKE_PENDING.load(Ordering::Relaxed)
+        && !STAGE_WAKE_PENDING.swap(true, Ordering::AcqRel)
+    {
         if let Some(thread) = STAGE_POLLER.get() {
             thread.unpark();
         }
@@ -2986,12 +2988,14 @@ pub fn start_stage_hit_poller(app: AppHandle) {
             loop {
                 if !was_inside && last_motion.elapsed().as_millis() >= 350 &&
                     (leave_tracker.outside_since_ms.is_none() || leave_tracker.leave_notified) {
-                    STAGE_PARKED.store(true, Ordering::Release);
-                    std::thread::park_timeout(std::time::Duration::from_millis(125));
-                    STAGE_PARKED.store(false, Ordering::Release);
+                    if !STAGE_WAKE_PENDING.load(Ordering::Acquire) {
+                        std::thread::park_timeout(std::time::Duration::from_millis(125));
+                    }
                 } else {
                     std::thread::sleep(std::time::Duration::from_millis(16));
                 }
+                // Clear before sampling, not before parking. unpark remembers an early wake.
+                STAGE_WAKE_PENDING.store(false, Ordering::Release);
                 let Some(bar_win) = app.get_webview_window("bar") else {
                     continue;
                 };

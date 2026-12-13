@@ -224,6 +224,15 @@ test('computeCanvasSliceSourceRect maps inside ROI and clamps partial overhang s
   assert.equal(computeCanvasSliceSourceRect({ left: 0, top: 0, width: 100, height: 50 }, header, 100, 50), null);
 });
 
+test('an ahead-of-request frame already satisfies its pending ping', async () => {
+  const { BackdropStreamBackpressure } = await import('./liquidGlassEngine');
+  const bp = new BackdropStreamBackpressure();
+  assert.equal(bp.onPing(10), 10);
+  assert.equal(bp.onPing(11), null);
+  assert.equal(bp.onFetchComplete(11, true), null);
+  assert.equal(bp.onPing(12), 12);
+});
+
 test('BackdropStreamBackpressure coalesces burst pings into latest frame only', async () => {
   const { BackdropStreamBackpressure } = await import('./liquidGlassEngine');
   const bp = new BackdropStreamBackpressure();

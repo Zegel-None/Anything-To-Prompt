@@ -18,6 +18,8 @@
     "allow-harness-list-available",
     "allow-harness-list-options",
     "allow-harness-load-catalog",
+    "allow-quick-sessions",
+    "allow-quick-session-spell",
     "allow-harness-load-messages",
     "allow-build-turn-context-router",
     "allow-harness-send-message",

@@ -3,6 +3,37 @@ use super::*;
 
 const BATCH: usize = 64;
 
+pub(super) struct DispatchState {
+    latest: AtomicU64,
+    slot: Arc<tokio::sync::Semaphore>,
+    local_first: Mutex<Option<(String, Option<SearchEntryKind>)>>,
+}
+
+impl Default for DispatchState {
+    fn default() -> Self {
+        Self {
+            latest: AtomicU64::new(0),
+            slot: Arc::new(tokio::sync::Semaphore::new(1)),
+            local_first: Mutex::new(None),
+        }
+    }
+}
+
+impl DispatchState {
+    fn pin_local(&self, query: &str, kind: Option<SearchEntryKind>) {
+        *self.local_first.lock().unwrap() = Some((query.trim().into(), kind));
+    }
+    fn local_only(&self, query: &str, kind: Option<SearchEntryKind>, offset: usize) -> bool {
+        let mut pinned = self.local_first.lock().unwrap();
+        if offset == 0 {
+            *pinned = None;
+        }
+        pinned
+            .as_ref()
+            .is_some_and(|(q, k)| q == query.trim() && *k == kind)
+    }
+}
+
 #[derive(Default)]
 struct Cursor {
     consumed: usize,
@@ -26,6 +57,7 @@ pub(super) struct Snapshot {
     source: String,
     mode: String,
     indexing: bool,
+    failed: bool,
     updated: Instant,
     local: Cursor,
     disk: Cursor,
@@ -48,6 +80,7 @@ impl Snapshot {
             source: source.into(),
             mode: source.into(),
             indexing,
+            failed: false,
             updated: Instant::now(),
             local: Cursor::default(),
             disk: Cursor::default(),
@@ -70,7 +103,10 @@ impl Snapshot {
             && self.revision == revision
             && self.source == source
             && (offset > 0
-                || (!indexing && !self.indexing && self.updated.elapsed() < Duration::from_secs(2)))
+                || (!self.failed
+                    && !indexing
+                    && !self.indexing
+                    && self.updated.elapsed() < Duration::from_secs(2)))
     }
 
     pub(super) fn expired(&self) -> bool {
@@ -102,6 +138,7 @@ impl Snapshot {
             Some(SearchEntryKind::File) => Some("file:"),
             _ => None,
         };
+        let started = Instant::now();
         let offset = self.disk.consumed as u32;
         let request = goz_ipc::sanitize_goz_query(q, prefix);
         if self.mode != "everything_hybrid" {
@@ -111,7 +148,11 @@ impl Snapshot {
                 self.disk
                     .advance(page.hits.len(), page.total_items as usize);
                 // Folder boost is a second view of the same index, never advance the main cursor.
-                if offset == 0 && prefix.is_none() {
+                if offset == 0
+                    && prefix.is_none()
+                    && !page.hits.is_empty()
+                    && started.elapsed() < Duration::from_millis(150)
+                {
                     let folders = goz_ipc::sanitize_goz_query(q, Some("folder:"));
                     if let Some(extra) = goz_ipc::query_goz_ipc_paged(&folders, 0, 32) {
                         self.indexing |= extra.indexing;
@@ -141,6 +182,7 @@ impl Snapshot {
                     .collect();
             }
         }
+        self.failed = true;
         self.disk.advance(0, 0);
         vec![]
     }
@@ -249,7 +291,7 @@ impl Snapshot {
     ) -> QuickSearchPage {
         // Bound work for arbitrary IPC offsets. Normal navigation consumes eight hits at a time.
         let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(1) {
+        while started.elapsed() < Duration::from_millis(320) {
             if self.ranked.len() >= offset.saturating_add(limit)
                 || !(self.local.pending() || self.disk.pending())
             {
@@ -272,9 +314,8 @@ impl SearchEngine {
     ) -> QuickSearchPage {
         let engine = self;
         // The single composer owns one outstanding query. Skip superseded waiters before IPC.
-        static LATEST: AtomicU64 = AtomicU64::new(0);
-        static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-        let ticket = LATEST.fetch_add(1, Ordering::AcqRel) + 1;
+        let state = &engine.dispatch_state;
+        let ticket = state.latest.fetch_add(1, Ordering::AcqRel) + 1;
         let status = engine.status();
         let fallback = || QuickSearchPage {
             items: vec![],
@@ -285,11 +326,39 @@ impl SearchEngine {
             engine_mode: status.engine_mode.clone(),
             indexing: status.indexing,
         };
+        let local = |retry: bool| {
+            let engine = Arc::clone(&engine);
+            let term = query.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let mut page = engine.local_page(&term, page_offset, page_limit, kind);
+                page.indexing |= retry;
+                page
+            })
+        };
+        if state.local_only(&query, kind, page_offset) {
+            return local(false).await.unwrap_or_else(|_| fallback());
+        }
         let worker = Arc::clone(&engine);
         let term = query.clone();
+        let slot = Arc::clone(&state.slot);
+        let permit = if page_offset > 0 {
+            slot.acquire_owned().await.ok()
+        } else {
+            // Do not spend the new query's entire IPC budget behind a slow predecessor.
+            tokio::time::timeout(Duration::from_millis(45), slot.acquire_owned())
+                .await
+                .ok()
+                .and_then(Result::ok)
+        };
+        let Some(permit) = permit else {
+            if ticket != state.latest.load(Ordering::Acquire) {
+                return fallback();
+            }
+            state.pin_local(&query, kind);
+            return local(true).await.unwrap_or_else(|_| fallback());
+        };
         let work = async {
-            let permit = SLOT.acquire().await.ok()?;
-            if ticket != LATEST.load(Ordering::Acquire) {
+            if ticket != state.latest.load(Ordering::Acquire) {
                 return None;
             }
             tauri::async_runtime::spawn_blocking(move || {
@@ -299,15 +368,16 @@ impl SearchEngine {
             .await
             .ok()
         };
+        // Only the first page may choose the source. Never splice a local page into a hybrid list.
+        if page_offset > 0 {
+            return work.await.unwrap_or_else(fallback);
+        }
         match tokio::time::timeout(std::time::Duration::from_millis(350), work).await {
             Ok(Some(page)) => page,
-            Err(_) if ticket == LATEST.load(Ordering::Acquire) => {
-                // A stalled pipe retains its permit. Local search does not need the snapshot lock.
-                tauri::async_runtime::spawn_blocking(move || {
-                    engine.local_page(&query, page_offset, page_limit, kind)
-                })
-                .await
-                .unwrap_or_else(|_| fallback())
+            Err(_) if ticket == state.latest.load(Ordering::Acquire) => {
+                state.pin_local(&query, kind);
+                // The composer retries once while the user stays on the first page.
+                local(true).await.unwrap_or_else(|_| fallback())
             }
             _ => fallback(),
         }
@@ -376,6 +446,40 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn a_busy_provider_does_not_splice_late_results_into_local_pages() {
+        let engine = Arc::new(fixtures(80));
+        let slot = Arc::clone(&engine.dispatch_state.slot)
+            .try_acquire_owned()
+            .unwrap();
+        let first =
+            tauri::async_runtime::block_on(engine.clone().dispatch("fixture".into(), 0, 8, None));
+        assert!(first.indexing);
+        drop(slot);
+        let second =
+            tauri::async_runtime::block_on(engine.clone().dispatch("fixture".into(), 8, 8, None));
+        assert_eq!(second.items[0].name, "fixture_00008.txt");
+        assert!(engine.snapshot.lock().unwrap().is_none());
+        let retry =
+            tauri::async_runtime::block_on(engine.clone().dispatch("fixture".into(), 0, 8, None));
+        assert!(!retry.indexing);
+        assert!(engine.snapshot.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn late_hybrid_completion_cannot_replace_local_first_page() {
+        let engine = fixtures(80);
+        engine.dispatch_state.pin_local("fixture", None);
+        engine.query_paged("fixture", 0, 8, None);
+        assert!(engine.dispatch_state.local_only("fixture", None, 8));
+        assert!(!engine
+            .dispatch_state
+            .local_only("fixture", Some(SearchEntryKind::Dir), 8));
+        assert!(!engine.dispatch_state.local_only("fixture", None, 0));
+        assert!(!engine.dispatch_state.local_only("fixture", None, 8));
+        assert_eq!(engine.local_page(" fixture ", 0, 0, None).items.len(), 1);
     }
 
     #[test]

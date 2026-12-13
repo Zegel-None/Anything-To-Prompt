@@ -740,7 +740,7 @@ export const InlineCapsuleComposer = forwardRef<
               e.stopPropagation();
               cancelCloseTimer();
               setHoverDetail(null);
-              onRemovePick(pick.id);
+              if (!submitting.current) onRemovePick(pick.id);
             }}
             className={`ml-0.5 inline-flex size-4 shrink-0 items-center justify-center rounded-full opacity-65 transition-opacity group-hover/pill:opacity-100 ${
               isLight
@@ -783,7 +783,11 @@ export const InlineCapsuleComposer = forwardRef<
           aria-label={placeholder}
           data-testid="inline-capsule-composer"
           aria-busy={pending}
-          contentEditable={!isServerEnv && !disabled && !pending}
+          contentEditable={!isServerEnv && !disabled}
+          aria-readonly={pending}
+          onBeforeInput={(e) => { if (submitting.current) e.preventDefault(); }}
+          onCut={(e) => { if (submitting.current) e.preventDefault(); }}
+          onDrop={(e) => { if (submitting.current) e.preventDefault(); }}
           suppressContentEditableWarning
           onFocus={() => {
             onFocus?.();
@@ -794,7 +798,7 @@ export const InlineCapsuleComposer = forwardRef<
             saveSelectionIfInsideEditor();
           }}
           onInput={handleEditorInput}
-          onKeyDown={handleEditorKeyDown}
+          onKeyDown={(e) => { if (submitting.current) e.preventDefault(); else handleEditorKeyDown(e); }}
           onKeyUp={(e) => {
             if (
               matchesNavOrEditKey(e.key)
@@ -807,7 +811,7 @@ export const InlineCapsuleComposer = forwardRef<
             userMovedCaretRef.current = true;
             saveSelectionIfInsideEditor();
           }}
-          onPaste={handlePaste}
+          onPaste={(e) => { if (submitting.current) e.preventDefault(); else handlePaste(e); }}
           onCompositionStart={(e) => {
             isComposingRef.current = true;
             onCompositionStart?.(e);
@@ -841,7 +845,7 @@ export const InlineCapsuleComposer = forwardRef<
           onClick={() => {
             cancelCloseTimer();
             setHoverDetail(null);
-            onClearPicks?.();
+            if (!submitting.current) onClearPicks?.();
           }}
           className={`inline-flex shrink-0 items-center px-1.5 py-0.5 text-[11.5px] transition-colors ${
             isLight

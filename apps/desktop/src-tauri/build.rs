@@ -89,6 +89,8 @@ fn main() {
             "harness_list_available",
             "harness_list_options",
             "harness_load_catalog",
+        "quick_sessions",
+        "quick_session_spell",
             "harness_load_messages",
             "build_turn_context_router",
             "harness_send_message",

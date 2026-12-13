@@ -1055,13 +1055,13 @@ unsafe extern "system" fn low_level_mouse_proc(
 ) -> LRESULT {
     if code >= 0 {
         if let Some(bridge) = HOOK_BRIDGE.get() {
-            crate::window::wake_stage_poller();
             bridge.mouse_hook_events.fetch_add(1, Ordering::Relaxed);
             let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
             // Only skip our own synthetic events (DUMMY_EXTRA_INFO). Do NOT block LLMHF_INJECTED:
             // Logitech Options+, Windows Precision Touchpads/Styluses, remote desktop tools, and
             // Computer-Use agents legitimately set LLMHF_INJECTED on real pointer moves/clicks.
             if ms.dwExtraInfo != DUMMY_EXTRA_INFO {
+                crate::window::wake_stage_poller();
                 let msg = wparam.0 as u32;
                 let now_ms = bridge.epoch.elapsed().as_millis() as u64;
                 let x = ms.pt.x;

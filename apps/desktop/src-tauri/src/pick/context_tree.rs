@@ -220,7 +220,7 @@ pub fn format_hidden_router_instruction(router_paths: &[String]) -> String {
         )
     } else {
         format!(
-            "ATP pick context routers ({ATP_CONTEXT_SCHEMA_VERSION}): [{}] — Read these JSON routers first, then lazily read ONLY the leaf files needed for the user's request.",
+            "ATP pick context routers ({ATP_CONTEXT_SCHEMA_VERSION}): [{}] — Read these JSON routers first, check head first, then use read_first when relevant and read ONLY the leaf files needed for the user's request.",
             norm.join(", ")
         )
     }

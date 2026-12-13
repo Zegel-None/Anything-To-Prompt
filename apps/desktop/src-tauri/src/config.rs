@@ -428,7 +428,7 @@ impl AppConfig {
     }
 }
 
-fn atomic_replace_file(src: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn atomic_replace_file(src: &Path, dst: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         use crate::win32_util::to_wide;
