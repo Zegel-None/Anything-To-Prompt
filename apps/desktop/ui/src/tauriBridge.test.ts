@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildTurnContextRouter,
   disposeHarnessSession,
   fromBackendHarness,
   isDesktopStageMode,
@@ -603,4 +604,22 @@ test("getAntigravityBridgeStatus and setAntigravityBridgeEnabled invoke app_sett
     { cmd: "app_settings_action", args: { action: "antigravity_bridge_status" } },
     { cmd: "app_settings_action", args: { action: "antigravity_bridge_enable" } },
   ]);
+});
+
+test("router reports build failure and passes the bounded intent hint", async () => {
+  const commands: string[] = [];
+  const picks = [{
+    seq: 1, badge: "①", title: "target", displayName: "target", kind: "tap",
+    intent: "visual" as const, promptText: "fixture", imagePaths: [],
+  }];
+  let received: unknown;
+  await withMockWindow(makeTauriWindow(async (cmd, args) => {
+    commands.push(cmd);
+    received = args?.picks;
+    throw new Error("disk full");
+  }), async () => {
+    assert.equal(await buildTurnContextRouter("turn-offline", picks), null);
+  });
+  assert.deepEqual(received, picks);
+  assert.deepEqual(commands, ["build_turn_context_router"]);
 });

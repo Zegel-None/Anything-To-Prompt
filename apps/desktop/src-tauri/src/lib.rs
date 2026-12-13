@@ -1045,7 +1045,7 @@ fn harness_list_options(app: AppHandle, harness: String) -> harness::HarnessComp
 }
 
 #[tauri::command]
-fn build_turn_context_router(
+async fn build_turn_context_router(
     app: AppHandle,
     turn_id: String,
     picks: Vec<pick::context_tree::TurnContextPickInput>,
@@ -1054,7 +1054,8 @@ fn build_turn_context_router(
         .try_state::<AppShared>()
         .and_then(|s| s.config.lock().ok().map(|c| c.clone()))
         .unwrap_or_else(AppConfig::load_or_create);
-    pick::context_tree::build_turn_context_router(&turn_id, &picks, &cfg)
+    tauri::async_runtime::spawn_blocking(move || pick::context_tree::build_turn_context_router(&turn_id, &picks, &cfg))
+        .await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2056,7 +2057,7 @@ pub fn handle_pipe_control_command(app: &AppHandle, action: &str, _arg: Option<&
 }
 
 #[tauri::command]
-fn quick_search_query(
+async fn quick_search_query(
     app: AppHandle,
     query: String,
     offset: Option<usize>,
@@ -2076,10 +2077,9 @@ fn quick_search_query(
             indexing: false,
         };
     };
-    shared.search_engine.ensure_started();
-    shared
-        .search_engine
-        .query_paged(&query, page_offset, page_limit, kind)
+    let engine = Arc::clone(&shared.search_engine);
+    engine.ensure_started();
+    engine.dispatch(query, page_offset, page_limit, kind).await
 }
 
 #[tauri::command]
@@ -3664,8 +3664,7 @@ pub fn run() {
                         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()));
                 }
             };
-            let body = backdrop_stream::read_latest_packet()
-                .map(|arc| (*arc).clone())
+            let body = backdrop_stream::take_latest_packet()
                 .unwrap_or_default();
             let status = if body.is_empty() { 204 } else { 200 };
             let mut builder = tauri::http::Response::builder()

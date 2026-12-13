@@ -1055,6 +1055,7 @@ unsafe extern "system" fn low_level_mouse_proc(
 ) -> LRESULT {
     if code >= 0 {
         if let Some(bridge) = HOOK_BRIDGE.get() {
+            crate::window::wake_stage_poller();
             bridge.mouse_hook_events.fetch_add(1, Ordering::Relaxed);
             let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
             // Only skip our own synthetic events (DUMMY_EXTRA_INFO). Do NOT block LLMHF_INJECTED:

@@ -5,6 +5,20 @@
 
 ---
 
+## 搜索、提交和待机验证（ADR-023）
+
+- 检索入口为 `apps/desktop/src-tauri/src/lib.rs` 的 quick_search_query，调用 [查询调度与快照](../apps/desktop/src-tauri/src/search/paging.rs)。前端在 [搜索 Hook](../apps/desktop/ui/src/useInlineQuickSearch.ts) 拒绝迟到的响应。
+- [编辑器](../apps/desktop/ui/src/components/InlineCapsuleComposer.tsx) 等待 [发送处理](../apps/desktop/ui/src/DesktopBarApp.tsx) 返回确认。分类器 contextIntent 位于 [输入模型](../apps/desktop/ui/src/inlineComposerModel.ts)。[路由构建](../apps/desktop/src-tauri/src/pick/context_tree.rs) 保留所有叶子，按可用证据提示优先读取顺序。
+- [鼠标钩子](../apps/desktop/src-tauri/src/hooks.rs) 唤醒 [舞台](../apps/desktop/src-tauri/src/window.rs)。[玻璃帧](../apps/desktop/src-tauri/src/backdrop_stream.rs) 经自定义协议单次交付。
+
+离线基准在仓库根目录运行，使用 2 万条模拟记录，100 次首屏与缓存翻页，输出微秒级 P50 和 P95。它不访问外部索引，也不包含 WebView 绘制时间。
+
+```powershell
+cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --release --lib offline_search_latency -- --ignored --nocapture
+```
+
+实机验收时，比较同一机器、同一皮肤和电源计划下的空闲 CPU 与进程树内存。验证贴边唤醒、跨屏拖动、全屏任务栏变化、玻璃静止再恢复、外部会话状态，以及路由写入失败后编辑器和标记位置是否保留。
+
 ## 1. 30 秒按任务定位表
 
 | 你要改什么 | 先看哪几个文件 | 核心入口符号 |

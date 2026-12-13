@@ -1,6 +1,6 @@
 use crate::window::{self, HitRectDip};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{OnceLock, RwLock};
 
 pub const BACKDROP_FRAME_MAGIC: [u8; 4] = *b"ATPB";
 pub const BACKDROP_FRAME_VERSION: u16 = 1;
@@ -377,7 +377,7 @@ pub fn select_capture_privacy_mode(user_hide_from_capture: bool) -> BackdropCapt
 
 struct BackdropFrameStore {
     seq: AtomicU64,
-    latest_packet: RwLock<Option<Arc<Vec<u8>>>>,
+    latest_packet: RwLock<Option<Vec<u8>>>,
 }
 
 static FRAME_STORE: OnceLock<BackdropFrameStore> = OnceLock::new();
@@ -396,12 +396,13 @@ pub fn next_frame_seq() -> u64 {
 
 pub fn store_latest_packet(packet: Vec<u8>) {
     if let Ok(mut guard) = frame_store().latest_packet.write() {
-        *guard = Some(Arc::new(packet));
+        *guard = Some(packet);
     }
 }
 
-pub fn read_latest_packet() -> Option<Arc<Vec<u8>>> {
-    frame_store().latest_packet.read().ok().and_then(|g| g.clone())
+/// Single bar consumer. Move the newest frame into the HTTP response.
+pub fn take_latest_packet() -> Option<Vec<u8>> {
+    frame_store().latest_packet.write().ok().and_then(|mut g| g.take())
 }
 
 pub fn clear_latest_packet() {
@@ -1562,6 +1563,18 @@ pub fn start_realtime_backdrop_stream(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_frame_is_moved_once_and_supersedes_pending_frames() {
+        store_latest_packet(vec![1]);
+        let latest = vec![2; 256];
+        let ptr = latest.as_ptr();
+        store_latest_packet(latest);
+        let response = take_latest_packet().unwrap();
+        assert_eq!(response.as_ptr(), ptr);
+        assert_eq!(response.len(), 256);
+        assert!(take_latest_packet().is_none());
+    }
 
     #[test]
     fn padded_roi_clamps_within_stage_bounds() {

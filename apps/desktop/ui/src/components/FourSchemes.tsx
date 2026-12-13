@@ -120,7 +120,7 @@ export interface SchemeComponentProps {
   onRemovePick: (id: string) => void;
   onClearPicks: () => void;
   onReorderPicks?: (orderedPickIds: string[]) => void;
-  onSendInline?: (payload: InlineSubmissionPayload) => void;
+  onSendInline?: (payload: InlineSubmissionPayload) => void | Promise<boolean>;
   onTogglePin: () => void;
   onSwitchOrientation?: () => void;
   onClearThread?: () => void;
@@ -240,8 +240,7 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
   const handleInlineSubmit = useCallback(
     (payload: InlineSubmissionPayload) => {
       if (onSendInline) {
-        onSendInline(payload);
-        return;
+        return onSendInline(payload);
       }
       const fallbackText = payload.agentText || payload.displayText;
       if (!fallbackText) return;
@@ -1205,8 +1204,7 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
   const handleInlineSubmit = useCallback(
     (payload: InlineSubmissionPayload) => {
       if (onSendInline) {
-        onSendInline(payload);
-        return;
+        return onSendInline(payload);
       }
       const fallbackText = payload.agentText || payload.displayText;
       if (!fallbackText) return;

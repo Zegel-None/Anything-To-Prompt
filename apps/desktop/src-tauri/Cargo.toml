@@ -21,6 +21,7 @@ path = "src/bin/atp_codex_bridge.rs"
 tauri-build = { version = "2.7.6", features = [] }
 
 [dependencies]
+tokio = { version = "1", features = ["sync", "time"] }
 tauri = { version = "2.12.7", features = ["custom-protocol", "tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2.5.5"
 serde = { version = "1.0", features = ["derive"] }

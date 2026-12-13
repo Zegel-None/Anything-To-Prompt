@@ -194,6 +194,18 @@ static FULL_STAGE_BAR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STAGE_HIT_RECTS: Mutex<Vec<HitRectDip>> = Mutex::new(Vec::new());
 static LAST_HIT_RECTS_LOG_SUMMARY: Mutex<(usize, Option<HitRectDip>)> =
     Mutex::new((usize::MAX, None));
+static STAGE_POLLER: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+static STAGE_PARKED: AtomicBool = AtomicBool::new(false);
+
+/// Called from WH_MOUSE_LL. Coalesce bursts without locks or window calls.
+pub fn wake_stage_poller() {
+    if STAGE_PARKED.swap(false, Ordering::AcqRel) {
+        if let Some(thread) = STAGE_POLLER.get() {
+            thread.unpark();
+        }
+    }
+}
+
 static STAGE_POLLER_STARTED: AtomicBool = AtomicBool::new(false);
 /// Shared atomic click-through state across `init_full_stage_bar_window`, `focus_bar_window_foreground`,
 /// and `start_stage_hit_poller` so OS `set_ignore_cursor_events` can never desync from the 60Hz poller.
@@ -348,6 +360,7 @@ pub fn set_stage_hit_rects(rects: Vec<HitRectDip>) {
     if let Ok(mut guard) = STAGE_HIT_RECTS.lock() {
         *guard = rects;
     }
+    wake_stage_poller();
     let summary = (count, union);
     let changed = LAST_HIT_RECTS_LOG_SUMMARY
         .lock()
@@ -397,6 +410,7 @@ pub fn invalidate_stage_hit_rects() {
     if let Ok(mut guard) = STAGE_HIT_RECTS.lock() {
         guard.clear();
     }
+    wake_stage_poller();
     if let Ok(mut prev) = LAST_HIT_RECTS_LOG_SUMMARY.lock() {
         *prev = (0, None);
     }
@@ -2965,9 +2979,19 @@ pub fn start_stage_hit_poller(app: AppHandle) {
             let epoch = std::time::Instant::now();
             let mut was_inside = false;
             let mut leave_tracker = StagePollerLeaveTracker::new();
-            let mut metrics_tick: u32 = 0;
+            let _ = STAGE_POLLER.set(std::thread::current());
+            let mut last_metrics = epoch;
+            let mut last_motion = epoch;
+            let mut last_point = None;
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(16));
+                if !was_inside && last_motion.elapsed().as_millis() >= 350 &&
+                    (leave_tracker.outside_since_ms.is_none() || leave_tracker.leave_notified) {
+                    STAGE_PARKED.store(true, Ordering::Release);
+                    std::thread::park_timeout(std::time::Duration::from_millis(125));
+                    STAGE_PARKED.store(false, Ordering::Release);
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                }
                 let Some(bar_win) = app.get_webview_window("bar") else {
                     continue;
                 };
@@ -2986,6 +3010,10 @@ pub fn start_stage_hit_poller(app: AppHandle) {
                 if unsafe { GetCursorPos(&mut pt).is_err() } {
                     continue;
                 };
+                if last_point != Some((pt.x, pt.y)) {
+                    last_point = Some((pt.x, pt.y));
+                    last_motion = std::time::Instant::now();
+                }
                 let lbtn_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16) & 0x8000 != 0 };
                 let mut visible = unsafe { IsWindowVisible(hwnd).as_bool() };
                 if !visible && is_full_stage_bar_active() {
@@ -3071,8 +3099,8 @@ pub fn start_stage_hit_poller(app: AppHandle) {
                 if !lbtn_down || inside {
                     was_inside = inside;
                 }
-                metrics_tick = metrics_tick.wrapping_add(1);
-                if metrics_tick % 16 == 0 && is_full_stage_bar_active() && !dragging_capture {
+                if last_metrics.elapsed().as_millis() >= 250 && is_full_stage_bar_active() && !dragging_capture {
+                    last_metrics = std::time::Instant::now();
                     let metrics = query_stage_monitor_metrics(&bar_win);
                     let sig = StageMetricsSignature::from(&metrics);
                     let changed = LAST_PUBLISHED_STAGE_METRICS

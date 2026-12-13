@@ -218,6 +218,7 @@ export function useInlineQuickSearch({
     const dp = deadPrefixRef.current;
     const curCount = indexStatusRef.current?.entryCount ?? 0;
     if (
+      !tauriMode &&
       dp &&
       dp.kind === kind &&
       dp.entryCount === curCount &&
@@ -284,14 +285,8 @@ export function useInlineQuickSearch({
             setPage(clamped);
             return;
           }
-          if (page === 0 && !fallbackPage.indexing) {
-            deadPrefixRef.current = {
-              prefix: normalizedQuery,
-              kind,
-              entryCount: indexStatusRef.current?.entryCount ?? 0,
-              engineMode: fallbackPage.engineMode,
-            };
-          }
+          // Native sources can change independently of Tier 1. Never cache an IPC miss.
+          deadPrefixRef.current = null;
           setKindSwitching(false);
           setPageData(fallbackPage);
           setSelectedIndex(-1);

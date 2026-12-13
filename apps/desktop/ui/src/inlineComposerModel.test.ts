@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { PickAttachment } from "./harnesses";
 import {
+  contextIntent,
+  remainingDraftPicks,
   extractPlainTextFromSegments,
   normalizeDsbPickSeqHeader,
   orderPicksByIds,
@@ -147,4 +149,18 @@ test("shouldInsertChipAtCaret appends strictly unless user positioned caret afte
     }),
     true,
   );
+});
+
+test("acknowledge only picks in the submitted snapshot", () => {
+  const a = makePick("a", 1, "A");
+  const b = makePick("b", 2, "B");
+  assert.deepEqual(remainingDraftPicks([a, b], [a]), [b]);
+  assert.deepEqual(remainingDraftPicks([a, b], []), [a, b]);
+});
+
+test("route known requests locally and leave ambiguous tasks open", () => {
+  assert.equal(contextIntent("修改这个布局"), "visual");
+  assert.equal(contextIntent("explain this error"), "semantic");
+  assert.equal(contextIntent("点击右边的按钮"), "cua");
+  assert.equal(contextIntent("看一下"), undefined);
 });

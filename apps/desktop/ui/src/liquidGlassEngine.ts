@@ -364,7 +364,7 @@ export interface BackdropFrameHeader {
 
 export interface BackdropFramePacket {
   header: BackdropFrameHeader;
-  rgba: Uint8ClampedArray;
+  rgba: Uint8ClampedArray<ArrayBuffer>;
 }
 
 export interface CanvasSliceBlitRect {

@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+mod paging;
+
 const MAX_TIER1_ENTRIES: usize = 20_000;
 
 const SKIP_DIR_NAMES: &[&str] = &[
@@ -177,6 +179,8 @@ pub fn should_allow_fuzzy_fallback(q_lower: &str) -> bool {
 }
 
 pub struct SearchEngine {
+    snapshot: Mutex<Option<paging::Snapshot>>,
+    revision: AtomicU64,
     entries: RwLock<Vec<SearchEntry>>,
     frecency: RwLock<HashMap<String, u32>>,
     status: Mutex<SearchIndexStatus>,
@@ -196,6 +200,8 @@ impl SearchEngine {
     pub fn new(extra_roots: Vec<String>) -> Self {
         let frecency = load_frecency_map();
         Self {
+            snapshot: Mutex::new(None),
+            revision: AtomicU64::new(0),
             entries: RwLock::new(Vec::new()),
             frecency: RwLock::new(frecency),
             status: Mutex::new(SearchIndexStatus {
@@ -278,6 +284,11 @@ impl SearchEngine {
                 loop {
                     std::thread::sleep(Duration::from_secs(5));
                     tick += 1;
+                    if let Ok(mut cached) = engine.snapshot.try_lock() {
+                        if cached.as_ref().is_some_and(paging::Snapshot::expired) {
+                            *cached = None;
+                        }
+                    }
 
                     let still_indexing = engine
                         .status
@@ -396,6 +407,7 @@ impl SearchEngine {
         built.shrink_to_fit();
         if let Ok(mut guard) = self.entries.write() {
             *guard = built;
+            self.revision.fetch_add(1, Ordering::Release);
         }
         if let Ok(mut st) = self.status.lock() {
             st.ready = true;
@@ -422,6 +434,7 @@ impl SearchEngine {
         if let Ok(mut map) = self.frecency.write() {
             let entry = map.entry(key).or_insert(0);
             *entry = entry.saturating_add(1).min(500);
+            self.revision.fetch_add(1, Ordering::Release);
             save_frecency_map(&map);
         }
     }
@@ -429,6 +442,21 @@ impl SearchEngine {
     pub fn query(&self, raw_query: &str, limit: usize) -> Vec<SearchHit> {
         self.query_paged(raw_query, 0, limit.clamp(1, 20), None)
             .items
+    }
+
+    pub fn local_page(&self, query: &str, offset: usize, limit: usize, kind: Option<SearchEntryKind>) -> QuickSearchPage {
+        let (items, total) = if is_natural_sentence_query(query) {
+            (vec![], 0)
+        } else {
+            let frec = self.frecency.read().unwrap_or_else(|e| e.into_inner());
+            let entries = self.entries.read().unwrap_or_else(|e| e.into_inner());
+            score_entries_against_query_paged(&entries, &frec, query, offset, limit, kind)
+        };
+        QuickSearchPage {
+            has_more: offset.saturating_add(items.len()) < total,
+            items, total, offset, limit, engine_mode: "high_value".into(),
+            indexing: self.status().indexing,
+        }
     }
 
     pub fn query_paged(
@@ -446,8 +474,8 @@ impl SearchEngine {
 
         let st = self.status();
         let max_n = limit.clamp(1, 100);
-        let mut engine_mode = st.engine_mode;
-        let mut indexing = st.indexing;
+        let engine_mode = st.engine_mode.clone();
+        let indexing = st.indexing;
 
         let q = raw_query.trim();
         if is_natural_sentence_query(q) {
@@ -462,202 +490,21 @@ impl SearchEngine {
             };
         }
 
-        static EMPTY_FREC: OnceLock<HashMap<String, u32>> = OnceLock::new();
-        let frec_guard = self.frecency.read().ok();
-        let frec: &HashMap<String, u32> = frec_guard
-            .as_deref()
-            .unwrap_or_else(|| EMPTY_FREC.get_or_init(HashMap::new));
-
-        let (mut items, mut total) = if let Ok(entries) = self.entries.read() {
-            if entries.is_empty() {
-                (Vec::new(), 0)
-            } else {
-                score_entries_against_query_paged(&entries, frec, q, offset, max_n, kind_filter)
-            }
-        } else {
-            (Vec::new(), 0)
-        };
-
-        // Layer 0A (primary full-disk index): open-source MIT `goz` daemon (`\\.\pipe\goz-v1`)
-        let can_query_external = self.use_external_ipc
-            && self.is_started()
-            && kind_filter != Some(SearchEntryKind::App)
-            && (q.chars().count() >= 2 || (!q.is_ascii() && !q.is_empty()));
-        let mut handled_by_goz = false;
-
-        if can_query_external {
-            let kind_prefix = match kind_filter {
-                Some(SearchEntryKind::Dir) => Some("folder:"),
-                Some(SearchEntryKind::File) => Some("file:"),
-                _ => None,
-            };
-            let goz_query = goz_ipc::sanitize_goz_query(q, kind_prefix);
-            let req_offset = if offset == 0 {
-                0u32
-            } else {
-                offset.min(u32::MAX as usize) as u32
-            };
-            let req_limit = if offset == 0 { 64u32 } else { max_n as u32 };
-
-            if let Some(goz_page) = goz_ipc::query_goz_ipc_paged(&goz_query, req_offset, req_limit)
-            {
-                handled_by_goz = true;
-                engine_mode = "goz_hybrid".to_string();
-                indexing = indexing || goz_page.indexing;
-                total = total.max(goz_page.total_items as usize);
-                let mut combined_hits = goz_page.hits;
-                if offset == 0 && kind_filter.is_none() {
-                    let folder_query = goz_ipc::sanitize_goz_query(q, Some("folder:"));
-                    if let Some(folder_page) = goz_ipc::query_goz_ipc_paged(&folder_query, 0, 32) {
-                        indexing = indexing || folder_page.indexing;
-                        combined_hits.extend(folder_page.hits);
-                    }
-                }
-                let q_lower = q.to_lowercase();
-                let now_secs = std::time::SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-
-                let mut seen: HashSet<String> =
-                    items.iter().map(|h| h.path.to_ascii_lowercase()).collect();
-                for gh in combined_hits {
-                    let kind = if gh.is_dir {
-                        SearchEntryKind::Dir
-                    } else {
-                        SearchEntryKind::File
-                    };
-                    if let Some(kf) = kind_filter {
-                        if kind != kf {
-                            continue;
-                        }
-                    }
-                    let path_str = gh.path.to_string_lossy().to_string();
-                    let lower = path_str.to_ascii_lowercase();
-                    if !seen.insert(lower.clone()) {
-                        continue;
-                    }
-                    let ext = if gh.is_dir {
-                        String::new()
-                    } else {
-                        gh.path
-                            .extension()
-                            .and_then(|s| s.to_str())
-                            .map(|s| s.to_ascii_lowercase())
-                            .unwrap_or_default()
-                    };
-                    let score = score_external_hit(
-                        &gh.name,
-                        &lower,
-                        gh.is_dir,
-                        gh.modified_secs,
-                        now_secs,
-                        &q_lower,
-                        frec,
-                    );
-                    items.push(SearchHit {
-                        kind,
-                        name: gh.name,
-                        parent_display: compact_parent_display(&gh.path),
-                        path: path_str,
-                        ext,
-                        score,
-                    });
-                }
-                if offset == 0 {
-                    items.sort_by(|a, b| {
-                        b.score
-                            .cmp(&a.score)
-                            .then_with(|| a.name.len().cmp(&b.name.len()))
-                            .then_with(|| a.path.cmp(&b.path))
-                    });
-                }
-                items.truncate(max_n);
-                total = total.max(offset.saturating_add(items.len()));
-            }
+        let mut cached = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let revision = self.revision.load(Ordering::Acquire);
+        if !cached.as_ref().is_some_and(|s| s.matches(q, kind_filter, revision, &st.engine_mode, indexing, offset)) {
+            *cached = Some(paging::Snapshot::new(q, kind_filter, revision, &st.engine_mode, indexing));
         }
-
-        // Layer 0B (fallback): if `goz` is unavailable and voidtools Everything is running, use Everything IPC
-        if !handled_by_goz && can_query_external {
-            let ev_query = match kind_filter {
-                Some(SearchEntryKind::Dir) => format!("folder: {q}"),
-                Some(SearchEntryKind::File) => format!("file: {q}"),
-                _ => q.to_string(),
-            };
-            let need = max_n.saturating_sub(items.len());
-            let ev_offset = offset.min(u32::MAX as usize) as u32;
-            let ev_max = if need == 0 {
-                1u32
-            } else {
-                (need + items.len().min(32)).clamp(1, 250) as u32
-            };
-            if let Some(ev_page) =
-                everything_ipc::query_everything_ipc_paged(&ev_query, ev_offset, ev_max)
-            {
-                total = total.max(ev_page.total_items);
-                engine_mode = "everything_hybrid".to_string();
-                if items.len() < max_n {
-                    let mut seen: HashSet<String> =
-                        items.iter().map(|h| h.path.to_ascii_lowercase()).collect();
-                    for eh in ev_page.hits {
-                        if items.len() >= max_n {
-                            break;
-                        }
-                        let kind = if eh.is_dir {
-                            SearchEntryKind::Dir
-                        } else {
-                            SearchEntryKind::File
-                        };
-                        if let Some(kf) = kind_filter {
-                            if kind != kf {
-                                continue;
-                            }
-                        }
-                        let path_str = eh.path.to_string_lossy().to_string();
-                        let lower = path_str.to_ascii_lowercase();
-                        if !seen.insert(lower.clone()) {
-                            continue;
-                        }
-                        let ext = if eh.is_dir {
-                            String::new()
-                        } else {
-                            eh.path
-                                .extension()
-                                .and_then(|s| s.to_str())
-                                .map(|s| s.to_ascii_lowercase())
-                                .unwrap_or_default()
-                        };
-                        let freq = frec.get(&lower).copied().unwrap_or(0) as i64 * 160;
-                        items.push(SearchHit {
-                            kind,
-                            name: eh.name,
-                            parent_display: compact_parent_display(&eh.path),
-                            path: path_str,
-                            ext,
-                            score: 900 + freq,
-                        });
-                    }
-                }
-                total = total.max(offset.saturating_add(items.len()));
-            }
-        }
-
-        let has_more = !items.is_empty() && (offset.saturating_add(items.len()) < total);
-        QuickSearchPage {
-            items,
-            total,
-            offset,
-            limit: max_n,
-            has_more,
-            engine_mode,
-            indexing,
-        }
+        let snapshot = cached.as_mut().unwrap();
+        snapshot.page(self, offset, max_n)
     }
 
     #[cfg(test)]
     pub fn from_entries_for_test(entries: Vec<SearchEntry>) -> Self {
         let count = entries.len();
         Self {
+            snapshot: Mutex::new(None),
+            revision: AtomicU64::new(0),
             entries: RwLock::new(entries),
             frecency: RwLock::new(HashMap::new()),
             status: Mutex::new(SearchIndexStatus {

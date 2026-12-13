@@ -491,6 +491,7 @@ test("inline auto-search normalization, monotonic dead-prefix pruning, and visib
   assert.equal(normalizeInlineSearchQuery("帮我看看这个文件，有问题"), null);
   assert.equal(normalizeInlineSearchQuery("a".repeat(65)), null);
 
+  assert.equal(isPrunedByDeadPrefix("qx", "q"), false);
   assert.equal(isPrunedByDeadPrefix("abcdef", "abc"), true);
   assert.equal(isPrunedByDeadPrefix("ABCDEF", "abc"), true);
   assert.equal(isPrunedByDeadPrefix("ab", "abc"), false);

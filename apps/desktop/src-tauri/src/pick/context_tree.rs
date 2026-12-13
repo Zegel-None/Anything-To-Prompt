@@ -12,6 +12,8 @@ pub const ATP_CONTEXT_SCHEMA_VERSION: &str = "atp.ctx/1";
 pub struct TurnContextPickInput {
     pub seq: usize,
     #[serde(default)]
+    pub intent: Option<String>,
+    #[serde(default)]
     pub badge: String,
     #[serde(default)]
     pub title: String,
@@ -49,6 +51,8 @@ struct RouterPolicy {
 
 #[derive(Debug, Clone, Serialize)]
 struct RouterPickEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_first: Option<&'static str>,
     id: usize,
     badge: String,
     domain: String,
@@ -211,7 +215,7 @@ pub fn format_hidden_router_instruction(router_paths: &[String]) -> String {
     }
     if norm.len() == 1 {
         format!(
-            "ATP pick context router ({ATP_CONTEXT_SCHEMA_VERSION}): {} — Read this JSON router first, then lazily read ONLY the leaf files (visual/semantic/cua/env/file) needed for the user's request.",
+            "ATP pick context router ({ATP_CONTEXT_SCHEMA_VERSION}): {} — Read this JSON router first, check head first, then use read_first when relevant and read ONLY the leaf files (visual/semantic/cua/env/file) needed for the user's request.",
             norm[0]
         )
     } else {
@@ -411,8 +415,31 @@ fn materialize_single_pick(
         )?
     };
 
-    let head = build_pick_head(&domain, input, parsed);
+    let mut head = build_pick_head(&domain, input, parsed);
+    // Only emit hints for available evidence. Never promote arbitrary user text to instructions.
+    let read_first = match input.intent.as_deref() {
+        Some("visual") if visual.is_some() => Some("visual"),
+        Some("file") if file_node.is_some() => Some("file"),
+        Some("semantic") if semantic_ref.is_some() => Some("semantic"),
+        Some("env") if env_ref.is_some() => Some("env"),
+        Some("cua") if cua_ref.is_some() => Some("cua"),
+        _ => None,
+    };
+    // A locator plus a bounded element supports a stronger identity than coordinates alone.
+    if cua_ref.is_some() {
+        let locator = parsed.selector.as_ref().is_some_and(|s| !s.trim().is_empty())
+            || !parsed.uia_runtime_id.is_empty();
+        let bounded = parsed.picked_rect_px.is_some() || !parsed.element_bbox.is_empty();
+        let evidence = match (locator, bounded) {
+            (true, true) => "locator_and_bounds",
+            (true, false) => "locator_only",
+            (false, true) => "bounds_only",
+            _ => "unverified",
+        };
+        head.facts.insert("grounding".into(), json!(evidence));
+    }
     Ok(RouterPickEntry {
+        read_first,
         id,
         badge,
         domain,
@@ -1735,6 +1762,7 @@ size_bytes: 44879052
             &[
                 TurnContextPickInput {
                     seq: 1,
+                    intent: Some("cua".into()),
                     badge: "①".into(),
                     title: "① 已连接 Antigravity".into(),
                     display_name: "已连接 Antigravity".into(),
@@ -1744,6 +1772,7 @@ size_bytes: 44879052
                 },
                 TurnContextPickInput {
                     seq: 2,
+                    intent: None,
                     badge: "②".into(),
                     title: "② 圆柱面".into(),
                     display_name: "圆柱面".into(),
@@ -1753,6 +1782,7 @@ size_bytes: 44879052
                 },
                 TurnContextPickInput {
                     seq: 3,
+                    intent: None,
                     badge: "③".into(),
                     title: "③ demo.mp4".into(),
                     display_name: "demo.mp4".into(),
@@ -1781,6 +1811,9 @@ size_bytes: 44879052
 
         let p1 = &router["picks"][0];
         assert_eq!(p1["domain"], "ui.tap");
+        assert_eq!(p1["read_first"], "cua");
+        assert_eq!(p1["head"]["facts"]["grounding"], "locator_and_bounds");
+        assert!(router["picks"][1].get("read_first").is_none());
         assert_eq!(
             p1["head"]["facts"]["container"],
             "Window:横向 7 列级联配置面板"

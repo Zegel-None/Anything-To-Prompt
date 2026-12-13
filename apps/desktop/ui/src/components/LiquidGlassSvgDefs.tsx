@@ -714,7 +714,6 @@ export const LiquidGlassSvgDefs: React.FC = () => {
     // Plan A: Global shared offscreen canvas + single-concurrency backpressure stream consumer
     const sharedCanvas = document.createElement("canvas");
     const sharedCtx = sharedCanvas.getContext("2d", { alpha: false });
-    let sharedImageData: ImageData | null = null;
     let sharedHeader: BackdropFrameHeader | null = null;
     const backpressure = new BackdropStreamBackpressure();
     let streamBlitRaf: number | null = null;
@@ -862,12 +861,9 @@ export const LiquidGlassSvgDefs: React.FC = () => {
               if (sharedCanvas.width !== pixelW || sharedCanvas.height !== pixelH) {
                 sharedCanvas.width = pixelW;
                 sharedCanvas.height = pixelH;
-                sharedImageData = sharedCtx.createImageData(pixelW, pixelH);
-              } else if (!sharedImageData) {
-                sharedImageData = sharedCtx.createImageData(pixelW, pixelH);
               }
-              sharedImageData.data.set(pkt.rgba);
-              sharedCtx.putImageData(sharedImageData, 0, 0);
+              // The decoded RGBA view already owns the fetch buffer.
+              sharedCtx.putImageData(new ImageData(pkt.rgba, pixelW, pixelH), 0, 0);
               sharedHeader = pkt.header;
               if (root.getAttribute("data-atp-has-backdrop") !== "1") {
                 root.setAttribute("data-atp-has-backdrop", "1");
@@ -1134,7 +1130,6 @@ export const LiquidGlassSvgDefs: React.FC = () => {
       activeVolumetricCleanups.clear();
       pointerTracker.release();
       displacementCache.clear();
-      sharedImageData = null;
       sharedHeader = null;
       sharedCanvas.width = 0;
       sharedCanvas.height = 0;

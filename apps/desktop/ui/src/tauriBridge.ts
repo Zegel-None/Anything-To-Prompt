@@ -631,6 +631,7 @@ export async function loadHarnessMessages(
 }
 
 export interface TurnContextPickInput {
+  intent?: "visual" | "semantic" | "cua" | "env" | "file";
   seq: number;
   badge: string;
   title: string;

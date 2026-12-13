@@ -41,6 +41,8 @@ export function isPrunedByDeadPrefix(
   if (DEAD_PREFIX_RESET_RE.test(query) || DEAD_PREFIX_RESET_RE.test(deadPrefix)) {
     return false;
   }
+  // A single ASCII character searches only Tier 1. Extension can enable full-disk IPC.
+  if (/^[\x00-\x7f]$/.test(deadPrefix) && query.length > 1) return false;
   return query.toLowerCase().startsWith(deadPrefix.toLowerCase());
 }
 

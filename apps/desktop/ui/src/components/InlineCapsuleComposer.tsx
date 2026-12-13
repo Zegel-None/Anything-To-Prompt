@@ -58,7 +58,7 @@ export interface InlineCapsuleComposerProps {
   onRemovePick?: (id: string) => void;
   onClearPicks?: () => void;
   onReorderPicks?: (orderedPickIds: string[]) => void;
-  onSubmitPayload: (payload: InlineSubmissionPayload) => void;
+  onSubmitPayload: (payload: InlineSubmissionPayload) => void | Promise<boolean>;
 }
 
 interface MountedChipEntry {
@@ -458,17 +458,40 @@ export const InlineCapsuleComposer = forwardRef<
     }
   }, [aui]);
 
-  const handleSubmit = useCallback(() => {
+  const submitting = useRef(false);
+  const [pending, setPending] = useState(false);
+  const handleSubmit = useCallback(async () => {
+    if (submitting.current || disabled) return;
     const editor = editorRef.current;
     const segments = editor ? readSegmentsFromContainer(editor) : [];
     const payload = serializeInlineSubmission(segments, picks);
     if (!payload.displayText && payload.orderedPickIds.length === 0) {
       return;
     }
-    clearEditorAfterSubmit();
+    submitting.current = true;
+    setPending(true);
     setHoverDetail(null);
-    onSubmitPayload(payload);
-  }, [clearEditorAfterSubmit, onSubmitPayload, picks]);
+    try {
+      const accepted = await onSubmitPayload(payload);
+      if (accepted === false || editor !== editorRef.current) return;
+      if (accepted === undefined) {
+        clearEditorAfterSubmit();
+      } else {
+        // Clear text before chip reconciliation can resync it into the runtime.
+        // The parent removes acknowledged chips. Keep picks added during IPC.
+        for (const child of Array.from(editor?.childNodes ?? [])) {
+          if (child instanceof HTMLElement && child.dataset.pickId) continue;
+          child.remove();
+        }
+        userMovedCaretRef.current = false;
+        savedRangeRef.current = null;
+        syncPlainTextToRuntime();
+      }
+    } finally {
+      submitting.current = false;
+      setPending(false);
+    }
+  }, [clearEditorAfterSubmit, disabled, onSubmitPayload, picks, syncPlainTextToRuntime]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -759,7 +782,8 @@ export const InlineCapsuleComposer = forwardRef<
           aria-multiline="true"
           aria-label={placeholder}
           data-testid="inline-capsule-composer"
-          contentEditable={!isServerEnv && !disabled}
+          aria-busy={pending}
+          contentEditable={!isServerEnv && !disabled && !pending}
           suppressContentEditableWarning
           onFocus={() => {
             onFocus?.();

@@ -6,6 +6,31 @@
 
 ---
 
+## 未发布 · 混合搜索分页、草稿确认、上下文路由与常驻开销
+
+### 症状
+
+- 搜索结果混排后翻页会遗漏本地或全盘候选。单个英文字母无命中后继续输入，可能仍看不到全盘结果。
+- 路由文件写入失败时可能改发原始文本和图片。提交失败后编辑器与胶囊已清空。
+- 静止时舞台仍每 16 ms 查询鼠标，收起时反复读取已有会话。动态玻璃每次取帧会复制完整像素数据。
+
+### 根因
+
+各索引独立跳过页面偏移，首页却会重排截断。单字符与多字符使用不同索引，空结果前缀没有区分。提交前清空编辑器，原生打包异常与预览共用降级分支。轮询不区分活动状态，帧响应从共享向量深复制，Canvas 再复制一次。
+
+### 改动位置
+
+- `search.rs` 与 `search/paging.rs` 的 `Snapshot`、`dispatch` 分别管理批次与异步调度。每个来源维护游标，结果按路径去重，已展示的批次不重排。缓存失效条件与超时规则见 ADR-023。前端仅在预览中保留前缀剪枝。
+- `DesktopBarApp.handleSendMessage`、`FourSchemes` 和 `InlineCapsuleComposer.handleSubmit` 在确认后清除已提交的草稿。原生路由失败保留编辑内容。`context_tree.rs` 仅为已有节点发出读取建议，记录可核查的定位证据。
+- `hooks.rs` 和 `window.rs` 的 `wake_stage_poller` 在鼠标或热区变化时唤醒舞台。Codex 与 Antigravity 闲置校验放宽到 8 秒。`backdrop_stream::take_latest_packet` 与 `LiquidGlassSvgDefs` 直接交付帧和像素视图。
+- 回归覆盖混合批次、翻页、IPC 失败、本地回退、草稿增量、帧所有权与路由可用性。运行方法见 [代码索引](CODEBASE_INDEX.md)。
+
+### 回滚方法
+
+按本条标题定位分支提交，用 `git revert` 回退整组改动（含 Cargo 依赖、前后端协议和生成的 HTML），执行 `npm run build` 与 `npm run gate`。已有路由仍为 atp.ctx/1，无需迁移用户配置或对话。回退会恢复原始发送降级路径，路由异常时应暂停发送。
+
+---
+
 ## v0.16.0+fullscreen-game-taskbar-occlusion-and-4edge — 全屏游戏/自动隐藏任务栏自适应贴边（方案 B 隐线）与上/下/左/右四边任务栏全闭环
 
 ### 症状

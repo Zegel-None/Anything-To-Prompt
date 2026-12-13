@@ -69,6 +69,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-single-instance",
+ "tokio",
  "uiautomation",
  "ureq",
  "url",

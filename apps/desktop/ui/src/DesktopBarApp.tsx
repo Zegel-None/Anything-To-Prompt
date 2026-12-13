@@ -27,6 +27,8 @@ import { formatCircledSeq } from "./capsuleFormat";
 import {
   orderPicksByIds,
   type InlineSubmissionPayload,
+  remainingDraftPicks,
+  contextIntent,
 } from "./inlineComposerModel";
 import {
   DEFAULT_MOTION_PARAMS,
@@ -1554,7 +1556,9 @@ export function DesktopBarApp() {
         });
     };
     poll();
-    const timer = window.setInterval(poll, externalRunning ? 1000 : 1800);
+    // Watchers deliver changes immediately. Only back off the idle safety check.
+    const watched = hid === "codex" || hid === "antigravity";
+    const timer = window.setInterval(poll, externalRunning ? 1000 : watched ? 8000 : 1800);
     return () => {
       alive = false;
       window.clearInterval(timer);
@@ -3190,8 +3194,13 @@ export function DesktopBarApp() {
         attachments: capturedPicks.length > 0 ? capturedPicks : undefined,
       };
       setMessages((prev) => [...prev, userTurn]);
-      pickSeqRef.current = 0;
-      setPicks([]);
+      const acknowledge = () => {
+        const remaining = renumberPickAttachments(remainingDraftPicks(picksRef.current, capturedPicks));
+        picksRef.current = remaining;
+        pickSeqRef.current = remaining.length;
+        setPicks(remaining);
+        return true;
+      };
       if (tauriMode) {
         void reportBarDiagnostic("submitted", `picks=${capturedPicks.length}`);
       }
@@ -3214,7 +3223,7 @@ export function DesktopBarApp() {
           setIsRunning(false);
           setUnreadCount((c) => c + 1);
         }, 320);
-        return;
+        return acknowledge();
       }
 
       const turnId = `turn-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -3225,6 +3234,7 @@ export function DesktopBarApp() {
       const attachments: { kind: string; path: string; name: string }[] = [];
       let composedPrompt = agentInlineText;
       if (capturedPicks.length > 0) {
+        const intent = contextIntent(agentInlineText);
         const routerOut = await buildTurnContextRouter(
           turnId,
           capturedPicks.map((p, idx) => ({
@@ -3233,41 +3243,26 @@ export function DesktopBarApp() {
             title: p.title,
             displayName: p.displayName || "",
             kind: p.kind,
+            intent,
             promptText: p.promptText || "",
             imagePaths: p.imagePaths ?? [],
           })),
         );
-        if (routerOut?.routerPath) {
-          // Option A: screenshots and all domain leaves live inside `router.json` (`atp.ctx/1`).
-          // Keep user message clean and send only the top-level router pointer attachment.
-          attachments.push({
-            kind: "context_router",
-            path: routerOut.routerPath,
-            name: "router.json",
-          });
-          composedPrompt =
-            agentInlineText ||
-            capturedPicks.map((_, idx) => formatCircledSeq(idx + 1)).join(" ");
-        } else {
-          // Non-Tauri static preview fallback
-          const extraContextBlocks: string[] = [];
-          for (const p of capturedPicks) {
-            if (p.promptText) extraContextBlocks.push(p.promptText);
-            for (const imgPath of p.imagePaths ?? []) {
-              attachments.push({
-                kind: "image",
-                path: imgPath,
-                name: p.displayName || p.title,
-              });
-            }
-          }
-          composedPrompt =
-            extraContextBlocks.length > 0
-              ? agentInlineText
-                ? `${extraContextBlocks.join("\n\n")}\n\n${agentInlineText}`
-                : extraContextBlocks.join("\n\n")
-              : agentInlineText;
+        if (activeTurnIdRef.current !== turnId) return false;
+        const current = selectionRef.current;
+        if (!routerOut?.routerPath || routerOut.pickCount !== capturedPicks.length ||
+            current.harness !== selection.harness || current.workspace !== selection.workspace ||
+            current.session !== selection.session) {
+          activeTurnIdRef.current = null;
+          activeTurnHarnessRef.current = null;
+          activeAssistantMsgIdRef.current = null;
+          setIsRunning(false);
+          setMessages((prev) => prev.filter((m) => m.id !== userTurn.id));
+          setSyncStatusText("上下文构建失败或对话已切换，草稿已保留，请重试");
+          return false;
         }
+        attachments.push({ kind: "context_router", path: routerOut.routerPath, name: "router.json" });
+        composedPrompt = agentInlineText || capturedPicks.map((_, idx) => formatCircledSeq(idx + 1)).join(" ");
       }
 
       const cwd =
@@ -3312,6 +3307,7 @@ export function DesktopBarApp() {
       });
 
       if (!res.ok) {
+        if (activeTurnIdRef.current !== turnId) return false;
         activeTurnIdRef.current = null;
         activeTurnHarnessRef.current = null;
         activeAssistantMsgIdRef.current = null;
@@ -3319,14 +3315,16 @@ export function DesktopBarApp() {
         setIsRunning(false);
         setExternalRunning(false);
         setMessages((prev) => [
-          ...prev,
+          ...prev.filter((m) => m.id !== userTurn.id),
           {
             id: `err-${Date.now()}`,
             role: "assistant",
             text: `⚠️ 发送失败（${HARNESS_MATRIX[selection.harness].name}）：${res.error || "后端未响应"}`,
           },
         ]);
+        return false;
       }
+      return acknowledge();
     },
     [liveCatalog, picks, selection, tauriMode],
   );
@@ -3501,9 +3499,7 @@ export function DesktopBarApp() {
               onRemovePick={handleRemovePick}
               onClearPicks={handleClearPicks}
               onReorderPicks={handleReorderPicks}
-              onSendInline={(payload) => {
-                void handleSendMessage(payload.displayText, payload);
-              }}
+              onSendInline={(payload) => handleSendMessage(payload.displayText, payload)}
               onTogglePin={handleTogglePin}
               onClearThread={handleClearThread}
               onInteractChange={setInteracting}
@@ -3562,9 +3558,7 @@ export function DesktopBarApp() {
               onRemovePick={handleRemovePick}
               onClearPicks={handleClearPicks}
               onReorderPicks={handleReorderPicks}
-              onSendInline={(payload) => {
-                void handleSendMessage(payload.displayText, payload);
-              }}
+              onSendInline={(payload) => handleSendMessage(payload.displayText, payload)}
               onTogglePin={handleTogglePin}
               onClearThread={handleClearThread}
               onDismiss={() => {
