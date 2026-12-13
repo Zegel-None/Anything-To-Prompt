@@ -11,7 +11,7 @@ Built with **Tauri v2 + Rust + React 19** (Win32 / UI Automation / NTFS USN MFT 
 
 ---
 
-## Quick sessions (development branch)
+## Quick sessions (v0.17.0)
 
 Click the conversation title beside the composer or at the top of the vertical bar. Select a row to switch while keeping your draft and picks. The row's arrow explicitly sends the draft to that destination. Click the brand logo for the full settings panel.
 
