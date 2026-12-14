@@ -60,11 +60,12 @@ function makeTauriWindow(invoke: InvokeMock): Partial<Window> {
   };
 }
 
-test("toBackendHarness and fromBackendHarness map all four harnesses symmetrically", () => {
+test("toBackendHarness and fromBackendHarness map all five harnesses symmetrically", () => {
   assert.equal(toBackendHarness("deepseek"), "dsh");
   assert.equal(toBackendHarness("claude"), "claude_code");
   assert.equal(toBackendHarness("codex"), "codex");
   assert.equal(toBackendHarness("antigravity"), "antigravity");
+  assert.equal(toBackendHarness("webcodex"), "webcodex");
 
   assert.equal(fromBackendHarness("dsh"), "deepseek");
   assert.equal(fromBackendHarness("claude_code"), "claude");
@@ -72,6 +73,8 @@ test("toBackendHarness and fromBackendHarness map all four harnesses symmetrical
   assert.equal(fromBackendHarness("codex"), "codex");
   assert.equal(fromBackendHarness("agy"), "antigravity");
   assert.equal(fromBackendHarness("ANTIGRAVITY"), "antigravity");
+  assert.equal(fromBackendHarness("webcodex"), "webcodex");
+  assert.equal(fromBackendHarness("webcodex-mcp"), "webcodex");
   assert.equal(fromBackendHarness("unknown-id"), "deepseek");
 });
 
@@ -603,6 +606,47 @@ test("getAntigravityBridgeStatus and setAntigravityBridgeEnabled invoke app_sett
   assert.deepEqual(recorded, [
     { cmd: "app_settings_action", args: { action: "antigravity_bridge_status" } },
     { cmd: "app_settings_action", args: { action: "antigravity_bridge_enable" } },
+  ]);
+});
+
+test("getWebCodexBridgeStatus and restartWebCodexBridge invoke app_settings_action cleanly", async () => {
+  const { getWebCodexBridgeStatus, restartWebCodexBridge } = await import("./tauriBridge");
+  const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+  await withMockWindow(
+    makeTauriWindow(async (cmd, args) => {
+      recorded.push({ cmd, args });
+      if (args?.action === "webcodex_bridge_restart") {
+        return JSON.stringify({
+          serverOnline: true,
+          proxyOnline: true,
+          active: true,
+          configured: true,
+          projectCount: 3,
+          opsScriptPath: "C:\\Work\\WebCodex-MCP\\mcp-ops.ps1",
+        });
+      }
+      return JSON.stringify({
+        serverOnline: true,
+        proxyOnline: false,
+        active: false,
+        configured: true,
+        projectCount: 3,
+      });
+    }),
+    async () => {
+      const st = await getWebCodexBridgeStatus();
+      assert.equal(st?.serverOnline, true);
+      assert.equal(st?.proxyOnline, false);
+      assert.equal(st?.projectCount, 3);
+      const res = await restartWebCodexBridge();
+      assert.equal(res.ok, true);
+      assert.equal(res.status?.proxyOnline, true);
+      assert.equal(res.status?.active, true);
+    },
+  );
+  assert.deepEqual(recorded, [
+    { cmd: "app_settings_action", args: { action: "webcodex_bridge_status" } },
+    { cmd: "app_settings_action", args: { action: "webcodex_bridge_restart" } },
   ]);
 });
 

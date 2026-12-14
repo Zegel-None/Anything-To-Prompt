@@ -14,6 +14,14 @@ export const targetKey = (t: Target) => JSON.stringify([t.harness, t.workspace, 
 export const sameTarget = (a: Target, b: Target) => targetKey(a) === targetKey(b);
 export const isReal = (s: Target) => !!s.workspace && !!s.session && s.session !== "__new__";
 
+export function normalizeRecencyMs(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) return 0;
+  // Normalize Unix epoch seconds (e.g. 1_700_000_000) to ms so cross-harness timestamps compare
+  // cleanly on one scale while leaving small synthetic unit-test timestamps untouched.
+  if (raw >= 1_000_000_000 && raw < 100_000_000_000) return raw * 1000;
+  return raw;
+}
+
 export function targets(def: HarnessMatrixDef): Shortcut[] {
   return def.workspaces.flatMap((w) =>
     w.sessions
@@ -24,10 +32,81 @@ export function targets(def: HarnessMatrixDef): Shortcut[] {
         session: s.id,
         title: s.label,
         starred: false,
-        lastUsed: 0,
+        lastUsed: normalizeRecencyMs(s.updatedAt),
       }))
       .filter(isReal),
   );
+}
+
+/**
+ * Builds the default Quick Session dropdown sections:
+ * - Starred sessions stay pinned at the top in the user's manual order.
+ * - Remaining recent slots are sourced directly from each Harness software's live catalog
+ *   (`catalog` + freshly fetched cross-harness `liveRows`), sorted by real Harness recency
+ *   (`updatedAt` normalized to ms) so conversations created directly inside any Harness app
+ *   show up immediately even if never touched from ATP before. Falls back to saved ATP recents
+ *   only when no live Harness catalog rows exist.
+ */
+export function mergeDefaultQuickRows(
+  savedRows: Shortcut[],
+  catalog: Catalog,
+  recentLimit = 10,
+  liveRows: Shortcut[] = [],
+): { stars: Shortcut[]; recent: Shortcut[] } {
+  const liveByKey = new Map<string, Shortcut>();
+  for (const def of Object.values(catalog)) {
+    for (const row of targets(def)) {
+      liveByKey.set(targetKey(row), row);
+    }
+  }
+  // Freshly fetched cross-harness rows take precedence over cached catalog snapshots
+  for (const row of liveRows) {
+    if (!isReal(row)) continue;
+    const norm: Shortcut = { ...row, lastUsed: normalizeRecencyMs(row.lastUsed) };
+    liveByKey.set(targetKey(norm), norm);
+  }
+
+  const stars = savedRows
+    .filter((r) => r.starred)
+    .map((r) => {
+      const fresh = liveByKey.get(targetKey(r));
+      return fresh ? { ...r, title: fresh.title, space: fresh.space } : r;
+    });
+  const starKeys = new Set(stars.map(targetKey));
+
+  const savedByKey = new Map<string, Shortcut>();
+  for (const row of savedRows) {
+    savedByKey.set(targetKey(row), row);
+  }
+
+  const recentCandidates: Shortcut[] = [];
+  if (liveByKey.size > 0) {
+    for (const [k, live] of liveByKey.entries()) {
+      if (starKeys.has(k)) continue;
+      const saved = savedByKey.get(k);
+      const harnessTs = normalizeRecencyMs(live.lastUsed);
+      const effectiveTs = harnessTs > 0 ? harnessTs : normalizeRecencyMs(saved?.lastUsed);
+      recentCandidates.push({
+        ...live,
+        alias: saved?.alias,
+        lastUsed: effectiveTs,
+      });
+    }
+  } else {
+    for (const row of savedRows) {
+      if (row.starred) continue;
+      const k = targetKey(row);
+      if (!starKeys.has(k) && normalizeRecencyMs(row.lastUsed) > 0) {
+        recentCandidates.push({ ...row, lastUsed: normalizeRecencyMs(row.lastUsed) });
+      }
+    }
+  }
+
+  const recent = recentCandidates
+    .sort((a, b) => b.lastUsed - a.lastUsed)
+    .slice(0, Math.max(1, recentLimit));
+
+  return { stars, recent };
 }
 
 export function describe(t: Target, def: HarnessMatrixDef): Shortcut {

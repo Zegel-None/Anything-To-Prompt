@@ -804,9 +804,15 @@ html[data-atp-desktop="1"][data-atp-has-backdrop="1"] .liquid-panel-dark {
     inset -3px -3px 6px #313644;
 }
 
-.atp-scroll-dark {
-  scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
+@supports not selector(::-webkit-scrollbar) {
+  .atp-scroll-dark {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
+  }
+  .atp-scroll-light {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(15, 23, 42, 0.22) transparent;
+  }
 }
 .atp-scroll-dark::-webkit-scrollbar {
   width: 5px;
@@ -829,10 +835,6 @@ html[data-atp-desktop="1"][data-atp-has-backdrop="1"] .liquid-panel-dark {
   background: rgba(255, 255, 255, 0.36);
 }
 
-.atp-scroll-light {
-  scrollbar-width: thin;
-  scrollbar-color: rgba(15, 23, 42, 0.22) transparent;
-}
 .atp-scroll-light::-webkit-scrollbar {
   width: 5px;
   height: 5px;

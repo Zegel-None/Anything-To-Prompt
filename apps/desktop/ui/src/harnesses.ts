@@ -1,4 +1,4 @@
-export type HarnessId = "dsh" | "codex" | "claude" | "antigravity";
+export type HarnessId = "dsh" | "codex" | "claude" | "antigravity" | "webcodex";
 
 export type PickCapsuleCategory =
   | "text"

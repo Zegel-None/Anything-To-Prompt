@@ -9,7 +9,12 @@ export type SchemeId =
 export type ThemePolarity = "light" | "dark";
 export type ThemePreference = "light" | "dark" | "system";
 export type DockSide = "left" | "right";
-export type CompanyHarnessId = "antigravity" | "codex" | "deepseek" | "claude";
+export type CompanyHarnessId =
+  | "antigravity"
+  | "codex"
+  | "deepseek"
+  | "claude"
+  | "webcodex";
 
 export interface EffortOption {
   id: string;
@@ -38,7 +43,7 @@ export interface PermissionDef {
 export interface WorkspaceDef {
   id: string;
   label: string;
-  sessions: { id: string; label: string; time: string; empty?: boolean }[];
+  sessions: { id: string; label: string; time: string; updatedAt?: number; empty?: boolean }[];
 }
 
 export interface HarnessMatrixDef {
@@ -376,6 +381,38 @@ export const HARNESS_MATRIX: Record<CompanyHarnessId, HarnessMatrixDef> = {
     ],
     defaultPermission: "accept-edits",
   },
+  webcodex: {
+    id: "webcodex",
+    name: "WebCodex",
+    company: "Web MCP",
+    accentLight: "#0284C7",
+    accentDark: "#38BDF8",
+    placeholder: "向 Edge 网页端 AI（WebCodex-MCP）发送拾取上下文…",
+    workspaces: [
+      {
+        id: "~p1",
+        label: "~p1 · Demo Workspace",
+        sessions: [
+          { id: "webcodex-auto", label: "自动（上一个聚焦网页窗口）", time: "实时" },
+        ],
+      },
+    ],
+    models: [
+      {
+        id: "webcodex-mcp",
+        label: "WebCodex MCP（高清看图）",
+        note: "自动镜像上下文到项目 .atp-bridge/，支持网页 AI 直接 read_files / read_media",
+        efforts: [],
+        defaultEffort: "",
+      },
+    ],
+    permissions: [
+      { id: "paste_only", label: "仅注入输入框", note: "通过 MCP 扩展免焦点注入网页聊天框，不自动发送（推荐）" },
+      { id: "paste_and_enter", label: "注入并自动发送", note: "通过 MCP 扩展注入网页聊天框后自动点击发送" },
+      { id: "clipboard_only", label: "仅复制", note: "不切窗口，直接将带相对路径的 Prompt 写入剪贴板" },
+    ],
+    defaultPermission: "paste_only",
+  },
 };
 
 export const HARNESS_LIST: CompanyHarnessId[] = [
@@ -383,6 +420,7 @@ export const HARNESS_LIST: CompanyHarnessId[] = [
   "codex",
   "deepseek",
   "claude",
+  "webcodex",
 ];
 
 export function makeEmptyLiveHarnessDef(id: CompanyHarnessId): HarnessMatrixDef {

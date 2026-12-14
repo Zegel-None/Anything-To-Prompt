@@ -687,6 +687,57 @@ test("overlay hides previous app highlights when switching active external windo
   assert.deepEqual(drawnBadges(), ["1", "9"]);
 });
 
+test("overlay hides and restores marks on same window via pen:picked_visibility (tab switch / scroll / occlusion)", async () => {
+  const h = await mountOverlay();
+  h.emit("pen:show", { monitorRect: { x: 0, y: 0 }, scale: 1, activeOwnerHwnd: 3003 });
+
+  h.emit("pen:picked", {
+    id: "tab1-blue",
+    n: 1,
+    ownerHwnd: 3003,
+    rect: { x: 40, y: 40, w: 120, h: 48 },
+  });
+  h.mainCtx.calls.length = 0;
+  h.emit("pen:picked", {
+    id: "tab1-red",
+    n: 2,
+    ownerHwnd: 3003,
+    color: "red",
+    mode: "red_doodle",
+    strokes: [
+      { x: 200, y: 120 },
+      { x: 280, y: 160 },
+    ],
+    rect: { x: 200, y: 120, w: 80, h: 40 },
+  });
+
+  const drawnBadges = () =>
+    h.mainCtx.calls.filter((c) => c.op === "fillText").map((c) => String(c.args[0]));
+
+  assert.deepEqual(drawnBadges(), ["1", "2"]);
+
+  // Middle-click switched to Tab 2 inside the SAME browser HWND (3003):
+  // backend marks both Tab 1 blue box & red stroke hidden while capsules remain intact.
+  h.mainCtx.calls.length = 0;
+  h.emit("pen:picked_visibility", { hiddenIds: ["tab1-blue", "tab1-red"] });
+  assert.deepEqual(drawnBadges(), []);
+
+  // Picking a new element #3 on Tab 2 shows only #3
+  h.mainCtx.calls.length = 0;
+  h.emit("pen:picked", {
+    id: "tab2-blue",
+    n: 3,
+    ownerHwnd: 3003,
+    rect: { x: 80, y: 180, w: 100, h: 40 },
+  });
+  assert.deepEqual(drawnBadges(), ["3"]);
+
+  // Switching back to Tab 1 restores #1/#2 and hides #3
+  h.mainCtx.calls.length = 0;
+  h.emit("pen:picked_visibility", { hiddenIds: ["tab2-blue"] });
+  assert.deepEqual(drawnBadges(), ["1", "2"]);
+});
+
 test("pen:frozen_frame draws frozen backdrop image and pen:hide clears it", async () => {
   const h = await mountOverlay({ dpr: 1, innerWidth: 1280, innerHeight: 720 });
   h.emit("pen:show", {

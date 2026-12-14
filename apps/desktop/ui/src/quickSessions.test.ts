@@ -8,6 +8,7 @@ import {
   changeRows,
   labelText,
   matchRows,
+  mergeDefaultQuickRows,
   resolveExact,
   sameTarget,
   targetKey,
@@ -130,4 +131,103 @@ test("background turns isolate deltas, approvals, replacement and late events", 
   assert.equal(restored?.approval, null);
   assert.equal(restored?.messages[0].text, "replacement");
   assert.equal(ledger.find(a), undefined);
+});
+
+test("default quick rows show live recent conversations and keep favorites pinned on top", () => {
+  const catalog = {
+    ...HARNESS_MATRIX,
+    antigravity: {
+      ...HARNESS_MATRIX.antigravity,
+      workspaces: [
+        {
+          id: "ws-1",
+          label: "DemoSpace",
+          sessions: [
+            { id: "s-old", label: "旧对话", time: "昨天", updatedAt: 1000 },
+            { id: "s-new", label: "最新对话", time: "刚刚", updatedAt: 5000 },
+            { id: "__new__", label: "新对话", time: "实时", updatedAt: 9999 },
+          ],
+        },
+      ],
+    },
+    codex: { ...HARNESS_MATRIX.codex, workspaces: [] },
+    deepseek: { ...HARNESS_MATRIX.deepseek, workspaces: [] },
+    claude: { ...HARNESS_MATRIX.claude, workspaces: [] },
+    webcodex: { ...HARNESS_MATRIX.webcodex, workspaces: [] },
+  };
+
+  const noFav = mergeDefaultQuickRows([], catalog, 6);
+  assert.equal(noFav.stars.length, 0);
+  assert.deepEqual(
+    noFav.recent.map((r) => r.session),
+    ["s-new", "s-old"],
+  );
+
+  const favRow: Shortcut = {
+    harness: "antigravity",
+    workspace: "ws-1",
+    space: "DemoSpace",
+    session: "s-old",
+    title: "旧对话",
+    starred: true,
+    lastUsed: 1000,
+  };
+  const withFav = mergeDefaultQuickRows([favRow], catalog, 6);
+  assert.deepEqual(
+    withFav.stars.map((r) => r.session),
+    ["s-old"],
+  );
+  assert.deepEqual(
+    withFav.recent.map((r) => r.session),
+    ["s-new"],
+  );
+});
+
+test("default quick rows rank freshly created native Harness conversations ahead of older ATP history", () => {
+  const emptyCatalog = {
+    ...HARNESS_MATRIX,
+    antigravity: { ...HARNESS_MATRIX.antigravity, workspaces: [] },
+    codex: { ...HARNESS_MATRIX.codex, workspaces: [] },
+    deepseek: { ...HARNESS_MATRIX.deepseek, workspaces: [] },
+    claude: { ...HARNESS_MATRIX.claude, workspaces: [] },
+    webcodex: { ...HARNESS_MATRIX.webcodex, workspaces: [] },
+  };
+  const oldAtpUsed: Shortcut = {
+    harness: "antigravity",
+    workspace: "ws-1",
+    space: "OldProj",
+    session: "atp-old",
+    title: "昨天通过ATP聊过的",
+    starred: false,
+    lastUsed: 1_790_000_000_000, // ms
+  };
+  // Fresh conversation created directly in Codex (never touched via ATP; timestamp in seconds!)
+  const freshNativeCodex: Shortcut = {
+    harness: "codex",
+    workspace: "ws-cx",
+    space: "CodexApp",
+    session: "codex-brand-new",
+    title: "刚刚在Codex新建的对话",
+    starred: false,
+    lastUsed: 1_797_000_000, // Unix seconds -> normalized to 1_797_000_000_000 ms
+  };
+  const freshNativeDsh: Shortcut = {
+    harness: "deepseek",
+    workspace: "ws-dsh",
+    space: "DshApp",
+    session: "dsh-recent",
+    title: "两分钟前DSH聊过的",
+    starred: false,
+    lastUsed: 1_796_999_880_000, // ms
+  };
+  const merged = mergeDefaultQuickRows(
+    [oldAtpUsed],
+    emptyCatalog,
+    10,
+    [freshNativeDsh, freshNativeCodex],
+  );
+  assert.deepEqual(
+    merged.recent.map((r) => r.session),
+    ["codex-brand-new", "dsh-recent"],
+  );
 });

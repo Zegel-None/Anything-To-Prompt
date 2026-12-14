@@ -41,7 +41,11 @@ import {
 } from "../commandMatrix";
 import type { DockEdge } from "../motionConfig";
 import type { PickAttachment } from "../harnesses";
-import type { HarnessAvailabilityDto, SearchHitDto } from "../tauriBridge";
+import type {
+  HarnessAvailabilityDto,
+  SearchHitDto,
+  WebCodexBridgeStatusDto,
+} from "../tauriBridge";
 import { getBrandTokens } from "../brandThemes";
 import { CompanyLogo } from "./CompanyLogos";
 import { PickPillStrip } from "./PickPillStrip";
@@ -69,6 +73,9 @@ export interface SchemeComponentProps {
   antigravityBridgeActive?: boolean;
   antigravityBridgeConfigured?: boolean;
   onAntigravityBridgeToggle?: (next: boolean) => void;
+  webcodexBridgeStatus?: WebCodexBridgeStatusDto | null;
+  webcodexRestarting?: boolean;
+  onWebCodexRestart?: () => void;
   onRefreshCatalog?: () => void;
   onAddWorkspace?: () => void;
   onCreateSession?: () => void;
@@ -167,6 +174,9 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
   antigravityBridgeActive,
   antigravityBridgeConfigured,
   onAntigravityBridgeToggle,
+  webcodexBridgeStatus,
+  webcodexRestarting,
+  onWebCodexRestart,
   onRefreshCatalog,
   onAddWorkspace,
   onCreateSession,
@@ -921,6 +931,9 @@ export const SchemeHorizontalBar: FC<SchemeComponentProps> = ({
             antigravityBridgeActive={antigravityBridgeActive}
             antigravityBridgeConfigured={antigravityBridgeConfigured}
             onAntigravityBridgeToggle={onAntigravityBridgeToggle}
+            webcodexBridgeStatus={webcodexBridgeStatus}
+            webcodexRestarting={webcodexRestarting}
+            onWebCodexRestart={onWebCodexRestart}
             onRefreshCatalog={onRefreshCatalog}
             onAddWorkspace={onAddWorkspace}
             onCreateSession={onCreateSession}
@@ -1138,6 +1151,9 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
   antigravityBridgeActive,
   antigravityBridgeConfigured,
   onAntigravityBridgeToggle,
+  webcodexBridgeStatus,
+  webcodexRestarting,
+  onWebCodexRestart,
   onRefreshCatalog,
   onAddWorkspace,
   onCreateSession,
@@ -1366,6 +1382,9 @@ export const SchemeVerticalDock: FC<SchemeComponentProps> = ({
         antigravityBridgeActive={antigravityBridgeActive}
         antigravityBridgeConfigured={antigravityBridgeConfigured}
         onAntigravityBridgeToggle={onAntigravityBridgeToggle}
+        webcodexBridgeStatus={webcodexBridgeStatus}
+        webcodexRestarting={webcodexRestarting}
+        onWebCodexRestart={onWebCodexRestart}
         onRefreshCatalog={onRefreshCatalog}
         onAddWorkspace={onAddWorkspace}
         onCreateSession={onCreateSession}

@@ -5,10 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 use windows::core::{BOOL, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_CLOAKED,
-    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_NCRENDERING_POLICY,
+    DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW,
@@ -27,19 +26,20 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetTopWindow, GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW,
+    GetForegroundWindow, GetLayeredWindowAttributes, GetTopWindow, GetWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, WindowFromPoint,
-    GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, HWND_NOTOPMOST, HWND_TOP,
-    HWND_TOPMOST, SC_KEYMENU, SPI_SETWORKAREA, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS, WINDOW_DISPLAY_AFFINITY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
-    WM_NCPAINT, WM_SETTINGCHANGE, WM_STYLECHANGING, WM_SYSCOMMAND, WM_WINDOWPOSCHANGING,
-    WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW,
-    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_STATICEDGE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV,
+    HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SC_KEYMENU,
+    SPI_SETWORKAREA, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCPAINT, WM_SETTINGCHANGE, WM_STYLECHANGING,
+    WM_SYSCOMMAND, WM_WINDOWPOSCHANGING, WS_BORDER, WS_CAPTION, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_STATICEDGE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WS_VISIBLE,
 };
 
 pub const BOTTOM_MARGIN_DIP: i32 = 12;
@@ -1813,6 +1813,9 @@ pub fn get_hwnd_class_name(hwnd: HWND) -> String {
 
 const BAR_SUBCLASS_ID: usize = 0xD5B0_0001;
 static OVERLAY_HWND_RAW: AtomicU64 = AtomicU64::new(0);
+static OVERLAY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static OVERLAY_LAYERED_READY: AtomicBool = AtomicBool::new(false);
+const OVERLAY_SUBCLASS_ID: usize = 0xA790_0002;
 static NATIVE_MODAL_SUPPRESS_TOPMOST: AtomicBool = AtomicBool::new(false);
 
 pub fn is_native_modal_suppress_topmost() -> bool {
@@ -1857,6 +1860,9 @@ pub fn lower_bar_for_native_modal(bar_win: &WebviewWindow) {
 }
 
 unsafe fn visible_overlay_hwnd() -> Option<HWND> {
+    if !OVERLAY_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
     let raw = OVERLAY_HWND_RAW.load(Ordering::Acquire);
     if raw == 0 {
         return None;
@@ -2396,6 +2402,12 @@ static BAR_AFFINITY_STATE: Mutex<BarAffinityState> = Mutex::new(BarAffinityState
     print_relax_count: 0,
 });
 
+static OVERLAY_AFFINITY_STATE: Mutex<BarAffinityState> = Mutex::new(BarAffinityState {
+    user_hide: false,
+    temp_count: 0,
+    print_relax_count: 0,
+});
+
 #[inline]
 fn resolve_effective_bar_capture_exclusion(
     user_hide: bool,
@@ -2438,27 +2450,26 @@ impl PrintWindowRelaxGuard {
 
 impl Drop for PrintWindowRelaxGuard {
     fn drop(&mut self) {
-        if self.is_bar {
-            let Ok(mut st) = BAR_AFFINITY_STATE.lock() else {
-                return;
-            };
-            st.print_relax_count = st.print_relax_count.saturating_sub(1);
-            let effective = resolve_effective_bar_capture_exclusion(
-                st.user_hide,
-                st.temp_count,
-                st.print_relax_count,
-            );
-            apply_bar_affinity_if_needed(self.hwnd, effective);
-        } else if self.did_relax {
-            unsafe {
-                let _ = SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE);
-            }
-        }
+        let state_mutex = if self.is_bar {
+            &BAR_AFFINITY_STATE
+        } else {
+            &OVERLAY_AFFINITY_STATE
+        };
+        let Ok(mut st) = state_mutex.lock() else {
+            return;
+        };
+        st.print_relax_count = st.print_relax_count.saturating_sub(1);
+        let effective = resolve_effective_bar_capture_exclusion(
+            st.user_hide,
+            st.temp_count,
+            st.print_relax_count,
+        );
+        apply_bar_affinity_if_needed(self.hwnd, effective);
     }
 }
 
 /// Temporarily relaxes display affinity (`WDA_NONE`) for ATP's own window during `PrintWindow` / self-BitBlt.
-/// Releases `BAR_AFFINITY_STATE` immediately so `DwmFlush` / `PrintWindow` never run under a lock.
+/// Releases `BAR_AFFINITY_STATE` / `OVERLAY_AFFINITY_STATE` immediately so `DwmFlush` / `PrintWindow` never run under a lock.
 pub(crate) fn acquire_print_window_affinity_relax(
     target_hwnd: HWND,
 ) -> Option<PrintWindowRelaxGuard> {
@@ -2471,37 +2482,28 @@ pub(crate) fn acquire_print_window_affinity_relax(
     }
     let overlay_raw = OVERLAY_HWND_RAW.load(Ordering::Acquire);
     let is_bar = overlay_raw == 0 || overlay_raw != (target_hwnd.0 as usize as u64);
-    if is_bar {
-        let Ok(mut st) = BAR_AFFINITY_STATE.lock() else {
-            return None;
-        };
-        let was_excluded = resolve_effective_bar_capture_exclusion(
-            st.user_hide,
-            st.temp_count,
-            st.print_relax_count,
-        );
-        st.print_relax_count = st.print_relax_count.saturating_add(1);
-        if was_excluded
-            && unsafe { SetWindowDisplayAffinity(target_hwnd, WDA_NONE) }.is_err()
-        {
-            st.print_relax_count = st.print_relax_count.saturating_sub(1);
-            return None;
-        }
-        return Some(PrintWindowRelaxGuard {
-            hwnd: target_hwnd,
-            is_bar: true,
-            did_relax: was_excluded,
-        });
+    let state_mutex = if is_bar {
+        &BAR_AFFINITY_STATE
+    } else {
+        &OVERLAY_AFFINITY_STATE
+    };
+    let Ok(mut st) = state_mutex.lock() else {
+        return None;
+    };
+    let was_excluded = resolve_effective_bar_capture_exclusion(
+        st.user_hide,
+        st.temp_count,
+        st.print_relax_count,
+    );
+    st.print_relax_count = st.print_relax_count.saturating_add(1);
+    if was_excluded && unsafe { SetWindowDisplayAffinity(target_hwnd, WDA_NONE) }.is_err() {
+        st.print_relax_count = st.print_relax_count.saturating_sub(1);
+        return None;
     }
-
-    let mut cur_aff: u32 = WDA_NONE.0;
-    let did_relax = unsafe { GetWindowDisplayAffinity(target_hwnd, &mut cur_aff).is_ok() }
-        && cur_aff == WDA_EXCLUDEFROMCAPTURE.0
-        && unsafe { SetWindowDisplayAffinity(target_hwnd, WDA_NONE) }.is_ok();
     Some(PrintWindowRelaxGuard {
         hwnd: target_hwnd,
-        is_bar: false,
-        did_relax,
+        is_bar,
+        did_relax: was_excluded,
     })
 }
 
@@ -2565,6 +2567,79 @@ pub(crate) fn acquire_temporary_capture_exclusion(
         }
     }
     Some(TemporaryExcludeFromCaptureGuard { hwnd })
+}
+
+pub(crate) struct TemporaryOverlayExcludeGuard {
+    hwnd: HWND,
+}
+
+impl Drop for TemporaryOverlayExcludeGuard {
+    fn drop(&mut self) {
+        let Ok(mut st) = OVERLAY_AFFINITY_STATE.lock() else {
+            return;
+        };
+        st.temp_count = st.temp_count.saturating_sub(1);
+        let effective = resolve_effective_bar_capture_exclusion(
+            st.user_hide,
+            st.temp_count,
+            st.print_relax_count,
+        );
+        apply_bar_affinity_if_needed(self.hwnd, effective);
+    }
+}
+
+/// Temporarily applies `WDA_EXCLUDEFROMCAPTURE` on the active Selection Overlay ONLY for the
+/// duration of an internal `BitBlt` screen capture so `-clean.png` and visual hit-maps stay
+/// 100% free of hover boxes / red strokes while keeping `WDA_NONE` at all other times so
+/// GameViewer / Parsec / OBS / remote-desktop users can see the live overlay clearly.
+pub(crate) fn acquire_temporary_overlay_capture_exclusion(
+    flush_frames: u8,
+) -> Option<TemporaryOverlayExcludeGuard> {
+    if !OVERLAY_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    let raw = OVERLAY_HWND_RAW.load(Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
+    let hwnd = HWND(raw as usize as *mut std::ffi::c_void);
+    let need_flush = {
+        let Ok(mut st) = OVERLAY_AFFINITY_STATE.lock() else {
+            return None;
+        };
+        let was_eff = resolve_effective_bar_capture_exclusion(
+            st.user_hide,
+            st.temp_count,
+            st.print_relax_count,
+        );
+        st.temp_count = st.temp_count.saturating_add(1);
+        let new_eff = resolve_effective_bar_capture_exclusion(
+            st.user_hide,
+            st.temp_count,
+            st.print_relax_count,
+        );
+        let need_set = !was_eff && new_eff;
+        if need_set
+            && unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_err()
+        {
+            st.temp_count = st.temp_count.saturating_sub(1);
+            return None;
+        }
+        need_set
+    };
+    if need_flush && flush_frames > 0 {
+        let mut flushed = true;
+        for _ in 0..flush_frames {
+            if unsafe { DwmFlush() }.is_err() {
+                flushed = false;
+                break;
+            }
+        }
+        if !flushed {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+    }
+    Some(TemporaryOverlayExcludeGuard { hwnd })
 }
 
 /// Captures the live desktop behind the full-stage Bar window (temporarily applying
@@ -3133,78 +3208,163 @@ pub fn start_stage_hit_poller(app: AppHandle) {
         .ok();
 }
 
-pub fn init_overlay_window(overlay_win: &WebviewWindow, exclude_from_capture: bool) {
-    // Use Tauri's DirectComposition-safe click-through API (never touch WebView2 child HWNDs with WS_EX_LAYERED!)
-    let _ = overlay_win.set_ignore_cursor_events(true);
+pub fn clean_overlay_ex_style_for_phase(ex_style: u32, layered_ready: bool) -> u32 {
+    let base = clean_bar_ex_style(ex_style, true);
+    if layered_ready {
+        base | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0
+    } else {
+        base & !WS_EX_LAYERED.0
+    }
+}
 
+unsafe extern "system" fn overlay_borderless_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid_subclass: usize,
+    _dw_ref_data: usize,
+) -> LRESULT {
+    match msg {
+        WM_NCCALCSIZE => LRESULT(0),
+        WM_NCPAINT => LRESULT(0),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_NCACTIVATE => LRESULT(1),
+        WM_STYLECHANGING => {
+            if lparam.0 != 0 {
+                let kind = wparam.0 as i32;
+                let st = &mut *(lparam.0 as *mut STYLESTRUCT);
+                if kind == GWL_STYLE.0 {
+                    st.styleNew =
+                        clean_full_stage_style_preserving_visible(st.styleOld, st.styleNew, true);
+                } else if kind == GWL_EXSTYLE.0 {
+                    let layered_ready = OVERLAY_LAYERED_READY.load(Ordering::Acquire);
+                    st.styleNew = clean_overlay_ex_style_for_phase(st.styleNew, layered_ready);
+                }
+            }
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+        WM_NCDESTROY => {
+            let _ = RemoveWindowSubclass(hwnd, Some(overlay_borderless_subclass_proc), uid_subclass);
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+        _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub fn init_overlay_window(overlay_win: &WebviewWindow, exclude_from_capture: bool) {
     let Some(hwnd) = hwnd_of(overlay_win) else {
         return;
     };
     OVERLAY_HWND_RAW.store(hwnd.0 as usize as u64, Ordering::Release);
+    OVERLAY_ACTIVE.store(false, Ordering::Release);
+    OVERLAY_LAYERED_READY.store(false, Ordering::Release);
+
+    let mut pt = POINT::default();
     unsafe {
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let next_ex = ex | (WS_EX_TOOLWINDOW.0 as isize) | (WS_EX_NOACTIVATE.0 as isize);
-        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
-        let ncrp = DWMNCRP_DISABLED.0 as u32;
-        let _ = DwmSetWindowAttribute(
+        let _ = GetCursorPos(&mut pt);
+    }
+    let mon = query_monitor_geometry_at(pt, Some(hwnd));
+    let w = (mon.monitor_right - mon.monitor_left).max(1) as u32;
+    let h = (mon.monitor_bottom - mon.monitor_top).max(1) as u32;
+    let _ = overlay_win.set_position(tauri::PhysicalPosition::new(
+        mon.monitor_left,
+        mon.monitor_top,
+    ));
+    let _ = overlay_win.set_size(tauri::PhysicalSize::new(w, h));
+
+    unsafe {
+        let _ = SetWindowSubclass(
             hwnd,
-            DWMWA_NCRENDERING_POLICY,
-            &ncrp as *const _ as *const _,
-            std::mem::size_of::<u32>() as u32,
+            Some(overlay_borderless_subclass_proc),
+            OVERLAY_SUBCLASS_ID,
+            0,
         );
+        // CRITICAL: Mirror `init_full_stage_bar_window` 1:1 — do NOT add `WS_EX_LAYERED`
+        // before `overlay_win.show()` + `ShowWindow(SW_SHOWNOACTIVATE)`! On Windows, adding
+        // `WS_EX_LAYERED` to a hidden HWND without `SetLayeredWindowAttributes` leaves
+        // `GetLayeredWindowAttributes == FALSE` and makes DWM composite the window at 0% opacity.
+        let _ = enforce_borderless_popup_style(hwnd, true);
+        let _ = SetWindowRgn(hwnd, None, false);
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            mon.monitor_left,
+            mon.monitor_top,
+            w as i32,
+            h as i32,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
-        // Overlay is excluded from screen captures by default so pen strokes never pollute raw screenshots
-        // (honors `--dev-allow-capture` when explicitly requested for visual demo/E2E verification).
-        if exclude_from_capture {
-            match SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
-                Ok(()) => log::info!(
-                    "[OVERLAY] WDA_EXCLUDEFROMCAPTURE enabled on overlay hwnd=0x{:x}",
-                    hwnd.0 as usize
-                ),
-                Err(e) => log::warn!(
-                    "[OVERLAY] SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed on hwnd=0x{:x}: {e}",
-                    hwnd.0 as usize
-                ),
-            }
-        } else {
-            log::info!(
-                "[OVERLAY] WDA_EXCLUDEFROMCAPTURE skipped (--dev-allow-capture) on overlay hwnd=0x{:x}",
-                hwnd.0 as usize
-            );
+    }
+    // Sync Tauri/tao `WindowFlags::VISIBLE` + WebView2 controller visibility ONCE while
+    // non-layered so DWM initializes the DirectComposition surface cleanly, then lock
+    // click-through (`WS_EX_LAYERED | WS_EX_TRANSPARENT`) AFTER the HWND is visible.
+    let _ = overlay_win.show();
+    unsafe {
+        let _ = enforce_borderless_popup_style(hwnd, true);
+        let _ = SetWindowRgn(hwnd, None, false);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    OVERLAY_LAYERED_READY.store(true, Ordering::Release);
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let next_ex = compute_stage_ex_style_for_ignore(ex, true) | WS_EX_TOPMOST.0;
+        if next_ex != ex {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex as usize as isize);
         }
+        if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        let mut lwa_key = COLORREF(0);
+        let mut lwa_alpha = 0u8;
+        let mut lwa_flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        let mut lwa_ok = GetLayeredWindowAttributes(
+            hwnd,
+            Some(&mut lwa_key),
+            Some(&mut lwa_alpha),
+            Some(&mut lwa_flags),
+        )
+        .is_ok();
+        if !lwa_ok {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            lwa_ok = GetLayeredWindowAttributes(
+                hwnd,
+                Some(&mut lwa_key),
+                Some(&mut lwa_alpha),
+                Some(&mut lwa_flags),
+            )
+            .is_ok();
+        }
+        apply_capture_affinity(hwnd, exclude_from_capture);
+        log::info!(
+            "[OVERLAY] init_overlay_window hwnd=0x{:x} vis={} ex=0x{:08x} exclude_capture={} lwa_ok={} lwa_alpha={} lwa_flags=0x{:x}",
+            hwnd.0 as usize,
+            IsWindowVisible(hwnd).as_bool(),
+            GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32,
+            exclude_from_capture,
+            lwa_ok,
+            lwa_alpha,
+            lwa_flags.0,
+        );
     }
 }
 
 pub fn apply_capture_affinity(hwnd: HWND, exclude: bool) {
     let overlay_raw = OVERLAY_HWND_RAW.load(Ordering::Acquire);
     let is_bar = overlay_raw == 0 || overlay_raw != (hwnd.0 as usize as u64);
-    if is_bar {
-        if let Ok(mut st) = BAR_AFFINITY_STATE.lock() {
-            st.user_hide = exclude;
-            let effective = resolve_effective_bar_capture_exclusion(
-                st.user_hide,
-                st.temp_count,
-                st.print_relax_count,
-            );
-            apply_bar_affinity_if_needed(hwnd, effective);
-        }
-        return;
-    }
-    unsafe {
-        let affinity: WINDOW_DISPLAY_AFFINITY = if exclude {
-            WDA_EXCLUDEFROMCAPTURE
-        } else {
-            WDA_NONE
-        };
-        let _ = SetWindowDisplayAffinity(hwnd, affinity);
+    let state_mutex = if is_bar {
+        &BAR_AFFINITY_STATE
+    } else {
+        &OVERLAY_AFFINITY_STATE
+    };
+    if let Ok(mut st) = state_mutex.lock() {
+        st.user_hide = exclude;
+        let effective = resolve_effective_bar_capture_exclusion(
+            st.user_hide,
+            st.temp_count,
+            st.print_relax_count,
+        );
+        apply_bar_affinity_if_needed(hwnd, effective);
     }
 }
 
@@ -3987,19 +4147,43 @@ pub fn position_and_show_overlay(overlay_win: &WebviewWindow) -> (MonitorGeometr
     let w = (mon.monitor_right - mon.monitor_left).max(1) as u32;
     let h = (mon.monitor_bottom - mon.monitor_top).max(1) as u32;
 
-    // Resize & position through Tauri so WebView2's ICoreWebView2Controller bounds stay in sync (prevents 800x600 top-left artifact)
-    let _ = overlay_win.set_position(tauri::PhysicalPosition::new(
-        mon.monitor_left,
-        mon.monitor_top,
-    ));
-    let _ = overlay_win.set_size(tauri::PhysicalSize::new(w, h));
-    let _ = overlay_win.set_ignore_cursor_events(true);
-
     let Some(hwnd) = hwnd_of(overlay_win) else {
         return (mon, 1.0);
     };
     OVERLAY_HWND_RAW.store(hwnd.0 as usize as u64, Ordering::Release);
+    OVERLAY_ACTIVE.store(true, Ordering::Release);
+
+    // Only invoke Tauri set_position/set_size when monitor geometry actually changed
+    // (avoids async tao::WindowFlags::apply_diff races while keeping WebView2 bounds synced).
+    let needs_resize = unsafe {
+        let mut cur_rc = RECT::default();
+        GetWindowRect(hwnd, &mut cur_rc)
+            .map(|()| {
+                cur_rc.left != mon.monitor_left
+                    || cur_rc.top != mon.monitor_top
+                    || cur_rc.right != mon.monitor_right
+                    || cur_rc.bottom != mon.monitor_bottom
+            })
+            .unwrap_or(true)
+    };
+    if needs_resize {
+        let _ = overlay_win.set_position(tauri::PhysicalPosition::new(
+            mon.monitor_left,
+            mon.monitor_top,
+        ));
+        let _ = overlay_win.set_size(tauri::PhysicalSize::new(w, h));
+    }
+
     unsafe {
+        let _ = enforce_borderless_popup_style(hwnd, true);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let next_ex = clean_bar_ex_style(ex, true)
+            | WS_EX_LAYERED.0
+            | WS_EX_TRANSPARENT.0
+            | WS_EX_TOPMOST.0;
+        if next_ex != ex {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex as usize as isize);
+        }
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -4007,7 +4191,7 @@ pub fn position_and_show_overlay(overlay_win: &WebviewWindow) -> (MonitorGeometr
             mon.monitor_top,
             w as i32,
             h as i32,
-            SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_FRAMECHANGED,
         );
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         // Re-assert topmost + top of topmost band AFTER ShowWindow so Overlay renders strictly above Bar & popups
@@ -4054,6 +4238,9 @@ pub fn relocate_overlay_to_point(app: &AppHandle, x: i32, y: i32) -> Option<Moni
         }
     }
 
+    if !OVERLAY_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
     let overlay_win = app.get_webview_window("overlay")?;
     let hwnd = hwnd_of(&overlay_win)?;
     OVERLAY_HWND_RAW.store(hwnd.0 as usize as u64, Ordering::Release);
@@ -4114,15 +4301,13 @@ pub fn relocate_overlay_to_point(app: &AppHandle, x: i32, y: i32) -> Option<Moni
     Some(target)
 }
 
-pub fn hide_overlay(overlay_win: &WebviewWindow) {
+pub fn hide_overlay(_overlay_win: &WebviewWindow) {
+    OVERLAY_ACTIVE.store(false, Ordering::Release);
     if let Ok(mut guard) = ACTIVE_OVERLAY_MONITOR.lock() {
         *guard = None;
     }
-    if let Some(hwnd) = hwnd_of(overlay_win) {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
-    }
+    // Keep the transparent click-through WebView2 stage warm & visible (canvas is already
+    // cleared to 0-alpha by `pen:hide`), matching `bar`'s zero-suspend DirectComposition model.
 }
 
 /// Ensures our click-through `overlay` window sits above any newly created external topmost
@@ -4758,6 +4943,19 @@ mod tests {
         let preserved = clean_full_stage_style_preserving_visible(old_style, tao_attempt, true);
         assert_ne!(preserved & WS_VISIBLE.0, 0);
         assert_eq!(preserved & WS_CAPTION.0, 0);
+
+        // Regression guard: overlay must NEVER add WS_EX_LAYERED before ShowWindow
+        // (doing so leaves GetLayeredWindowAttributes == FALSE -> 0% opacity in DWM),
+        // and MUST lock WS_EX_LAYERED | WS_EX_TRANSPARENT once layered_ready is true.
+        let pre_show = clean_overlay_ex_style_for_phase(
+            WS_EX_TOPMOST.0 | WS_EX_LAYERED.0,
+            false,
+        );
+        assert_eq!(pre_show & WS_EX_LAYERED.0, 0);
+        assert_ne!(pre_show & WS_EX_NOACTIVATE.0, 0);
+        let post_show = clean_overlay_ex_style_for_phase(pre_show, true);
+        assert_ne!(post_show & WS_EX_LAYERED.0, 0);
+        assert_ne!(post_show & WS_EX_TRANSPARENT.0, 0);
     }
 
     #[test]

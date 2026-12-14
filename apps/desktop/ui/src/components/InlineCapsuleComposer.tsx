@@ -23,6 +23,7 @@ import type { SchemeId, ThemePolarity } from "../commandMatrix";
 import type { PickAttachment } from "../harnesses";
 import {
   extractPlainTextFromSegments,
+  planRestoredDraftTokens,
   safeCapsuleMetaText,
   safeInlinePromptText,
   serializeInlineSubmission,
@@ -77,6 +78,32 @@ interface HoverDetailState {
 
 const HOVER_CARD_WIDTH = 312;
 const HOVER_CARD_EST_HEIGHT = 116;
+
+// Preserves unsent text + interleaved capsule positions across Horizontal <-> Vertical
+// layout switches (which unmount/remount InlineCapsuleComposer under the same HarnessRuntime).
+// Keyed by runtime object so preview page instances never leak drafts into each other.
+const DRAFT_SEGMENTS_BY_RUNTIME = new WeakMap<object, ComposerSegment[]>();
+
+export function buildRestoredDraftNodes(
+  doc: Document,
+  segments: ComposerSegment[],
+  picksById: Map<string, PickAttachment>,
+  createChipHost: (pick: PickAttachment) => HTMLSpanElement,
+): Node[] {
+  const tokens = planRestoredDraftTokens(segments, new Set(picksById.keys()));
+  const nodes: Node[] = [];
+  for (const token of tokens) {
+    if (token.kind === "br") {
+      nodes.push(doc.createElement("br"));
+    } else if (token.kind === "text") {
+      nodes.push(doc.createTextNode(token.text));
+    } else {
+      const pick = picksById.get(token.pickId);
+      if (pick) nodes.push(createChipHost(pick));
+    }
+  }
+  return nodes;
+}
 
 function readSegmentsFromContainer(root: HTMLElement | null): ComposerSegment[] {
   if (!root) return [];
@@ -242,6 +269,7 @@ export const InlineCapsuleComposer = forwardRef<
 
   const editorRef = useRef<HTMLDivElement | null>(null);
   const chipHostsRef = useRef<Map<string, HTMLSpanElement>>(new Map());
+  const draftRestoredRef = useRef(false);
   const isComposingRef = useRef(false);
   const lastSyncedPlainRef = useRef(composerText);
   const savedRangeRef = useRef<Range | null>(null);
@@ -280,6 +308,11 @@ export const InlineCapsuleComposer = forwardRef<
     if (!editor) return;
     const segments = readSegmentsFromContainer(editor);
     const plain = extractPlainTextFromSegments(segments);
+    if (segments.length > 0) {
+      DRAFT_SEGMENTS_BY_RUNTIME.set(aui as unknown as object, segments);
+    } else {
+      DRAFT_SEGMENTS_BY_RUNTIME.delete(aui as unknown as object);
+    }
     setHasPlainText(plain.trim().length > 0);
     lastSyncedPlainRef.current = plain;
     try {
@@ -314,6 +347,53 @@ export const InlineCapsuleComposer = forwardRef<
     const desiredIds = new Set(picks.map((p) => p.id));
     let changed = false;
 
+    const makeChipHost = (pick: PickAttachment): HTMLSpanElement => {
+      const host = document.createElement("span");
+      host.setAttribute("data-pick-id", pick.id);
+      host.setAttribute("data-testid", `pick-capsule-${pick.seq ?? 1}`);
+      host.setAttribute("contenteditable", "false");
+      host.style.display = "inline-flex";
+      host.style.verticalAlign = "middle";
+      host.style.margin = "0 4px 2px 0";
+      host.style.lineHeight = "1";
+      host.style.userSelect = "none";
+      return host;
+    };
+
+    // 0. On initial mount (e.g. after switching Horizontal <-> Vertical layout), restore any
+    //    unsent text + interleaved capsule positions captured before the previous composer unmounted.
+    if (!draftRestoredRef.current) {
+      draftRestoredRef.current = true;
+      if (editor.childNodes.length === 0) {
+        const savedSegments = DRAFT_SEGMENTS_BY_RUNTIME.get(aui as unknown as object);
+        const fallbackSegments: ComposerSegment[] | undefined =
+          savedSegments && savedSegments.length > 0
+            ? savedSegments
+            : composerText
+              ? [{ kind: "text", text: composerText }]
+              : undefined;
+        if (fallbackSegments && fallbackSegments.length > 0) {
+          const picksById = new Map(picks.map((p) => [p.id, p]));
+          const restoredNodes = buildRestoredDraftNodes(
+            document,
+            fallbackSegments,
+            picksById,
+            (pick) => {
+              const host = makeChipHost(pick);
+              chipHostsRef.current.set(pick.id, host);
+              return host;
+            },
+          );
+          for (const node of restoredNodes) {
+            editor.appendChild(node);
+          }
+          if (restoredNodes.length > 0) {
+            changed = true;
+          }
+        }
+      }
+    }
+
     // 1. Remove stale chip spans whose pick ID disappeared
     for (const [id, host] of Array.from(chipHostsRef.current.entries())) {
       if (!desiredIds.has(id)) {
@@ -334,15 +414,7 @@ export const InlineCapsuleComposer = forwardRef<
         existing.setAttribute("data-testid", `pick-capsule-${pick.seq ?? 1}`);
         continue;
       }
-      const host = document.createElement("span");
-      host.setAttribute("data-pick-id", pick.id);
-      host.setAttribute("data-testid", `pick-capsule-${pick.seq ?? 1}`);
-      host.setAttribute("contenteditable", "false");
-      host.style.display = "inline-flex";
-      host.style.verticalAlign = "middle";
-      host.style.margin = "0 4px 2px 0";
-      host.style.lineHeight = "1";
-      host.style.userSelect = "none";
+      const host = makeChipHost(pick);
 
       const existingCount = editor.querySelectorAll("[data-pick-id]").length;
       const hasTypedText =
@@ -435,16 +507,35 @@ export const InlineCapsuleComposer = forwardRef<
         editor.removeChild(child);
       }
       stripEmptySentinelNodes(editor);
+      const remaining = readSegmentsFromContainer(editor);
+      if (remaining.length > 0) {
+        DRAFT_SEGMENTS_BY_RUNTIME.set(aui as unknown as object, remaining);
+      } else {
+        DRAFT_SEGMENTS_BY_RUNTIME.delete(aui as unknown as object);
+      }
       lastSyncedPlainRef.current = "";
       setHasPlainText(false);
     }
-  }, [composerText]);
+  }, [aui, composerText]);
+
+  // Snapshot unsent draft on unmount (e.g. mid-IME orientation switch before compositionEnd fires).
+  useLayoutEffect(() => {
+    return () => {
+      const editor = editorRef.current;
+      if (!editor) return;
+      const segments = readSegmentsFromContainer(editor);
+      if (segments.length > 0) {
+        DRAFT_SEGMENTS_BY_RUNTIME.set(aui as unknown as object, segments);
+      }
+    };
+  }, [aui]);
 
   const clearEditorAfterSubmit = useCallback(() => {
     const editor = editorRef.current;
     if (editor) {
       editor.replaceChildren();
     }
+    DRAFT_SEGMENTS_BY_RUNTIME.delete(aui as unknown as object);
     chipHostsRef.current.clear();
     savedRangeRef.current = null;
     userMovedCaretRef.current = false;

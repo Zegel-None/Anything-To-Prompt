@@ -7,6 +7,7 @@ import {
   extractPlainTextFromSegments,
   normalizeDsbPickSeqHeader,
   orderPicksByIds,
+  planRestoredDraftTokens,
   safeCapsuleMetaText,
   safeInlinePromptText,
   serializeInlineSubmission,
@@ -165,4 +166,26 @@ test("route known requests locally and leave ambiguous tasks open", () => {
   assert.equal(contextIntent("点击按钮后报错，帮我分析"), undefined);
   assert.equal(contextIntent("读取文件里的配色"), undefined);
   assert.equal(contextIntent("看一下"), undefined);
+});
+
+test("planRestoredDraftTokens preserves unsent text, line breaks, and interleaved capsules across layout switch", () => {
+  const segments: ComposerSegment[] = [
+    { kind: "text", text: "第一行" },
+    { kind: "pick", pickId: "p1" },
+    { kind: "text", text: "中间说明\n第二行" },
+    { kind: "pick", pickId: "stale-removed" },
+    { kind: "pick", pickId: "p2" },
+    { kind: "pick", pickId: "p1" },
+    { kind: "text", text: "收尾" },
+  ];
+  const tokens = planRestoredDraftTokens(segments, new Set(["p1", "p2"]));
+  assert.deepEqual(tokens, [
+    { kind: "text", text: "第一行" },
+    { kind: "pick", pickId: "p1" },
+    { kind: "text", text: "中间说明" },
+    { kind: "br" },
+    { kind: "text", text: "第二行" },
+    { kind: "pick", pickId: "p2" },
+    { kind: "text", text: "收尾" },
+  ]);
 });

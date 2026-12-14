@@ -220,3 +220,38 @@ export function remainingDraftPicks(current: PickAttachment[], sent: PickAttachm
   const ids = new Set(sent.map((pick) => pick.id));
   return current.filter((pick) => !ids.has(pick.id));
 }
+
+export type RestoredDraftToken =
+  | { kind: "text"; text: string }
+  | { kind: "br" }
+  | { kind: "pick"; pickId: string };
+
+/**
+ * Plans the ordered DOM token sequence needed to restore an unsent composer draft
+ * (e.g. after Horizontal <-> Vertical layout switch remounts the contentEditable editor),
+ * keeping multiline breaks and exact interleaved capsule positions while dropping stale or
+ * duplicate pick IDs.
+ */
+export function planRestoredDraftTokens(
+  segments: readonly ComposerSegment[],
+  availablePickIds: ReadonlySet<string>,
+): RestoredDraftToken[] {
+  const tokens: RestoredDraftToken[] = [];
+  const placed = new Set<string>();
+  for (const seg of segments) {
+    if (seg.kind === "text") {
+      if (!seg.text) continue;
+      const lines = seg.text.split("\n");
+      lines.forEach((line, idx) => {
+        if (idx > 0) tokens.push({ kind: "br" });
+        if (line.length > 0) tokens.push({ kind: "text", text: line });
+      });
+    } else if (seg.kind === "pick") {
+      if (availablePickIds.has(seg.pickId) && !placed.has(seg.pickId)) {
+        placed.add(seg.pickId);
+        tokens.push({ kind: "pick", pickId: seg.pickId });
+      }
+    }
+  }
+  return tokens;
+}

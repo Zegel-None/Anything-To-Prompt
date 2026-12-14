@@ -602,6 +602,11 @@ pub fn capture_screen_rect_rgba(x: i32, y: i32, w: i32, h: i32) -> Result<RawScr
     let width = w.clamp(1, 7680);
     let height = h.clamp(1, 4320);
 
+    // When `hideFromScreenCapture` is `false` (default so GameViewer/OBS/remote desktop see the
+    // live overlay), temporarily exclude the active overlay ONLY around `BitBlt` so `-clean.png`
+    // and visual hit-maps stay 100% free of hover boxes / red strokes without losing visibility.
+    let overlay_excl_guard = crate::window::acquire_temporary_overlay_capture_exclusion(2);
+
     unsafe {
         let screen_dc = GetDC(None);
         if screen_dc.0.is_null() {
@@ -623,6 +628,8 @@ pub fn capture_screen_rect_rgba(x: i32, y: i32, w: i32, h: i32) -> Result<RawScr
 
         let old_obj = SelectObject(mem_dc, bmp.into());
         let blt_ok = BitBlt(mem_dc, 0, 0, width, height, Some(screen_dc), x, y, SRCCOPY).is_ok();
+        // Restore overlay WDA_NONE immediately after BitBlt (before GetDIBits/RGBA conversion)
+        drop(overlay_excl_guard);
         // Deselect bitmap from mem_dc BEFORE calling GetDIBits (required by Win32 GDI contract)
         let _ = SelectObject(mem_dc, old_obj);
 

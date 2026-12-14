@@ -259,6 +259,19 @@ const EDGE_BREATH_PALETTES: Record<CompanyHarnessId, EdgeBreathPalette> = {
       "linear-gradient(180deg, rgba(217,119,87,0.85) 0%, rgba(253,186,140,0.96) 50%, rgba(217,119,87,0.85) 100%)",
     glintOpacity: 0.65,
   },
+  webcodex: {
+    harness: "webcodex",
+    isRainbow: false,
+    beamGradientH:
+      "linear-gradient(90deg, #0284C7 0%, #0EA5E9 30%, #7DD3FC 50%, #0EA5E9 70%, #0284C7 100%)",
+    beamGradientV:
+      "linear-gradient(180deg, #0284C7 0%, #0EA5E9 30%, #7DD3FC 50%, #0EA5E9 70%, #0284C7 100%)",
+    bloomGradientH:
+      "linear-gradient(90deg, rgba(2,132,199,0.85) 0%, rgba(125,211,252,0.96) 50%, rgba(2,132,199,0.85) 100%)",
+    bloomGradientV:
+      "linear-gradient(180deg, rgba(2,132,199,0.85) 0%, rgba(125,211,252,0.96) 50%, rgba(2,132,199,0.85) 100%)",
+    glintOpacity: 0.68,
+  },
 };
 
 export function getEdgeBreathPalette(harness: CompanyHarnessId): EdgeBreathPalette {

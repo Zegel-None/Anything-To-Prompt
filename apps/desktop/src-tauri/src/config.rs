@@ -241,6 +241,27 @@ pub struct AppConfig {
     /// Set to `true` when the user manually turns off Codex bridge so startup won't re-enable it.
     #[serde(default)]
     pub codex_bridge_user_disabled: bool,
+    /// Optional custom path to WebCodex-MCP `mcp-ops.ps1` maintenance script.
+    #[serde(default)]
+    pub webcodex_ops_script: Option<String>,
+    /// Number of `.atp-bridge/turn-*` mirrored turn directories retained inside a WebCodex project.
+    #[serde(default = "default_webcodex_mirror_keep_turns")]
+    pub webcodex_mirror_keep_turns: usize,
+    /// Automatically check GitHub Releases for a newer version on every startup (default `true`).
+    #[serde(default = "default_true_flag")]
+    pub auto_check_updates: bool,
+    /// When `true`, WebCodex-MCP extension bridge automatically submits after injecting into the
+    /// webpage chat input; when `false` (default), it only injects into the input box without sending.
+    #[serde(default)]
+    pub webcodex_auto_submit: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+fn default_webcodex_mirror_keep_turns() -> usize {
+    crate::webcodex::DEFAULT_MIRROR_KEEP_TURNS
 }
 
 fn default_auto_freeze_popups() -> bool {
@@ -299,6 +320,10 @@ impl Default for AppConfig {
             auto_freeze_popups: true,
             initial_setup_completed: false,
             codex_bridge_user_disabled: false,
+            webcodex_ops_script: None,
+            webcodex_mirror_keep_turns: crate::webcodex::DEFAULT_MIRROR_KEEP_TURNS,
+            auto_check_updates: true,
+            webcodex_auto_submit: false,
         }
     }
 }

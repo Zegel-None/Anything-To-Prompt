@@ -309,3 +309,14 @@
 - **决策**：按客户端、工作区和对话 ID 维护统一活动状态。本地后台任务运行期间优先处理本地事件，结束后允许外部更新。进入对话即清除未读，与回复缓存是否淘汰无关。
 - **兼容**：quick-sessions.json 默认仍写原数组，支持显式对象 `{"version":1,"rows":[]}` 并保留原格式。写入前再检查磁盘格式。未知版本、未知字段和损坏文件均拒绝覆盖，避免回滚时静默丢失字段。旧构建仅识别数组，当前构建不会将原数组自动迁移为对象。
 - **后果**：每次保存增加一次本地格式检查。遇到无法识别的文件时，用户需使用兼容版本打开。系统保留原文件。
+
+## ADR-026 · WebCodex-MCP 网页端一等 Harness 与项目内 `.atp-bridge/` 镜像桥接
+
+- **状态**：已实施（v0.17.1），2026-12-14。
+- **背景**：用户在 Edge 网页版 AI Studio / Gemini 中挂载了 `WebCodex-MCP`（`127.0.0.1:7750/mcp` + `localhost:3006/sse`），其媒体门面（`webcodex-media-facade`）强制校验所有读取路径必须位于已注册项目根目录之内（`_resolve_contained_path`）。Anything-to-Prompt 生成的 `atp.ctx/1` 路由 JSON、拾取截图和跨目录文件位于 `%LOCALAPPDATA%` 或外部目录，不能被网页端直接读取。
+- **决策**：
+  1. 将 `webcodex` 接入为第 5 个一等 Harness，自动扫描 `%APPDATA%\webcodex\environment\project-registry\*.toml`（按注册表文件名排序依次分配 `~p1`, `~p2`, ...），并通过 `webcodex-media-facade` 回环桥（`127.0.0.1:17755`）与 `MCP SuperAssistant G` 扩展实时同步当前打开的 Gemini / AI Studio / ChatGPT / Claude 等具体 AI 标签页（`tab:<id>`）。
+  2. 发送带上下文或附件的消息时，在选中项目的 `<project_root>/.atp-bridge/<turn_id>/` 下自动创建镜像目录并写入 `.atp-bridge/.gitignore`（内容 `*`），项目内原文件直接改写为相对 POSIX 路径（零拷贝），项目外文件（≤ 20 MiB）、截图与路由/叶子 JSON 镜像到该目录，并将所有路径改写为 `~pN/.atp-bridge/<turn_id>/...`；每次发送自动保留最近 `webcodex_mirror_keep_turns`（默认 12）轮并回收旧目录。
+  3. 投递彻底复用 `MCP SuperAssistant G` 扩展自带的站点适配器（`adapter.insertText` + `adapter.attachMediaFiles` 原生附图 + 可选 `adapter.submitForm`），经 `127.0.0.1:17755/atp/inject` → SSE → `chrome.tabs.sendMessage` → `/atp/ack` 完成零抢焦点、零模拟键鼠、支持后台标签页的确定性注入；仅在扩展通道离线时退回剪贴板并如实提示。
+  4. 复用 `app_settings_action` 提供 `webcodex_bridge_status` 与 `webcodex_bridge_restart`（后台静默调用 `mcp-ops.ps1 -Action restart -NoPause`），保持 Tauri capability 最小权限集零扩张。
+- **后果**：网页端模型可直接用 `~pN/.atp-bridge/...` 读取屏幕拾取截图与结构化上下文而不突破 WebCodex 安全边界；超过 20 MiB 的项目外单文件只保留提示不拷贝；镜像目录被 `.gitignore` 屏蔽，不会污染用户 Git 状态。

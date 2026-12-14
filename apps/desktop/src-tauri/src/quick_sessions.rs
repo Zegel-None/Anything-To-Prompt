@@ -64,7 +64,7 @@ fn exchange(dir: &Path, update: Option<Vec<Shortcut>>) -> Result<Vec<Shortcut>, 
     for row in rows.iter() {
         if !matches!(
             row.harness.as_str(),
-            "codex" | "claude" | "deepseek" | "antigravity"
+            "codex" | "claude" | "deepseek" | "antigravity" | "webcodex"
         ) || row.session.trim().is_empty()
             || row.session == "__new__"
             || row.workspace.trim().is_empty()

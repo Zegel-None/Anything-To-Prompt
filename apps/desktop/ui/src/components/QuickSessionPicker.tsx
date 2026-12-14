@@ -28,6 +28,7 @@ import {
   isReal,
   labelText,
   matchRows,
+  mergeDefaultQuickRows,
   sameTarget,
   targetKey,
   targets,
@@ -55,13 +56,13 @@ export function FavoriteButton({ row }: { row: Shortcut }) {
         q.change({ type: "star", row: saved || row });
       }}
       className={
-        "grid size-6 shrink-0 place-items-center rounded-md hover:bg-current/10 " +
+        "grid size-5 shrink-0 place-items-center rounded-md hover:bg-current/10 " +
         (saved?.starred
           ? "text-amber-500"
           : "opacity-35 hover:opacity-100 focus-visible:opacity-100 group-hover:opacity-80")
       }
     >
-      <Star size={14} fill={saved?.starred ? "currentColor" : "none"} />
+      <Star size={12} fill={saved?.starred ? "currentColor" : "none"} />
     </button>
   );
 }
@@ -97,8 +98,10 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
   const [pos, setPos] = useState<CSSProperties>({});
   const [narrow, setNarrow] = useState(false);
   const current = q.rows.find((r) => sameTarget(r, q.current)) || q.current;
-  const stars = q.rows.filter((r) => r.starred);
-  const recent = q.rows.filter((r) => !r.starred).slice(0, 6);
+  const { stars, recent } = useMemo(
+    () => mergeDefaultQuickRows(q.rows, q.catalog, 12, remote),
+    [q.rows, q.catalog, remote],
+  );
   const searching = !!query.trim();
   const needsSpell = /[a-z]/i.test(query);
   const pool = useMemo(() => {
@@ -155,25 +158,21 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
   }, [vertical]);
 
   useEffect(() => {
-    if (!q.open || !searching || !isTauriRuntime()) return;
-    setRemote([]);
+    if (!q.open || !isTauriRuntime()) return;
     let live = true;
     setLoading(true);
-    const timer = window.setTimeout(() => {
-      const ids = Object.keys(HARNESS_MATRIX) as CompanyHarnessId[];
-      void Promise.allSettled(
-        ids.map(async (id) => targets((await loadHarnessLiveMatrix(id, true)).def)),
-      ).then((results) => {
-        if (!live) return;
-        setRemote(results.flatMap((result) => (result.status === "fulfilled" ? result.value : [])));
-        setLoading(false);
-      });
-    }, 160);
+    const ids = Object.keys(HARNESS_MATRIX) as CompanyHarnessId[];
+    void Promise.allSettled(
+      ids.map(async (id) => targets((await loadHarnessLiveMatrix(id, true)).def)),
+    ).then((results) => {
+      if (!live) return;
+      setRemote(results.flatMap((result) => (result.status === "fulfilled" ? result.value : [])));
+      setLoading(false);
+    });
     return () => {
       live = false;
-      window.clearTimeout(timer);
     };
-  }, [q.open, searching]);
+  }, [q.open]);
 
   useEffect(() => {
     if (!q.open || !needsSpell || !isTauriRuntime()) {
@@ -211,7 +210,7 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
     const position = () => {
       const b = anchor.current?.getBoundingClientRect();
       if (!b) return;
-      const width = Math.max(1, Math.min(332, innerWidth - 16));
+      const width = Math.max(1, Math.min(276, innerWidth - 16));
       const shell = anchor.current?.closest('[data-atp-hit="window"]')?.getBoundingClientRect() || b;
       const side = vertical && Math.max(shell.left, innerWidth - shell.right) > width + 12;
       const x = side ? (shell.left > innerWidth / 2 ? shell.left - width - 8 : shell.right + 8) : b.left;
@@ -221,11 +220,11 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
       setPos({
         width,
         left: Math.min(Math.max(8, x), innerWidth - width - 8),
-        maxHeight: Math.min(432, Math.max(1, available < 160 ? innerHeight - 16 : available)),
+        maxHeight: Math.min(320, Math.max(1, available < 160 ? innerHeight - 16 : available)),
         ...(available < 160
           ? { top: 8, overflowY: "auto" as const }
           : side
-            ? { top: Math.max(8, Math.min(b.top, innerHeight - 442)) }
+            ? { top: Math.max(8, Math.min(b.top, innerHeight - 330)) }
             : up
               ? { bottom: innerHeight - edge.top + 5 }
               : { top: edge.bottom + 5 }),
@@ -291,7 +290,7 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
     ? HARNESS_MATRIX[current.harness].accentLight
     : HARNESS_MATRIX[current.harness].accentDark;
   const heading = (title: string) => (
-    <div className="px-2 pt-2 pb-1 text-[10px] font-semibold tracking-widest opacity-55">{title}</div>
+    <div className="px-2 pt-1 pb-0.5 text-[9.5px] font-semibold tracking-wider opacity-50">{title}</div>
   );
   const renderRow = (r: Shortcut, index: number) => {
     const key = targetKey(r),
@@ -307,7 +306,7 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
       <div
         key={key}
         data-selected={index === active}
-        className="group flex min-h-12 shrink-0 items-center rounded-lg px-1"
+        className="group flex min-h-8 shrink-0 items-center rounded-md px-1 py-0.5"
         style={{
           background: index === active ? "color-mix(in srgb, " + color + " 12%, transparent)" : undefined,
         }}
@@ -362,7 +361,7 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
         ) : (
           <button
             type="button"
-            className="flex min-w-0 flex-1 items-center gap-2 px-1 text-left"
+            className="flex min-w-0 flex-1 items-center gap-1.5 px-1 py-0.5 text-left"
             disabled={q.busy}
             title={r.title + " · " + hint}
             onClick={() => void pick(r)}
@@ -373,12 +372,12 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
               }
             }}
           >
-            <CompanyLogo id={r.harness} className="size-4 shrink-0" />
-            <span className="min-w-0 flex-1">
-              <span className="block truncate text-xs font-medium">{title}</span>
-              <span className="block truncate text-[10px] opacity-60">{hint}</span>
+            <CompanyLogo id={r.harness} className="size-3.5 shrink-0" />
+            <span className="min-w-0 flex-1 leading-tight">
+              <span className="block truncate text-[11.5px] font-medium leading-[1.25]">{title}</span>
+              <span className="block truncate text-[9.5px] leading-[1.2] opacity-55">{hint}</span>
             </span>
-            {selected && <Check size={13} color={color} />}
+            {selected && <Check size={12} color={color} />}
             {(running || status?.unread) && (
               <span
                 title={status?.unread ? "未读回复" : "运行中"}
@@ -388,25 +387,30 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
           </button>
         )}
         {moving && index < 9 && (
-          <span className="text-[10px] opacity-40 group-hover:hidden group-focus-within:hidden">
+          <span className="px-0.5 text-[9.5px] opacity-40 group-hover:hidden group-focus-within:hidden">
             Alt {index + 1}
           </span>
         )}
         {r.starred && (
           <button
             type="button"
-            className="hidden size-6 items-center justify-center opacity-65 group-hover:flex group-focus-within:flex"
+            className="hidden size-5 items-center justify-center opacity-65 group-hover:flex group-focus-within:flex"
             aria-label="设置快捷名称"
             title="设置快捷名称"
             onClick={() => setEditing(r)}
           >
-            <Pencil size={12} />
+            <Pencil size={11} />
           </button>
         )}
         <FavoriteButton row={r} />
         {r.unavailable ? (
-          <button type="button" title="从快捷列表移除" onClick={() => q.change({ type: "forget", row: r })}>
-            <X size={14} />
+          <button
+            type="button"
+            className="grid size-5 place-items-center"
+            title="从快捷列表移除"
+            onClick={() => q.change({ type: "forget", row: r })}
+          >
+            <X size={12} />
           </button>
         ) : (
           canSend &&
@@ -416,10 +420,10 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
               aria-label={"发送到 " + title}
               title={"切换并发送到 " + title}
               disabled={q.busy}
-              className="hidden size-6 items-center justify-center rounded-md group-hover:flex group-focus-within:flex hover:bg-current/10"
+              className="hidden size-5 items-center justify-center rounded-md group-hover:flex group-focus-within:flex hover:bg-current/10"
               onClick={() => void pick(r, true)}
             >
-              <ArrowUpRight size={15} />
+              <ArrowUpRight size={13} />
             </button>
           )
         )}
@@ -461,7 +465,10 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
             data-atp-hit="popup"
             data-quick-sessions=""
             data-scheme={q.scheme}
-            className="pointer-events-auto fixed flex flex-col overflow-hidden border p-1.5 text-xs"
+            className={
+              "pointer-events-auto fixed flex flex-col overflow-hidden border p-1 text-[11.5px] " +
+              (light ? "atp-scroll-light" : "atp-scroll-dark")
+            }
             style={{
               ...pos,
               zIndex: 2147483000,
@@ -471,15 +478,15 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
                 q.scheme === "liquid" ? (light ? "#ffffffed" : "#151923ed") : light ? "#fcfcfd" : "#191c22",
               backdropFilter: q.scheme === "liquid" ? "blur(26px)" : undefined,
               fontFamily: q.scheme === "terminal" ? "monospace" : undefined,
-              borderRadius: q.scheme === "terminal" ? 4 : 16,
+              borderRadius: q.scheme === "terminal" ? 4 : 12,
               boxShadow:
                 q.scheme === "neumorphism"
                   ? "6px 8px 22px #0003, inset 1px 1px 1px #ffffff44"
-                  : "0 14px 44px #0003",
+                  : "0 12px 36px #0004",
             }}
           >
-            <div className="flex items-center gap-2 border-b border-current/10 px-2 py-2">
-              <Search size={14} className="opacity-50" />
+            <div className="flex items-center gap-1.5 border-b border-current/10 px-2 py-1.5">
+              <Search size={13} className="shrink-0 opacity-50" />
               <input
                 ref={input}
                 value={query}
@@ -489,7 +496,7 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
                   setVisible(50);
                 }}
                 placeholder="搜索对话、工作区或拼音"
-                className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+                className="min-w-0 flex-1 bg-transparent text-[11.5px] outline-none"
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing) return;
                   if (e.key === "Enter" && list[active]) {
@@ -508,17 +515,25 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
                 }}
               />
               {isReal(current) && <FavoriteButton row={current} />}
-              <button type="button" title="关闭 (Esc)" onClick={() => close(true)}>
-                <X size={14} />
+              <button
+                type="button"
+                className="grid size-5 place-items-center rounded-md opacity-65 hover:bg-current/10 hover:opacity-100"
+                title="关闭 (Esc)"
+                onClick={() => close(true)}
+              >
+                <X size={13} />
               </button>
             </div>
             {(error || q.problem || q.busy) && (
-              <div role="status" className="px-2 pt-2 text-xs">
+              <div role="status" className="px-2 pt-1.5 text-[11px]">
                 {error || q.problem || "正在确认目标对话…"}
               </div>
             )}
             <div
-              className="min-h-0 overflow-y-auto overscroll-contain py-1"
+              className={
+                "min-h-0 overflow-y-auto overscroll-contain py-0.5 pr-0.5 " +
+                (light ? "atp-scroll-light" : "atp-scroll-dark")
+              }
               onScroll={(e) => {
                 const el = e.currentTarget;
                 if (el.scrollHeight - el.scrollTop - el.clientHeight < 72) setVisible((n) => n + 50);
@@ -533,12 +548,12 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
                 <>
                   {stars.length > 0 && heading("收藏")}
                   {stars.map(renderRow)}
-                  {recent.length > 0 && heading("最近使用")}
+                  {recent.length > 0 && heading(stars.length > 0 ? "最近使用" : "最近对话")}
                   {recent.map((r, i) => renderRow(r, stars.length + i))}
                 </>
               )}
               {!list.length && (
-                <div className="px-4 py-6 text-center text-xs opacity-65">
+                <div className="px-3 py-4 text-center text-[11px] opacity-60">
                   {searching
                     ? loading
                       ? "正在读取对话目录…"
@@ -547,29 +562,29 @@ function Picker({ q, editor, canSend, prepare, showAll, vertical }: Props & { q:
                 </div>
               )}
             </div>
-            <div className="flex shrink-0 items-center justify-between border-t border-current/10 px-1 pt-1">
+            <div className="flex shrink-0 items-center justify-between border-t border-current/10 px-0.5 pt-0.5">
               <button
                 type="button"
-                className="flex items-center gap-1 rounded-lg p-2 hover:bg-current/10"
+                className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] hover:bg-current/10"
                 disabled={q.busy}
                 onClick={() => {
                   close(true);
                   q.create();
                 }}
               >
-                <Plus size={14} />
+                <Plus size={12} />
                 新建对话
               </button>
               <button
                 type="button"
-                className="flex items-center gap-1 rounded-lg p-2 hover:bg-current/10"
+                className="flex items-center gap-0.5 rounded-md px-2 py-1 text-[11px] hover:bg-current/10"
                 onClick={() => {
                   close();
                   showAll();
                 }}
               >
                 全部对话
-                <ChevronRight size={13} />
+                <ChevronRight size={12} />
               </button>
             </div>
           </div>,

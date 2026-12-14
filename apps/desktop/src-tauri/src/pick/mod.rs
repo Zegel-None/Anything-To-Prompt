@@ -17,6 +17,7 @@ pub mod fs_meta;
 pub mod grounding;
 pub mod hitmap;
 pub mod hover_diff;
+pub mod overlay_marks;
 pub mod probe;
 pub mod process;
 pub mod profile;
@@ -443,8 +444,10 @@ pub(super) fn emit_overlay_picked(
         }
     }
     let own_pid = std::process::id();
+    let owner_is_own_app = own_pid != 0 && target_pid == own_pid;
     let enriched = enrich_picked_event_payload(payload, capsule_id, owner_hwnd, target_pid, own_pid);
-    let _ = ov.emit("pen:picked", enriched);
+    let _ = ov.emit("pen:picked", enriched.clone());
+    overlay_marks::register_pick_mark(capsule_id, owner_hwnd, owner_is_own_app, &enriched);
 }
 
 pub fn set_overlay_hwnd(hwnd: HWND) {

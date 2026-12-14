@@ -233,5 +233,44 @@ export const CompanyLogo: FC<{
           />
         </svg>
       );
+
+    /* WebCodex-MCP Globe + Bridge Nodes */
+    case "webcodex":
+      return (
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          className={className}
+          aria-hidden="true"
+        >
+          <circle
+            cx="12"
+            cy="12"
+            r="9.25"
+            stroke={monochrome ? "currentColor" : "#0EA5E9"}
+            strokeWidth="1.9"
+          />
+          <ellipse
+            cx="12"
+            cy="12"
+            rx="4.4"
+            ry="9.25"
+            stroke={monochrome ? "currentColor" : "#0284C7"}
+            strokeWidth="1.6"
+          />
+          <path
+            d="M3.2 9.2h17.6M3.2 14.8h17.6"
+            stroke={monochrome ? "currentColor" : "#38BDF8"}
+            strokeWidth="1.5"
+            strokeLinecap="round"
+          />
+          <circle
+            cx="18.2"
+            cy="6.2"
+            r="2.1"
+            fill={monochrome ? "currentColor" : "#22D3EE"}
+          />
+        </svg>
+      );
   }
 };

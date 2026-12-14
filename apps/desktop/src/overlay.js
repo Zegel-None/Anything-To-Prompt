@@ -55,6 +55,7 @@
     pickedItems: [],
     activeOwnerHwnd: 0,
     removedPickIds: new Set(),
+    hiddenPickIds: new Set(),
     frozenBackdrop: null, // { img, loaded, originX, originY, w, h, reason }
     toastTimer: null,
     rafId: 0,
@@ -1335,6 +1336,9 @@
       if (!isPickedItemVisibleForOwner(item, state.activeOwnerHwnd)) {
         continue;
       }
+      if (item && typeof item.id === 'string' && state.hiddenPickIds.has(item.id)) {
+        continue;
+      }
       if (hasValidGeometry(item.geometry)) {
         const isRed = item.color === 'red';
         const isExcel = item.mode === 'excel_box' || item.mode === 'excel_cell';
@@ -1620,10 +1624,6 @@
       if (state.liveStrokeColor === 'red') {
         // Right-button RED freehand doodle (produces annotated + clean dual screenshot capsule)
         ctx.save();
-        ctx.strokeStyle = '#ef4444';
-        ctx.shadowColor = 'rgba(239, 68, 68, 0.65)';
-        ctx.shadowBlur = 8;
-        ctx.lineWidth = 2.8;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
         ctx.beginPath();
@@ -1633,6 +1633,14 @@
           const pt = toCssPt(state.liveStroke[i].x, state.liveStroke[i].y);
           ctx.lineTo(pt.x, pt.y);
         }
+        // Subtle light outer halo ensures immediate visibility on dark & light backgrounds alike
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
+        ctx.lineWidth = 5.0;
+        ctx.stroke();
+        ctx.strokeStyle = '#ef4444';
+        ctx.shadowColor = 'rgba(239, 68, 68, 0.78)';
+        ctx.shadowBlur = 8;
+        ctx.lineWidth = 3.0;
         ctx.stroke();
         ctx.restore();
         const last = toCssPt(
@@ -2133,6 +2141,7 @@
     state.pickedItems = [];
     state.activeOwnerHwnd = 0;
     state.removedPickIds = new Set();
+    state.hiddenPickIds = new Set();
     state.frozenBackdrop = null;
     state.scoutPulse = null;
   }
@@ -2281,6 +2290,12 @@
       }
       state.trail = [];
       state.dwell = null;
+      if (state.liveStroke.length > 0 || state.liveDrag) {
+        state.active = true;
+      }
+      // Draw immediately instead of waiting solely on rAF (WebView2 on newly-shown
+      // SW_SHOWNOACTIVATE transparent windows can throttle rAF during rapid right-drag).
+      redraw();
       requestDraw();
     };
 
@@ -2296,6 +2311,9 @@
       if (itemId && state.removedPickIds.has(itemId)) {
         redraw();
         return;
+      }
+      if (itemId) {
+        state.hiddenPickIds.delete(itemId);
       }
       const ownerHwnd = normalizeOwnerHwnd(p.ownerHwnd);
       if (ownerHwnd !== 0 && !p.ownerIsOwnApp) {
@@ -2314,6 +2332,18 @@
     registerListener(evApi, 'pen:sync_picked', (ev) => {
       const next = syncPickedItems(state.pickedItems, ev.payload || {}, state.removedPickIds);
       state.pickedItems = next;
+      if (ev.payload && ev.payload.clearAll === true) {
+        state.hiddenPickIds.clear();
+      } else if (ev.payload && typeof ev.payload.removedId === 'string') {
+        state.hiddenPickIds.delete(ev.payload.removedId);
+      }
+      redraw();
+    });
+
+    registerListener(evApi, 'pen:picked_visibility', (ev) => {
+      const p = ev.payload || {};
+      const ids = Array.isArray(p.hiddenIds) ? p.hiddenIds.map(String) : [];
+      state.hiddenPickIds = new Set(ids);
       redraw();
     });
 

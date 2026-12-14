@@ -6,6 +6,32 @@
 
 ---
 
+## v0.17.1 · WebCodex-MCP 网页端一等 Harness 适配
+
+### 症状
+
+在 Edge/Chrome 网页版 Gemini / Google AI Studio 中通过 WebCodex-MCP 协作时，Anything-to-Prompt 尚未提供原生通道，且 WebCodex-MCP 的 `webcodex-media-facade` 严格禁止读取注册项目根目录之外的路径（`atp.ctx/1` 路由树、拾取截图和外部附件位于 `%LOCALAPPDATA%` 或其他目录时无法被网页端直接读取）。
+
+### 根因
+
+- 现有 4 套一等 Harness（Antigravity / Codex / DSH / Claude Code）均面向本地桌面或 CLI 客户端，未发现 `%APPDATA%\webcodex\environment\project-registry\*.toml` 注册项目，也未适配 `~pN` 项目内相对路径约束。
+- WebCodex-MCP 依赖本机 `127.0.0.1:7750` 与 `localhost:3006` 桥接端口，端口偶发断连时缺少在面板内直接查看状态与一键重启的入口。
+
+### 改动位置与验证
+
+- 新增 [webcodex.rs](../apps/desktop/src-tauri/src/webcodex.rs)：实现项目注册表发现（`list_projects` 按文件名排序映射 `~p1`/`~p2`）、7750/3006/17755 状态探测与 `mcp-ops.ps1 -Action restart -NoPause` 重启（`inspect_bridge_status`/`restart_bridge`）、实时 AI 标签页同步（`list_extension_ai_tabs`）、项目内 `.atp-bridge/<turn_id>/` 自动镜像与 `.gitignore` 防污染/轮转清理（`mirror_router_to_project`），以及复用 MCP SuperAssistant G 原生聊天输入通道（`adapter.insertText` / `attachMediaFiles` / `submitForm`）的无焦直注投递（`deliver_via_extension_bridge`）。
+- 接入 `lib.rs`、`config.rs`、`quick_sessions.rs` 并将 `app_settings_action` 升级为异步阻塞派发以复用已有 capability，不新增 Tauri 命令。
+- 前端更新 `commandMatrix.ts`、`brandThemes.ts`、`CompanyLogos.tsx`、`motionConfig.ts`、`harnessSyncPolicy.ts`、`tauriBridge.ts`、`DesktopBarApp.tsx`、`FourSchemes.tsx`、`SixColumnPanel.tsx` 与单测（`brandThemes.test.ts`、`tauriBridge.test.ts`），在 7 列面板提供实时端口状态与“一键重启修复”按钮。详见 ADR-026。
+- 修复透明选区覆盖层（`window.rs` 的 `init_overlay_window`/`position_and_show_overlay`、`lib.rs` 的 `resolve_overlay_capture_exclusion` 与 `captures.rs` 的临时排除守卫、`overlay.js`）：同步 `overlay_win.show()` 激活 WebView2 与 DWM 分层属性，并让覆盖层跟随 `hideFromScreenCapture` 设置（默认 `WDA_NONE`，仅在内部 `BitBlt` 瞬间临时避让），彻底修复 UU 远程（GameViewer）/录屏下蓝框与红线不可见问题。
+- 新增右下角托盘精简右键菜单（`tray.rs`，含 `WebCodex 注入后自动发送` 开关）、每次启动自动查更与一键下载替换（`updater.rs`）、Windows 原生 Toast 通知（`notify.rs`）、独立图形化设置窗口（`SettingsWindowApp.tsx` + `capabilities/settings-local.json`），以及快捷对话打开即并行拉取全 Harness 原生最近对话并按各家实际活跃时间排序（收藏置顶，`mergeDefaultQuickRows` + `normalizeRecencyMs`）。
+- 修复悬浮条切换横/竖版时未发送文字丢失问题（`inlineComposerModel.ts` 的 `planRestoredDraftTokens` + `InlineCapsuleComposer.tsx` 的 `DRAFT_SEGMENTS_BY_RUNTIME` 与 `buildRestoredDraftNodes`）：按 `HarnessRuntime` 实例缓存分段草稿并在重挂首帧还原，完整保留未发文字、换行与胶囊交错顺序。
+- 修复选择模式下按住 `Ctrl` 滚轮缩放与中键点击变 `Ctrl+左键` 新标签打开的问题（`hooks.rs` 的 `inject_ctrl_stripped_mouse`、`suppress_ctrl_now`、`should_intercept_wheel_in_pick_mode`、`SyntheticCtrlUpTracker`）：统一在滚轮、中键按下/抬起、右键短按前后全程复检并压制被键盘连发反弹的 `Ctrl`（按下与抬起均二次压制，抑制窗延长至 180–220ms），同时屏蔽选择模式下的残留原生中键事件并识别远程桌面真实 `Ctrl` 抬起防止粘键。
+- 新增选择模式蓝框/红线动态可见性守护（[overlay_marks.rs](../apps/desktop/src-tauri/src/pick/overlay_marks.rs) + `overlay.js` 的 `pen:picked_visibility`）：选择模式下中键切页/滚轮翻页/窗口最小化缩放/其他窗口遮挡时，自动按窗口标题、矩形、5 点遮挡及 16×16 像素指纹隐藏不可见的旧蓝框与红线（不删除已拾取胶囊，切回原页可自动恢复）。
+
+### 回滚方法
+
+回退本次提交并重新运行 `npm run build`、`npm run gate` 与 `npm run build:release`；已镜像到目标项目下的 `.atp-bridge/` 目录已自带 `.gitignore`（`*`），可直接删除，不影响任何原项目文件。
+
 ## v0.17.0 · 快捷对话可靠性、目录性能与小屏交互
 
 ### 症状

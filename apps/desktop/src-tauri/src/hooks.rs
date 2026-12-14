@@ -35,8 +35,9 @@ const CHORD_GRACE_MS: u64 = 80;
 const PRUNE_MIN_AGE_MS: u64 = 120;
 const CTRL_MASK_LEFT: u8 = 0x01;
 const CTRL_MASK_RIGHT: u8 = 0x02;
-const WHEEL_CTRL_RESTORE_MS: u64 = 45;
-const CLICK_CTRL_RESTORE_MS: u64 = 30;
+const WHEEL_CTRL_RESTORE_MS: u64 = 220;
+const CLICK_CTRL_RESTORE_MS: u64 = 180;
+const SYNTHETIC_CTRL_UP_WINDOW_MS: u64 = 45;
 
 const VK_CONTROL_U32: u32 = 0x11;
 const VK_LCONTROL_U32: u32 = 0xA2;
@@ -563,15 +564,79 @@ pub fn resolve_effective_ctrl_down(
     }
 }
 
-fn current_ctrl_mask_os() -> u8 {
+pub fn resolve_ctrl_mask_for_suppression(lctrl: bool, rctrl: bool, generic_ctrl: bool) -> u8 {
     let mut mask = 0u8;
-    if is_vk_down_os(VK_LCONTROL.0 as u32) {
+    if lctrl {
         mask |= CTRL_MASK_LEFT;
     }
-    if is_vk_down_os(VK_RCONTROL.0 as u32) {
+    if rctrl {
         mask |= CTRL_MASK_RIGHT;
     }
+    // Virtual / remote-desktop keyboards (e.g. GameViewer / RDP) may report generic VK_CONTROL
+    // without setting the left/right side bit; release LCONTROL so OS MK_CONTROL clears cleanly.
+    if mask == 0 && generic_ctrl {
+        mask |= CTRL_MASK_LEFT;
+    }
     mask
+}
+
+/// Decides whether `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` should be intercepted and re-injected
+/// without `Ctrl` so scrolling inside Selection Mode never triggers browser/document zoom,
+/// while preserving native single-`Ctrl + Wheel` zoom outside Selection Mode.
+pub fn should_intercept_wheel_in_pick_mode(
+    pen_on: bool,
+    os_ctrl: bool,
+    fast_second_hold: bool,
+) -> bool {
+    os_ctrl && (pen_on || fast_second_hold)
+}
+
+fn current_ctrl_mask_os() -> u8 {
+    resolve_ctrl_mask_for_suppression(
+        is_vk_down_os(VK_LCONTROL.0 as u32),
+        is_vk_down_os(VK_RCONTROL.0 as u32),
+        is_vk_down_os(VK_CONTROL.0 as u32),
+    )
+}
+
+#[derive(Default)]
+pub(crate) struct SyntheticCtrlUpTracker {
+    pending_count: AtomicU32,
+    expires_at_ms: AtomicU64,
+}
+
+impl SyntheticCtrlUpTracker {
+    pub(crate) fn record(&self, count: u32, now_ms: u64) {
+        if count == 0 {
+            return;
+        }
+        self.expires_at_ms
+            .store(now_ms.saturating_add(SYNTHETIC_CTRL_UP_WINDOW_MS), Ordering::Release);
+        self.pending_count.fetch_add(count, Ordering::AcqRel);
+    }
+
+    /// Returns `true` if a synthetic (`hDevice == 0`) Ctrl KEYUP in Raw Input matches one we
+    /// ourselves just injected; returns `false` for genuine remote-desktop Ctrl releases.
+    pub(crate) fn consume_if_expected(&self, now_ms: u64) -> bool {
+        let exp = self.expires_at_ms.load(Ordering::Acquire);
+        if now_ms > exp {
+            self.pending_count.store(0, Ordering::Release);
+            return false;
+        }
+        loop {
+            let cur = self.pending_count.load(Ordering::Acquire);
+            if cur == 0 {
+                return false;
+            }
+            if self
+                .pending_count
+                .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
 }
 
 fn make_ctrl_key_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
@@ -794,6 +859,13 @@ impl HookSharedConfig {
     pub fn is_bar_summoned(&self) -> bool {
         self.vis_tier.load(Ordering::Acquire) == 2 && self.verify_hwnd_actually_visible()
     }
+
+    pub fn last_cursor_pos(&self) -> (i32, i32) {
+        (
+            self.last_cursor_x.load(Ordering::Relaxed),
+            self.last_cursor_y.load(Ordering::Relaxed),
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -854,6 +926,7 @@ struct GlobalHookBridge {
     second_ctrl_fast: AtomicBool,
     proxy_ctrl_suppressed: AtomicBool,
     physical_ctrl_released_in_proxy: AtomicBool,
+    synthetic_ctrl_ups: SyntheticCtrlUpTracker,
     last_move_sent_ms: AtomicU64,
     hook_thread_id: AtomicU32,
     mouse_hook_events: AtomicU64,
@@ -969,15 +1042,15 @@ unsafe extern "system" fn raw_input_wnd_proc(
                     return LRESULT(0);
                 }
                 if DoubleCtrlDetector::is_ctrl_vk(vk) {
-                    // Only honor real hardware HID keyboards (`!hDevice.is_invalid()`): synthetic
-                    // `SendInput` Ctrl UP/DOWN emits `hDevice == 0`, so it never trips this latch.
-                    if !raw.header.hDevice.is_invalid()
-                        && is_up
-                        && bridge.proxy_ctrl_suppressed.load(Ordering::Acquire)
-                    {
-                        bridge
-                            .physical_ctrl_released_in_proxy
-                            .store(true, Ordering::Release);
+                    if is_up && bridge.proxy_ctrl_suppressed.load(Ordering::Acquire) {
+                        let now_ms = bridge.epoch.elapsed().as_millis() as u64;
+                        let is_own_synthetic = raw.header.hDevice.is_invalid()
+                            && bridge.synthetic_ctrl_ups.consume_if_expected(now_ms);
+                        if !is_own_synthetic {
+                            bridge
+                                .physical_ctrl_released_in_proxy
+                                .store(true, Ordering::Release);
+                        }
                     }
                     return LRESULT(0);
                 }
@@ -1174,10 +1247,14 @@ unsafe extern "system" fn low_level_mouse_proc(
                     WM_MBUTTONDOWN => {
                         let pen_on = bridge.shared.pen_overlay_active.load(Ordering::Acquire);
                         let os_ctrl = bridge.is_ctrl_down_effective();
-                        // Inside active Pick Mode (`pen_on`): MMB acts as a full Ctrl-stripped pure
-                        // left-mouse proxy (click menus, double-click tree nodes, drag sliders/scrollbars
-                        // without releasing Ctrl). Outside Pick Mode: 100% untouched (SolidWorks orbit/pan!).
-                        if pen_on && os_ctrl {
+                        let other_mod = is_any_non_ctrl_modifier_down_os();
+                        let fast_second_hold =
+                            os_ctrl && bridge.second_ctrl_fast.load(Ordering::Acquire) && !other_mod;
+                        // Inside active Pick Mode (`pen_on`) or immediate double-Ctrl hold:
+                        // MMB acts as a full Ctrl-stripped pure left-mouse proxy (click links/tabs/menus,
+                        // double-click tree nodes, drag sliders/scrollbars without Ctrl+Click new-tab or
+                        // native MMB auto-scroll). Outside Pick Mode: 100% untouched (SolidWorks orbit/pan!).
+                        if should_intercept_wheel_in_pick_mode(pen_on, os_ctrl, fast_second_hold) {
                             if bridge
                                 .swallowing_button
                                 .compare_exchange(
@@ -1214,18 +1291,27 @@ unsafe extern "system" fn low_level_mouse_proc(
                                 Ordering::Acquire,
                             )
                             .is_ok();
+                        let pen_still_on = bridge.shared.pen_overlay_active.load(Ordering::Acquire);
                         if was_middle {
                             let _ = bridge.raw_tx.send(RawSignal::ProxyLeftUp { x, y, now_ms });
                             return LRESULT(1);
                         }
+                        // Never leak a stray WM_MBUTTONUP inside Pick Mode (browsers treat native MMB as open-in-new-tab).
+                        if pen_still_on {
+                            return LRESULT(1);
+                        }
                     }
                     WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                        // Inside active Pick Mode (`pen_on`): intercept wheel and re-inject as
-                        // Ctrl-stripped pure scroll so scrolling long menus never triggers page zoom.
+                        // Inside active Pick Mode (`pen_on`) or immediate double-Ctrl hold:
+                        // intercept wheel and re-inject as Ctrl-stripped pure scroll so scrolling
+                        // webpages/menus NEVER triggers Ctrl+Wheel page zoom.
                         // Outside Pick Mode: 100% untouched (native Ctrl+Wheel zoom preserved!).
                         let pen_on = bridge.shared.pen_overlay_active.load(Ordering::Acquire);
                         let os_ctrl = bridge.is_ctrl_down_effective();
-                        if pen_on && os_ctrl {
+                        let other_mod = is_any_non_ctrl_modifier_down_os();
+                        let fast_second_hold =
+                            os_ctrl && bridge.second_ctrl_fast.load(Ordering::Acquire) && !other_mod;
+                        if should_intercept_wheel_in_pick_mode(pen_on, os_ctrl, fast_second_hold) {
                             let delta = ((ms.mouseData >> 16) as u16) as i16 as i32;
                             let _ = bridge.raw_tx.send(RawSignal::ProxyWheel {
                                 delta,
@@ -1330,6 +1416,7 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
         second_ctrl_fast: AtomicBool::new(false),
         proxy_ctrl_suppressed: AtomicBool::new(false),
         physical_ctrl_released_in_proxy: AtomicBool::new(false),
+        synthetic_ctrl_ups: SyntheticCtrlUpTracker::default(),
         last_move_sent_ms: AtomicU64::new(0),
         hook_thread_id: AtomicU32::new(0),
         mouse_hook_events: AtomicU64::new(0),
@@ -1424,18 +1511,59 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
             let mut suppressed_ctrl_mask: u8 = 0;
             let mut ctrl_restore_deadline_ms: Option<u64> = None;
 
-            let suppress_ctrl_into = |buf: &mut Vec<INPUT>, suppressed_mask: &mut u8| {
-                if let Some(b) = HOOK_BRIDGE.get() {
-                    if !b.proxy_ctrl_suppressed.load(Ordering::Acquire) {
-                        let mask = current_ctrl_mask_os();
-                        *suppressed_mask = mask;
-                        b.physical_ctrl_released_in_proxy
-                            .store(false, Ordering::Release);
-                        b.proxy_ctrl_suppressed.store(true, Ordering::Release);
-                        push_ctrl_mask_inputs(buf, mask, true);
-                    }
+            // Releases any live OS Ctrl key before injecting a proxied wheel/click event.
+            // Re-checks `current_ctrl_mask_os()` even when `proxy_ctrl_suppressed` is already true
+            // so Windows keyboard auto-repeat (every ~33ms while holding Ctrl) can NEVER bounce
+            // OS Ctrl back DOWN mid-scroll and trigger browser Ctrl+Wheel zoom!
+            let suppress_ctrl_now = |suppressed_mask: &mut u8, now_ms: u64| -> bool {
+                let Some(b) = HOOK_BRIDGE.get() else {
+                    return false;
+                };
+                if !b.proxy_ctrl_suppressed.load(Ordering::Acquire) {
+                    b.physical_ctrl_released_in_proxy
+                        .store(false, Ordering::Release);
+                    b.proxy_ctrl_suppressed.store(true, Ordering::Release);
                 }
+                let live_mask = current_ctrl_mask_os();
+                if live_mask == 0 {
+                    return false;
+                }
+                *suppressed_mask |= live_mask;
+                let mut key_up_buf = Vec::with_capacity(2);
+                push_ctrl_mask_inputs(&mut key_up_buf, live_mask, true);
+                b.synthetic_ctrl_ups
+                    .record(key_up_buf.len() as u32, now_ms);
+                send_inputs_slice(&key_up_buf);
+                true
             };
+
+            // Unified Ctrl-stripped mouse injector for EVERY Pick-Mode proxy action (MMB->LMB down,
+            // MMB->LMB up, Wheel scroll, RMB short-click):
+            // 1. Releases any live OS Ctrl (including auto-repeated Ctrl) and yields 3ms so the
+            //    target app's input queue observes Ctrl == UP.
+            // 2. Re-checks `current_ctrl_mask_os()` immediately before SendInput so even an
+            //    auto-repeat arriving inside that 3ms window is stripped atomically before the
+            //    mouse event (zero Ctrl+Click open-in-new-tab, zero Ctrl+Wheel zoom!).
+            let inject_ctrl_stripped_mouse =
+                |mouse_inputs: &[INPUT], suppressed_mask: &mut u8, now_ms: u64| {
+                    if suppress_ctrl_now(suppressed_mask, now_ms) {
+                        std::thread::sleep(Duration::from_millis(3));
+                    }
+                    let tail_mask = current_ctrl_mask_os();
+                    if tail_mask != 0 {
+                        *suppressed_mask |= tail_mask;
+                        let mut batch = Vec::with_capacity(2 + mouse_inputs.len());
+                        push_ctrl_mask_inputs(&mut batch, tail_mask, true);
+                        if let Some(b) = HOOK_BRIDGE.get() {
+                            b.synthetic_ctrl_ups
+                                .record(batch.len() as u32, epoch.elapsed().as_millis() as u64);
+                        }
+                        batch.extend_from_slice(mouse_inputs);
+                        send_inputs_slice(&batch);
+                    } else {
+                        send_inputs_slice(mouse_inputs);
+                    }
+                };
 
             let restore_ctrl_now = |suppressed_mask: &mut u8, deadline: &mut Option<u64>| {
                 if let Some(b) = HOOK_BRIDGE.get() {
@@ -1753,11 +1881,15 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                                 ) {
                                     // RMB short-click (< 8dip) in Pick Mode -> Ctrl-stripped pure Right-Click
                                     // so the user can open native context menus without leaving Pick Mode!
-                                    let mut inputs = Vec::with_capacity(4);
-                                    suppress_ctrl_into(&mut inputs, &mut suppressed_ctrl_mask);
-                                    inputs.push(make_mouse_input(MOUSEEVENTF_RIGHTDOWN, 0));
-                                    inputs.push(make_mouse_input(MOUSEEVENTF_RIGHTUP, 0));
-                                    send_inputs_slice(&inputs);
+                                    let click_inputs = [
+                                        make_mouse_input(MOUSEEVENTF_RIGHTDOWN, 0),
+                                        make_mouse_input(MOUSEEVENTF_RIGHTUP, 0),
+                                    ];
+                                    inject_ctrl_stripped_mouse(
+                                        &click_inputs,
+                                        &mut suppressed_ctrl_mask,
+                                        now_ms,
+                                    );
                                     if !mmb_proxy_held {
                                         ctrl_restore_deadline_ms =
                                             Some(now_ms.saturating_add(CLICK_CTRL_RESTORE_MS));
@@ -1782,23 +1914,33 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                         }
 
                         RawSignal::ProxyLeftDown => {
-                            if !ctrl.is_pen_open() {
+                            if !ctrl.is_pen_open() && !ctrl.is_second_down_clean() {
                                 continue;
                             }
                             ctrl_restore_deadline_ms = None;
-                            let mut inputs = Vec::with_capacity(3);
-                            suppress_ctrl_into(&mut inputs, &mut suppressed_ctrl_mask);
-                            inputs.push(make_mouse_input(MOUSEEVENTF_LEFTDOWN, 0));
-                            send_inputs_slice(&inputs);
+                            let now_ms = epoch.elapsed().as_millis() as u64;
+                            let down_buf = [make_mouse_input(MOUSEEVENTF_LEFTDOWN, 0)];
+                            inject_ctrl_stripped_mouse(
+                                &down_buf,
+                                &mut suppressed_ctrl_mask,
+                                now_ms,
+                            );
                             mmb_proxy_held = true;
                         }
 
                         RawSignal::ProxyLeftUp { x, y, now_ms } => {
                             if mmb_proxy_held {
                                 mmb_proxy_held = false;
+                                // MUST strip Ctrl before MOUSEEVENTF_LEFTUP too: browsers fire link
+                                // clicks on WM_LBUTTONUP, so an auto-repeated Ctrl at release time
+                                // would turn MMB->LMB into Ctrl+Click (open in new tab)!
                                 let up_buf = [make_mouse_input(MOUSEEVENTF_LEFTUP, 0)];
-                                send_inputs_slice(&up_buf);
-                                // Defer Ctrl restoration slightly so target apps process WM_LBUTTONUP / click
+                                inject_ctrl_stripped_mouse(
+                                    &up_buf,
+                                    &mut suppressed_ctrl_mask,
+                                    now_ms,
+                                );
+                                // Defer Ctrl restoration so Chromium/Edge finish async click handling
                                 // with ctrlKey == false before Ctrl returns to OS state.
                                 ctrl_restore_deadline_ms =
                                     Some(now_ms.saturating_add(CLICK_CTRL_RESTORE_MS));
@@ -1814,28 +1956,46 @@ pub fn start_input_hooks(shared: Arc<HookSharedConfig>, event_tx: mpsc::Sender<H
                             horizontal,
                             now_ms,
                         } => {
-                            if !ctrl.is_pen_open() {
+                            if !ctrl.is_pen_open() && !ctrl.is_second_down_clean() {
                                 continue;
                             }
-                            let mut inputs = Vec::with_capacity(3);
-                            suppress_ctrl_into(&mut inputs, &mut suppressed_ctrl_mask);
                             let flag = if horizontal {
                                 MOUSEEVENTF_HWHEEL
                             } else {
                                 MOUSEEVENTF_WHEEL
                             };
-                            inputs.push(make_mouse_input(flag, delta as u32));
-                            send_inputs_slice(&inputs);
+                            let wheel_buf = [make_mouse_input(flag, delta as u32)];
+                            inject_ctrl_stripped_mouse(
+                                &wheel_buf,
+                                &mut suppressed_ctrl_mask,
+                                now_ms,
+                            );
                             if !mmb_proxy_held {
                                 ctrl_restore_deadline_ms =
                                     Some(now_ms.saturating_add(WHEEL_CTRL_RESTORE_MS));
                             }
-                            let _ = event_tx.send(HookEvent::PenWheelScroll);
+                            if ctrl.is_pen_open() {
+                                let _ = event_tx.send(HookEvent::PenWheelScroll);
+                            }
                         }
                     }
                 }
 
                 let now_ms = epoch.elapsed().as_millis() as u64;
+                // Keep keyboard auto-repeat from bouncing OS Ctrl back DOWN during active wheel/MMB proxy
+                if let Some(b) = HOOK_BRIDGE.get() {
+                    if b.proxy_ctrl_suppressed.load(Ordering::Acquire)
+                        && !b.physical_ctrl_released_in_proxy.load(Ordering::Acquire)
+                    {
+                        let still_active = mmb_proxy_held
+                            || ctrl_restore_deadline_ms
+                                .map(|dl| now_ms < dl)
+                                .unwrap_or(false);
+                        if still_active {
+                            let _ = suppress_ctrl_now(&mut suppressed_ctrl_mask, now_ms);
+                        }
+                    }
+                }
                 // Flush deferred Ctrl restoration once click / wheel burst settles
                 if !mmb_proxy_held {
                     if let Some(deadline) = ctrl_restore_deadline_ms {
@@ -2416,5 +2576,31 @@ mod tests {
             d.poll_hold(2130, true, false),
             Some(CtrlEvent::SingleTapClose)
         );
+    }
+
+    #[test]
+    fn wheel_zoom_interception_triggers_in_pick_mode_and_preserves_single_ctrl_zoom() {
+        // Active Selection Mode -> always intercept Ctrl+Wheel
+        assert!(should_intercept_wheel_in_pick_mode(true, true, false));
+        // Immediate double-Ctrl hold (before hold_ms completes) -> also intercept
+        assert!(should_intercept_wheel_in_pick_mode(false, true, true));
+        // Normal single-Ctrl + Wheel outside Pick Mode -> untouched (native browser zoom!)
+        assert!(!should_intercept_wheel_in_pick_mode(false, true, false));
+        // No Ctrl held -> untouched
+        assert!(!should_intercept_wheel_in_pick_mode(true, false, false));
+
+        // Remote desktop generic VK_CONTROL fallback
+        assert_eq!(resolve_ctrl_mask_for_suppression(true, false, true), CTRL_MASK_LEFT);
+        assert_eq!(resolve_ctrl_mask_for_suppression(false, true, true), CTRL_MASK_RIGHT);
+        assert_eq!(resolve_ctrl_mask_for_suppression(false, false, true), CTRL_MASK_LEFT);
+        assert_eq!(resolve_ctrl_mask_for_suppression(false, false, false), 0);
+
+        // Synthetic Ctrl UP tracker distinguishes own SendInput from remote-desktop release
+        let tracker = SyntheticCtrlUpTracker::default();
+        tracker.record(1, 1000);
+        assert!(tracker.consume_if_expected(1010));
+        assert!(!tracker.consume_if_expected(1015)); // second UP is genuine remote release!
+        tracker.record(1, 2000);
+        assert!(!tracker.consume_if_expected(2100)); // expired -> genuine release!
     }
 }

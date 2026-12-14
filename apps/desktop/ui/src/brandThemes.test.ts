@@ -15,7 +15,7 @@ test("SCHEMES registers all 5 skins A/B/C/D/E including Developer Terminal and N
   assert.equal(SCHEMES.length, 5);
 });
 
-test("getBrandTokens returns valid complete tokens for all 40 (harness × scheme × polarity) combinations", () => {
+test("getBrandTokens returns valid complete tokens for all 50 (harness × scheme × polarity) combinations", () => {
   const polarities: ThemePolarity[] = ["light", "dark"];
   const schemeIds: SchemeId[] = SCHEMES.map((s) => s.id);
 

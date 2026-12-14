@@ -109,6 +109,24 @@ export function getColumnSyncPolicy(
     };
   }
 
+  if (harness === "webcodex") {
+    if (section === "workspace") {
+      return {
+        mode: "host_to_atp",
+        badge: "注册表",
+        disabled: false,
+        hideAddWorkspace: true,
+        tooltip: "自动读取 WebCodex-MCP 本机项目注册表（~p1 / ~p2…），发消息时自动镜像上下文到项目内 .atp-bridge/",
+      };
+    }
+    return {
+      mode: "bidirectional",
+      badge: "网页桥接",
+      disabled: false,
+      tooltip: "通过 WebCodex-MCP 镜像相对路径并投递到 Edge 网页端 AI（AI Studio / Gemini / ChatGPT）",
+    };
+  }
+
   // harness === "antigravity"
   if (SESSION_SCOPED_SECTIONS.has(section)) {
     if (hasExistingSession) {
@@ -173,6 +191,8 @@ export function getHarnessFooterSyncHint(
           ? "已连接 Antigravity Sidecar：全部 6 列实时双向同步（流式收发与审批镜像）"
           : "已有 Antigravity 对话：桌面→ATP 实时单向同步（模型/等级/授权只读）；切「+ 新建对话」可写默认"
         : "Antigravity 新对话与工作区支持配置写入（CLI / ConversationService）";
+    case "webcodex":
+      return "WebCodex 网页桥接：自动镜像上下文至项目 .atp-bridge/，投递到 Edge 网页 AI 供 read_files / read_media 直读";
   }
 }
 
@@ -228,6 +248,13 @@ export function getSessionDisposePolicy(
       action: "archive",
       label: "归档",
       tooltip: "归档 Codex 对话",
+    };
+  }
+  if (harness === "webcodex") {
+    return {
+      action: "delete",
+      label: "忽略",
+      tooltip: "网页窗口由浏览器管理，无需在此删除",
     };
   }
   return {

@@ -56,7 +56,10 @@ import {
   type ConfigSectionKey,
   type SessionDisposeAction,
 } from "../harnessSyncPolicy";
-import type { HarnessAvailabilityDto } from "../tauriBridge";
+import type {
+  HarnessAvailabilityDto,
+  WebCodexBridgeStatusDto,
+} from "../tauriBridge";
 import { CompanyLogo } from "./CompanyLogos";
 
 interface SixColumnPanelProps {
@@ -74,6 +77,9 @@ interface SixColumnPanelProps {
   antigravityBridgeActive?: boolean;
   antigravityBridgeConfigured?: boolean;
   onAntigravityBridgeToggle?: (next: boolean) => void;
+  webcodexBridgeStatus?: WebCodexBridgeStatusDto | null;
+  webcodexRestarting?: boolean;
+  onWebCodexRestart?: () => void;
   onRefreshCatalog?: () => void;
   onAddWorkspace?: () => void;
   onCreateSession?: () => void;
@@ -146,6 +152,9 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
   antigravityBridgeActive = false,
   antigravityBridgeConfigured = false,
   onAntigravityBridgeToggle,
+  webcodexBridgeStatus = null,
+  webcodexRestarting = false,
+  onWebCodexRestart,
   onRefreshCatalog,
   onAddWorkspace,
   onCreateSession,
@@ -738,7 +747,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
         }
         return (
           <div className="flex flex-col gap-0.5">
-            {onCreateSession && (
+            {onCreateSession && selection.harness !== "webcodex" && (
               <button
                 type="button"
                 data-atp-action="create-session"
@@ -902,7 +911,7 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                         <Pencil className="size-2.5" />
                       </button>
                     )}
-                    {onDisposeSession && (
+                    {onDisposeSession && selection.harness !== "webcodex" && (
                       <button
                         type="button"
                         data-testid="session-dispose-btn"
@@ -1330,6 +1339,38 @@ export const SixColumnPanel: FC<SixColumnPanelProps> = ({
                     }`}
                   />
                 </button>
+              </div>
+            )}
+
+            {selection.harness === "webcodex" && (
+              <div
+                className={`mt-1 flex items-center justify-between gap-2 border-t px-0.5 pt-1.5 ${dividerCls}`}
+              >
+                <div className="flex min-w-0 flex-col leading-tight">
+                  <span className="text-[10.5px] font-medium">WebCodex-MCP 服务</span>
+                  <span className={`truncate text-[9.5px] ${subTextCls}`}>
+                    {webcodexBridgeStatus
+                      ? `7750 ${webcodexBridgeStatus.serverOnline ? "在线" : "离线"} · 3006 ${webcodexBridgeStatus.proxyOnline ? "在线" : "离线"} · 扩展${webcodexBridgeStatus.extensionConnected ? `已连(${webcodexBridgeStatus.tabCount ?? 0}页)` : "未连"}`
+                      : "等待探测 7750 / 3006 / 扩展通道"}
+                  </span>
+                </div>
+                {onWebCodexRestart && (
+                  <button
+                    type="button"
+                    disabled={webcodexRestarting}
+                    data-testid="webcodex-bridge-restart"
+                    onClick={onWebCodexRestart}
+                    style={{ borderColor: tokens.accentColor, color: tokens.accentColor }}
+                    className={`flex h-6 shrink-0 items-center gap-1 rounded-lg border px-1.5 text-[10px] font-medium whitespace-nowrap transition-opacity ${
+                      webcodexRestarting ? "cursor-wait opacity-50" : "hover:opacity-85"
+                    }`}
+                  >
+                    <RefreshCw
+                      className={`size-2.5 shrink-0 ${webcodexRestarting ? "animate-spin" : ""}`}
+                    />
+                    <span>{webcodexRestarting ? "重启中…" : "一键重启修复"}</span>
+                  </button>
+                )}
               </div>
             )}
 

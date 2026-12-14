@@ -269,6 +269,8 @@ export function toBackendHarness(id: CompanyHarnessId): string {
       return "codex";
     case "antigravity":
       return "antigravity";
+    case "webcodex":
+      return "webcodex";
   }
 }
 
@@ -278,6 +280,8 @@ export function fromBackendHarness(raw: string): CompanyHarnessId {
   if (norm === "codex") return "codex";
   if (norm === "claude_code" || norm === "claude-code" || norm === "claude")
     return "claude";
+  if (norm === "webcodex" || norm === "webcodex_mcp" || norm === "webcodex-mcp")
+    return "webcodex";
   return "deepseek";
 }
 
@@ -405,6 +409,7 @@ export async function loadHarnessLiveMatrix(
               id: c.id,
               label: c.title || "未命名对话",
               time: formatRelativeTime(c.updatedAt),
+              updatedAt: typeof c.updatedAt === "number" ? c.updatedAt : 0,
               empty: Boolean(c.empty),
             };
           });
@@ -517,7 +522,8 @@ export async function loadHarnessAvailability(): Promise<
       row.id === "dsh" ||
       row.id === "antigravity" ||
       row.id === "codex" ||
-      row.id === "claude_code"
+      row.id === "claude_code" ||
+      row.id === "webcodex"
     ) {
       out[fromBackendHarness(row.id)] = row;
     }
@@ -818,12 +824,35 @@ export async function reportCapsulesCount(
 
 export interface AppSettingsSnapshotDto {
   version: string;
+  isElevated?: boolean;
+  dshStatus?: string;
   config: {
+    autostart?: boolean;
+    preferAdmin?: boolean;
+    showTrayIcon?: boolean;
+    hideFromScreenCapture?: boolean;
+    startupBreathPulse?: boolean;
     syncExternalPlugins?: boolean;
+    antigravityBridgeEnabled?: boolean;
     hideBarDuringPick?: boolean;
     allowSelfPick?: boolean;
+    autoFreezePopups?: boolean;
     verticalHeight?: number;
+    autoCheckUpdates?: boolean;
+    webcodexAutoSubmit?: boolean;
   };
+}
+
+export interface UpdateCheckStatusDto {
+  currentVersion: string;
+  latestVersion?: string | null;
+  hasUpdate: boolean;
+  checking: boolean;
+  releaseUrl: string;
+  downloadUrl?: string | null;
+  releaseNotes: string;
+  checkedAtMs: number;
+  error?: string | null;
 }
 
 export interface DesktopBackdropDto {
@@ -837,13 +866,71 @@ export async function getAppSettings(): Promise<AppSettingsSnapshotDto | null> {
 }
 
 export async function updateAppSettings(patch: {
+  autostart?: boolean;
+  preferAdmin?: boolean;
+  showTrayIcon?: boolean;
+  hideFromScreenCapture?: boolean;
+  startupBreathPulse?: boolean;
+  syncExternalPlugins?: boolean;
   hideBarDuringPick?: boolean;
   allowSelfPick?: boolean;
+  autoFreezePopups?: boolean;
   verticalHeight?: number;
+  autoCheckUpdates?: boolean;
+  webcodexAutoSubmit?: boolean;
 }): Promise<AppSettingsSnapshotDto | null> {
   return invokeTauri<AppSettingsSnapshotDto>("app_update_settings", {
     patch,
   });
+}
+
+export async function openSettingsWindow(): Promise<void> {
+  await invokeTauri<string>("app_settings_action", {
+    action: "open_settings_window",
+  });
+}
+
+export async function getUpdateStatus(): Promise<UpdateCheckStatusDto | null> {
+  const raw = await invokeTauri<string>("app_settings_action", {
+    action: "update_status",
+  });
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as UpdateCheckStatusDto;
+  } catch {
+    return null;
+  }
+}
+
+export async function checkForUpdates(): Promise<UpdateCheckStatusDto | null> {
+  const raw = await invokeTauri<string>("app_settings_action", {
+    action: "update_check",
+  });
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as UpdateCheckStatusDto;
+  } catch {
+    return null;
+  }
+}
+
+export async function applyAppUpdate(): Promise<{ ok: boolean; result?: string; error?: string }> {
+  const fn = getTauriInvoke();
+  if (!fn) return { ok: false, error: "仅桌面端可用" };
+  try {
+    const res = await fn<string>("app_settings_action", { action: "update_apply" });
+    return { ok: true, result: res };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function openUpdateReleasePage(): Promise<void> {
+  await invokeTauri<string>("app_settings_action", { action: "update_open_release" });
+}
+
+export async function runAppSettingsAction(action: string): Promise<string | null> {
+  return invokeTauri<string>("app_settings_action", { action });
 }
 
 export interface CodexBridgeStatusDto {
@@ -917,6 +1004,53 @@ export async function setAntigravityBridgeEnabled(
       action: enabled ? "antigravity_bridge_enable" : "antigravity_bridge_disable",
     });
     const status = raw ? (JSON.parse(raw) as AntigravityBridgeStatusDto) : null;
+    return { ok: Boolean(status), status };
+  } catch (err) {
+    return {
+      ok: false,
+      status: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export interface WebCodexBridgeStatusDto {
+  serverOnline: boolean;
+  proxyOnline: boolean;
+  extensionConnected?: boolean;
+  tabCount?: number;
+  active: boolean;
+  configured: boolean;
+  projectCount: number;
+  opsScriptPath?: string | null;
+}
+
+export async function getWebCodexBridgeStatus(): Promise<WebCodexBridgeStatusDto | null> {
+  const raw = await invokeTauri<string>("app_settings_action", {
+    action: "webcodex_bridge_status",
+  });
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as WebCodexBridgeStatusDto;
+  } catch {
+    return null;
+  }
+}
+
+export async function restartWebCodexBridge(): Promise<{
+  ok: boolean;
+  status: WebCodexBridgeStatusDto | null;
+  error?: string;
+}> {
+  const fn = getTauriInvoke();
+  if (!fn) {
+    return { ok: false, status: null, error: "仅桌面端可用" };
+  }
+  try {
+    const raw = await fn<string>("app_settings_action", {
+      action: "webcodex_bridge_restart",
+    });
+    const status = raw ? (JSON.parse(raw) as WebCodexBridgeStatusDto) : null;
     return { ok: Boolean(status), status };
   } catch (err) {
     return {

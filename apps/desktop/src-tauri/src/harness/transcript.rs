@@ -28,12 +28,45 @@ pub fn load_external_messages(harness: HarnessKind, session_id: &str) -> Vec<Ext
 }
 
 pub(super) fn strip_antigravity_user_wrappers(raw: &str) -> String {
-    let mut text = raw.trim().to_string();
+    let text = raw.trim();
     if let (Some(start), Some(end)) = (text.find("<USER_REQUEST>"), text.find("</USER_REQUEST>")) {
         let inner = &text[start + "<USER_REQUEST>".len()..end];
-        text = inner.trim().to_string();
+        return inner.trim().to_string();
     }
-    text
+    text.to_string()
+}
+
+fn looks_like_uuid(token: &str) -> bool {
+    let b = token.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    b.iter().enumerate().all(|(i, &ch)| match i {
+        8 | 13 | 18 | 23 => ch == b'-',
+        _ => ch.is_ascii_hexdigit(),
+    })
+}
+
+/// Returns `true` when a `[Message]` envelope comes from an internal subagent UUID or background task
+/// (e.g. `sender=3f1aec64-2931-4972-a124-3869cfd2a01e` or `sender=<id>/task-123`) so internal
+/// agent-to-agent completions are NEVER misrendered as right-side user bubbles.
+pub(super) fn is_internal_subagent_or_task_sender(content: &str) -> bool {
+    let Some(idx) = content.find("sender=") else {
+        return false;
+    };
+    let rest = &content[idx + "sender=".len()..];
+    let sender = rest
+        .split(|c: char| c.is_whitespace() || c == ']' || c == '<')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if sender.is_empty() {
+        return false;
+    }
+    if sender.contains("/task-") || sender.contains("/timer-") {
+        return true;
+    }
+    looks_like_uuid(sender)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -116,8 +149,11 @@ pub fn parse_antigravity_transcript_lines(raw: &str) -> Vec<ExternalChatMessage>
                 }
             }
             "SYSTEM_MESSAGE" => {
-                // Surface silent messages delivered by Anything-to-Prompt via official agentapi
-                if content.contains("Anything-to-Prompt") || content.contains("[Message]") {
+                // Surface silent messages delivered by Anything-to-Prompt via official agentapi,
+                // while filtering out internal subagent UUID / background task completion envelopes.
+                if (content.contains("Anything-to-Prompt") || content.contains("[Message]"))
+                    && !is_internal_subagent_or_task_sender(content)
+                {
                     if let Some(idx_content) = content.find("content=") {
                         let body = content[idx_content + "content=".len()..]
                             .trim()
@@ -1792,6 +1828,24 @@ mod tests {
         let out = build_prompt_with_file_attachments("① 这个不需要，删了", &atts, true);
         assert!(out.starts_with("① 这个不需要，删了\n\n"));
         assert!(out.contains("[📎 atp-context](file:///C:/Users/tester/AppData/Local/AnythingToPrompt/captures/turn-1/router.json)"));
+    }
+
+    #[test]
+    fn antigravity_transcript_hides_internal_subagent_wakeup_envelope() {
+        let lines = concat!(
+            r#"{"step_index":1,"type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n回复OK就好\n</USER_REQUEST>"}"#, "\n",
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"正在处理。"}"#, "\n",
+            r#"{"step_index":3,"type":"SYSTEM_MESSAGE","status":"DONE","content":"[Message] timestamp=2026-12-14T05:01:14Z sender=3f1aec64-2931-4972-a124-3869cfd2a01e priority=MESSAGE_PRIORITY_HIGH content=OK"}"#, "\n",
+            r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"OK"}"#, "\n"
+        );
+        let msgs = parse_antigravity_transcript_lines(lines);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].role, "user");
+        assert_eq!(msgs[0].text, "回复OK就好");
+        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[1].text, "正在处理。");
+        assert_eq!(msgs[2].role, "assistant");
+        assert_eq!(msgs[2].text, "OK");
     }
 }
 

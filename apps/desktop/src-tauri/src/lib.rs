@@ -15,6 +15,7 @@ pub mod harness_sync;
 mod quick_sessions;
 pub mod hooks;
 pub mod mcp_sidecar;
+pub mod notify;
 pub mod pick;
 pub mod plugin_sync;
 pub mod process_guard;
@@ -23,6 +24,8 @@ pub mod search;
 pub mod state;
 pub mod tray;
 pub mod universal;
+pub mod updater;
+pub mod webcodex;
 pub mod win32_util;
 pub mod window;
 
@@ -463,6 +466,7 @@ pub fn build_pen_sync_picked_payload(
 }
 
 fn emit_overlay_sync_picked(app: &AppHandle, sync_payload: serde_json::Value) {
+    pick::overlay_marks::sync_from_payload(&sync_payload);
     if let Some(ov) = app.get_webview_window("overlay") {
         let _ = ov.emit("pen:sync_picked", sync_payload);
     }
@@ -873,6 +877,9 @@ fn normalize_harness_route(raw: &str) -> String {
     if trimmed == "universal" {
         return "universal".to_string();
     }
+    if trimmed == "webcodex" || trimmed == "webcodex_mcp" || trimmed == "webcodex-mcp" {
+        return "webcodex".to_string();
+    }
     if acp::is_acp_harness_id(&trimmed) {
         return format!("acp:{}", acp::normalize_acp_slug(&trimmed));
     }
@@ -921,7 +928,42 @@ fn harness_list_available(app: AppHandle) -> Vec<harness::HarnessAvailability> {
                 .ok()
                 .and_then(|g| g.as_ref().map(|t| t.display_label.clone()))
         });
-    harness::list_harness_availability(dsh_connected, &custom_acp, target_label.as_deref())
+    let mut list = harness::list_harness_availability(dsh_connected, &custom_acp, target_label.as_deref());
+    let ops_script = app
+        .try_state::<AppShared>()
+        .and_then(|s| s.config.lock().ok().and_then(|c| c.webcodex_ops_script.clone()));
+    let wc = webcodex::inspect_bridge_status(ops_script.as_deref());
+    list.push(harness::HarnessAvailability {
+        id: "webcodex".to_string(),
+        label: "WebCodex（网页端）".to_string(),
+        subtitle: "Edge AI Studio / Gemini · MCP 桥接".to_string(),
+        available: wc.configured || wc.active,
+        running: wc.active,
+        exe_path: wc.ops_script_path.clone(),
+        sync_note: if wc.active {
+            format!("7750/3006 在线 · {} 个已注册项目", wc.project_count)
+        } else if wc.server_online || wc.proxy_online {
+            format!(
+                "部分在线（7750={}, 3006={}）· 建议一键重启修复",
+                if wc.server_online { "OK" } else { "OFF" },
+                if wc.proxy_online { "OK" } else { "OFF" }
+            )
+        } else if wc.configured {
+            format!("未启动 · {} 个已注册项目", wc.project_count)
+        } else {
+            "未检测到 WebCodex-MCP 注册项目".to_string()
+        },
+        model_label: "WebCodex MCP".to_string(),
+        effort_label: String::new(),
+        access_label: "仅粘贴".to_string(),
+        provider_kind: "webcodex".to_string(),
+        accent: "#0EA5E9".to_string(),
+        badge: "MCP".to_string(),
+        custom: false,
+        command: String::new(),
+        args: Vec::new(),
+    });
+    list
 }
 
 #[tauri::command]
@@ -959,6 +1001,92 @@ fn read_catalog(app: AppHandle, harness: String) -> harness::ExternalHarnessCata
             error: None,
         };
     }
+    if norm == "webcodex" {
+        let projects = webcodex::list_projects();
+        let target = universal_get_target(&app);
+        let ext_tabs = webcodex::list_extension_ai_tabs();
+        let web_windows = if ext_tabs.is_empty() {
+            webcodex::list_web_target_windows()
+        } else {
+            Vec::new()
+        };
+        let auto_title = if let Some(first) = ext_tabs.first() {
+            let site = if first.site.is_empty() { "AI" } else { &first.site };
+            format!("自动 · {site} · {}", first.title)
+        } else if target.valid && !target.display_label.is_empty() {
+            format!("自动 · {}", target.display_label)
+        } else {
+            "自动（当前激活的 AI 标签页）".to_string()
+        };
+        let build_convs = || -> Vec<harness::ExternalConversation> {
+            let mut convs = vec![harness::ExternalConversation {
+                id: "webcodex-auto".to_string(),
+                title: auto_title.clone(),
+                updated_at: target.updated_at_ms,
+                source: "webcodex".to_string(),
+                cwd: String::new(),
+                rollout_path: None,
+                empty: false,
+            }];
+            if !ext_tabs.is_empty() {
+                for t in &ext_tabs {
+                    let dot = if t.focused || t.active { "🟢" } else { "🌐" };
+                    let site = if t.site.is_empty() { "Web" } else { &t.site };
+                    convs.push(harness::ExternalConversation {
+                        id: format!("tab:{}", t.tab_id),
+                        title: format!("{dot} {site} · {}", t.title),
+                        updated_at: 0,
+                        source: "webcodex".to_string(),
+                        cwd: String::new(),
+                        rollout_path: None,
+                        empty: false,
+                    });
+                }
+            } else {
+                for w in &web_windows {
+                    convs.push(harness::ExternalConversation {
+                        id: w.id.clone(),
+                        title: if w.is_ai_web {
+                            format!("🌐 {}", w.title)
+                        } else {
+                            format!("{} · {}", w.process_name, w.title)
+                        },
+                        updated_at: 0,
+                        source: "webcodex".to_string(),
+                        cwd: String::new(),
+                        rollout_path: None,
+                        empty: false,
+                    });
+                }
+            }
+            convs
+        };
+        let groups: Vec<harness::ExternalWorkspaceGroup> = if projects.is_empty() {
+            vec![harness::ExternalWorkspaceGroup {
+                workspace_id: "~p1".to_string(),
+                label: "未检测到 WebCodex 项目".to_string(),
+                path: String::new(),
+                convs: build_convs(),
+            }]
+        } else {
+            projects
+                .into_iter()
+                .map(|p| harness::ExternalWorkspaceGroup {
+                    workspace_id: p.ref_id.clone(),
+                    label: format!("{} · {}", p.ref_id, p.name),
+                    path: p.path,
+                    convs: build_convs(),
+                })
+                .collect()
+        };
+        return harness::ExternalHarnessCatalog {
+            harness: "webcodex".to_string(),
+            available: !groups.is_empty(),
+            exe_path: None,
+            groups,
+            error: None,
+        };
+    }
     if acp::is_acp_harness_id(&norm) {
         let custom_acp = read_custom_acp_list(&app);
         return acp::load_acp_catalog(&norm, &custom_acp);
@@ -991,14 +1119,15 @@ async fn harness_load_messages(harness: String, session_id: String) -> Result<Ve
 
 fn read_messages(harness: String, session_id: String) -> Vec<harness::ExternalChatMessage> {
     let norm = normalize_harness_route(&harness);
-    if norm == "universal" {
+    if norm == "universal" || norm == "webcodex" {
         return Vec::new();
     }
     if acp::is_acp_harness_id(&norm) {
-        return acp::load_acp_messages(&norm, &session_id);
+        acp::load_acp_messages(&norm, &session_id)
+    } else {
+        let kind = harness::HarnessKind::parse(&norm);
+        harness::load_external_messages(kind, &session_id)
     }
-    let kind = harness::HarnessKind::parse(&norm);
-    harness::load_external_messages(kind, &session_id)
 }
 
 #[tauri::command]
@@ -1042,6 +1171,64 @@ fn read_options(app: AppHandle, harness: String) -> harness::HarnessComposerOpti
             model_meta: std::collections::HashMap::new(),
             connected: true,
             source_note: "万能投递就绪".to_string(),
+        };
+    }
+    if norm == "webcodex" {
+        let (ops_script, auto_submit) = app
+            .try_state::<AppShared>()
+            .and_then(|s| {
+                s.config
+                    .lock()
+                    .ok()
+                    .map(|c| (c.webcodex_ops_script.clone(), c.webcodex_auto_submit))
+            })
+            .unwrap_or((None, false));
+        let st = webcodex::inspect_bridge_status(ops_script.as_deref());
+        return harness::HarnessComposerOptions {
+            harness: "webcodex".to_string(),
+            models: vec![harness::HarnessOptionItem {
+                id: "webcodex-mcp".into(),
+                label: "WebCodex MCP（高清看图）".into(),
+                desc: "自动镜像上下文到项目 .atp-bridge/，供网页 AI 直接 read_files / read_media".into(),
+            }],
+            efforts: Vec::new(),
+            modes: vec![
+                harness::HarnessOptionItem {
+                    id: "paste_only".into(),
+                    label: "仅注入输入框".into(),
+                    desc: "通过 MCP 扩展免焦点注入网页聊天框，不自动发送（可在托盘/设置随时切换）".into(),
+                },
+                harness::HarnessOptionItem {
+                    id: "paste_and_enter".into(),
+                    label: "注入并自动发送".into(),
+                    desc: "通过 MCP 扩展注入网页聊天框后自动点击发送".into(),
+                },
+                harness::HarnessOptionItem {
+                    id: "clipboard_only".into(),
+                    label: "仅复制".into(),
+                    desc: "不操作网页输入框，仅将带相对路径的 Prompt 写入剪贴板".into(),
+                },
+            ],
+            plugins: Vec::new(),
+            actions: Vec::new(),
+            default_model: "webcodex-mcp".to_string(),
+            default_effort: String::new(),
+            default_mode: if auto_submit {
+                "paste_and_enter".to_string()
+            } else {
+                "paste_only".to_string()
+            },
+            model_meta: std::collections::HashMap::new(),
+            connected: st.active || st.configured,
+            source_note: if st.active {
+                format!("WebCodex 7750/3006 在线 · {} 个项目就绪", st.project_count)
+            } else {
+                format!(
+                    "WebCodex 7750={} · 3006={}（可在下方一键重启修复）",
+                    if st.server_online { "在线" } else { "离线" },
+                    if st.proxy_online { "在线" } else { "离线" }
+                )
+            },
         };
     }
     if acp::is_acp_harness_id(&norm) {
@@ -1151,6 +1338,126 @@ fn harness_send_message(app: AppHandle, payload: HarnessSendPayload) -> Result<(
         return Ok(());
     }
 
+    if norm == "webcodex" {
+        let requested_mode = payload
+            .execution_mode
+            .as_deref()
+            .or(payload.permission_mode.as_deref())
+            .or(payload.sandbox_mode.as_deref())
+            .unwrap_or("paste_only");
+        let (keep_turns, auto_submit_cfg) = shared
+            .config
+            .lock()
+            .ok()
+            .map(|c| (c.webcodex_mirror_keep_turns, c.webcodex_auto_submit))
+            .unwrap_or((webcodex::DEFAULT_MIRROR_KEEP_TURNS, false));
+        let mode = webcodex::resolve_effective_delivery_mode(requested_mode, auto_submit_cfg)
+            .to_string();
+        let project_needle = payload
+            .project_id
+            .as_deref()
+            .or(payload.cwd.as_deref())
+            .unwrap_or("");
+        let resolved_project = webcodex::resolve_project(project_needle);
+        let (project_ref, project_name, project_root) = match resolved_project {
+            Some(p) => (p.ref_id, p.name, std::path::PathBuf::from(p.path)),
+            None => {
+                if let Some(cwd) = payload.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    ("~p1".to_string(), "当前项目".to_string(), std::path::PathBuf::from(cwd))
+                } else {
+                    return Err("未找到已注册的 WebCodex 项目，请先检查 WebCodex 项目注册表".to_string());
+                }
+            }
+        };
+        let router_att = payload
+            .attachments
+            .iter()
+            .find(|a| a.kind.eq_ignore_ascii_case("context_router") && !a.path.trim().is_empty())
+            .map(|a| std::path::PathBuf::from(a.path.trim()));
+        let mirrored = if let Some(router_path) = router_att {
+            Some(webcodex::mirror_router_to_project(
+                &router_path,
+                &project_root,
+                &project_ref,
+                &project_name,
+                &payload.turn_id,
+                keep_turns,
+            )?)
+        } else {
+            None
+        };
+        let full_text = webcodex::format_webcodex_prompt(
+            &payload.prompt,
+            &project_ref,
+            &project_name,
+            mirrored.as_ref(),
+        );
+        let fallback_title = shared
+            .last_target_window
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|t| t.title.clone()));
+        let session_id_req = payload.session_id.clone();
+        // Keep router turns lean (zero duplicate image uploads): WebCodex-MCP reads
+        // `.atp-bridge/<turn>/router.json` and loads images on demand via `webcodex.read_media`.
+        let image_rel_paths: Vec<String> = Vec::new();
+        let turn_id = payload.turn_id.clone();
+        let session_id_out = payload
+            .session_id
+            .clone()
+            .unwrap_or_else(|| "webcodex-auto".to_string());
+        let app_clone = app.clone();
+        let mirror_summary = mirrored
+            .as_ref()
+            .map(|m| {
+                format!(
+                    "（已镜像 {} 项至 `{}`/{}）",
+                    m.pick_count, m.project_ref, m.router_rel_path
+                )
+            })
+            .unwrap_or_else(|| format!("（目标项目 `{project_ref}` · {project_name}）"));
+        std::thread::spawn(move || {
+            match webcodex::deliver_via_extension_bridge(
+                session_id_req.as_deref(),
+                fallback_title.as_deref(),
+                &full_text,
+                &mode,
+                &project_root,
+                &image_rel_paths,
+            ) {
+                Ok(msg) => {
+                    harness::push_harness_event_to_bar(
+                        &app_clone,
+                        &harness::HarnessStreamEvent {
+                            turn_id,
+                            harness: "webcodex".to_string(),
+                            kind: "completed".to_string(),
+                            session_id: Some(session_id_out),
+                            text: Some(format!("{msg} {mirror_summary}")),
+                            tool_name: None,
+                            error: None,
+                        },
+                    );
+                }
+                Err(err) => {
+                    harness::push_harness_event_to_bar(
+                        &app_clone,
+                        &harness::HarnessStreamEvent {
+                            turn_id,
+                            harness: "webcodex".to_string(),
+                            kind: "error".to_string(),
+                            session_id: Some(session_id_out),
+                            text: None,
+                            tool_name: None,
+                            error: Some(err),
+                        },
+                    );
+                }
+            }
+        });
+        return Ok(());
+    }
+
     if acp::is_acp_harness_id(&norm) {
         let custom_acp = read_custom_acp_list(&app);
         let Some(spec) = acp::resolve_acp_agent_spec(&norm, &custom_acp) else {
@@ -1220,6 +1527,21 @@ fn read_session_state(harness: String, session_id: String) -> harness::HarnessSe
             ..Default::default()
         };
     }
+    if norm == "webcodex" {
+        let st = webcodex::inspect_bridge_status(None);
+        return harness::HarnessSessionState {
+            harness: "webcodex".to_string(),
+            session_id,
+            model: Some("webcodex-mcp".to_string()),
+            mode: Some("paste_only".to_string()),
+            source_note: if st.active {
+                format!("WebCodex 7750/3006 在线 · {} 个项目", st.project_count)
+            } else {
+                "WebCodex 部分或全部离线，可在设置面板一键重启修复".to_string()
+            },
+            ..Default::default()
+        };
+    }
     if acp::is_acp_harness_id(&norm) {
         return acp::load_acp_session_state(&norm, &session_id);
     }
@@ -1232,6 +1554,7 @@ async fn harness_session_running(app: AppHandle, harness: String, session_id: St
     let norm = normalize_harness_route(&harness);
     let sid = session_id.trim().to_string();
     if norm == "universal"
+        || norm == "webcodex"
         || acp::is_acp_harness_id(&norm)
         || sid.is_empty()
         || sid == "__new__"
@@ -1348,6 +1671,15 @@ async fn harness_sync_prefs(
             st.source_note = note;
             Ok(st)
         }
+        "webcodex" => Ok(harness::HarnessSessionState {
+            harness: "webcodex".to_string(),
+            session_id: sid_clone,
+            model,
+            effort,
+            mode,
+            source_note: "已更新 WebCodex 投递偏好".to_string(),
+            ..Default::default()
+        }),
         _ => Ok(harness::load_session_state(
             harness::HarnessKind::parse(&norm),
             &sid_clone,
@@ -1546,7 +1878,78 @@ struct AppSettingsPatch {
     autostart: Option<bool>,
     hide_bar_during_pick: Option<bool>,
     allow_self_pick: Option<bool>,
+    auto_freeze_popups: Option<bool>,
     vertical_height: Option<i32>,
+    auto_check_updates: Option<bool>,
+    webcodex_auto_submit: Option<bool>,
+}
+
+pub fn open_or_focus_settings_window(app: &AppHandle, tab: Option<&str>) {
+    if let Some(existing) = app.get_webview_window("settings") {
+        let _ = existing.show();
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        if let Some(t) = tab {
+            let _ = existing.emit("settings:select-tab", t);
+        }
+        return;
+    }
+    let url = match tab {
+        Some(t) if !t.is_empty() => format!("bar-ui.html?view=settings&tab={t}"),
+        _ => "bar-ui.html?view=settings".to_string(),
+    };
+    let data_dir = AppConfig::local_data_dir().join("webview2-bar");
+    let _ = std::fs::create_dir_all(&data_dir);
+    let builder = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App(url.into()))
+        .title("Anything-to-Prompt 设置")
+        .inner_size(820.0, 640.0)
+        .min_inner_size(680.0, 520.0)
+        .resizable(true)
+        .center()
+        .visible(true)
+        .focused(true)
+        .data_directory(data_dir);
+    match builder.build() {
+        Ok(win) => {
+            let _ = win.set_focus();
+        }
+        Err(err) => {
+            log::warn!("[SETTINGS] Failed to create settings window: {err}");
+        }
+    }
+}
+
+pub fn trigger_update_check(app: AppHandle, interactive: bool) {
+    std::thread::Builder::new()
+        .name("atp-update-check".into())
+        .spawn(move || {
+            let status = updater::check_for_updates_blocking();
+            tray::refresh_tray_status(&app);
+            let _ = app.emit("app:update-status", &status);
+            if status.has_update {
+                let latest = status.latest_version.as_deref().unwrap_or("新版本");
+                notify::show_windows_toast(
+                    format!("Anything-to-Prompt 发现新版本 {latest}"),
+                    format!(
+                        "当前版本 v{}，右键右下角图标或打开设置即可一键更新。",
+                        status.current_version
+                    ),
+                );
+                if interactive {
+                    open_or_focus_settings_window(&app, Some("general"));
+                }
+            } else if interactive {
+                if let Some(err) = status.error.as_deref() {
+                    notify::show_windows_toast("检查更新失败", err);
+                } else {
+                    notify::show_windows_toast(
+                        "Anything-to-Prompt 已是最新版本",
+                        format!("当前版本 v{} 已经是最新正式版。", status.current_version),
+                    );
+                }
+            }
+        })
+        .ok();
 }
 
 fn build_settings_snapshot(app: &AppHandle) -> AppSettingsSnapshot {
@@ -1584,8 +1987,11 @@ pub(crate) fn resolve_bar_capture_exclusion(
 }
 
 #[inline]
-pub(crate) fn resolve_overlay_capture_exclusion(dev_allow_capture: bool) -> bool {
-    !dev_allow_capture
+pub(crate) fn resolve_overlay_capture_exclusion(
+    hide_from_screen_capture: bool,
+    dev_allow_capture: bool,
+) -> bool {
+    hide_from_screen_capture && !dev_allow_capture
 }
 
 fn apply_capture_affinity_to_windows(app: &AppHandle, exclude: bool) {
@@ -1594,9 +2000,11 @@ fn apply_capture_affinity_to_windows(app: &AppHandle, exclude: bool) {
             window::apply_capture_affinity(h, exclude);
         }
     }
-    // Never toggle `"overlay"` to `WDA_NONE` when `hideFromScreenCapture` changes:
-    // overlay keeps `WDA_EXCLUDEFROMCAPTURE` (unless `--dev-allow-capture` at launch)
-    // so hover boxes and numbered badges never pollute BitBlt hit-maps or `-clean.png`.
+    if let Some(ov_win) = app.get_webview_window("overlay") {
+        if let Some(h) = hwnd_of(&ov_win) {
+            window::apply_capture_affinity(h, exclude);
+        }
+    }
 }
 
 /// Executes a Win32 COM STA modal dialog closure on a brand-new dedicated OS thread
@@ -1824,11 +2232,23 @@ fn app_update_settings(app: AppHandle, patch: AppSettingsPatch) -> AppSettingsSn
                 pick::set_allow_self_pick(v);
                 log::info!("[SETTINGS] allow_self_pick={v}");
             }
+            if let Some(v) = patch.auto_freeze_popups {
+                cfg.auto_freeze_popups = v;
+            }
             if let Some(v) = patch.vertical_height {
                 cfg.vertical_height = v.clamp(320, 1200);
             }
+            if let Some(v) = patch.auto_check_updates {
+                cfg.auto_check_updates = v;
+            }
+            if let Some(v) = patch.webcodex_auto_submit {
+                cfg.webcodex_auto_submit = v;
+                log::info!("[SETTINGS] webcodex_auto_submit={}", v);
+            }
             let _ = cfg.save();
         }
+        tray::refresh_tray_status(&app);
+        let _ = app.emit("app:settings-changed", ());
 
         if let Some(exclude) = hide_changed {
             apply_capture_affinity_to_windows(&app, exclude);
@@ -1912,7 +2332,58 @@ fn build_codex_bridge_status_json() -> serde_json::Value {
 }
 
 #[tauri::command]
-fn app_settings_action(app: AppHandle, action: String) -> Result<String, String> {
+async fn app_settings_action(app: AppHandle, action: String) -> Result<String, String> {
+    if action == "webcodex_bridge_status" || action == "webcodex_bridge_restart" {
+        let ops_script = app
+            .try_state::<AppShared>()
+            .and_then(|s| s.config.lock().ok().and_then(|c| c.webcodex_ops_script.clone()));
+        let is_restart = action == "webcodex_bridge_restart";
+        return tauri::async_runtime::spawn_blocking(move || {
+            let st = if is_restart {
+                webcodex::restart_bridge(ops_script.as_deref())?
+            } else {
+                webcodex::inspect_bridge_status(ops_script.as_deref())
+            };
+            serde_json::to_string(&st).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    if action == "update_check" {
+        let app_for_bg = app.clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            let st = updater::check_for_updates_blocking();
+            tray::refresh_tray_status(&app_for_bg);
+            let _ = app_for_bg.emit("app:update-status", &st);
+            serde_json::to_string(&st).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    if action == "update_apply" {
+        let app_for_bg = app.clone();
+        let res = tauri::async_runtime::spawn_blocking(move || {
+            let st = updater::get_cached_status();
+            if let Some(url) = st.download_url.as_deref() {
+                let staged = updater::download_and_stage_update_exe(url)?;
+                Ok::<(bool, String), String>((true, staged.to_string_lossy().to_string()))
+            } else {
+                updater::open_release_page(Some(&st.release_url));
+                Ok((false, st.release_url))
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        if res.0 {
+            perform_explicit_user_quit(&app_for_bg);
+            return Ok("applying_update".to_string());
+        }
+        return Ok(format!("opened_release:{}", res.1));
+    }
+    run_app_settings_action_sync(app, action)
+}
+
+fn run_app_settings_action_sync(app: AppHandle, action: String) -> Result<String, String> {
     match action.as_str() {
         "antigravity_bridge_status" => Ok(build_antigravity_bridge_status_json().to_string()),
         "antigravity_bridge_enable" => {
@@ -1973,6 +2444,31 @@ fn app_settings_action(app: AppHandle, action: String) -> Result<String, String>
                 }
             }
             Ok(build_codex_bridge_status_json().to_string())
+        }
+        "open_settings_window" => {
+            open_or_focus_settings_window(&app, None);
+            Ok("opened_settings".to_string())
+        }
+        "update_status" => {
+            let st = updater::get_cached_status();
+            serde_json::to_string(&st).map_err(|e| e.to_string())
+        }
+        "update_open_release" => {
+            let st = updater::get_cached_status();
+            updater::open_release_page(Some(&st.release_url));
+            Ok("opened_release".to_string())
+        }
+        "open_logs" => {
+            let dir = AppConfig::logs_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+            Ok("opened_logs".to_string())
+        }
+        "reset_bar_pos" => {
+            if let Some(bar_win) = app.get_webview_window("bar") {
+                window::push_bar_lifecycle(&bar_win, "reset-anchor", serde_json::Value::Null);
+            }
+            Ok("reset_bar_pos".to_string())
         }
         "open_config" => {
             let p = AppConfig::config_path();
@@ -2066,10 +2562,10 @@ pub fn handle_pipe_control_command(app: &AppHandle, action: &str, _arg: Option<&
             cursor::play_ready_breath_pulse();
         }
         "open_captures" => {
-            let _ = app_settings_action(app.clone(), "open_captures".to_string());
+            let _ = run_app_settings_action_sync(app.clone(), "open_captures".to_string());
         }
         "resync_plugins" => {
-            let _ = app_settings_action(app.clone(), "resync_plugins".to_string());
+            let _ = run_app_settings_action_sync(app.clone(), "resync_plugins".to_string());
         }
         _ => {}
     }
@@ -3064,6 +3560,7 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
                             }
                         }
                         pick::scout::on_session_start(cursor_x, cursor_y);
+                        pick::overlay_marks::on_session_start();
                         let auto_freeze_popups = app
                             .try_state::<AppShared>()
                             .and_then(|s| s.config.lock().ok().map(|c| c.auto_freeze_popups))
@@ -3152,6 +3649,7 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
                                 &mut active_overlay_owner,
                                 &mut last_observed_fg_hwnd,
                             );
+                            pick::overlay_marks::recheck_win32_only_throttled(&app);
                         }
                         let _ = window::relocate_overlay_to_point(&app, x, y);
                         let cursor_dwell = bg_dwell
@@ -3219,6 +3717,7 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
                         }
                         let first = points[0];
                         let last = *points.last().unwrap_or(&first);
+                        let _ = window::relocate_overlay_to_point(&app, last.0, last.1);
                         if button == hooks::PenButton::Right {
                             if let Some(ov) = app.get_webview_window("overlay") {
                                 let pts: Vec<serde_json::Value> = points
@@ -3334,6 +3833,15 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
                             );
                         }
                         pick::scout::on_scroll_invalidate(&app);
+                        let scroll_pt = app
+                            .try_state::<AppShared>()
+                            .map(|s| s.hook_shared.last_cursor_pos());
+                        pick::overlay_marks::schedule_visibility_recheck(
+                            app.clone(),
+                            pen_active.clone(),
+                            pen_gen.clone(),
+                            scroll_pt,
+                        );
                         let z_app = app.clone();
                         let z_pen = pen_active.clone();
                         std::thread::spawn(move || {
@@ -3355,6 +3863,7 @@ fn start_hook_event_router(app: AppHandle, rx: mpsc::Receiver<HookEvent>) {
                         cancelled_by_other_key,
                     } => {
                         pick::scout::on_session_end();
+                        pick::overlay_marks::on_session_end();
                         pick::frozen_session::clear_frozen_session();
                         pick::hover_diff::on_selection_session_end();
                         pen_active.store(false, Ordering::Release);
@@ -3599,7 +4108,8 @@ pub fn run() {
     let initial_width = config.bar_width;
     let exclude_bar_capture =
         resolve_bar_capture_exclusion(config.hide_from_screen_capture, cli.dev_allow_capture);
-    let exclude_overlay_capture = resolve_overlay_capture_exclusion(cli.dev_allow_capture);
+    let exclude_overlay_capture =
+        resolve_overlay_capture_exclusion(config.hide_from_screen_capture, cli.dev_allow_capture);
     let initial_allow_self_pick = config.allow_self_pick;
     let startup_breath_pulse = config.startup_breath_pulse;
     let show_tray_icon = config.show_tray_icon;
@@ -3926,6 +4436,24 @@ pub fn run() {
                         *slot = Some(handles);
                     }
                 }
+            }
+
+            // Auto-check GitHub Releases on every startup (non-blocking, deferred 4s)
+            let auto_check_updates = app
+                .state::<AppShared>()
+                .config
+                .lock()
+                .map(|c| c.auto_check_updates)
+                .unwrap_or(true);
+            if auto_check_updates {
+                let update_app = app_handle.clone();
+                std::thread::Builder::new()
+                    .name("atp-startup-update-check".to_string())
+                    .spawn(move || {
+                        std::thread::sleep(Duration::from_secs(4));
+                        trigger_update_check(update_app, false);
+                    })
+                    .ok();
             }
 
             harness_sync::start_live_sync_services(app_handle.clone(), live_sync_for_setup.clone());
@@ -4683,14 +5211,15 @@ mod tests {
     }
 
     #[test]
-    fn overlay_capture_exclusion_stays_enabled_when_bar_hide_is_false() {
+    fn overlay_capture_exclusion_tracks_user_hide_setting_for_remote_desktop_visibility() {
         assert!(!resolve_bar_capture_exclusion(false, false));
         assert!(resolve_bar_capture_exclusion(true, false));
         assert!(!resolve_bar_capture_exclusion(true, true));
         assert!(
-            resolve_overlay_capture_exclusion(false),
-            "overlay must keep WDA_EXCLUDEFROMCAPTURE even when hide_from_screen_capture is false"
+            !resolve_overlay_capture_exclusion(false, false),
+            "overlay must keep WDA_NONE when hide_from_screen_capture is false so GameViewer/OBS/remote-desktop users see hover boxes & red strokes"
         );
-        assert!(!resolve_overlay_capture_exclusion(true));
+        assert!(resolve_overlay_capture_exclusion(true, false));
+        assert!(!resolve_overlay_capture_exclusion(true, true));
     }
 }

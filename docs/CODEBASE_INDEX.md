@@ -45,6 +45,8 @@ cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --release 
 | Codex 工作区/会话同步、文件监听与边界红线 | `docs/CODEX_INTEGRATION_BOUNDARY.md`<br>`apps/desktop/src-tauri/src/codex_watch.rs`<br>`apps/desktop/src-tauri/src/harness/catalog.rs`<br>`apps/desktop/src-tauri/src/harness/executors.rs` | `start_codex_state_watcher`、`load_codex_sqlite_projects`、`sync_codex_thread_to_global_state`、`run_codex_app_server_turn_in_medium` |
 | DeepSeek Harness (DSH) 鉴权 Cookie、会话列表与发送 | `apps/desktop/src-tauri/src/harness/dsh_api.rs`<br>`apps/desktop/src-tauri/src/dsh.rs` | `resolve_cookie`、`collect_live_dsh_launch_candidates`、`load_catalog`、`start_dsh_turn`、`DshTurnTarget` |
 | Antigravity / Claude Code 本机同步与 ACP 执行 | `apps/desktop/src-tauri/src/antigravity_watch.rs`<br>`apps/desktop/src-tauri/src/harness/local_options.rs`<br>`apps/desktop/src-tauri/src/harness/transcript.rs`<br>`apps/desktop/src-tauri/src/acp.rs`<br>`apps/desktop/src-tauri/src/harness_sync.rs` | `start_antigravity_state_watcher`、`parse_antigravity_state_last_model`、`load_antigravity_options_local`、`register_antigravity_workspace`、`call_conversation_service_create` |
+| WebCodex-MCP 网页端适配、项目内镜像桥接与扩展原生直注 | `apps/desktop/src-tauri/src/webcodex.rs`<br>`apps/desktop/ui/src/tauriBridge.ts`<br>`apps/desktop/ui/src/components/SixColumnPanel.tsx` | `list_projects`、`inspect_bridge_status`、`restart_bridge`、`list_extension_ai_tabs`、`mirror_router_to_project`、`deliver_via_extension_bridge`、`getWebCodexBridgeStatus`、`restartWebCodexBridge` |
+| 系统托盘菜单、自动检查更新、独立设置窗口与快捷对话 | `apps/desktop/src-tauri/src/tray.rs`<br>`apps/desktop/src-tauri/src/updater.rs`<br>`apps/desktop/src-tauri/src/notify.rs`<br>`apps/desktop/src-tauri/capabilities/settings-local.json`<br>`apps/desktop/ui/src/SettingsWindowApp.tsx` | `setup_tray`、`check_for_updates_blocking`、`download_and_stage_update_exe`、`show_windows_toast`、`mergeDefaultQuickRows` |
 | 全盘瞬时秒搜（Listary 分页 / 打字默认直出）与 SolidWorks / Office 专项适配 | `apps/desktop/src-tauri/src/search.rs`<br>`apps/desktop/src-tauri/src/everything_ipc.rs`<br>`apps/desktop/ui/src/quickSearchLogic.ts`<br>`apps/desktop/ui/src/useInlineQuickSearch.ts`<br>`apps/desktop/ui/src/components/QuickSearchPanel.tsx`<br>`apps/desktop/src-tauri/src/pick/adapters/`<br>`apps/desktop/src-tauri/src/pick/office_flow.rs`<br>`apps/desktop/src-tauri/src/broker.rs` | `SearchEngine`、`query_paged`、`compute_usn_poll_interval_secs`、`should_allow_fuzzy_fallback`、`build_explorer_reveal_args`、`QuickSearchPanel`、`useInlineQuickSearch`、`normalizeInlineSearchQuery`、`solidworks.rs`、`pick_excel_range_com`、`pick_ppt_elements_in_rect_com`、`filter_ppt_shapes_for_drag`、`try_execute_office_drag_pick`、`execute_ps51_local` |
 | EXE 直接启动残留清理、孤儿 WebView2 锁回收与提权保护 | `apps/desktop/src-tauri/src/process_guard.rs`<br>`apps/desktop/src-tauri/src/elevation.rs` | `cleanup_stale_processes_on_direct_launch`、`classify_candidate_process`、`should_kill_webview_process`、`build_elevated_relaunch_args`、`try_relaunch_elevated`、`spawn_medium` |
 | 持久化配置与 Tauri 命令注册 / ACL 权限 | `apps/desktop/src-tauri/src/config.rs`<br>`apps/desktop/src-tauri/src/lib.rs`<br>`apps/desktop/src-tauri/build.rs`<br>`apps/desktop/src-tauri/capabilities/bar-local.json`<br>`apps/desktop/src-tauri/capabilities/overlay-local.json` | `AppConfig`、`AppSettingsPatch`、`generate_handler!`、`AppManifest::commands` |
@@ -69,7 +71,7 @@ anything-to-prompt/
 │   └── test-install-scripts.ps1        # 安装脚本离线沙盒 characterization 测试套件（含 Windows PowerShell 5.1 AST 校验）
 ├── docs/
 │   ├── CODEBASE_INDEX.md               # 本文件：架构地图与快速定位索引
-│   ├── ADR.md                          # 关键架构决策记录（ADR-001 ~ ADR-022）
+│   ├── ADR.md                          # 关键架构决策记录（ADR-001 ~ ADR-026）
 │   ├── HARNESS_SYNC_MATRIX.md          # 四大 Harness 六列设置同步权威矩阵与 UI 提示规范
 │   ├── FIX_HISTORY.md                  # 每个发布级修复的症状、根因、改动符号与回滚方法
 │   ├── ROADMAP_NEXT.md                 # 下一阶段演进路线图（v0.13.0–v0.14.x 里程碑、覆盖率计划与待业主决策清单）
@@ -86,7 +88,7 @@ anything-to-prompt/
     │   ├── dockStateLogic.ts (+test)   # 纯函数停靠/方向/热区/任务栏/调尺寸几何引擎
     │   ├── capsuleFormat.ts (+test)    # 纯函数 10 类拾取胶囊两级文案格式化 + 视口钳位定位
     │   ├── liquidGlassEngine.ts (+test)# 纯函数 inset-SDF 折射图、果冻弹簧、安全滤镜链拼装
-    │   ├── brandThemes.ts (+test)      # 4 品牌 × 5 皮肤 × 明暗共 40 组 Token
+    │   ├── brandThemes.ts (+test)      # 5 品牌 × 5 皮肤 × 明暗共 50 组 Token
     │   ├── commandMatrix.ts            # SchemeId / HarnessMatrixDef / 空态实时目录构造
     │   ├── harnessSyncPolicy.ts (+test)# 纯函数 4 家 Harness × 6 列统一同步策略与底栏提示
     │   ├── motionConfig.ts (+test)     # 停靠动效时长/阻尼/尺寸与 2px 收起态细线视觉常量（含 motionConfig.test.ts）
@@ -122,7 +124,9 @@ anything-to-prompt/
         ├── backdrop_stream.rs          # 方案 A：DXGI Desktop Duplication 主引擎 + GDI ROI 兜底 + ATPB v1 36B 实时帧流
         ├── hooks.rs                    # WH_KEYBOARD_LL / WH_MOUSE_LL、8ms 物理 Ctrl 状态机、弹窗守卫
         ├── state.rs                    # 状态机枚举与边界条件
-        ├── tray.rs                     # 系统托盘图标与菜单
+        ├── tray.rs                     # 系统托盘图标与精简右键菜单（更新/设置/维护）
+        ├── updater.rs                  # GitHub Releases 启动自动查更与一键下载替换
+        ├── notify.rs                   # Windows 原生右下角 Toast 通知
         ├── captures.rs                 # Win32 BitBlt / PrintWindow 截屏与红蓝双图标注落盘
         ├── codex_watch.rs              # Win32 ReadDirectoryChangesW 监听 ~/.codex 变更（零轮询）
         ├── antigravity_watch.rs        # Win32 ReadDirectoryChangesW 监听 ~/.gemini 变更（零轮询 + 回声抑制）
@@ -139,7 +143,8 @@ anything-to-prompt/
         │   ├── context_tree.rs         # `atp.ctx/1` 单顶层路由树 (`router.json`) 与按需叶子分皿落盘 (`semantic/cua/env.json`)
         │   ├── frozen_session.rs       # P1-3 瞬态弹窗/菜单冻结帧采集与命中回查
         │   ├── redaction.rs / annotation_store.rs # P1-4 敏感凭据自动脱敏与 MCP 批注状态闭环台账 (`annotations.json`)
-        │   └── hitmap.rs / self_heal.rs / office_flow.rs # 视觉网格聚类（wps-slide-thumbs）、进程自愈豁免与 Office 选区/套索流程
+        │   ├── hitmap.rs / self_heal.rs / office_flow.rs # 视觉网格聚类（wps-slide-thumbs）、进程自愈豁免与 Office 选区/套索流程
+        │   └── overlay_marks.rs        # 选择模式蓝框/红线可见性守护（切页/滚动/遮挡/缩放自动隐藏）
         ├── harness/                    # 多 Harness 纯本机目录/转录/执行/选项同步
         │   ├── mod.rs / catalog.rs     # 目录加载（Antigravity projects/*.json、Codex 只读 state_5.sqlite）
         │   ├── antigravity_bridge.rs   # Antigravity Connect-RPC 流式收发（TcpStream 主动断连/分块读取）、审批镜像、动态目录与基线锚定

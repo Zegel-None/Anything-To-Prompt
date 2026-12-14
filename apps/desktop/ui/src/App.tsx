@@ -269,6 +269,7 @@ export function App() {
     codex: makeDefaultSelection("codex"),
     deepseek: makeDefaultSelection("deepseek"),
     claude: makeDefaultSelection("claude"),
+    webcodex: makeDefaultSelection("webcodex"),
   }));
   const [messages, setMessages] = useState<ChatTurn[]>(() => [
     ...INITIAL_MESSAGES,

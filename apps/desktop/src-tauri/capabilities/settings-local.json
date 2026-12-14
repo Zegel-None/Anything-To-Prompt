@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "settings-local-capability",
+  "description": "Least-privilege permissions for standalone Settings window",
+  "windows": ["settings"],
+  "local": true,
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "allow-app-get-settings",
+    "allow-app-update-settings",
+    "allow-app-settings-action",
+    "allow-app-pick-folder"
+  ]
+}

@@ -50,6 +50,16 @@ export const BRAND_META: Record<CompanyHarnessId, BrandMeta> = {
     accentLight: "#D97757",
     accentDark: "#E88B6C",
   },
+  webcodex: {
+    id: "webcodex",
+    colorName: "WebCodex 极光青蓝",
+    hexLabel: "#0284C7 · #38BDF8",
+    swatchStyle: {
+      background: "linear-gradient(135deg, #0284C7 0%, #0EA5E9 55%, #38BDF8 100%)",
+    },
+    accentLight: "#0284C7",
+    accentDark: "#38BDF8",
+  },
 };
 
 export interface BrandSchemeTokens {
@@ -407,6 +417,53 @@ const BRAND_PALETTES: Record<CompanyHarnessId, BrandPaletteDef> = {
     ],
     userBubbleFlat: [{ backgroundColor: "#FBECE5", color: "#7C321B" }, { backgroundColor: "#3A241C", color: "#FDE7DF" }],
     pinned: [{ backgroundColor: "rgba(217,119,87,0.16)", color: "#9A4124" }, { backgroundColor: "rgba(232,139,108,0.24)", color: "#FAD1C2" }],
+  },
+  /* WebCodex-MCP Cyan/Sky Bridge #0284C7 / #38BDF8 */
+  webcodex: {
+    accent: ["#0284C7", "#38BDF8"],
+    topStrip: "linear-gradient(90deg, #0284C7 0%, #0EA5E9 52%, #38BDF8 100%)",
+    shellDaylight: [
+      { backgroundColor: "#F8FCFF", borderColor: "#D6ECF8" },
+      { backgroundColor: "#141D26", borderColor: "rgba(56, 189, 248, 0.22)" },
+    ],
+    shellLinear: [
+      { backgroundColor: "#FAFDFE", borderColor: "#D5E5EE" },
+      { backgroundColor: "#0B1117", borderColor: "#1D2C3A" },
+    ],
+    focusLiquid: [
+      { boxShadow: "0 24px 56px -12px rgba(2,132,199,0.20), 0 0 0 1.5px rgba(14,165,233,0.48), 0 6px 24px -4px rgba(14,165,233,0.24)" },
+      { boxShadow: "0 28px 64px -12px rgba(0,0,0,0.78), 0 0 0 1.5px rgba(56,189,248,0.56), 0 6px 28px -4px rgba(14,165,233,0.30)" },
+    ],
+    focusFlat: [
+      { borderColor: "rgba(2,132,199,0.58)", boxShadow: "0 22px 48px -14px rgba(2,132,199,0.16), 0 0 0 3px rgba(14,165,233,0.16)" },
+      { borderColor: "rgba(56,189,248,0.58)", boxShadow: "0 24px 56px -14px rgba(0,0,0,0.78), 0 0 0 3px rgba(56,189,248,0.18)" },
+    ],
+    logoIdleFlat: [
+      { backgroundColor: "#EBF7FE", borderColor: "rgba(2,132,199,0.24)" },
+      { backgroundColor: "rgba(14,165,233,0.14)", borderColor: "rgba(56,189,248,0.26)" },
+    ],
+    logoOpen: [
+      { backgroundColor: "#E0F2FE", borderColor: "#0284C7", color: "#075985" },
+      { backgroundColor: "rgba(14,165,233,0.28)", borderColor: "#38BDF8", color: "#E0F2FE" },
+    ],
+    sendBg: ["#0284C7", "#0EA5E9"],
+    sendLiquidBg: "linear-gradient(180deg, #0EA5E9 0%, #0284C7 100%)",
+    sendShadow: ["0 4px 14px -2px rgba(2,132,199,0.46)", "0 4px 16px -2px rgba(14,165,233,0.54)"],
+    panelActiveRow: [
+      { backgroundColor: "#E0F2FE", color: "#075985", boxShadow: "inset 2.5px 0 0 #0284C7" },
+      { backgroundColor: "rgba(14,165,233,0.24)", color: "#BAE6FD", boxShadow: "inset 2.5px 0 0 #38BDF8" },
+    ],
+    panelActiveChip: [
+      { backgroundColor: "#E0F2FE", borderColor: "rgba(2,132,199,0.52)", color: "#075985" },
+      { backgroundColor: "rgba(14,165,233,0.26)", borderColor: "rgba(56,189,248,0.60)", color: "#E0F2FE" },
+    ],
+    softBadge: [{ backgroundColor: "#E0F2FE", color: "#075985" }, { backgroundColor: "rgba(14,165,233,0.24)", color: "#7DD3FC" }],
+    userBubbleLiquid: [
+      { backgroundColor: "rgba(224, 242, 254, 0.88)", borderColor: "rgba(2, 132, 199, 0.30)", color: "#0C4A6E" },
+      { backgroundColor: "rgba(12, 45, 68, 0.82)", borderColor: "rgba(56, 189, 248, 0.36)", color: "#E0F2FE" },
+    ],
+    userBubbleFlat: [{ backgroundColor: "#E0F2FE", color: "#0C4A6E" }, { backgroundColor: "#122E44", color: "#E0F2FE" }],
+    pinned: [{ backgroundColor: "rgba(2,132,199,0.14)", color: "#075985" }, { backgroundColor: "rgba(56,189,248,0.24)", color: "#BAE6FD" }],
   },
 };
 

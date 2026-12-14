@@ -63,6 +63,7 @@ import {
   getAntigravityBridgeStatus,
   getAppSettings,
   getCodexBridgeStatus,
+  getWebCodexBridgeStatus,
   getMonitorMetrics,
   isTauriRuntime,
   listenTauriEvent,
@@ -78,6 +79,7 @@ import {
   reportBarDiagnostic,
   reportCapsulesCount,
   respondHarnessApproval,
+  restartWebCodexBridge,
   sendHarnessPrompt,
   setActiveHarness,
   setBarHitRects,
@@ -94,6 +96,7 @@ import {
   type MonitorMetricsDip,
   type PickCapturedPayload,
   type SearchHitDto,
+  type WebCodexBridgeStatusDto,
 } from "./tauriBridge";
 import {
   buildFallbackQuickSearchCapsule,
@@ -736,7 +739,8 @@ function loadPersistedPrefs(): PersistedPrefs {
       parsed.harness === "antigravity" ||
       parsed.harness === "codex" ||
       parsed.harness === "deepseek" ||
-      parsed.harness === "claude"
+      parsed.harness === "claude" ||
+      parsed.harness === "webcodex"
         ? parsed.harness
         : DEFAULT_PREFS.harness;
     const harnessSelections: PersistedHarnessSelectionMap = {};
@@ -886,6 +890,9 @@ export function DesktopBarApp() {
     useState<boolean>(false);
   const [antigravityBridgeConfigured, setAntigravityBridgeConfigured] =
     useState<boolean>(false);
+  const [webcodexBridgeStatus, setWebcodexBridgeStatus] =
+    useState<WebCodexBridgeStatusDto | null>(null);
+  const [webcodexRestarting, setWebcodexRestarting] = useState<boolean>(false);
   const workspacePathsRef = useRef<
     Record<CompanyHarnessId, Record<string, string>>
   >({
@@ -893,6 +900,7 @@ export function DesktopBarApp() {
     codex: {},
     deepseek: {},
     claude: {},
+    webcodex: {},
   });
 
   const [harnessSelections, setHarnessSelections] =
@@ -1335,7 +1343,8 @@ export function DesktopBarApp() {
       getAppSettings(),
       getCodexBridgeStatus(),
       getAntigravityBridgeStatus(),
-    ]).then(([hid, avail, settings, bridgeStatus, agBridgeStatus]) => {
+      getWebCodexBridgeStatus(),
+    ]).then(([hid, avail, settings, bridgeStatus, agBridgeStatus, wcBridgeStatus]) => {
       if (!alive) return;
       setAvailability(avail);
       if (bridgeStatus) {
@@ -1345,6 +1354,9 @@ export function DesktopBarApp() {
       if (agBridgeStatus) {
         setAntigravityBridgeConfigured(agBridgeStatus.configured);
         setAntigravityBridgeActive(agBridgeStatus.active);
+      }
+      if (wcBridgeStatus) {
+        setWebcodexBridgeStatus(wcBridgeStatus);
       }
       if (settings?.config) {
         setWatchEnabled(settings.config.syncExternalPlugins === true);
@@ -1603,7 +1615,11 @@ export function DesktopBarApp() {
       setAntigravityBridgeConfigured(st.configured);
       setAntigravityBridgeActive(st.active);
     });
-    if (hid === "antigravity" || catalogDirtyRef.current) {
+    void getWebCodexBridgeStatus().then((st) => {
+      if (!st) return;
+      setWebcodexBridgeStatus(st);
+    });
+    if (hid === "antigravity" || hid === "webcodex" || catalogDirtyRef.current) {
       catalogDirtyRef.current = false;
       void refreshActiveHarness(hid);
     }
@@ -1986,6 +2002,12 @@ export function DesktopBarApp() {
               setVerticalHeight(settings.config.verticalHeight);
             }
           });
+          break;
+        }
+        case "reset-anchor": {
+          handleResetCenter();
+          setExpanded(true);
+          setLockedOpen(true);
           break;
         }
         case "focus-composer": {
@@ -2557,6 +2579,35 @@ export function DesktopBarApp() {
     },
     [tauriMode],
   );
+
+  const handleRestartWebCodexBridge = useCallback(() => {
+    if (!tauriMode) {
+      setSyncStatusText("预览：已模拟重启 WebCodex-MCP 服务（7750 + 3006）");
+      return;
+    }
+    setWebcodexRestarting(true);
+    setSyncStatusText("正在重启 WebCodex-MCP（7750 + 3006）…");
+    void restartWebCodexBridge()
+      .then((res) => {
+        if (res.status) setWebcodexBridgeStatus(res.status);
+        if (!res.ok) {
+          setSyncStatusText(`WebCodex-MCP 重启失败: ${res.error || "请检查 mcp-ops.ps1"}`);
+          return;
+        }
+        const st = res.status;
+        if (st && st.serverOnline && st.proxyOnline) {
+          setSyncStatusText(`WebCodex-MCP 重启成功 · 7750/3006 已就绪（${st.projectCount} 个项目）`);
+        } else {
+          setSyncStatusText("WebCodex-MCP 已执行重启，请确认端口状态");
+        }
+        if (selectionRef.current.harness === "webcodex") {
+          void refreshActiveHarness("webcodex");
+        }
+      })
+      .finally(() => {
+        setWebcodexRestarting(false);
+      });
+  }, [tauriMode, refreshActiveHarness]);
 
   const handleToggleCodexBridge = useCallback(
     (next: boolean) => {
@@ -3667,6 +3718,9 @@ export function DesktopBarApp() {
               antigravityBridgeActive={antigravityBridgeActive}
               antigravityBridgeConfigured={antigravityBridgeConfigured}
               onAntigravityBridgeToggle={handleToggleAntigravityBridge}
+              webcodexBridgeStatus={webcodexBridgeStatus}
+              webcodexRestarting={webcodexRestarting}
+              onWebCodexRestart={handleRestartWebCodexBridge}
               onRefreshCatalog={() => void refreshActiveHarness(selection.harness)}
               onAddWorkspace={() => void handleAddWorkspace()}
               onCreateSession={() => void handleCreateSession({ inlineRename: true })}
@@ -3730,6 +3784,9 @@ export function DesktopBarApp() {
               antigravityBridgeActive={antigravityBridgeActive}
               antigravityBridgeConfigured={antigravityBridgeConfigured}
               onAntigravityBridgeToggle={handleToggleAntigravityBridge}
+              webcodexBridgeStatus={webcodexBridgeStatus}
+              webcodexRestarting={webcodexRestarting}
+              onWebCodexRestart={handleRestartWebCodexBridge}
               onRefreshCatalog={() => void refreshActiveHarness(selection.harness)}
               onAddWorkspace={() => void handleAddWorkspace()}
               onCreateSession={() => void handleCreateSession({ inlineRename: true })}
